@@ -2424,7 +2424,7 @@ pub trait CancelTester {
     /// Polls an awaited `inc_after_promise` call until it is pending, then drops it.
     async fn drop_awaited_call_after_poll(&self, counter_name: String, promise_id: PromiseId);
 
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
 
     /// Starts an awaited `add_unless_cancelled(promise_id, amount)` call on the blocking counter
     /// and keeps it pending until `drop_after` is completed, then drops it.
@@ -2936,8 +2936,8 @@ impl CancelTester for CancelTesterImpl {
         .await;
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn forward_cancel(
@@ -2948,7 +2948,7 @@ impl CancelTester for CancelTesterImpl {
         amount: u64,
     ) -> Result<u64, Cancelled> {
         let signal = ctx.signal();
-        let mut callee = RpcBlockingCounterClient::upsert(counter_name);
+        let mut callee = RpcBlockingCounterClient::upsert(counter_name).await;
         let mut call = Box::pin(callee.add_unless_cancelled(promise_id, amount));
         let mut cancelled = Box::pin(signal.cancelled());
         std::future::poll_fn(|cx| {
@@ -2967,7 +2967,7 @@ impl CancelTester for CancelTesterImpl {
         amount: u64,
         drop_after: PromiseId,
     ) {
-        let mut callee = RpcBlockingCounterClient::upsert(counter_name);
+        let mut callee = RpcBlockingCounterClient::upsert(counter_name).await;
         let mut call = Box::pin(callee.add_unless_cancelled(promise_id, amount));
         let mut release = Box::pin(golem_rust::await_promise(&drop_after));
         std::future::poll_fn(|cx| {
