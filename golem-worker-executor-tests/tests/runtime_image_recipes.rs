@@ -26,7 +26,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::{OplogIndex, OwnedAgentId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{TestDsl, within};
+use golem_test_framework::dsl::{AgentResult, TestDsl, within};
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::durable_host::DurableWorkerCtx;
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
@@ -48,12 +48,17 @@ use wasmtime_wasi::p2::bindings::sockets::udp::{HostUdpSocket, UdpSocket};
 pub(crate) mod golem;
 pub(crate) mod http;
 pub(crate) mod storage;
+pub(crate) mod streams;
 pub(crate) mod wasi;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("external_durable_streams")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -65,10 +70,13 @@ type Recipes = Vec<Box<dyn Recipe<TestWorkerCtx>>>;
 /// Records every resource of the table of `ctx` that a recipe records. Each resource has one
 /// recipe that accepts it; a resource that no recipe accepts is an executor-internal entry the
 /// guest does not hold. The capture scope holds every entry, so no record holds another entry
-/// inside it; the restart tests of `runtime_images` capture with the guest's real handles. The record of a resource names it by its representation also as handle.
+/// inside it; the restart tests of `runtime_images` capture with the guest's real handles. The
+/// record of a resource names it by its representation also as handle. The declines of the
+/// recipes go to `declines`, which also holds the declines of the recipes of other types.
 async fn record_table(
     ctx: &mut DurableWorkerCtx<TestWorkerCtx>,
     recipes: &Recipes,
+    declines: &mut Vec<String>,
 ) -> Result<Vec<HostResourceRecord>, WorkerExecutorError> {
     let mut reps = WasiView::ctx(ctx)
         .table
@@ -81,15 +89,16 @@ async fn record_table(
     for rep in reps {
         let mut accepted = Vec::new();
         for recipe in recipes {
-            if let Ok(recorded) = recipe.record_among(ctx, rep, &mut scope).await {
-                accepted.push(HostResourceRecord {
+            match recipe.record_among(ctx, rep, &mut scope).await {
+                Ok(recorded) => accepted.push(HostResourceRecord {
                     instance: 0,
                     handle: rep,
                     rep,
                     recipe: recipe.name().to_string(),
                     payload: recorded.payload,
                     depends: recorded.depends,
-                });
+                }),
+                Err(decline) => declines.push(decline.0),
             }
         }
         if accepted.len() > 1 {
@@ -253,6 +262,8 @@ async fn recreate_and_record(
 struct Observed {
     live: Vec<HostResourceRecord>,
     replayed: Vec<HostResourceRecord>,
+    /// The declines of every recipe for every replayed resource.
+    replayed_declines: Vec<String>,
     recreated: Vec<Recreated>,
     views: Vec<NativeViews>,
     /// The outcome of recreating each altered set of live records after replay.
@@ -315,39 +326,70 @@ impl Observed {
     }
 }
 
-/// An agent of the `HeldResources` type of `host-api-tests` and the executor that runs it.
+/// An agent that keeps resources, and the executor that runs it.
 struct Holder {
     executor: Option<TestWorkerExecutor>,
     component: ComponentDto,
     agent: ParsedAgentKey,
     worker_id: OwnedAgentId,
+    /// A method without parameters that changes nothing. Its first call ends with the live
+    /// records, and its second call wakes the agent for the replay.
+    probe: &'static str,
 }
 
 impl Holder {
+    /// Starts the `HeldResources` agent `name` of `host-api-tests`.
     async fn start(
         deps: &WorkerExecutorTestDependencies,
         context: &TestContext,
         component: &PrecompiledComponent,
         name: &str,
     ) -> anyhow::Result<Self> {
-        let executor = start_with_overrides(
+        Self::start_with(
             deps,
             context,
+            component,
+            golem_common::agent_key!("HeldResources", name),
+            "held",
             TestExecutorOverrides::agent_sockets_enabled(),
         )
-        .await?;
+        .await
+    }
+
+    async fn start_with(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        component: &PrecompiledComponent,
+        agent: ParsedAgentKey,
+        probe: &'static str,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let executor = start_with_overrides(deps, context, overrides).await?;
         let component = executor
             .component_dep(&context.default_environment_id, component)
             .store()
             .await?;
-        let agent = golem_common::agent_key!("HeldResources", name);
         let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
         Ok(Self {
             executor: Some(executor),
             component,
             agent,
             worker_id,
+            probe,
         })
+    }
+
+    /// Restarts the executor with `overrides`, which later restarts keep.
+    async fn restart_with(&mut self, overrides: TestExecutorOverrides) -> anyhow::Result<()> {
+        let executor = self.executor.take().expect("executor is running");
+        self.executor = Some(executor.restart_with(Teardown::Drop, overrides).await?);
+        Ok(())
+    }
+
+    async fn probe(&self) -> anyhow::Result<AgentResult> {
+        self.executor()
+            .invoke_and_await_agent(&self.component, &self.agent, self.probe, data_value!())
+            .await
     }
 
     fn executor(&self) -> &TestWorkerExecutor {
@@ -365,7 +407,7 @@ impl Holder {
             .into_typed::<T>()
     }
 
-    /// Calls `held` and records the resources the agent keeps when it returns; restarts the
+    /// Calls the probe and records the resources the agent keeps when it returns; restarts the
     /// executor, replays the agent, and recreates the records after replay.
     async fn observe(self) -> anyhow::Result<Observed> {
         self.observe_altered(|_| Vec::new()).await
@@ -374,23 +416,38 @@ impl Holder {
     /// Does what `observe` does, and also recreates after replay each set of records that
     /// `alter` makes of the live records.
     async fn observe_altered(
+        self,
+        alter: fn(&[HostResourceRecord]) -> Vec<Vec<HostResourceRecord>>,
+    ) -> anyhow::Result<Observed> {
+        self.observe_prepared(alter, |_, _| Box::pin(async { Ok(()) }))
+            .await
+    }
+
+    /// Does what `observe_altered` does, and runs `prepare` on the restarted executor before
+    /// the replay.
+    async fn observe_prepared(
         mut self,
         alter: fn(&[HostResourceRecord]) -> Vec<Vec<HostResourceRecord>>,
+        prepare: impl for<'a> FnOnce(
+            &'a TestWorkerExecutor,
+            &'a OwnedAgentId,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<()>>,
     ) -> anyhow::Result<Observed> {
         let (live_tx, live_rx) = tokio::sync::oneshot::channel();
         self.executor()
             .probe_next_agent_invocation_success(&self.worker_id.agent_id, move |ctx| {
                 Box::pin(async move {
-                    let records = record_table(ctx, &recipes::recipes()).await?;
+                    let records = record_table(ctx, &recipes::recipes(), &mut Vec::new()).await?;
                     let _ = live_tx.send(records);
                     Ok(())
                 })
             });
-        let held = self.call::<u32>("held", data_value!()).await?;
+        let held = self.probe().await?;
         let live = within(PROBE_TIMEOUT, "the live records", live_rx).await??;
 
         let executor = self.executor.take().expect("executor is running");
         self.executor = Some(executor.restart(Teardown::Drop).await?);
+        prepare(self.executor(), &self.worker_id).await?;
         let (replayed_tx, replayed_rx) = tokio::sync::oneshot::channel();
         let captured = live.clone();
         self.executor().probe_next_instance_preparation(
@@ -400,7 +457,8 @@ impl Holder {
                 Box::pin(async move {
                     let recipes = recipes::recipes();
                     let ctx = store.data_mut().durable_ctx_mut();
-                    let replayed = record_table(ctx, &recipes).await?;
+                    let mut replayed_declines = Vec::new();
+                    let replayed = record_table(ctx, &recipes, &mut replayed_declines).await?;
                     let recreated = recreate_and_record(ctx, &recipes, &captured).await?;
                     let views = native_views(ctx, &recreated).await;
                     let mut altered = Vec::new();
@@ -412,17 +470,18 @@ impl Holder {
                                 .map_err(|error| error.to_string()),
                         );
                     }
-                    let _ = replayed_tx.send((replayed, recreated, views, altered));
+                    let _ =
+                        replayed_tx.send((replayed, replayed_declines, recreated, views, altered));
                     Ok(())
                 })
             },
         );
         assert_eq!(
-            self.call::<u32>("held", data_value!()).await?,
+            self.probe().await?,
             held,
             "the replayed agent holds the same resources"
         );
-        let (replayed, recreated, views, altered) =
+        let (replayed, replayed_declines, recreated, views, altered) =
             within(PROBE_TIMEOUT, "the replayed records", replayed_rx).await??;
         let oplog = self
             .executor()
@@ -432,6 +491,7 @@ impl Holder {
         Ok(Observed {
             live,
             replayed,
+            replayed_declines,
             recreated,
             views,
             altered,
