@@ -24,7 +24,7 @@ Snapshotting also enables **manual actor updates** between incompatible versions
 Each language SDK can generate JSON saving and loading when the complete actor state has an explicit JSON-deserialization contract. Automatic loading is not generated for arbitrary state: use custom snapshotting when your SDK cannot deserialize the complete state.
 
 <Callout type="info">
-    Without a declared kind, the automatic snapshots of these actors are **runtime images**, images of the actor's WebAssembly state, because only custom save and load hooks select application snapshots. The examples below therefore declare the `application` kind, so that their automatic snapshots hold the generated JSON. Without it, TypeScript, Effect, Scala and MoonBit still use the generated JSON for manual snapshot-based updates, while in Rust and Go the save declines and a manual snapshot-based update fails. See [Choosing what a periodic snapshot holds](#choosing-what-a-periodic-snapshot-holds).
+    Without a declared kind, the automatic snapshots of these actors are **runtime images**, images of the actor's WebAssembly state, because only custom save and load hooks select application snapshots. The examples below therefore declare the `application` kind, so that their automatic snapshots hold the generated JSON. Without it, manual snapshot-based updates still use the generated JSON in every SDK. See [Choosing what a periodic snapshot holds](#choosing-what-a-periodic-snapshot-holds).
 </Callout>
 
 These counters use the default JSON implementation, without custom byte encoding, and declare the `application` kind. Each example requests a snapshot after every successful invocation to make the behavior easy to try. This is an example schedule, not the server's default snapshotting policy; see [Configuring snapshot-based recovery](#configuring-snapshot-based-recovery) for other schedules.
@@ -951,7 +951,7 @@ The exact rule for each SDK is in the tabs below. A declared kind always wins. T
 
 With `runtime-image`, Golem takes the image at the same safe invocation boundaries as an application snapshot and does not call the agent's save hook. **The agent therefore needs no save and load hooks for its automatic snapshots.** The SDKs accept a `runtime-image` agent type without hooks or JSON-serializable state.
 
-**Manual snapshot-based updates still use the save and load hooks**, because an image is bound to one component revision and cannot restore into another revision. A `runtime-image` actor that you update with a manual snapshot-based update still needs the same save and load support as an `application` actor, generated or custom. Without it, the save returns an error that says the actor type has no snapshot hooks, and the update fails. For the same reason, **a snapshot-assisted automatic update needs application snapshots**: it cannot use an image, so an actor with runtime images replays its full oplog into the new revision instead. Declare `application` for an actor with a derived snapshot when its automatic updates must start from a snapshot.
+**The kind chooses only what periodic snapshots hold.** A manual snapshot-based update always uses the save and load that the actor has, generated or custom, whatever its kind, because an image is bound to one component revision and cannot restore into another revision. A `runtime-image` actor with snapshot hooks or a derived snapshot therefore takes manual snapshot-based updates in the same way as an `application` actor. Only an actor with neither, such as a Rust struct that does not implement serde, has nothing to save: the save returns an error that says the actor type has no snapshot hooks, and a manual snapshot-based update fails. Because an image cannot restore into another revision, **a snapshot-assisted automatic update needs application snapshots**: it cannot use an image, so an actor with runtime images replays its full oplog into the new revision instead. Declare `application` for an actor with a derived snapshot when its automatic updates must start from a snapshot.
 
 If an image cannot be restored, Golem rejects that snapshot record and recovers from the previous usable record, as it does after a failed load.
 
@@ -965,7 +965,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
 
         Without `kind`, an implementation with a `snapshot` block (`save` and `load`, or only `load` next to a state schema) and the `multipart` form take `application`. A bare policy without hooks and a `state` schema without hooks take `runtime-image`. A `snapshot` block with only `save` is invalid. Declare `kind: 'application'` to keep the schema-derived snapshot for periodic snapshots.
 
-        `kind` is also accepted next to `state` or `multipart`. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A kind needs `policy`, `state` or `multipart` next to it and an enabled policy: `{ kind }`, `{ periodicSeconds: 5, kind }` and `{ policy: 'disabled', kind }` are definition errors. The `multipart` form needs both hooks, also with `runtime-image`.
+        `kind` is also accepted next to `state` or `multipart`. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A `snapshot` block, a `state` schema or the `multipart` hooks still serve manual snapshot-based updates. A kind needs `policy`, `state` or `multipart` next to it and an enabled policy: `{ kind }`, `{ periodicSeconds: 5, kind }` and `{ policy: 'disabled', kind }` are definition errors. The `multipart` form needs both hooks, also with `runtime-image`.
     </Tabs.Tab>
     <Tabs.Tab>
         Use `Snapshot.runtimeImage(...)` for an agent with no snapshot strategy, or pass `kind` to `Snapshot.define(...)`, `Snapshot.custom(...)` or `Snapshot.multipart(...)`:
@@ -987,7 +987,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
 
         Without `snapshot_kind`, an implementation of `save_snapshot`/`load_snapshot` or `save_snapshot_parts`/`load_snapshot_parts` takes `"application"`. Any other implementation, also one whose struct derives serde, takes `"runtime-image"`.
 
-        The values are `"application"` and `"runtime-image"`. A `snapshot_kind` without an enabled `snapshotting` value is a compile error. With `"runtime-image"`, the agent struct does not have to implement `serde::Serialize` and `serde::Deserialize`, and the generated loader is not used. Implement `save_snapshot` and `load_snapshot` if the agent takes manual snapshot-based updates.
+        The values are `"application"` and `"runtime-image"`. A `snapshot_kind` without an enabled `snapshotting` value is a compile error. With `"runtime-image"`, the agent struct does not have to implement `serde::Serialize` and `serde::Deserialize`. A manual snapshot-based update uses `save_snapshot`/`load_snapshot` when you implement them, else the serde JSON when the struct implements serde. A struct with neither compiles, and its save declines.
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotKind` next to `snapshotting` on `@agentDefinition`:
@@ -998,7 +998,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
 
         Without `snapshotKind`, an implementation with `saveSnapshot`/`loadSnapshot` byte hooks or `saveSnapshotParts`/`loadSnapshotParts` takes `"application"`. Any other implementation, also one that mixes in `Snapshotted[S]`, takes `"runtime-image"`, because `Schema[S]` derives that snapshot.
 
-        The values are `"application"` and `"runtime-image"`, also available as `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime`. A `snapshotKind` without enabled `snapshotting` is a compile error. With `"runtime-image"`, the implementation needs neither `Snapshotted[S]` nor `saveSnapshot`/`loadSnapshot`.
+        The values are `"application"` and `"runtime-image"`, also available as `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime`. A `snapshotKind` without enabled `snapshotting` is a compile error. With `"runtime-image"`, the implementation needs neither `Snapshotted[S]` nor `saveSnapshot`/`loadSnapshot`. When it has one of them, a manual snapshot-based update uses it.
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshot_kind` next to `snapshotting` on `#derive.agent`:
@@ -1009,7 +1009,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
 
         Without `snapshot_kind`, an actor that implements `@agents.Snapshottable` or `@agents.MultipartSnapshottable` takes `"application"`. Any other actor, also one that derives `ToJson` and `FromJson`, takes `"runtime-image"`.
 
-        The values are `"application"` and `"runtime-image"`. A `snapshot_kind` without enabled `snapshotting` is a code generation error. With `"runtime-image"`, the agent needs neither `derive(ToJson, FromJson)` nor a `Snapshottable` implementation.
+        The values are `"application"` and `"runtime-image"`. A `snapshot_kind` without enabled `snapshotting` is a code generation error. With `"runtime-image"`, the agent needs neither `derive(ToJson, FromJson)` nor a `Snapshottable` implementation. When it has one of them, a manual snapshot-based update uses it.
     </Tabs.Tab>
     <Tabs.Tab>
         Call `WithKind` on the policy:
@@ -1018,7 +1018,80 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
         Snapshot: golem.SnapshotPeriodic(5 * time.Second).WithKind(golem.SnapshotRuntimeImage),
         ```
 
-        The kinds are `golem.SnapshotApplication` and `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotKindFromState`, chooses from the state type: a state that implements `golem.Snapshotter` or `golem.MultipartSnapshotter` takes `application`, and any other state, also one saved as the JSON of its exported fields, takes `runtime-image`. A kind on `golem.SnapshotDisabled` is a definition error. A `runtime-image` actor type serves manual snapshot-based updates only when its state implements `golem.Snapshotter` or `golem.MultipartSnapshotter`; without one, the save returns an error instead of the default JSON snapshot.
+        The kinds are `golem.SnapshotApplication` and `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotKindFromState`, chooses from the state type: a state that implements `golem.Snapshotter` or `golem.MultipartSnapshotter` takes `application`, and any other state, also one saved as the JSON of its exported fields, takes `runtime-image`. A kind on `golem.SnapshotDisabled` is a definition error. The kind does not change how a save encodes the state: also for `runtime-image`, a save uses `golem.Snapshotter`, `golem.MultipartSnapshotter` or the JSON of the exported fields.
+    </Tabs.Tab>
+</Tabs>
+
+### Runtime images with snapshot hooks for updates
+
+Custom hooks select `application` snapshots by default. To take runtime images and still let a manual snapshot-based update carry the state into a new revision, declare `runtime-image` and keep the hooks from [Custom snapshotting](#custom-snapshotting). Restarts then restore images and do not call the hooks. A manual snapshot-based update calls the save hook of the source revision and the load hook of the target revision.
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+    <Tabs.Tab>
+        ```typescript
+        // In defineAgent({ ... }):
+        snapshotting: { policy: { everyNInvocations: 1 }, kind: 'runtime-image' },
+
+        // In .implement({ ... }), unchanged:
+        snapshot: { save() { /* ... */ }, load(bytes, _context) { /* ... */ } },
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```typescript
+        // In defineAgent({ ... }):
+        snapshotting: Snapshot.custom({
+          policy: Snapshot.policy.everyN(1),
+          kind: "runtime-image",
+        })
+
+        // In .implement({ ... }), unchanged:
+        snapshot: { save: (state) => /* ... */, restore: (bytes, _context) => /* ... */ }
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```rust
+        #[agent_definition(snapshotting = "every(1)", snapshot_kind = "runtime-image")]
+        trait Counter {
+            fn new(name: String) -> Self;
+            fn increment(&mut self) -> u32;
+        }
+
+        // The #[agent_implementation] keeps save_snapshot and load_snapshot.
+        ```
+
+        A struct that derives serde and has no hooks also serves manual snapshot-based updates with its JSON.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```scala
+        @agentDefinition(snapshotting = "every(1)", snapshotKind = SnapshotKind.runtimeImage)
+        trait Counter extends BaseAgent {
+          class Id(val value: String)
+          def increment(): Future[Int]
+        }
+
+        // CounterImpl keeps saveSnapshot(), and its companion keeps loadSnapshot(...).
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```moonbit
+        #derive.agent(snapshotting="every_n(1)", snapshot_kind="runtime-image")
+        pub(all) struct Counter {
+          name : String
+          mut value : UInt64
+        }
+
+        // Keep the @agents.Snapshottable implementation and Counter::load_snapshot.
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```go
+        var Agent = golem.DefineAgent[ID](golem.Spec{
+            Name:     "Counter",
+            Snapshot: golem.SnapshotEveryN(1).WithKind(golem.SnapshotRuntimeImage),
+        })
+
+        // The state type keeps its Save and Load methods.
+        ```
     </Tabs.Tab>
 </Tabs>
 

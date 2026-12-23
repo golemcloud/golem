@@ -277,6 +277,75 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     assert_settled(&executor, &worker_id).await
 }
 
+/// The kind chooses only what periodic snapshots hold. An agent of the runtime image kind with
+/// snapshot hooks takes images periodically, and a manual snapshot-based update still saves its
+/// state through the source revision's save hook and loads it with the target revision's load
+/// hook.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_manual_update_of_a_runtime_image_agent_uses_its_snapshot_hooks(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
+    let agent_id = agent_key!("RuntimeImageProbe", "update");
+    let worker_id = fixture
+        .executor
+        .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
+
+    increment(&fixture, &agent_id, 1, 3).await?;
+    fixture
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the second increment",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+
+    let target = fixture
+        .executor
+        .update_component(&fixture.component.id, agent_sdk_rust.wasm_name.as_str())
+        .await?;
+    fixture
+        .executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    fixture
+        .executor
+        .wait_for_component_revision(&worker_id, target.revision, STATUS_TIMEOUT)
+        .await?;
+
+    let status = status(&fixture.executor, &target, &agent_id).await?;
+    assert_eq!(
+        status.value, 3,
+        "the save hook of the source saved 3 and the load hook of the target restored it"
+    );
+    assert_eq!(
+        status.load_calls_now, 1,
+        "the target revision ran the load hook once"
+    );
+    assert_eq!(
+        status.constructor_calls_now, 0,
+        "the target revision restored the state without running the constructor"
+    );
+    let oplog = fixture
+        .executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        oplog
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_))),
+        "the manual update succeeded"
+    );
+    Ok(())
+}
+
 /// The host state that only the guest's host calls set survives a restore from an image, which
 /// skips those calls: the retry policy that the guest set and its choice not to forward trace
 /// context headers.

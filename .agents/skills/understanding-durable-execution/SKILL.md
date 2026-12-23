@@ -3831,9 +3831,12 @@ snapshots in `enabled-snapshotting.kind`. Every SDK writes a concrete kind: a de
 `Application` when the user wrote custom save and load hooks and `RuntimeImage` otherwise. `None`
 takes the executor's `default_snapshot_kind` (`RuntimeImage`), resolved per agent by
 `acquisition.rs::resolve_snapshot_kind`. A snapshot-assisted automatic update cannot use an image,
-so it needs `Application` snapshots; with images it replays the full oplog. The
-`AutomaticSnapshot` of the status records the kind, and the base of a link. For a durable agent
-whose effective snapshot policy is enabled and whose kind resolves to `RuntimeImage`
+so it needs `Application` snapshots; with images it replays the full oplog. The kind chooses
+only what periodic snapshots hold: a manual snapshot-based update calls `save-snapshot` on the
+source and `load-snapshot` on the target whatever the kind, so the SDKs keep their save and load
+(custom hooks or a derived snapshot) also for a `RuntimeImage` type. The `AutomaticSnapshot` of
+the status records the kind, and the base of a link. For a durable agent whose effective
+snapshot policy is enabled and whose kind resolves to `RuntimeImage`
 (`acquisition.rs::takes_runtime_images`, `durable_host/runtime_image`), instance creation keeps
 the memories right after the core initializer as the base of full images
 (`recovery::keep_initial_bases`, right after `finish_bootstrap_phase` in `worker/runtime.rs`),
