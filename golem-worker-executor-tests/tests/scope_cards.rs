@@ -6578,6 +6578,12 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                 ),
                 (format!("SELECT 1 OPERATOR({schema}.##) 2"), 1),
                 (format!("SELECT (1::{schema}.custom_type).value"), 1),
+                (
+                    format!(
+                        "SELECT to_regclass((SELECT '{schema}.allowed' WHERE {schema}.writer() > 0))"
+                    ),
+                    1,
+                ),
             ] {
                 let before: i32 = sqlx::query_scalar(&format!("SELECT value FROM {schema}.secret"))
                     .fetch_one(&pool)
@@ -6620,6 +6626,36 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                             .fetch_one(&pool)
                             .await?;
                     assert_eq!(before, after, "denied expression must not execute");
+                }
+            }
+
+            for (table, expected) in [("allowed", narrow), ("secret", false)] {
+                let statement = format!(
+                    "SELECT to_regclass('{schema}.allowed') IS NOT NULL FROM {schema}.{table}"
+                );
+                let result = executor
+                    .invoke_and_await_agent(
+                        &component,
+                        &agent,
+                        "postgres_operation_result",
+                        data_value!(operation, address.clone(), statement.clone()),
+                    )
+                    .await?
+                    .into_typed::<Result<String, String>>()?;
+                if expected {
+                    assert!(
+                        result.is_ok(),
+                        "{case}: {operation}: {statement}: {result:?}"
+                    );
+                } else {
+                    assert!(
+                        result.as_ref().is_err_and(|error| {
+                            error.contains("RDBMS permission denied")
+                                && !error.contains("cannot safely determine SQL targets")
+                                && !error.contains("explicitly assigned rdbms unanalyzed grant")
+                        }),
+                        "{case}: {operation}: {statement} must enforce table grants: {result:?}"
+                    );
                 }
             }
         }
@@ -6670,6 +6706,43 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
         assert_eq!(
             before, after,
             "qualified guest expressions must not call shadow objects"
+        );
+
+        // An unsupported lookup must execute the original SQL, including its
+        // search-path dispatch, only with explicit unanalyzed authority.
+        let statement = format!(
+            "SELECT to_regclass(CASE WHEN now('fallback') IS NOT NULL THEN '{schema}.allowed' END)"
+        );
+        let result = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent,
+                "postgres_operation_result",
+                data_value!(
+                    "connection-query",
+                    shadow_address.to_string(),
+                    statement.clone()
+                ),
+            )
+            .await?
+            .into_typed::<Result<String, String>>()?;
+        if broad {
+            assert_eq!(result, Ok("query".to_string()), "{case}: {statement}");
+        } else {
+            assert!(
+                result.as_ref().is_err_and(
+                    |error| error.contains("explicitly assigned rdbms unanalyzed grant")
+                ),
+                "{case}: {statement}: {result:?}"
+            );
+        }
+        let after: i32 = sqlx::query_scalar(&format!("SELECT value FROM {schema}.secret"))
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            after,
+            before + i32::from(broad),
+            "only authorized original SQL must call the shadow now(text)"
         );
     }
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

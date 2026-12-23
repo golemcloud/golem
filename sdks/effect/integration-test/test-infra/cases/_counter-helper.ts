@@ -16,7 +16,7 @@ import { GolemCli } from "../harness/golem-cli.ts"
 import {
   TestFailure,
   TestSession,
-  expectContains,
+  expectEqual,
   expectMatch,
   liftCliError,
   updateTolerant,
@@ -37,6 +37,9 @@ export interface RdbmsCounterDriver {
    */
   readonly afterMatrixValuePattern?: RegExp
 }
+
+/** The invocation result, which `golem agent invoke` prints on the last line. */
+const resultOf = (stdout: string) => stdout.trim().split("\n").at(-1)
 
 const ref = (agentName: string, instance: string) => `${agentName}("${instance}")`
 
@@ -75,9 +78,14 @@ export const driveRdbmsCounter = ({
     yield* expectMatch(oplog.stdout, /SNAPSHOT/i, `${agentName} oplog has SNAPSHOT entry`)
 
     // update --await — must not error; state must survive.
+    const beforeUpdate = yield* liftCliError(cli.invoke(r, "value"))
     yield* updateTolerant(r, "manual")
     const afterUpdate = yield* liftCliError(cli.invoke(r, "value"))
-    yield* expectContains(afterUpdate.stdout, "1", `${agentName}.value after update`)
+    yield* expectEqual(
+      resultOf(afterUpdate.stdout),
+      resultOf(beforeUpdate.stdout),
+      `${agentName}.value after update`,
+    )
   })
 
 export const driveSqliteCounter = (): Effect.Effect<void, TestFailure, GolemCli | TestSession> =>
