@@ -305,6 +305,47 @@ mod tests {
         assert_eq!((run.code, runs.as_str()), (129, "ran\n"));
     }
 
+    /// When stdin fails in the same turn as a cancel of a command that runs, the session ends as
+    /// on a hang-up, as in bash: the EXIT trap runs once, and the status is 129.
+    #[test]
+    fn a_stdin_failure_with_a_cancel_while_a_command_runs_runs_the_exit_trap() {
+        let log = unique_file("exit-trap-line");
+        let setup = format!("trap 'echo ran >> {log}' EXIT\n").leak();
+        let run = session(vec![
+            Input(setup),
+            Input("sleep 30\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            InputFails,
+        ]);
+        let runs = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!((run.code, runs.as_str()), (129, "ran\n"));
+    }
+
+    /// When stdin fails in the same turn as a cancel while the shell expands a slow `PS2`, the
+    /// session ends as on a hang-up, as in bash: the EXIT trap runs once, and the status is 129.
+    #[test]
+    fn a_stdin_failure_with_a_cancel_in_the_expansion_of_ps2_runs_the_exit_trap() {
+        let log = unique_file("exit-trap-ps2");
+        let flag = unique_file("slow-ps2-hang-up");
+        let setup = format!(
+            "trap 'echo ran >> {log}' EXIT; touch {flag}; PS2='$(if [ -e {flag} ]; then rm {flag}; sleep 30; fi)> '\n"
+        )
+        .leak();
+        let run = session(vec![
+            Input(setup),
+            Input("for i in 1; do\n"),
+            Wait,
+            Wait,
+            Control(ControlItem::Cancel),
+            InputFails,
+        ]);
+        let runs = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!((run.code, runs.as_str()), (129, "ran\n"));
+    }
+
     /// Ctrl+C while the EXIT trap runs after an end of input at the prompt stops the trap, as in
     /// bash, and the shell exits with the status that it exits with.
     #[test]

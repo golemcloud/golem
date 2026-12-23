@@ -837,7 +837,13 @@ impl Session {
                     .as_ref()
                     .ok()
                     .and_then(|result| result.terminating_signal);
-                if interactive && signal == Some(brush_core::execution::process::signals::INT) {
+                // When the session's input hung up as well, a shell that is not exiting ends as on
+                // a hang-up below, and its EXIT trap runs, as in bash.
+                let hung_up = !self.ended && self.input.as_ref().is_some_and(SessionInput::hung_up);
+                if interactive
+                    && signal == Some(brush_core::execution::process::signals::INT)
+                    && !hung_up
+                {
                     // INT ends the command line of an interactive bash, not the shell: no EXIT
                     // trap, and the shell starts a new line with nothing of the stopped line left
                     // behind, such as the options that `local -` saved or an enclosing loop.
