@@ -333,9 +333,10 @@ impl Card {
     /// piece only when it removes every operation that the piece allows, and it keeps an
     /// exception of this card only when it removes every operation with the piece's verb that
     /// the exception removes. Exceptions are compared with the rules that remove an operation,
-    /// not with the rules of [`Grant::contains`] that allow one. Resources and owners are
-    /// compared as written, so a child that is narrower only through an exception on part of a
-    /// resource or an owner is refused.
+    /// not with the rules of [`Grant::contains`] that allow one. A piece for one principal needs
+    /// no copy of an exception that provably never admits that principal (see `never_admits`).
+    /// Resources and owners are compared as written, so a child that is narrower only through an
+    /// exception on part of a resource or an owner is refused.
     pub fn contains(
         &self,
         child: &Card,
@@ -359,6 +360,7 @@ impl Card {
                 }
                 for except in &self.except {
                     if may_overlap(except, &piece, directory)
+                        && !never_admits(except, &piece, directory.golem_issuer())
                         && !except_kept(except, &piece, &child.except, directory)
                     {
                         return Err(ContainmentError::ExceptNotKept {
@@ -1427,6 +1429,91 @@ fn except_kept(
         ) || (recipient_admits(except, &holder, directory)
             && form_kept(narrow_for_holder(except, &holder)))
     })
+}
+
+/// The one principal of a piece, in a form that never changes.
+enum FixedPrincipal<'a> {
+    Agent(AgentId),
+    External { issuer: &'a str, subject: &'a str },
+}
+
+/// Whether the exception `except` never admits the one principal of `piece`, now and later.
+/// The answer reads no [`Directory`]: a lookup can be incomplete, and a name can mean another
+/// principal after a rename. So it compares only values that never change. It is `true` only
+/// when the piece admits one agent by its ID, or one principal of another issuer, and each
+/// pattern of the exception's recipient is an agent ID or a pair of another issuer that differs
+/// from that principal. An agent ID with another lifetime is not apart, because a keyed agent
+/// can be created again with the same ID. A pair of `golem_issuer` is never apart. The answer
+/// also relies on `golem_issuer` staying the same: a pair that names a later issuer of this
+/// installation as another issuer would give a wrong answer.
+fn never_admits(except: &Grant, piece: &Grant, golem_issuer: &str) -> bool {
+    let Some(principal) = fixed_principal(piece, golem_issuer) else {
+        return false;
+    };
+    match except.recipient() {
+        Recipient::Any => false,
+        Recipient::Set(patterns) => patterns
+            .iter()
+            .all(|pattern| apart(pattern, &principal, golem_issuer)),
+    }
+}
+
+/// The principal of `piece` when its recipient admits exactly one, named by a value that never
+/// changes: an agent ID, a pair of `golem_issuer` for an agent, or a pair of another issuer.
+fn fixed_principal<'a>(piece: &'a Grant, golem_issuer: &str) -> Option<FixedPrincipal<'a>> {
+    let Recipient::Set(patterns) = piece.recipient() else {
+        return None;
+    };
+    let [only] = patterns.as_slice() else {
+        return None;
+    };
+    match only {
+        PrincipalPattern::Selector(OwnerPattern::Agent(agent_id)) => {
+            Some(FixedPrincipal::Agent(*agent_id))
+        }
+        PrincipalPattern::Pair(PairPattern {
+            issuer: PairPart::Text(issuer),
+            subject: PairPart::Text(subject),
+        }) if issuer == golem_issuer => match subject.parse::<GolemSubject>().ok()? {
+            GolemSubject::Agent { agent_id, .. } => {
+                Some(FixedPrincipal::Agent(AgentId::from(agent_id)))
+            }
+            GolemSubject::Account { .. } | GolemSubject::Tool { .. } => None,
+        },
+        PrincipalPattern::Pair(PairPattern {
+            issuer: PairPart::Text(issuer),
+            subject: PairPart::Text(subject),
+        }) => Some(FixedPrincipal::External { issuer, subject }),
+        _ => None,
+    }
+}
+
+/// Whether the recipient pattern never admits `principal`.
+fn apart(pattern: &PrincipalPattern, principal: &FixedPrincipal, golem_issuer: &str) -> bool {
+    match (pattern, principal) {
+        (
+            PrincipalPattern::Selector(OwnerPattern::Agent(other)),
+            FixedPrincipal::Agent(agent_id),
+        ) => other != agent_id,
+        // An agent ID names a principal of the Golem issuer.
+        (PrincipalPattern::Selector(OwnerPattern::Agent(_)), FixedPrincipal::External { .. }) => {
+            true
+        }
+        (
+            PrincipalPattern::Pair(PairPattern {
+                issuer: PairPart::Text(other_issuer),
+                subject: other_subject,
+            }),
+            _,
+        ) if other_issuer != golem_issuer => match principal {
+            FixedPrincipal::Agent(_) => true,
+            FixedPrincipal::External { issuer, subject } => {
+                other_issuer != issuer
+                    || matches!(other_subject, PairPart::Text(other) if other != subject)
+            }
+        },
+        _ => false,
+    }
 }
 
 /// Whether the exception `kept` removes every operation with `verb` that the exception

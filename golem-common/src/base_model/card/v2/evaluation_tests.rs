@@ -894,10 +894,7 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
     );
     let mut child = w.card(2, &[&format!("{owner} @ {id1} : invoke : *")], &[]);
     child.ancestors = vec![source.id.clone()];
-    assert!(matches!(
-        source.contains(&child, &w),
-        Err(ContainmentError::ExceptNotKept { .. })
-    ));
+    assert!(source.contains(&child, &w).is_ok());
     let parts = [w.invoke(0)];
     let (agent_0, agent_1) = (w.agent_pair(0), w.agent_pair(1));
     assert!(allows(&w, Some(&agent_1), &[wallet(&source)], &[], &parts));
