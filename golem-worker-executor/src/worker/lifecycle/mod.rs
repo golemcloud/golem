@@ -26,9 +26,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey};
 use golem_common::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginPriority};
-use golem_common::model::oplog::{
-    AwaitedRpcRecord, DroppedRpcCancelDisposition, OplogEntry, OplogErrorKind, OplogIndex,
-};
+use golem_common::model::oplog::{AwaitedRpcRecord, OplogEntry, OplogErrorKind, OplogIndex};
 use golem_common::model::{
     AgentFingerprint, AgentStatus, OwnedAgentId, PendingUpdateKind, Timestamp,
 };
@@ -2192,29 +2190,32 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             // The source of a dropped call does not cancel it again once it has the answer, so the
             // revert keeps every answer it would remove, and cancels an invocation that it makes
-            // pending or running again. An undropped call reserves before each dispatch, so its
-            // reservation is not kept.
+            // pending or running again. The revert keeps an unstarted invocation pending, so it
+            // also keeps the undropped reservation of one: without it, the target would refuse
+            // the source's cancel or repeated dispatch as an unrelated invocation. Any other
+            // undropped call reserves again before its next dispatch.
             for (id, reservation) in &last_known_status.awaited_rpc.reservations {
-                let Some(disposition) = reservation.disposition else {
-                    continue;
+                let retained = retained_status.awaited_rpc.reservations.get(id);
+                let keep = if reservation.disposition.is_some() {
+                    retained.is_none_or(|retained| retained.disposition.is_none())
+                } else {
+                    retained.is_none()
+                        && retained_status
+                            .pending_invocations
+                            .iter()
+                            .any(|pending| pending.has_idempotency_key(id))
                 };
-                if retained_status
-                    .awaited_rpc
-                    .reservations
-                    .get(id)
-                    .is_some_and(|retained| retained.disposition.is_some())
-                {
+                if !keep {
                     continue;
                 }
-                if matches!(
-                    disposition,
-                    DroppedRpcCancelDisposition::Withdrawn | DroppedRpcCancelDisposition::Requested
-                ) && let Some(cancellation) = cancel_unfinished_invocation(
-                    &retained_status,
-                    self.agent_mode(),
-                    self.initial_worker_metadata.fingerprint,
-                    *id,
-                ) {
+                if reservation.disposition.is_some()
+                    && let Some(cancellation) = cancel_unfinished_invocation(
+                        &retained_status,
+                        self.agent_mode(),
+                        self.initial_worker_metadata.fingerprint,
+                        *id,
+                    )
+                {
                     revert_entries.extend(
                         cancellation
                             .entries
@@ -2225,10 +2226,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 let record = self
                     .oplog
-                    .upload_payload_owned(AwaitedRpcRecord::CarriedDisposition {
+                    .upload_payload_owned(AwaitedRpcRecord::CarriedReservation {
                         invocation_id: *id,
                         binding_digest: reservation.binding_digest,
-                        disposition,
+                        disposition: reservation.disposition,
                     })
                     .await
                     .map_err(WorkerExecutorError::runtime)?;

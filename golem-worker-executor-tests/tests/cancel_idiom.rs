@@ -19,13 +19,14 @@
 use crate::Tracing;
 use anyhow::anyhow;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
-use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::{StreamItemsPayload, StreamRecordReference};
 use golem_common::model::oplog::{
-    AgentError, AwaitedRpcRecord, OplogEntry, OplogIndex, OplogPayload, PublicOplogEntry,
+    AgentError, AwaitedRpcRecord, OplogEntry, OplogIndex, OplogPayload, PublicAgentInvocation,
+    PublicOplogEntry,
 };
-use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
+use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -2272,7 +2273,6 @@ async fn archived_external_drop_recovery_crosses_tonic_without_adopting_fork_aut
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
     use golem_worker_executor_test_utils::{agent_oplog_length, archived_oplog_chunks};
     use std::sync::atomic::Ordering;
 
@@ -2474,8 +2474,6 @@ async fn reverting_only_the_source_ack_rediscovers_the_same_cancellation(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
-
     let context = TestContext::new(last_unique_id);
     let held = HeldCancels::default();
     let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
@@ -2671,7 +2669,6 @@ async fn reverting_a_target_past_its_fence_still_refuses_the_delayed_dispatch(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
     use golem_common::model::oplog::DroppedRpcCancelDisposition;
 
     let context = TestContext::new(last_unique_id);
@@ -2763,8 +2760,6 @@ async fn reverting_a_target_past_the_cancel_request_cancels_the_resumed_invocati
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
-
     let context = TestContext::new(last_unique_id);
     let held = HeldCancels::default();
     let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
@@ -2810,6 +2805,247 @@ async fn reverting_a_target_past_the_cancel_request_cancels_the_resumed_invocati
         get_value(&executor, &component, &dropped.callee_key).await?,
         4,
         "the resumed invocation stopped before its second effect"
+    );
+    executor.release().await?;
+    Ok(())
+}
+
+/// The cut is at the `Suspend` entry of the target, so the folded status after the revert is
+/// suspended, and only the repeated cancel request gives the target a reason to start. The target
+/// waits for its cancel signal too, which must not keep it from suspending.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_a_target_to_its_suspension_starts_it_for_the_repeated_cancel(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.suspend.suspend_after = Duration::from_secs(1);
+                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+            })),
+            ..holding_cancels(&held)
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let running = start_cooperative_call(&executor, &component, "revert-suspend").await?;
+    executor
+        .wait_for_status(
+            &running.call.callee,
+            AgentStatus::Suspended,
+            OUTCOME_TIMEOUT,
+        )
+        .await?;
+    let suspended_at = executor
+        .stored_oplog(&running.call.callee.agent_id)
+        .await
+        .iter()
+        .rposition(|entry| matches!(entry, OplogEntry::Suspend { .. }))
+        .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
+        .expect("the suspended target must record its suspension");
+    let dropped = running.drop_call(&executor, &held).await?;
+    held.release();
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+
+    revert_to(&executor, &dropped.callee, suspended_at).await?;
+
+    // Reading the oplog does not start the agent, so only the revert can run the invocation.
+    wait_for_entry_after_revert(&executor, &dropped.callee, |entry| {
+        matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. }
+            | OplogEntry::AgentInvocationFailed { invocation_id, .. }
+            if *invocation_id == dropped.callee_invocation)
+    })
+    .await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    executor.release().await?;
+    Ok(())
+}
+
+/// The callee finished before the cancel of the dropped call arrived. The cut makes its invocation
+/// run again, which nobody waits for, so the revert must cancel it.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_a_target_cancels_a_dropped_call_that_had_finished(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let running = start_cooperative_call(&executor, &component, "revert-finished").await?;
+    let promise = promise_id(&running.promise);
+    let dropped = running.drop_call(&executor, &held).await?;
+    executor
+        .complete_promise(&dropped.callee.environment_id, &promise, vec![1])
+        .await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Completed
+    );
+    held.release();
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        0,
+        "a finished invocation gets no cancel request"
+    );
+    let started = executor
+        .stored_oplog(&dropped.callee.agent_id)
+        .await
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id, .. } if *invocation_id == dropped.callee_invocation))
+        .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
+        .expect("the callee started the call");
+
+    revert_to(&executor, &dropped.callee, started).await?;
+
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1,
+        "the revert must request the cancellation of the invocation that runs again"
+    );
+    executor.release().await?;
+    Ok(())
+}
+
+/// The cut removes the reservation of an undropped call, but its invocation stays queued. A drop
+/// after the revert must still withdraw it.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_a_target_keeps_a_queued_awaited_call_cancellable(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    held.release();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let queued = queue_cooperative_call(&executor, &component, "revert-queued-drop").await?;
+
+    revert_to(&executor, &queued.callee, queued.before_reservation).await?;
+    executor
+        .complete_promise(
+            &queued.caller.environment_id,
+            &promise_id(&queued.drop_after),
+            vec![1],
+        )
+        .await?;
+    wait_for_cancel_ack(&executor, &queued.caller).await?;
+
+    executor
+        .complete_promise(
+            &queued.callee.environment_id,
+            &promise_id(&queued.blocker),
+            vec![1],
+        )
+        .await?;
+    assert_eq!(
+        get_value(&executor, &component, &queued.callee_key).await?,
+        0,
+        "the withdrawn call must not run after the call that blocked it"
+    );
+    assert!(
+        started_invocation(&executor, &queued.callee, "add_unless_cancelled")
+            .await?
+            .is_none()
+    );
+    executor.release().await?;
+    Ok(())
+}
+
+/// A caller that restarts after the target's revert reserves the same call again. The target
+/// must accept it for the invocation that it still has in its queue, and run that one once.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_a_target_keeps_a_queued_awaited_call_open_to_its_caller(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    held.release();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let queued = queue_cooperative_call(&executor, &component, "revert-queued-repeat").await?;
+
+    revert_to(&executor, &queued.callee, queued.before_reservation).await?;
+    let accepted_before = held.accepted_reservations();
+    executor.simulated_crash(&queued.caller).await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while held.accepted_reservations() == accepted_before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the target refused the repeated reservation"))?;
+
+    executor
+        .complete_promise(
+            &queued.callee.environment_id,
+            &promise_id(&queued.blocker),
+            vec![1],
+        )
+        .await?;
+    let started = wait_for_started_call(&executor, &queued.callee).await?;
+    executor
+        .complete_promise(
+            &queued.caller.environment_id,
+            &promise_id(&queued.drop_after),
+            vec![1],
+        )
+        .await?;
+    wait_for_cancel_ack(&executor, &queued.caller).await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &queued.callee, started).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        wait_for_outcome(&executor, &queued.caller, queued.caller_invocation).await?,
+        InvocationLifecycleState::Completed
+    );
+    assert_eq!(
+        get_value(&executor, &component, &queued.callee_key).await?,
+        4,
+        "the queued call ran once and stopped before its second effect"
     );
     executor.release().await?;
     Ok(())
@@ -3238,12 +3474,57 @@ struct DroppedCooperativeCall {
     callee_invocation: InvocationId,
 }
 
-async fn drop_cooperative_call(
+/// The same call while the caller still awaits it.
+struct RunningCooperativeCall {
+    call: DroppedCooperativeCall,
+    /// The promise that the callee waits for.
+    promise: SchemaValue,
+    drop_after: SchemaValue,
+}
+
+impl RunningCooperativeCall {
+    /// Makes the caller drop the call, and waits until `held` holds its cancel.
+    async fn drop_call(
+        self,
+        executor: &TestWorkerExecutor,
+        held: &HeldCancels,
+    ) -> anyhow::Result<DroppedCooperativeCall> {
+        executor
+            .complete_promise(
+                &self.call.caller.environment_id,
+                &promise_id(&self.drop_after),
+                vec![1],
+            )
+            .await?;
+        tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            while held.count() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("the caller sent no cancel for the dropped call"))?;
+        Ok(self.call)
+    }
+}
+
+/// An undropped `add_unless_cancelled` call that waits in the queue of a counter, behind an
+/// `await_promise(blocker)` invocation that runs.
+struct QueuedCooperativeCall {
+    caller: OwnedAgentId,
+    caller_invocation: InvocationId,
+    callee_key: ParsedAgentKey,
+    callee: OwnedAgentId,
+    blocker: SchemaValue,
+    drop_after: SchemaValue,
+    /// The start of the blocking invocation, before the target reserved the call.
+    before_reservation: OplogIndex,
+}
+
+async fn queue_cooperative_call(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
     name: &str,
-    held: &HeldCancels,
-) -> anyhow::Result<DroppedCooperativeCall> {
+) -> anyhow::Result<QueuedCooperativeCall> {
     let callee_name = format!("{name}-callee");
     let callee_key = agent_key!("RpcBlockingCounter", callee_name.clone());
     let callee = executor
@@ -3253,8 +3534,31 @@ async fn drop_cooperative_call(
     let caller = executor
         .start_agent(&component.id, caller_key.clone())
         .await?;
+    let blocker = create_promise(executor, component, &callee_key).await?;
     let promise = create_promise(executor, component, &callee_key).await?;
     let drop_after = create_promise(executor, component, &caller_key).await?;
+
+    let blocking = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            component,
+            &callee_key,
+            &blocking,
+            "await_promise",
+            crate::raw_params(vec![blocker.clone()]),
+        )
+        .await?;
+    let blocking = executor
+        .external_invocation_key(&callee.agent_id, &blocking, "await_promise")
+        .await?;
+    wait_until_started(executor, &callee, &blocking).await?;
+    let before_reservation = executor
+        .stored_oplog(&callee.agent_id)
+        .await
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id, .. } if *invocation_id == blocking))
+        .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
+        .expect("the blocking invocation started");
 
     let key = IdempotencyKey::fresh();
     executor
@@ -3278,24 +3582,130 @@ async fn drop_cooperative_call(
             "drop_cooperative_call_when_released",
         )
         .await?;
-    let callee_invocation = wait_for_started_call(executor, &callee).await?;
     executor
-        .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+        .wait_for_oplog(
+            &callee,
+            OUTCOME_TIMEOUT,
+            "the awaited call to be queued",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(pending)
+                        if matches!(&pending.invocation,
+                            PublicAgentInvocation::AgentMethodInvocation(method)
+                                if method.method_name == "add_unless_cancelled"))
+                })
+            },
+        )
         .await?;
-    tokio::time::timeout(OUTCOME_TIMEOUT, async {
-        while held.count() == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("the caller sent no cancel for the dropped call"))?;
-    Ok(DroppedCooperativeCall {
-        caller_key,
+    Ok(QueuedCooperativeCall {
         caller,
         caller_invocation,
         callee_key,
         callee,
-        callee_invocation,
+        blocker,
+        drop_after,
+        before_reservation,
+    })
+}
+
+async fn revert_to(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    last_oplog_index: OplogIndex,
+) -> anyhow::Result<()> {
+    executor
+        .revert(
+            agent,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex { last_oplog_index }),
+        )
+        .await
+}
+
+/// Waits until an entry that follows the last `Revert` of the agent satisfies `predicate`.
+async fn wait_for_entry_after_revert(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    predicate: impl Fn(&OplogEntry) -> bool,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while !executor
+            .stored_oplog(&agent.agent_id)
+            .await
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry, OplogEntry::Revert { .. }))
+            .any(&predicate)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the entry was not recorded after the revert"))
+}
+
+async fn drop_cooperative_call(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    name: &str,
+    held: &HeldCancels,
+) -> anyhow::Result<DroppedCooperativeCall> {
+    start_cooperative_call(executor, component, name)
+        .await?
+        .drop_call(executor, held)
+        .await
+}
+
+async fn start_cooperative_call(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    name: &str,
+) -> anyhow::Result<RunningCooperativeCall> {
+    let callee_name = format!("{name}-callee");
+    let callee_key = agent_key!("RpcBlockingCounter", callee_name.clone());
+    let callee = executor
+        .start_agent(&component.id, callee_key.clone())
+        .await?;
+    let caller_key = agent_key!("CancelTester", format!("{name}-caller"));
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let promise = create_promise(executor, component, &callee_key).await?;
+    let drop_after = create_promise(executor, component, &caller_key).await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            component,
+            &caller_key,
+            &key,
+            "drop_cooperative_call_when_released",
+            crate::raw_params(vec![
+                callee_name.to_value(),
+                promise.clone(),
+                4u64.to_value(),
+                drop_after.clone(),
+            ]),
+        )
+        .await?;
+    let caller_invocation = executor
+        .external_invocation_key(
+            &caller.agent_id,
+            &key,
+            "drop_cooperative_call_when_released",
+        )
+        .await?;
+    let callee_invocation = wait_for_started_call(executor, &callee).await?;
+    Ok(RunningCooperativeCall {
+        call: DroppedCooperativeCall {
+            caller_key,
+            caller,
+            caller_invocation,
+            callee_key,
+            callee,
+            callee_invocation,
+        },
+        promise,
+        drop_after,
     })
 }
 

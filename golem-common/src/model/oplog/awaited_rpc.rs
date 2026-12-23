@@ -255,13 +255,15 @@ pub enum AwaitedRpcRecord {
     Forked {
         invocation_id: InvocationId,
     },
-    /// Written with a `Revert` of the target that removes the answer to a dropped call. The
-    /// source does not cancel an acknowledged call again, so the answer must outlive the revert.
+    /// Written with a `Revert` of the target for a reservation that must outlive it. The source
+    /// does not cancel an acknowledged call again, so the revert keeps the answer to a dropped
+    /// call. It keeps an undropped reservation (no disposition) while its invocation stays
+    /// pending, so that the source can still cancel that invocation or dispatch it again.
     /// It does not refer to the `Reserved` entry, which the revert can remove too.
-    CarriedDisposition {
+    CarriedReservation {
         invocation_id: InvocationId,
         binding_digest: [u8; 32],
-        disposition: DroppedRpcCancelDisposition,
+        disposition: Option<DroppedRpcCancelDisposition>,
     },
 }
 
@@ -269,7 +271,7 @@ pub enum AwaitedRpcRecord {
 /// The input and the output stay in the oplog entries that it refers to.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct AwaitedRpcReservation {
-    /// The `Reserved` entry, or the `CarriedDisposition` entry when a revert removed it.
+    /// The `Reserved` entry, or the `CarriedReservation` entry when a revert removed it.
     pub index: OplogIndex,
     pub binding_digest: [u8; 32],
     pub disposition: Option<DroppedRpcCancelDisposition>,
@@ -292,8 +294,8 @@ pub struct AwaitedRpcBindingRef {
 #[derive(Clone, Debug, Default, PartialEq, Eq, BinaryCodec)]
 pub struct AwaitedRpcState {
     /// The reservations this target made. They protect against delayed dispatches, so only a
-    /// revert removes them, and it carries the answers to dropped calls forward. The status cache
-    /// keeps each one in a field of its own.
+    /// revert removes them. It carries forward the answers to dropped calls and the reservations
+    /// of invocations that stay pending. The status cache keeps each one in a field of its own.
     pub reservations: OrdMap<InvocationId, AwaitedRpcReservation>,
     /// The bound source calls, by `Start` index, that have no terminal or whose cancellation is
     /// not acknowledged.
@@ -504,7 +506,7 @@ impl AwaitedRpcState {
                 self.bindings.remove(&start_index);
             }
             AwaitedRpcRecord::Forked { .. } => {}
-            AwaitedRpcRecord::CarriedDisposition {
+            AwaitedRpcRecord::CarriedReservation {
                 invocation_id,
                 binding_digest,
                 disposition,
@@ -513,13 +515,13 @@ impl AwaitedRpcState {
                     if reservation.binding_digest != *binding_digest
                         || reservation
                             .disposition
-                            .is_some_and(|existing| existing != *disposition)
+                            .is_some_and(|existing| Some(existing) != *disposition)
                     {
                         return Err(format!(
-                            "conflicting carried awaited RPC disposition at {index}"
+                            "conflicting carried awaited RPC reservation at {index}"
                         ));
                     }
-                    reservation.disposition = Some(*disposition);
+                    reservation.disposition = *disposition;
                 }
                 None => {
                     self.reservations.insert(
@@ -527,7 +529,7 @@ impl AwaitedRpcState {
                         AwaitedRpcReservation {
                             index,
                             binding_digest: *binding_digest,
-                            disposition: Some(*disposition),
+                            disposition: *disposition,
                             observation: None,
                         },
                     );
@@ -546,7 +548,7 @@ impl AwaitedRpcRecord {
             | Self::Observed { invocation_id, .. }
             | Self::Acknowledged { invocation_id, .. }
             | Self::Forked { invocation_id }
-            | Self::CarriedDisposition { invocation_id, .. } => *invocation_id,
+            | Self::CarriedReservation { invocation_id, .. } => *invocation_id,
         }
     }
 
@@ -558,7 +560,7 @@ impl AwaitedRpcRecord {
             Self::Observed { .. } => "observed",
             Self::Acknowledged { .. } => "acknowledged",
             Self::Forked { .. } => "forked",
-            Self::CarriedDisposition { .. } => "carried-disposition",
+            Self::CarriedReservation { .. } => "carried-reservation",
         }
     }
 }

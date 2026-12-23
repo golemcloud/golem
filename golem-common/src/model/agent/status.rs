@@ -1959,8 +1959,9 @@ impl AgentStatusRecord {
     }
 
     /// Whether the agent has pending work that a recovery after a shard assignment starts it
-    /// for. A suspended agent is started for a promise value sent after its `Suspend` entry,
-    /// because the start that the send requested can be lost after the commit. A failed or
+    /// for. A suspended agent is started for a promise value sent or a cancel request recorded
+    /// after its `Suspend` entry, because the start that either requested can be lost after the
+    /// commit, and a revert records cancel requests without a start. A failed or
     /// exited agent is not started for a webhook delivery that it keeps. The delivery stays
     /// pending until the agent can run again, for example after a revert.
     pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
@@ -1968,7 +1969,9 @@ impl AgentStatusRecord {
             return self.has_pending_work(now)
                 || self.suspend_index.is_some_and(|suspended_at| {
                     self.latest_promise_send
-                        .is_some_and(|sent_at| sent_at > suspended_at)
+                        .iter()
+                        .chain(self.cancel_requests.values())
+                        .any(|recorded_at| *recorded_at > suspended_at)
                 });
         }
         self.pending_invocations.iter().any(|pending| {

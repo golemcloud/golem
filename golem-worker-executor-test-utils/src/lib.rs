@@ -11695,6 +11695,7 @@ pub struct HeldCancelRpc {
     delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
     hold_reservation: Arc<AtomicBool>,
     reservation_held: Arc<AtomicBool>,
+    accepted_reservations: Arc<AtomicUsize>,
 }
 
 type DelayedAwaitedDispatch =
@@ -11710,6 +11711,7 @@ pub struct HeldCancels {
     delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
     hold_reservation: Arc<AtomicBool>,
     reservation_held: Arc<AtomicBool>,
+    accepted_reservations: Arc<AtomicUsize>,
 }
 
 impl HeldCancels {
@@ -11724,7 +11726,13 @@ impl HeldCancels {
             delayed_dispatch: self.delayed_dispatch.clone(),
             hold_reservation: self.hold_reservation.clone(),
             reservation_held: self.reservation_held.clone(),
+            accepted_reservations: self.accepted_reservations.clone(),
         })
+    }
+
+    /// The number of reservations that a target accepted, repeated ones included.
+    pub fn accepted_reservations(&self) -> usize {
+        self.accepted_reservations.load(Ordering::SeqCst)
     }
 
     /// The number of cancels that reached the wrapper.
@@ -11809,6 +11817,9 @@ impl Rpc for HeldCancelRpc {
             let _ = released.wait_for(|released| *released).await;
         }
         let result = self.inner.relay_awaited_rpc(request).await;
+        if reservation && result.is_ok() {
+            self.accepted_reservations.fetch_add(1, Ordering::SeqCst);
+        }
         if cancellation
             && result.is_ok()
             && self

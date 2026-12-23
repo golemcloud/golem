@@ -81,7 +81,7 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
             | crate::model::oplog::AwaitedRpcRecord::Observed { .. }
             | crate::model::oplog::AwaitedRpcRecord::Acknowledged { .. }
             | crate::model::oplog::AwaitedRpcRecord::Forked { .. }
-            | crate::model::oplog::AwaitedRpcRecord::CarriedDisposition { .. } => Ok(false),
+            | crate::model::oplog::AwaitedRpcRecord::CarriedReservation { .. } => Ok(false),
         }),
         OplogEntry::AgentInvocationStarted { payload, .. }
         | OplogEntry::PendingAgentInvocation { payload, .. } => {
