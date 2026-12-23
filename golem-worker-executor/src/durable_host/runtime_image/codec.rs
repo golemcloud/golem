@@ -16,7 +16,8 @@
 //!
 //! Each linear memory is stored as the 4 KiB pages that differ from a base, each page XORed with
 //! the base's page and the whole run compressed with zstd. The base of a full image is the
-//! memory a fresh instance starts with; the base of a link is the memory of the previous image.
+//! memory a fresh instance starts with; the base of a link is the memory of the last full image,
+//! and each link records its ordinal on that full image.
 //! Globals, tables, dropped segments, the GC heap, the handle tables and the agent-wide host
 //! state are small and are stored whole in every image. An image names what it may restore into
 //! ([`ImageBinding`]); anything else is a miss.
@@ -33,7 +34,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -409,6 +410,9 @@ impl Default for HostState {
 pub struct RuntimeImage {
     pub binding: ImageBinding,
     pub base: ImageBase,
+    /// The ordinal of a link among the links on its full image, counting from 1, or 0 for a
+    /// full image. A restore takes the count of links on the full image from it.
+    pub links: u32,
     pub memories: Vec<MemoryDelta>,
     pub globals: Vec<GlobalImage>,
     pub tables: Vec<TableImage>,
@@ -505,10 +509,15 @@ pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
             chain.len()
         )));
     }
-    if first.base != ImageBase::Full {
+    if first.base != ImageBase::Full || first.links != 0 {
         return Err(ImageMiss::Shape(
             "the image chain does not start with a full image".to_string(),
         ));
+    }
+    if let Some((index, _)) = links.iter().find(|(_, image)| image.links == 0) {
+        return Err(ImageMiss::Shape(format!(
+            "the link at {index} has no link ordinal"
+        )));
     }
     let keys = first.memory_keys()?;
     for (position, (index, image)) in chain.iter().enumerate() {

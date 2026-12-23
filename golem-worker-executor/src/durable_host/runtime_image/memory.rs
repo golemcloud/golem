@@ -15,8 +15,9 @@
 //! The memory that an image is encoded against.
 //!
 //! An agent keeps the bytes of each linear memory at two points: right after its core
-//! initializer, the base of full images, and at its last image, the base of the next link. A base
-//! is the data image of the memory's module and the pages in which the base differs from it.
+//! initializer, the base of full images, and at its last full image, the base of the next links.
+//! A base is the data image of the memory's module and the pages in which the base differs from
+//! it.
 //!
 //! Wasmtime maps the data image of a memory copy-on-write when it creates the instance, and the
 //! module keeps the image's bytes. A page that the guest has not written since then still holds
