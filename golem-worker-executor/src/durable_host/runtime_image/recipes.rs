@@ -157,25 +157,7 @@ impl CaptureScope {
 /// Every recipe the executor has.
 pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
     let mut recipes = Vec::new();
-    crate::durable_host::blobstore::recipe::add(&mut recipes);
-    crate::durable_host::cli::recipe::add(&mut recipes);
-    crate::durable_host::durability::recipe::add(&mut recipes);
-    crate::durable_host::external_durable_stream::recipe::add(&mut recipes);
-    crate::durable_host::golem::recipe::add(&mut recipes);
-    crate::durable_host::io::recipe::add(&mut recipes);
-    crate::durable_host::keyvalue::recipe::add(&mut recipes);
-    crate::durable_host::sockets::recipe::add(&mut recipes);
-    crate::durable_host::p3::http::recipe::add(&mut recipes);
-    crate::durable_host::p3::sockets::recipe::add(&mut recipes);
-    crate::durable_host::permissions::recipe::add(&mut recipes);
-    crate::durable_host::quota::recipe::add(&mut recipes);
-    crate::durable_host::rdbms::recipe::add(&mut recipes);
-    crate::durable_host::rpc::recipe::add(&mut recipes);
-    crate::durable_host::schema_value_stream::add_recipes(&mut recipes);
-    crate::durable_host::secrets::recipe::add(&mut recipes);
-    crate::durable_host::tool::recipe::add(&mut recipes);
-    crate::durable_host::websocket::recipe::add(&mut recipes);
-    crate::wasi_filesystem::recipe::add(&mut recipes);
+    crate::durable_host::runtime_image::resources::register(&mut recipes);
     recipes
 }
 

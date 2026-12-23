@@ -1052,14 +1052,3 @@ async fn authorize_addresses<Ctx: WorkerCtx>(
     };
     response.result.map_err(|_| ErrorCode::AccessDenied.into())
 }
-
-// The native datagram streams enter the table only for the length of one call of the native
-// implementation; the guest's handles name the durable streams.
-impl crate::durable_host::runtime_image::resources::InternalResource
-    for wasmtime_wasi::p2::bindings::sockets::udp::IncomingDatagramStream
-{
-}
-impl crate::durable_host::runtime_image::resources::InternalResource
-    for wasmtime_wasi::p2::bindings::sockets::udp::OutgoingDatagramStream
-{
-}

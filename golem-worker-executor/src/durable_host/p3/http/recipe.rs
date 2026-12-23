@@ -22,11 +22,11 @@
 //! span, its request head and its `Start`, so that the first read of the body sends the
 //! recorded request again. The send's span goes back into the agent's invocation context with
 //! its ancestors. A response whose request body is still being recorded, or whose replayed
-//! request body drain did not end cleanly, declines, and so does one whose span closure is
-//! claimed. A drain that ended cleanly proved the recording, and a restore does not run the
-//! guest's body again, so the recreated response has no drain: a resend checks the recorded
-//! frames alone, as it does for a response without a drain. A response that the guest built
-//! holds its own body stream and declines.
+//! request body drain did not prove the recording and end cleanly, declines, and so does one
+//! whose span closure is claimed. A restore does not run the guest's body again, so the
+//! recreated response has no drain: a resend checks the recorded frames alone, as it does for a
+//! response without a drain. A response that the guest built holds its own body stream and
+//! declines.
 
 use super::send::P3HttpSendSpan;
 use super::{OpenP3HttpResponseState, P3HttpSendRebuild};
@@ -166,7 +166,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                         .is_some_and(|drain| !drain.progress.ended_cleanly())
                     {
                         return Err(Decline(
-                            "the replayed request body drain of the send did not end cleanly"
+                            "the replayed request body drain of the send did not prove its \
+                             recording and end cleanly"
                                 .to_string(),
                         ));
                     }
@@ -316,11 +317,4 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         _type: PhantomData,
     }));
     recipes.push(Box::new(ResponseRecipe));
-}
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    FieldMap,
-    MaybeMutable<RequestOptions>,
-    Request,
-    Response,
 }

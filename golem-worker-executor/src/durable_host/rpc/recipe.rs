@@ -161,8 +161,3 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         recreate: |_, id| Ok(InvocationEntry { id }),
     }));
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    WasmRpcEntry,
-    InvocationEntry,
-}
