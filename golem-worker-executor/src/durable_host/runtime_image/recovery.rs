@@ -37,11 +37,10 @@ use super::codec::{
 use super::recipes;
 use crate::durable_host::DurableWorkerCtx;
 use crate::services::active_agents::{ActiveAgents, MemoryGrant};
-use crate::services::oplog::{OplogOps, OplogPayloadDownloadError};
+use crate::services::oplog::{Oplog, OplogOps, OplogPayloadDownloadError};
 use crate::services::{HasActiveAgents, HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
-use golem_common::model::agent::SnapshotKind;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
 use std::sync::Arc;
@@ -52,12 +51,28 @@ use wasmtime::component::Instance;
 /// Whether the periodic snapshots of the agent of `ctx` are runtime images.
 pub(crate) fn takes_runtime_images<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> bool {
     ctx.component_metadata().is_some_and(|component| {
-        crate::worker::acquisition::resolve_snapshot_kind(
+        crate::worker::acquisition::takes_runtime_images(
             ctx.state.config.oplog.default_snapshot_kind,
             ctx.owner_context(),
             &component.metadata,
-        ) == SnapshotKind::RuntimeImage
+        )
     })
+}
+
+/// Whether the snapshot record at `index`, which a start loads, is a runtime image: an agent type
+/// whose snapshotting is now disabled, or whose kind is now application, still restores the image
+/// that it took.
+async fn is_runtime_image(oplog: Arc<dyn Oplog>, index: Option<OplogIndex>) -> bool {
+    let Some(index) = index else {
+        return false;
+    };
+    matches!(
+        oplog.read(index).await,
+        Ok(OplogEntry::Snapshot {
+            state: SnapshotState::RuntimeImage { .. },
+            ..
+        })
+    )
 }
 
 /// What the images of the agent of `ctx` are bound to, inside the image.
@@ -94,13 +109,22 @@ pub(crate) fn admission<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Arc<Acti
 }
 
 /// Keeps the memories of `instance`, whose core initializer has just run, as the base of the
-/// full images of an agent whose snapshots are runtime images. Without executor memory for the
-/// bases, the agent takes no images in this start.
+/// full images of an agent that takes runtime images or whose start restores one. Other agents
+/// keep no bases, so their starts copy no memory. Without executor memory for the bases, the agent
+/// takes no images in this start.
 pub(crate) async fn keep_initial_bases<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
 ) {
-    let takes_images = takes_runtime_images(store.as_context().data().durable_ctx());
+    let (takes_images, oplog, start_record) = {
+        let ctx = store.as_context().data().durable_ctx();
+        (
+            takes_runtime_images(ctx),
+            ctx.public_state.oplog(),
+            ctx.state.last_snapshot_index,
+        )
+    };
+    let takes_images = takes_images || is_runtime_image(oplog, start_record).await;
     let mut kept = None;
     if takes_images {
         let started = Instant::now();
