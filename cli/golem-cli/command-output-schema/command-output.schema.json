@@ -49,6 +49,12 @@
       "$ref": "#/definitions/card.revoke"
     },
     {
+      "$ref": "#/definitions/card.list.deployment"
+    },
+    {
+      "$ref": "#/definitions/card.list.at-creation"
+    },
+    {
       "$ref": "#/definitions/agent-type.get"
     },
     {
@@ -1565,6 +1571,157 @@
           "items": {
             "type": "string"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "card.list.deployment": {
+      "description": "Single structured output document emitted by `golem card list --deployment`. Lists the initial cards that the component revisions of one deployment declared, by actor type. These are declarations, not the current wallet of an actor, and only components that the reader may view are listed.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "card list",
+      "type": "object",
+      "required": [
+        "$type",
+        "deploymentRevision",
+        "onlyViewableComponents",
+        "note",
+        "cards"
+      ],
+      "properties": {
+        "$type": {
+          "const": "card.list.deployment"
+        },
+        "deploymentRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "onlyViewableComponents": {
+          "const": true,
+          "description": "Always true: components that the reader may not view are left out without a sign."
+        },
+        "note": {
+          "type": "string"
+        },
+        "cards": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DeclaredInitialCard"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "card.list.at-creation": {
+      "description": "Single structured output document emitted by `golem card list --actor <ACTOR> --at-creation`. Shows the initial card that the component revision declared which the actor was created with. For a fork, this is the revision of the original actor. It is not the current wallet of the actor, and cards that the actor got after its creation are not shown.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "card list",
+      "type": "object",
+      "required": [
+        "$type",
+        "agentId",
+        "forked",
+        "currentRevision",
+        "successfulUpdates",
+        "note",
+        "card"
+      ],
+      "properties": {
+        "$type": {
+          "const": "card.list.at-creation"
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "forked": {
+          "type": "boolean"
+        },
+        "currentRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "successfulUpdates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ActorRevisionUpdate"
+          }
+        },
+        "note": {
+          "type": "string"
+        },
+        "card": {
+          "$ref": "#/definitions/DeclaredInitialCard"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeclaredInitialCard": {
+      "description": "The initial card that one component revision declared for one actor type.",
+      "type": "object",
+      "required": [
+        "agentType",
+        "componentName",
+        "componentId",
+        "componentRevision",
+        "lowerPositive",
+        "lowerNegative",
+        "upperPositive",
+        "upperNegative"
+      ],
+      "properties": {
+        "agentType": {
+          "type": "string"
+        },
+        "componentName": {
+          "type": "string"
+        },
+        "componentId": {
+          "type": "string"
+        },
+        "componentRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lowerPositive": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "lowerNegative": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "upperPositive": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "upperNegative": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ActorRevisionUpdate": {
+      "description": "A successful update of an actor to another component revision.",
+      "type": "object",
+      "required": [
+        "timestamp",
+        "targetRevision"
+      ],
+      "properties": {
+        "timestamp": {
+          "type": "string"
+        },
+        "targetRevision": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -13307,6 +13464,14 @@
     {
       "type": "card.revoke",
       "rustType": "CardRevokeView"
+    },
+    {
+      "type": "card.list.deployment",
+      "rustType": "DeploymentInitialCardsView"
+    },
+    {
+      "type": "card.list.at-creation",
+      "rustType": "AgentInitialCardAtCreationView"
     },
     {
       "type": "agent-type.get",

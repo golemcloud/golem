@@ -86,8 +86,8 @@ use crate::model::environment::{
 use golem_client::api::{AgentClient, ComponentClient, EnvironmentClient, WorkerClient};
 use golem_client::model::ScanCursor;
 use golem_client::model::{
-    AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, ComponentDto, RevertWorkerTarget,
-    UpdateWorkerRequest, WorkersMetadataRequest,
+    AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, AgentMetadataDto, ComponentDto,
+    RevertWorkerTarget, UpdateWorkerRequest, WorkersMetadataRequest,
 };
 use golem_common::model::agent::typed_constructor_parameters;
 use golem_common::model::agent::{
@@ -3428,6 +3428,60 @@ impl AgentCommandHandler {
             .recorded_agent_component(agent_id_match.environment.environment_id, agent_id)
             .await?;
         Ok((component, agent_id))
+    }
+
+    /// The metadata of the addressed agent, read without loading the agent. Unlike
+    /// `match_agent_id`, an ID address also finds an owner without an agent type.
+    pub(crate) async fn agent_metadata_of(
+        &self,
+        agent_id: RawAgentId,
+    ) -> anyhow::Result<AgentMetadataDto> {
+        let (environment, address) = self.resolve_agent_address(agent_id).await?;
+        let environment_id = environment.environment_id;
+        let (type_name, agent_id) = match parse_agent_id_address(&address) {
+            Some(address) => address,
+            None => {
+                let agent_id_match = self
+                    .match_agent_id_in_environment(environment, address)
+                    .await?;
+                (None, self.agent_id_of(&agent_id_match).await?)
+            }
+        };
+        let metadata = self
+            .ctx
+            .golem_clients()
+            .await?
+            .worker
+            .get_worker_metadata(&environment_id.0, &agent_id.0, None)
+            .await
+            .map_service_error()?;
+        if let Some(type_name) = type_name
+            && metadata
+                .agent_type_name
+                .as_ref()
+                .map(|name| name.0.as_str())
+                != Some(type_name.as_str())
+        {
+            bail!("Agent ID {agent_id} does not belong to the specified agent type");
+        }
+        Ok(metadata)
+    }
+
+    /// The component of an agent at the agent's own current revision. It is found through the
+    /// components that the environment's deployments recorded, not through the current
+    /// deployment.
+    pub(crate) async fn recorded_component_of(
+        &self,
+        metadata: &AgentMetadataDto,
+    ) -> anyhow::Result<ComponentDto> {
+        let historical = self.historical_agent_types(metadata.environment_id).await?;
+        let (component, _) = self
+            .recorded_component_for_metadata(
+                &AgentMetadata::from(ComponentName(String::new()), metadata.clone()),
+                &historical,
+            )
+            .await?;
+        Ok(component)
     }
 }
 
