@@ -1027,6 +1027,97 @@ async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_i
     assert_settled(&executor, &worker_id).await
 }
 
+/// An agent type without a declared kind takes the kind of the server default. When an operator
+/// changes that default to application snapshots, the agent keeps no bases of runtime images, but
+/// its next start still restores the image that it took, and its later snapshots are application
+/// snapshots.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_kind_less_agent_restores_its_image_after_the_server_default_changes_to_application(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let with_default_kind = |kind: SnapshotKind| {
+        TestExecutorOverrides::configured(move |config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = kind;
+        })
+    };
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        with_default_kind(SnapshotKind::RuntimeImage),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotDecline");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+    let call = async |executor: &TestWorkerExecutor, method: &str| -> anyhow::Result<u32> {
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, method, data_value!())
+            .await
+    };
+
+    assert_eq!(call(&executor, "increment").await?, 1);
+    assert_eq!(call(&executor, "increment").await?, 2);
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the second invocation",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+    let image = image_records(&oplog)[0].0;
+    // The tail after the image, which the restart replays.
+    assert_eq!(call(&executor, "increment").await?, 3);
+
+    let executor = executor
+        .restart_with(Teardown::Drop, with_default_kind(SnapshotKind::Application))
+        .await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        call(&executor, "get").await?,
+        3,
+        "the image holds 2 and the replayed tail adds 1"
+    );
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        image,
+        "the start restores the image without bases kept for captures"
+    );
+
+    // The component declines application saves until `allow`.
+    assert_eq!(call(&executor, "allow").await?, 3);
+    assert_eq!(call(&executor, "increment").await?, 4);
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "an application snapshot after the restart",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > image
+                        && matches!(
+                            &entry.entry,
+                            PublicOplogEntry::Snapshot(params)
+                                if matches!(params.state, PublicSnapshotState::Application(_))
+                        )
+                })
+            },
+        )
+        .await?;
+    assert_settled(&executor, &worker_id).await
+}
+
 /// The image of an agent with a wasm GC heap holds the heap: the GC arrays that the agent keeps
 /// reachable before the image are back after a restart, which replays only the invocation after
 /// the image.
