@@ -129,7 +129,7 @@ async fn installed_initial_grants(ctx: &TestContext, agent: &str) -> Vec<String>
         .collect()
 }
 
-fn has_resource(grants: &[String], resource: &str) -> bool {
+pub(super) fn has_resource(grants: &[String], resource: &str) -> bool {
     grants
         .iter()
         .any(|grant| grant.starts_with("filesystem(") && grant.ends_with(resource))
@@ -293,7 +293,7 @@ async fn initial_card_without_identity_read_warns_on_deploy_and_fails_at_first_c
     );
 }
 
-fn write_counter_agent_card(ctx: &TestContext, manifest: &str, grants: &[&str]) {
+pub(super) fn write_counter_agent_card(ctx: &TestContext, manifest: &str, grants: &[&str]) {
     let grants = grants
         .iter()
         .map(|grant| format!("          - \"{grant}\"\n"))
