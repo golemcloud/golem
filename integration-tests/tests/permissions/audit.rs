@@ -31,6 +31,7 @@ use golem_common::model::account::AccountId;
 use golem_common::model::authority::CatalogOperation;
 use golem_common::model::caller::{GolemSubject, Pair};
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{OwnedAgentId, ScanCursor};
 use golem_service_base::model::auth::audit::{
@@ -41,7 +42,9 @@ use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use golem_test_framework::model::IFSEntry;
 use integration_tests::api_error::assert_api_error;
+use integration_tests::standalone_tool::{StandaloneToolCall, TOOL_NAME};
 use pretty_assertions::assert_eq;
+use reqwest::{Method, StatusCode};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -95,18 +98,7 @@ impl FileAgent {
         &self,
         action: impl AsyncFnOnce() -> T,
     ) -> anyhow::Result<(T, Vec<AuditRecord>)> {
-        let environment_id = self.agent_id.environment_id;
-        let before = event_ids(&self.staging.rows(environment_id).await?);
-        let result = action().await;
-        let added = self
-            .staging
-            .rows(environment_id)
-            .await?
-            .into_iter()
-            .filter(|row| !before.contains(&row.record.event_id))
-            .map(|row| row.record)
-            .collect();
-        Ok((result, added))
+        records_of(&self.staging, self.agent_id.environment_id, action).await
     }
 
     async fn client(
@@ -237,6 +229,24 @@ impl FileAgent {
 
 fn event_ids(rows: &[StagedRow]) -> BTreeSet<Uuid> {
     rows.iter().map(|row| row.record.event_id).collect()
+}
+
+/// The records that `action` adds to the staging table for `environment_id`.
+async fn records_of<T>(
+    staging: &AuditStaging,
+    environment_id: EnvironmentId,
+    action: impl AsyncFnOnce() -> T,
+) -> anyhow::Result<(T, Vec<AuditRecord>)> {
+    let before = event_ids(&staging.rows(environment_id).await?);
+    let result = action().await;
+    let added = staging
+        .rows(environment_id)
+        .await?
+        .into_iter()
+        .filter(|row| !before.contains(&row.record.event_id))
+        .map(|row| row.record)
+        .collect();
+    Ok((result, added))
 }
 
 /// The subject of the principal's pair, which for an account names the account.
@@ -378,6 +388,71 @@ async fn a_control_whose_record_cannot_be_written_fails_and_changes_nothing(
             .is_none(),
         "the accepted delete removed the agent"
     );
+    Ok(())
+}
+
+/// Another caller's denied read of a standalone invocation writes one record on the invocation
+/// that its tool owns. The starter's read is allowed and writes none. A request that names the
+/// owner by agent ID decides nothing, so it writes none for either caller.
+#[test]
+#[timeout("6m")]
+async fn a_denied_standalone_tool_read_writes_one_record(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let call = StandaloneToolCall::start(deps).await?;
+    let staging = AuditStaging::connect(deps).await?;
+    let environment_id = call.env.id;
+    let get = format!("invocations/{}", call.invocation_id);
+    let delete = format!("agents/{}", call.owner);
+
+    let (denied, denied_records) = records_of(&staging, environment_id, || {
+        call.rest(&call.other.token, Method::GET, &get)
+    })
+    .await?;
+    let (read, read_records) = records_of(&staging, environment_id, || {
+        call.rest(&call.starter.token, Method::GET, &get)
+    })
+    .await?;
+    let (other_delete, other_delete_records) = records_of(&staging, environment_id, || {
+        call.rest(&call.other.token, Method::DELETE, &delete)
+    })
+    .await?;
+    let (starter_delete, starter_delete_records) = records_of(&staging, environment_id, || {
+        call.rest(&call.starter.token, Method::DELETE, &delete)
+    })
+    .await?;
+
+    assert_eq!(denied?.0, StatusCode::NOT_FOUND);
+    assert_eq!(read?.0, StatusCode::OK);
+    assert_eq!(other_delete?.0, StatusCode::NOT_FOUND);
+    assert_eq!(starter_delete?.0, StatusCode::BAD_REQUEST);
+
+    // Only the denied read writes a record.
+    assert_eq!(denied_records.len(), 1, "{denied_records:?}");
+    assert!(read_records.is_empty(), "{read_records:?}");
+    assert!(other_delete_records.is_empty(), "{other_delete_records:?}");
+    assert!(
+        starter_delete_records.is_empty(),
+        "{starter_delete_records:?}"
+    );
+
+    // The denial names the other caller and the invocation, with the tool as its owner.
+    let denied = &denied_records[0];
+    assert_eq!(denied.operation, CatalogOperation::ReadInvocation.name());
+    assert!(denied.outcome != AuditOutcome::Allowed, "{denied:?}");
+    assert_caller(denied, call.other.account_id);
+    assert_eq!(denied.parts.len(), 1, "{denied:?}");
+    let target = &denied.parts[0].target;
+    assert_eq!(
+        (target.kind.as_str(), target.id.clone()),
+        ("invocation", call.invocation_id.id().to_string())
+    );
+    let owner = target.owner.as_deref().expect("an invocation has an owner");
+    assert_eq!(
+        (owner.kind.as_str(), owner.id.as_str()),
+        ("tool", TOOL_NAME)
+    );
+    assert_eq!(denied.target_environment_id(), Some(environment_id));
     Ok(())
 }
 
