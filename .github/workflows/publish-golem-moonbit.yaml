@@ -17,8 +17,8 @@ jobs:
       - name: Setup MoonBit
         uses: hustcer/setup-moonbit@v1
         with:
-          version: 1.0.0-rc1+3c0520448
-          core-version: 1.0.0-rc1+3c0520448
+          version: 1.0.0-rc3+59b6157b9
+          core-version: 1.0.0-rc3+59b6157b9
 
       - name: Extract version from tag
         id: get_version
