@@ -450,6 +450,26 @@ mod tests {
         );
     }
 
+    /// Ctrl+C after the shell has expanded `PS1`, while it stops a job that the expansion left
+    /// and that ignores HUP, finds the idle `$` prompt and changes nothing: the input queued
+    /// before it runs, and `$?` stays.
+    #[test]
+    fn a_cancel_while_the_shell_stops_the_jobs_of_ps1_keeps_the_queued_input() {
+        let run = session(vec![
+            Input("PS1='$( (trap \"\" HUP; sleep 30) >/dev/null 2>&1 & )$ '\n"),
+            Wait,
+            Wait,
+            Input("echo queued $?\n"),
+            Control(ControlItem::Cancel),
+            Input("echo after=$?\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str()),
+            (37, "$ $ queued 0\n$ after=0\n$ ")
+        );
+    }
+
     /// Ctrl+C while the shell expands a slow `PS2` under an INT trap stops the expansion but keeps
     /// the unfinished command, as in bash: the lines after it complete the loop, and `$?` stays.
     /// Unlike bash, the trap does not run at the prompt.

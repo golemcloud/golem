@@ -732,21 +732,7 @@ impl Session {
     #[cfg(target_arch = "wasm32")]
     async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
         let (stdout, stderr) = self.line_streams();
-        let prompt = matches!(work, Work::Prompt { .. })
-            .then(|| self.input.clone())
-            .flatten();
-        if let Some(input) = &prompt {
-            input.prompt_started();
-        }
-        let run = async {
-            let exit_code = self.execute_live(work, &stdout, &stderr).await;
-            // The prompt's run has ended: a cancel from now on finds the prompt, though its
-            // output still waits for the caller.
-            if let Some(input) = &prompt {
-                input.prompt_ended();
-            }
-            exit_code
-        };
+        let run = self.execute_live(work, &stdout, &stderr);
         let (exit_code, ()) = futures::join!(run, forward(&stdout, &stderr, output));
         exit_code
     }
@@ -799,6 +785,10 @@ impl Session {
             brush_core::execution::process::Dispositions::from_traps(self.shell.traps());
         let completed = std::cell::Cell::new(false);
         let prompt = matches!(work, Work::Prompt { .. });
+        let prompt_input = prompt.then(|| self.input.clone()).flatten();
+        if let Some(input) = &prompt_input {
+            input.prompt_started();
+        }
         let time_limit = self.time_limit;
         // Taken before the script borrows the session for as long as it runs.
         let control = self.control.take();
@@ -930,6 +920,11 @@ impl Session {
             }
             None => result,
         };
+        // The prompt's run has ended: a cancel from now on finds the prompt, though the shell
+        // still stops the jobs the expansion left and its output still waits for the caller.
+        if let Some(input) = &prompt_input {
+            input.prompt_ended();
+        }
         // The shell's descriptors close as it exits, so an output process substitution it made
         // one of them (`exec > >(tee log)`) sees the end of its input and finishes. An
         // interactive session keeps them from one line to the next until its shell exits.
