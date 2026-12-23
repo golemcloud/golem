@@ -174,15 +174,13 @@ async fn a_memory_that_instantiation_wrote_has_no_data_image_and_its_base_keeps_
     let component = Component::new(&engine, MEMORY).unwrap();
     let (mut store, instance, memory) = start(&engine, &component).await;
     store_word(&mut store, &instance, 5 * PAGE, 55).await;
+    assert!(matches!(memory.snapshot_data_image(&store), Ok(None)));
     let base = initial(&store, &memory);
 
-    assert!(matches!(
-        base.under,
-        Under::DataImage(None) | Under::Copy(_)
-    ));
-    // Where the pagemap can be read, the base keeps the pages that instantiation wrote as pages
-    // of its own, since no data image holds them.
-    if matches!(base.under, Under::DataImage(None)) {
+    // Where the pagemap can be read, the base reads no image and keeps the pages that
+    // instantiation wrote as pages of its own; only a host without a pagemap copies every page.
+    if super::written_pages(memory.data(&store)).is_some() {
+        assert!(matches!(base.under, Under::DataImage(None)));
         for page in [1, 2, 3, 5] {
             assert!(base.pages.contains_key(&page), "page {page}");
         }
@@ -192,4 +190,44 @@ async fn a_memory_that_instantiation_wrote_has_no_data_image_and_its_base_keeps_
         assert_eq!(base.page(page), data.page(page), "page {page}");
     }
     assert_eq!(base.page(2)[0], 7);
+}
+
+#[test]
+async fn a_memory_that_moved_on_growth_before_its_base_keeps_the_module_image_and_every_page() {
+    // A reservation of exactly the initial two Wasm pages makes the first growth move the memory.
+    let mut config = golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache();
+    config
+        .memory_reservation(2 * 65536)
+        .memory_reservation_for_growth(0)
+        .memory_guard_size(0)
+        .memory_may_move(true);
+    let engine = Engine::new(&config).unwrap();
+    let component = Component::new(&engine, MEMORY).unwrap();
+    let (mut store, instance, memory) = start(&engine, &component).await;
+    store_word(&mut store, &instance, 5 * PAGE, 55).await;
+    let before = memory.data_ptr(&store);
+    grow(&mut store, &instance).await;
+    assert_ne!(
+        memory.data_ptr(&store),
+        before,
+        "the growth moved the memory"
+    );
+    assert!(matches!(memory.snapshot_data_image(&store), Ok(Some(_))));
+    let base = initial(&store, &memory);
+
+    // The move copied every page into a new mapping, so the pagemap lists them all, and the base
+    // reads the module's image under them; only a host without a pagemap copies every page.
+    if let Some(candidates) = super::written_pages(memory.data(&store)) {
+        assert!(matches!(base.under, Under::DataImage(Some(_))));
+        for page in [1, 2, 3, 5] {
+            assert!(candidates.contains(&page), "candidates {candidates:?}");
+        }
+    }
+    let data = memory.data(&store);
+    assert_eq!(base.byte_len(), 3 * 65536);
+    for page in 0..data.len() / PAGE {
+        assert_eq!(base.page(page), data.page(page), "page {page}");
+    }
+    assert_eq!(base.page(2)[0], 7);
+    assert_eq!(base.page(5)[0], 55);
 }
