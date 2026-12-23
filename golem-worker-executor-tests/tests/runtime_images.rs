@@ -514,12 +514,37 @@ async fn a_manual_update_of_a_runtime_image_agent_uses_its_snapshot_hooks(
         .executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
         .await?;
-    assert!(
+    let position = |what: &str, found: fn(&PublicOplogEntry) -> bool| {
         oplog
             .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_))),
-        "the manual update succeeded"
+            .position(|entry| found(&entry.entry))
+            .unwrap_or_else(|| panic!("the oplog has no {what}: {oplog:#?}"))
+    };
+    let pending_update = position("PendingUpdate", |entry| {
+        matches!(entry, PublicOplogEntry::PendingUpdate(_))
+    });
+    let successful_update = position("SuccessfulUpdate", |entry| {
+        matches!(entry, PublicOplogEntry::SuccessfulUpdate(_))
+    });
+    let bootstrap = pending_update
+        + 1
+        + oplog[pending_update + 1..successful_update]
+            .iter()
+            .position(|entry| matches!(entry.entry, PublicOplogEntry::Start(_)))
+            .unwrap_or_else(|| {
+                panic!("the update has no bootstrap call before its SuccessfulUpdate: {oplog:#?}")
+            });
+    let PublicOplogEntry::Start(start) = &oplog[bootstrap].entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.function_name, "random::insecure_seed::insecure_seed",
+        "the bootstrap of the target instance is the initializer's seed call"
     );
+    // The bootstrap of the target instance follows the last settled invocation of the source, so
+    // each side of it is a settled history of its own.
+    OplogShape::of(&oplog[..bootstrap]).assert_settled();
+    OplogShape::of(&oplog[bootstrap..]).assert_settled();
     Ok(())
 }
 
