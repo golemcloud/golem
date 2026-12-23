@@ -251,11 +251,11 @@ pub trait HeldResources {
     /// status and body of the response.
     async fn use_held_http(&self) -> Result<(Vec<String>, bool, Option<u64>, u16, String), String>;
     /// Keeps two websockets to `url`: one that reports a lost connection and one that reconnects.
-    fn hold_websockets(&self, url: String) -> Result<(), String>;
+    async fn hold_websockets(&self, url: String) -> Result<(), String>;
     /// Sends `text` on each kept websocket and gives each outcome.
-    fn use_held_websockets(&self, text: String) -> (String, String);
+    async fn use_held_websockets(&self, text: String) -> (String, String);
     /// Keeps a durable stream reader and writer of `url`, and a tool RPC of `tool`.
-    fn hold_streams_and_tools(&self, url: String, tool: String) -> Result<(), String>;
+    async fn hold_streams_and_tools(&self, url: String, tool: String) -> Result<(), String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -1079,33 +1079,28 @@ impl HeldResources for HeldResourcesImpl {
         ))
     }
 
-    fn hold_websockets(&self, url: String) -> Result<(), String> {
+    async fn hold_websockets(&self, url: String) -> Result<(), String> {
         let report = WebsocketConnection::connect(
             &url,
             None,
             Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
         )
+        .await
         .map_err(error)?;
         let reconnect = WebsocketConnection::connect(
             &url,
             None,
             Some(WebSocketReconstructionPolicy::ReconnectAutomatically),
         )
+        .await
         .map_err(error)?;
         self.keep(Held::WebsocketReport(report));
         self.keep(Held::WebsocketReconnect(reconnect));
         Ok(())
     }
 
-    fn use_held_websockets(&self, text: String) -> (String, String) {
+    async fn use_held_websockets(&self, text: String) -> (String, String) {
         let held = self.held.borrow();
-        let send = |connection: Option<&WebsocketConnection>| match connection {
-            None => "not kept".to_string(),
-            Some(connection) => match connection.send(&WebSocketMessage::Text(text.clone())) {
-                Ok(()) => "sent".to_string(),
-                Err(failure) => error(failure),
-            },
-        };
         let report = held.iter().find_map(|held| match held {
             Held::WebsocketReport(connection) => Some(connection),
             _ => None,
@@ -1114,20 +1109,24 @@ impl HeldResources for HeldResourcesImpl {
             Held::WebsocketReconnect(connection) => Some(connection),
             _ => None,
         });
-        (send(report), send(reconnect))
+        (
+            send_text(report, &text).await,
+            send_text(reconnect, &text).await,
+        )
     }
 
-    fn hold_streams_and_tools(&self, url: String, tool: String) -> Result<(), String> {
-        let reader = durable_streams::DurableStreamReader::new(
-            &durable_streams::DurableStreamReaderOptions {
+    async fn hold_streams_and_tools(&self, url: String, tool: String) -> Result<(), String> {
+        let reader = durable_streams::DurableStreamReader::open(
+            durable_streams::DurableStreamReaderOptions {
                 url: url.clone(),
                 mode: durable_streams::DurableStreamMode::Json,
                 timeout_ms: 30_000,
             },
             None,
-        );
-        let writer = durable_streams::DurableStreamWriter::new(
-            &durable_streams::DurableStreamWriterOptions {
+        )
+        .await;
+        let writer = durable_streams::DurableStreamWriter::open(
+            durable_streams::DurableStreamWriterOptions {
                 url,
                 content_type: "application/json".to_string(),
                 producer_id: "held".to_string(),
@@ -1135,7 +1134,8 @@ impl HeldResources for HeldResourcesImpl {
                 timeout_ms: 30_000,
             },
             None,
-        );
+        )
+        .await;
         self.keep(Held::StreamReader(reader));
         self.keep(Held::StreamWriter(writer));
         self.keep(Held::ToolRpc(ToolRpc::new(&tool)));
@@ -1234,5 +1234,19 @@ fn render_column_type(column_type: PgColumnType) -> String {
         PgColumnType::Text => "text".to_string(),
         PgColumnType::Array(child) => format!("array({})", render_column_type(child.get())),
         other => format!("{other:?}"),
+    }
+}
+
+/// Sends `text` on `connection`, and gives the outcome.
+async fn send_text(connection: Option<&WebsocketConnection>, text: &str) -> String {
+    match connection {
+        None => "not kept".to_string(),
+        Some(connection) => match connection
+            .send(&WebSocketMessage::Text(text.to_string()))
+            .await
+        {
+            Ok(()) => "sent".to_string(),
+            Err(failure) => error(failure),
+        },
     }
 }
