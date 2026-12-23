@@ -150,12 +150,19 @@ impl EffectExternalBridgeGenerator {
         }
         let mut names = ParameterNaming::new();
         names.reserve_many(EXTERNAL_MEMBER_NAMES.iter().copied());
-        for method in &self.agent_type.methods {
+        for (method, plan) in self.agent_type.methods.iter().zip(&self.inner.plan.methods) {
             self.write_method(
                 &mut out,
                 method,
+                plan.uses_streams,
                 &names.fresh(self.inner.to_js_ident(&method.name)),
             )?;
+        }
+        if self.agent_type.mode == AgentMode::Durable {
+            let actor_id = names.fresh("actorId");
+            out.push_str(&format!(
+                "  /** Returns the ID of the actor; the same as `agentId`. */\n  {actor_id}(): Effect.Effect<base.AgentId, unknown> {{ return this.agentId() }}\n"
+            ));
         }
         out.push_str("}\n");
         Ok(out)
@@ -357,24 +364,22 @@ impl EffectExternalBridgeGenerator {
         &self,
         out: &mut String,
         method: &AgentMethodSchema,
+        streaming: bool,
         name: &str,
     ) -> anyhow::Result<()> {
         let params = self.input(&method.input_schema)?;
         let output = match self.inner.ts_output(&method.output_schema)? {
             TsOutput::Unit => "void".into(),
-            TsOutput::Single(t) => {
-                self.effect_type(if method.uses_streams(&self.agent_type.schema) {
-                    self.inner.streaming_type_reference(&t)?
-                } else {
-                    self.inner.type_reference(&t)?
-                })
-            }
+            TsOutput::Single(t) => self.effect_type(if streaming {
+                self.inner.streaming_type_reference(&t)?
+            } else {
+                self.inner.type_reference(&t)?
+            }),
             TsOutput::Multimodal(cases) => self.effect_type(format!(
                 "({})[]",
                 self.inner.streaming_multimodal_tagged_union(&cases)?
             )),
         };
-        let streaming = method.uses_streams(&self.agent_type.schema);
         let output = if self.agent_type.mode == AgentMode::Ephemeral {
             format!(
                 "EffectValue<Awaited<ReturnType<transport.{}[{:?}]>>>",
@@ -392,7 +397,7 @@ impl EffectExternalBridgeGenerator {
             Some((&method.output_schema, output)),
             streaming,
         )?;
-        if !method.uses_streams(&self.agent_type.schema) {
+        if !streaming {
             self.write_sync_variant(out, name, "trigger", &params)?;
             self.write_sync_variant(out, name, "schedule", &params)?;
         }
@@ -686,6 +691,38 @@ export const toEffectValue = (value: any, schema: Node | null, graph: Graph, nam
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn actor_identity_getter_preserves_external_method_names() {
+        for (methods, getter) in [
+            (vec!["read"], "actorId"),
+            (vec!["actor-id", "actor-id1", "agent-id"], "actorId2"),
+        ] {
+            let schema = super::super::identity_test_schema(&methods);
+            let generator =
+                EffectExternalBridgeGenerator::new(schema.clone(), Utf8Path::new("unused"), false)
+                    .unwrap();
+            let source = generator.source().unwrap();
+            assert!(source.contains(&format!(
+                "  {getter}(): Effect.Effect<base.AgentId, unknown> {{ return this.agentId() }}"
+            )));
+            assert!(source.contains("  agentId(): Effect.Effect<base.AgentId, unknown> {"));
+            if methods.len() > 1 {
+                assert!(source.contains("  actorId("));
+                assert!(source.contains("  actorId1("));
+                assert!(source.contains("  agentId1("));
+            }
+            let mut ephemeral = schema;
+            ephemeral.mode = AgentMode::Ephemeral;
+            let source =
+                EffectExternalBridgeGenerator::new(ephemeral, Utf8Path::new("unused"), false)
+                    .unwrap()
+                    .source()
+                    .unwrap();
+            assert!(!source.contains("  agentId(): Effect"));
+            assert!(!source.contains(&format!("  {getter}(): Effect")));
+        }
+    }
 
     #[test]
     fn runtime_is_schema_directed_and_closes_output_iterators() {

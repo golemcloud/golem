@@ -208,6 +208,7 @@ fn cancelled(index: u64, id: u128, actor: Option<u128>) -> (OplogIndex, PublicOp
         timestamp: timestamp(index),
         invocation_id: invocation(id),
         requester: actor.map(account),
+        removal_reason: None,
     });
     (at(index), entry)
 }
@@ -1435,7 +1436,7 @@ fn the_timeline_shows_the_recorded_waits_and_calls() {
         if let PublicOplogEntry::Start(params) = &mut entry {
             params.denial = denial.map(str::to_string);
         }
-        classify(&PublicOplogEntryAttribution::agent(), &entry).map(|(event, _)| event)
+        classify(&entry)
     };
     let wait = |function: &str| TimelineEvent::Wait {
         function: function.to_string(),
@@ -1448,6 +1449,19 @@ fn the_timeline_shows_the_recorded_waits_and_calls() {
         "golem::tool::host::tool-stdin-closed::wait",
     ] {
         assert_eq!(event(function, None), Some(wait(function)), "{function}");
+    }
+    for function in [
+        "golem::tool::host::tool-rpc::trigger",
+        "golem::tool::host::tool-rpc::schedule",
+    ] {
+        assert_eq!(
+            event(function, None),
+            Some(TimelineEvent::Call {
+                function: function.to_string(),
+                denial: None,
+            }),
+            "{function}"
+        );
     }
     for function in [
         "monotonic_clock::subscribe_duration",
@@ -1502,6 +1516,8 @@ fn the_query_selects_the_shown_entries() {
         cancelled(4, 0xd, None).1,
         start(5, "golem::api::get_promise_result", Some(1)).1,
         start(6, "http::client::send", Some(1)).1,
+        start(7, "golem::tool::host::tool-rpc::trigger", Some(1)).1,
+        start(8, "golem::tool::host::tool-rpc::schedule", Some(1)).1,
     ];
     for entry in &shown {
         assert!(entry.matches(&query), "{entry:?}");

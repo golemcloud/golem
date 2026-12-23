@@ -21,6 +21,7 @@ mod type_name;
 
 pub use type_name::TypeScriptTypeName;
 
+use crate::bridge_gen::agent_plan::{AgentPlan, MethodPlan};
 use crate::bridge_gen::parameter_naming::ParameterNaming;
 use crate::bridge_gen::type_naming::{TypeNaming, user_supplied_fields};
 use crate::bridge_gen::typescript::javascript::escape_js_ident;
@@ -92,7 +93,8 @@ const TS_BRIDGE_PACKAGE_NAME: &str = "@golemcloud/golem-ts-bridge";
 const TS_SDK_PACKAGE_NAME: &str = "@golemcloud/golem-ts-sdk";
 const CREATE_DOC: &str = "Creates an agent, and resolves after its initialization. With `keyed`, it creates the keyed agent of the constructor parameters, and rejects with a `conflict` error when that agent exists; otherwise the new agent has no key and a new ID. `config` overrides local configuration values, and `env` adds environment variables to the ones the manifest defines.";
 const GET_BY_ID_DOC: &str = "Connects to the existing agent with the ID. It never creates the agent: an unknown ID, or the ID of an agent of another type, throws a `not-found` error.";
-/// The instance members of an external client that agent methods must not shadow.
+/// The instance members of an external client that agent methods must not shadow. `then` is
+/// reserved because the async factories resolve to the client, which must not be a thenable.
 pub(crate) const EXTERNAL_MEMBER_NAMES: &[&str] = &[
     "parameters",
     "publicParameters",
@@ -100,6 +102,7 @@ pub(crate) const EXTERNAL_MEMBER_NAMES: &[&str] = &[
     "__getConfig",
     "__getPublicTarget",
     "agentId",
+    "then",
 ];
 pub(crate) const MULTIMODAL_INPUT_NAME: &str = "multimodalInput";
 /// Guest-mode shape of a bare `text` value; the same shape as the external
@@ -137,6 +140,7 @@ pub(crate) enum GuestResultRepr {
 pub struct TypeScriptBridgeGenerator {
     pub(crate) target_path: Utf8PathBuf,
     pub(crate) type_naming: TypeNaming<TypeScriptTypeName>,
+    pub(super) plan: AgentPlan,
     pub(crate) agent_type: AgentTypeSchema,
     testing: bool,
     same_language: bool,
@@ -259,6 +263,7 @@ impl TypeScriptBridgeGenerator {
         Ok(Self {
             target_path: target_path.to_path_buf(),
             type_naming,
+            plan: AgentPlan::new(&agent_type),
             agent_type,
             testing,
             same_language,
@@ -337,12 +342,6 @@ impl TypeScriptBridgeGenerator {
                 Ok(TsOutput::Single((**ty).clone()))
             }
         }
-    }
-
-    /// Whether the generated client surface for `input` is empty, i.e. there
-    /// are no user-supplied parameters (auto-injected fields don't count).
-    fn input_is_unit(&self, input: &InputSchema) -> bool {
-        user_supplied_fields(input).is_empty()
     }
 
     /// Convert the variant cases of a multimodal `list<variant<…>>` into
@@ -528,11 +527,17 @@ impl TypeScriptBridgeGenerator {
         helper_names: &[[String; 4]],
     ) -> anyhow::Result<()> {
         // Generate test functions for each method using the same code generators as the main library
-        for (method_def, names) in self.agent_type.methods.iter().zip(helper_names) {
-            if method_def.uses_streams(&self.agent_type.schema) {
+        for ((method_def, plan), names) in self
+            .agent_type
+            .methods
+            .iter()
+            .zip(&self.plan.methods)
+            .zip(helper_names)
+        {
+            if plan.uses_streams {
                 continue;
             }
-            self.generate_test_method_encode_input(writer, method_def, &names[0])?;
+            self.generate_test_method_encode_input(writer, method_def, plan, &names[0])?;
             writer.write_line("");
             self.generate_test_method_decode_input(writer, method_def, &names[1])?;
             writer.write_line("");
@@ -551,12 +556,13 @@ impl TypeScriptBridgeGenerator {
         &self,
         writer: &mut TsWriter,
         method_def: &AgentMethodSchema,
+        plan: &MethodPlan,
         function_name: &str,
     ) -> anyhow::Result<()> {
         let mut encode_input = writer.begin_export_async_function(function_name);
         encode_input.result("void");
         encode_input.write_line("const __json = await readStdin();");
-        if !self.input_is_unit(&method_def.input_schema) {
+        if !plan.unit_input {
             encode_input.write("const [");
             self.write_parameter_name_list(&mut encode_input, &method_def.input_schema)?;
             encode_input.write_line("] = __json;");
@@ -648,8 +654,8 @@ impl TypeScriptBridgeGenerator {
         // Create a map of available functions
         writer.write_line("const testFunctions: { [key: string]: () => Promise<void> | void } = {");
         writer.indent();
-        for (method_def, names) in self.agent_type.methods.iter().zip(helper_names) {
-            if method_def.uses_streams(&self.agent_type.schema) {
+        for (plan, names) in self.plan.methods.iter().zip(helper_names) {
+            if plan.uses_streams {
                 continue;
             }
             for name in names {
@@ -785,10 +791,24 @@ impl TypeScriptBridgeGenerator {
     fn generate_guest_ts_class(&self, writer: &mut TsWriter) -> anyhow::Result<()> {
         let class_name = &self.agent_type.type_name.0;
         let mut member_naming = ParameterNaming::new();
-        member_naming.reserve_many(["resolved", "scopeCard", "withScopeCard", "constructor"]);
+        // The async factories resolve to the client, which must not be a thenable.
+        member_naming.reserve_many([
+            "resolved",
+            "scopeCard",
+            "withScopeCard",
+            "constructor",
+            "then",
+        ]);
         if self.agent_type.mode == AgentMode::Durable {
             member_naming.reserve("agentId");
         }
+        let method_names: Vec<_> = self
+            .agent_type
+            .methods
+            .iter()
+            .map(|method| member_naming.fresh(self.to_js_ident(&method.name)))
+            .collect();
+        let actor_id_name = member_naming.fresh("actorId");
         writer.write_doc(&self.agent_type.description);
         writer.begin_export_class(class_name);
         writer.declare_field("resolved", "base.RemoteAgentHandle", None);
@@ -818,10 +838,20 @@ impl TypeScriptBridgeGenerator {
             let mut getter = writer.begin_method("agentId");
             getter.result("ReturnType<base.RemoteAgentHandle['agentId']>");
             getter.write_line("return this.resolved.agentId();");
+            drop(getter);
+            writer.write_doc("Returns the ID of the actor; the same as `agentId`.");
+            let mut getter = writer.begin_method(&actor_id_name);
+            getter.result("ReturnType<base.RemoteAgentHandle['agentId']>");
+            getter.write_line("return this.agentId();");
         }
-        for method in &self.agent_type.methods {
-            let member_name = member_naming.fresh(self.to_js_ident(&method.name));
-            self.generate_guest_remote_method(writer, method, &member_name)?;
+        for ((method, plan), member_name) in self
+            .agent_type
+            .methods
+            .iter()
+            .zip(&self.plan.methods)
+            .zip(method_names)
+        {
+            self.generate_guest_remote_method(writer, method, plan, &member_name)?;
         }
         writer.end_export_class();
         Ok(())
@@ -847,7 +877,7 @@ impl TypeScriptBridgeGenerator {
             },
             self.agent_type.constructor.description
         ));
-        let mut method = writer.begin_static_method("upsert");
+        let mut method = writer.begin_static_async_method("upsert");
         self.write_parameter_list(&mut method, &self.agent_type.constructor.input_schema)?;
         method.result(class_name);
         method.write_line(format!("const {constructor_payload}: base.SchemaValue = "));
@@ -857,7 +887,7 @@ impl TypeScriptBridgeGenerator {
             MULTIMODAL_INPUT_NAME,
         )?;
         method.write_line(format!(
-            "const {resolved} = base.upsertRemoteAgent({type_name}, {constructor_payload});"
+            "const {resolved} = await base.upsertRemoteAgent({type_name}, {constructor_payload});"
         ));
         method.write_line(format!("return new {class_name}({resolved});"));
         drop(method);
@@ -907,11 +937,11 @@ impl TypeScriptBridgeGenerator {
         drop(method);
 
         writer.write_doc(GET_BY_ID_DOC);
-        let mut method = writer.begin_static_method("getById");
+        let mut method = writer.begin_static_async_method("getById");
         method.param("agentId", "Parameters<typeof base.getRemoteAgentById>[1]");
         method.result(class_name);
         method.write_line(format!(
-            "return new {class_name}(base.getRemoteAgentById({type_name}, agentId));"
+            "return new {class_name}(await base.getRemoteAgentById({type_name}, agentId));"
         ));
         Ok(())
     }
@@ -1101,6 +1131,7 @@ impl TypeScriptBridgeGenerator {
         &self,
         writer: &mut TsWriter,
         method: &AgentMethodSchema,
+        plan: &MethodPlan,
         member_name: &str,
     ) -> anyhow::Result<()> {
         let args = self.input_type_list(&method.input_schema)?;
@@ -1139,7 +1170,7 @@ impl TypeScriptBridgeGenerator {
         } else {
             result.clone()
         };
-        if method.uses_streams(&self.agent_type.schema) {
+        if plan.uses_streams {
             let invoke = if ephemeral {
                 "invokeAndAwaitWithMetadata"
             } else {
@@ -1383,12 +1414,7 @@ impl TypeScriptBridgeGenerator {
     }
 
     pub(crate) fn has_external_streams(&self) -> bool {
-        self.mode == TypeScriptBridgeMode::ExternalRest
-            && self
-                .agent_type
-                .methods
-                .iter()
-                .any(|method| method.uses_streams(&self.agent_type.schema))
+        self.mode == TypeScriptBridgeMode::ExternalRest && self.plan.has_streams
     }
 
     /// Generates the agent client class
@@ -1810,9 +1836,16 @@ impl TypeScriptBridgeGenerator {
     ) -> anyhow::Result<()> {
         let mut names = ParameterNaming::new();
         names.reserve_many(EXTERNAL_MEMBER_NAMES.iter().copied());
-        for method_def in &self.agent_type.methods {
+        for (method_def, plan) in self.agent_type.methods.iter().zip(&self.plan.methods) {
             let name = names.fresh(self.to_js_ident(&method_def.name));
-            self.generate_ts_remote_method(writer, method_def, &name)?;
+            self.generate_ts_remote_method(writer, method_def, plan, &name)?;
+        }
+        if self.agent_type.mode == AgentMode::Durable {
+            let actor_id_name = names.fresh("actorId");
+            writer.write_doc("Returns the ID of the actor; the same as `agentId`.");
+            let mut getter = writer.begin_async_method(&actor_id_name);
+            getter.result("base.AgentId");
+            getter.write_line("return this.agentId();");
         }
         Ok(())
     }
@@ -1824,9 +1857,10 @@ impl TypeScriptBridgeGenerator {
         &self,
         writer: &mut TsWriter,
         method_def: &AgentMethodSchema,
+        plan: &MethodPlan,
         member_name: &str,
     ) -> anyhow::Result<()> {
-        if method_def.uses_streams(&self.agent_type.schema) {
+        if plan.uses_streams {
             return self.generate_ts_streaming_remote_method(writer, method_def, member_name);
         }
         let get_server_config_fn = self.build_get_server_config_fn();

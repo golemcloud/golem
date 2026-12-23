@@ -1,15 +1,15 @@
 ---
 name: golem-schedule-future-call-moonbit
-description: "Scheduling a future agent invocation from within MoonBit agent code. Use when the user asks to schedule, delay, or set a timer for calling another agent at a future time."
+description: "Scheduling a future actor (agent) invocation from within MoonBit actor code. Use when the user asks to schedule, delay, or set a timer for calling another actor at a future time."
 ---
 
-# Scheduling a Future Agent Invocation (MoonBit)
+# Scheduling a Future Actor Invocation (MoonBit)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call returns once the target has durably accepted the invocation; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call returns once the target has durably accepted the invocation; the target actor processes it when the scheduled time arrives.
 
-This is for **agent-to-agent scheduled calls from code**. To schedule an invocation from the CLI, see the `golem-schedule-agent-moonbit` skill instead.
+This is for **actor-to-actor scheduled calls from code**. To schedule an invocation from the CLI, see the `golem-schedule-agent-moonbit` skill instead.
 
 ## Usage
 
@@ -79,7 +79,7 @@ AgentClient::scoped_upsert("my-counter", async fn(client) {
 
 `cancel()` returns `true` when it withdrew the invocation, `false` when it already finished or was already cancelled, and raises `RpcError::CannotCancelRunning` when it is running. `await_result()` on a cancelled invocation raises `RpcError::Cancelled`.
 
-To cancel from a later invocation of the same agent, keep `run.id().to_string()` in agent state and rebuild the handle with the generated static `get_<method>_invocation` (no remote call):
+To cancel from a later invocation of the same actor, keep `run.id().to_string()` in actor state and rebuild the handle with the generated static `get_<method>_invocation` (no remote call):
 
 ```moonbit
 let pending = AgentClient::get_increment_invocation(@rpc.InvocationId::parse(self.pending_run))
@@ -87,7 +87,7 @@ defer pending.drop()
 let _ = pending.cancel()
 ```
 
-The ID only locates the invocation; it is not authority. Only the agent that scheduled the invocation, or a caller with management permission, may observe or cancel it. Scheduled calls never lend a scope card.
+The ID only locates the invocation; it is not authority. Only the actor that scheduled the invocation, or a caller with management permission, may observe or cancel it. Scheduled calls never lend a scope card.
 
 ## Use Cases
 

@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use crate::agentic::{InvocationContext, ResolvedAgent, SnapshotData, SnapshotRestoreContext};
-use crate::golem_agentic::golem::agent::common::AgentError;
-use crate::schema::wit::wire::SchemaValueTree;
+use crate::schema::wit::wire::{AgentError, SchemaValueTree};
 use async_trait::async_trait;
 
 #[async_trait(?Send)]

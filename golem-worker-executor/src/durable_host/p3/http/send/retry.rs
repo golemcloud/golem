@@ -15,11 +15,12 @@
 use super::*;
 use crate::durable_host::concurrent::DurableAccess;
 
-pub async fn drain_retry_body<Ctx, U, P>(
+pub async fn prepare_retry_body<Ctx, U, P, T>(
     store: &impl DurableAccess<U, DurableP3<Ctx>>,
     handle: &mut DurableCallSession<P3HttpClientSend, P>,
     body: &DurableRequestBody,
-) -> HttpResult<DurableRequestBodyDrainOutcome>
+    preparation: impl Future<Output = T>,
+) -> HttpResult<T>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
@@ -29,7 +30,7 @@ where
         durable_worker_ctx::<Ctx, U>(access.data_mut()).create_interrupt_signal()
     });
     body.abandon_active_live_view();
-    match select(Box::pin(body.drain_to_terminal()), interrupt).await {
+    match select(Box::pin(preparation), interrupt).await {
         Either::Left((outcome, _)) => Ok(outcome),
         Either::Right((kind, _)) => {
             handle.abandon_for_trap();
@@ -103,7 +104,7 @@ where
 }
 
 pub(in crate::durable_host::p3::http) fn http_retry_properties<Ctx, U>(
-    _store: &impl DurableAccess<U, DurableP3<Ctx>>,
+    store: &impl DurableAccess<U, DurableP3<Ctx>>,
     method: &str,
     uri: &str,
     status_code: Option<u16>,
@@ -114,7 +115,13 @@ where
     Ctx: WorkerCtx,
     U: Send + 'static,
 {
-    RetryContext::http_with_response(method, uri, status_code, error_type)
+    let mut properties = RetryContext::http_with_response(method, uri, status_code, error_type);
+    store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .state
+            .enrich_retry_properties(&mut properties)
+    });
+    properties
 }
 
 pub(in crate::durable_host::p3::http) fn inline_retry_eligible_for_method<Ctx, U>(
@@ -160,10 +167,7 @@ where
                 || policy.policy.references_property("status-code")
         })
         .collect();
-    match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-        &status_policies,
-        &properties,
-    ) {
+    match NamedRetryPolicy::resolve(&status_policies, &properties) {
         Ok(policy) => policy.cloned(),
         Err(error) => {
             tracing::warn!(?error, "Failed resolving p3 HTTP status retry policy");

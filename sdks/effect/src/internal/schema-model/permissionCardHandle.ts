@@ -32,6 +32,8 @@ interface PermissionCardHandleState {
   kind: PermissionCardKind | undefined
   /** Set by release, including while the resource is on the wire, so a restore cannot revive it. */
   released?: boolean
+  /** The number of pending host calls that borrow the resource. A borrowed resource cannot move. */
+  borrows: number
 }
 
 /** The outcome of giving a wire resource back to the handle it was taken from. */
@@ -84,7 +86,7 @@ export class GuestPermissionCardHandle<K extends PermissionCardKind = Permission
     if (key !== PERMISSION_CARD_INTERNAL) {
       throw new Error("GuestPermissionCardHandle construction is an internal SDK operation")
     }
-    states.set(this, { raw, tracked, kind })
+    states.set(this, { raw, tracked, kind, borrows: 0 })
   }
 
   toJSON(): never {
@@ -193,6 +195,33 @@ export function peekGuestPermissionCardHandle(
   return stateOf(handle).raw
 }
 
+const requireNotBorrowed = (state: PermissionCardHandleState): void => {
+  if (state.borrows !== 0) {
+    throw new Error("permission card is borrowed by a pending host call and cannot move")
+  }
+}
+
+/**
+ * Run `run` with the resource of `handle` borrowed for a pending host call. The handle cannot
+ * move until the returned promise settles.
+ */
+export async function borrowGuestPermissionCardHandle<T>(
+  key: PermissionCardInternal,
+  handle: GuestPermissionCardHandle,
+  run: (raw: RawPermissionCard) => Promise<T>,
+): Promise<T> {
+  requirePermissionCardInternal(key)
+  const state = stateOf(handle)
+  const raw = state.raw
+  if (raw === undefined) throw new Error("permission card has already been moved")
+  state.borrows += 1
+  try {
+    return await run(raw)
+  } finally {
+    state.borrows -= 1
+  }
+}
+
 export function takeGuestPermissionCardHandle(
   key: PermissionCardInternal,
   handle: GuestPermissionCardHandle,
@@ -200,6 +229,7 @@ export function takeGuestPermissionCardHandle(
   requirePermissionCardInternal(key)
   assertCapabilityReady(handle)
   const state = stateOf(handle)
+  requireNotBorrowed(state)
   const raw = state.raw
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("permission-card handle ownership is invalid")
@@ -217,6 +247,7 @@ export function takeGuestPermissionCardHandleToWire(
   requirePermissionCardInternal(key)
   assertCapabilityReady(handle)
   const state = stateOf(handle)
+  requireNotBorrowed(state)
   const raw = state.raw
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("permission-card handle ownership is invalid")
@@ -298,6 +329,7 @@ export function releaseGuestPermissionCardHandle(
 ): RawPermissionCard | undefined {
   requirePermissionCardInternal(key)
   const state = stateOf(handle)
+  requireNotBorrowed(state)
   const raw = state.raw
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("permission-card handle ownership is invalid")

@@ -17,7 +17,7 @@ const tree: CoreTypes.SchemaValueTree = { root: 0, valueNodes: [] }
 
 const hostLayer = (mode: AgentCommon.AgentMode | "missing" = "durable") =>
   Layer.succeed(AgentHostClient, {
-    getAgentTypeByAgentId: () =>
+    getAgentTypeByAgentId: async () =>
       mode === "missing" ? undefined : { agentType: { typeName: "Agent", mode } },
   } as never)
 
@@ -92,6 +92,10 @@ describe("DynamicClient", () => {
       yield* Effect.scoped(
         Effect.gen(function* () {
           const client = yield* bind(agentIdFor("agent"))
+          expect(client.actorId).toBe(client.agentId)
+          expect(Object.keys(client)).toEqual(["agentId", "method"])
+          expect({ ...client }).not.toHaveProperty("actorId")
+          expect(JSON.parse(JSON.stringify(client))).toEqual({ agentId: client.agentId })
           const triggered = yield* client.method("run").trigger(tree)
           expect(triggered.id).toEqual(sdkInvocationMetadata("agent").invocationId)
           expect(Object.isFrozen(triggered)).toBe(true)

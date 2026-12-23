@@ -47,8 +47,8 @@ is reached only this way. Both ID forms take the same prefixes.
 Components:
   <AGENT_TYPE>        Name of a deployed agent type, in the agent's source-language
                       casing (e.g. `CounterAgent`). Discover with:
-                        golem-cli agent-type list
-                        golem-cli agent-type get <AGENT_TYPE>
+                        golem-cli actor-type list
+                        golem-cli actor-type get <AGENT_TYPE>
   <AGENT_PARAMETERS>  Constructor arguments for the agent. The parentheses are
                       MANDATORY even when the agent takes no parameters
                       (e.g. `MyAgent()`). See \"Parameter syntax\" below.
@@ -63,7 +63,7 @@ Components:
 Parameter syntax:
   Use the agent component's source-language literal syntax. Discover the
   language with:
-    golem-cli agent-type get <AGENT_TYPE>     (or `golem-cli component get`)
+    golem-cli actor-type get <AGENT_TYPE>     (or `golem-cli component get`)
 
   Per-language examples for the same agent type `MyAgent(name: string, age: u32)`:
     Rust:        MyAgent(\"alice\", 42)
@@ -85,15 +85,15 @@ Parameter syntax:
 Shell quoting:
   Wrap the whole AGENT_ID in single quotes so the parens and any inner
   double quotes survive shell processing:
-    golem-cli agent get 'MyAgent(\"alice\")'
+    golem-cli actor get 'MyAgent(\"alice\")'
 
 Examples:
-  golem-cli agent get 'CounterAgent(\"c1\")'
-  golem-cli agent get 'staging/CounterAgent(\"c1\")'
-  golem-cli agent get 'my-app/staging/CounterAgent(\"c1\")'
-  golem-cli agent get 'acc-123/my-app/staging/CounterAgent(\"c1\")'";
+  golem-cli actor get 'CounterAgent(\"c1\")'
+  golem-cli actor get 'staging/CounterAgent(\"c1\")'
+  golem-cli actor get 'my-app/staging/CounterAgent(\"c1\")'
+  golem-cli actor get 'acc-123/my-app/staging/CounterAgent(\"c1\")'";
 
-// ── [ARGUMENTS]... on `agent invoke` ─────────────────────────────────────────
+// ── [ARGUMENTS]... on `actor invoke` ─────────────────────────────────────────
 
 pub const INVOKE_ARGS_SHORT: &str = "Agent function arguments specified using the agent component's language syntax \
      (or the canonical structural form). One shell positional per function argument.";
@@ -104,7 +104,7 @@ argument — do NOT join them with commas.
 
 Each argument uses the agent component's source-language literal syntax (the
 same syntax used for <AGENT_PARAMETERS>). Discover the component's language
-with `golem-cli agent-type get <AGENT_TYPE>` (or `golem-cli component get`).
+with `golem-cli actor-type get <AGENT_TYPE>` (or `golem-cli component get`).
 
 Per-language examples (agent function `update_profile(name: string, age: u32, cfg: MyConfig)`):
   Rust:        '\"alice\"' 42 'MyConfig { region: \"us-east\" }'
@@ -126,18 +126,18 @@ Structural quick reference (same syntax as for <AGENT_PARAMETERS>):
 Shell quoting:
   Wrap each string-typed argument in single quotes so inner double quotes
   survive shell processing:
-    golem-cli agent invoke 'MyAgent()' set_name '\"alice\"'";
+    golem-cli actor invoke 'MyAgent()' set_name '\"alice\"'";
 
-// ── Group-level summary for `golem-cli agent --help` ─────────────────────────
+// ── Group-level summary for `golem-cli actor --help` ─────────────────────────
 
 pub const AGENT_GROUP_AFTER: &str =
     "For the AGENT_ID grammar (forms, parameter syntax, shell quoting,
 per-language examples, and the universal structural fallback), run any leaf
 command with --help, e.g.:
-  golem-cli agent get --help
+  golem-cli actor get --help
 
-For the function argument grammar on `agent invoke`, see:
-  golem-cli agent invoke --help";
+For the function argument grammar on `actor invoke`, see:
+  golem-cli actor invoke --help";
 
 // ── Retry policy: --predicate ────────────────────────────────────────────────
 
@@ -481,3 +481,10 @@ Concepts:
     Pass `-Y`/`--yes` to auto-confirm destructive prompts and
     `-F json`/`--format json` (or `pretty-json`, `yaml`, `pretty-yaml`, `toon`)
     to get machine-readable output. Both are global flags.";
+
+// ── --align of a diff ─────────────────────────────────────────────────────────
+
+pub const DIFF_ALIGN: &str = "How the diff aligns the two oplogs, and so what `common` and `position` count.
+`call` (the default) counts items: a host call, from its `Start` to the `End` or `Cancelled` that ends it, is one item. The completion hints of a call do not count, and the request body of an HTTP `send` counts by its bytes, trailers and terminal frame, whatever the worker cut the bytes into and in whatever order it recorded the frames. The diff compares a body only when the result of the send says that its recording was complete at its `End`, which the result of a send that failed does not, and the frames before the `End` hold every byte and the terminal frame, and its bytes after the last full SHA-256 block come from at most 16 frames; any other body shows `compared: false` and differs from no other body, and a page lists the common positions whose body it did not compare in `notCompared`. It answers which operation first had another request or result. It does not show that the guest saw the same execution: the delivery of the results of two calls in another order does not make a pair, and replay keeps the delivery order, so a guest that waits for the first result can take another branch.
+`entry` counts oplog entries: every entry is an item in oplog order, also an `End`, a `Cancelled`, a delivery of a completion and a frame of a request body. Such an entry names its call by `startOffset`, the distance in items back to the `Start` of the call; in an invocation diff that distance counts only the items of the invocation. In an actor diff every entry is an item, so the distance is the one in oplog indexes. In an invocation diff, the diff keeps the positions of at most 64 calls of each operand whose entries can still come; an entry of a call past them has `callCompared: false`, its call differs from no other call, and a page lists it in `notCompared` when it is in the common part. It answers where the recorded histories first differ. It also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion, so two runs that did the same can part.
+A cursor goes on only with the alignment that made it.";

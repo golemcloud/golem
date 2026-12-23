@@ -1348,7 +1348,7 @@ fn is_injected_context_type_for_sdk(ty: &Type, sdk: &Path) -> bool {
     let sdk_root = sdk_root.ident.to_string();
     matches!(
         segments.as_slice(),
-        [root, "agentic" | "tool", "InvocationContext"] if *root == sdk_root
+        [root, "agentic" | "tool" | "actor" | "function", "InvocationContext"] if *root == sdk_root
     )
 }
 

@@ -39,7 +39,6 @@ pub enum Resolution {
         /// Host-side replay continues after `End`, but the result may not cross to the guest until
         /// the matching token positionally consumes this marker.
         delivery_marker: Option<OplogIndex>,
-        forced_commit: bool,
     },
     /// The call was cancelled (dropped before completion) via a `Cancelled` entry.
     Cancelled {

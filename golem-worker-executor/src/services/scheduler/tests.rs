@@ -31,7 +31,6 @@ use crate::storage::scheduler::{ClaimedScheduledAction, SchedulerStorage, Schedu
 use async_trait::async_trait;
 
 use futures::FutureExt;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
@@ -43,6 +42,7 @@ use golem_common::model::{
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+use golem_service_support::config::DbSqliteConfig;
 use proptest::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -459,6 +459,7 @@ impl SchedulerWorkerAccess for ActiveWorkerAccessMock {
         let kind = match delivery {
             ExactExistingDelivery::WakeInvocation(_) => "wake_invocation",
             ExactExistingDelivery::Resume => "resume",
+            ExactExistingDelivery::StartPendingWork => "start_pending_work",
             ExactExistingDelivery::CompletePromise(id) => {
                 self.promise_service
                     .complete_without_wakeup(owned_agent_id.environment_id, id, vec![])

@@ -31,7 +31,7 @@ pub struct Hop {
 pub trait SerialHop {
     fn new(name: String) -> Self;
 
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Waits for `before`, forwards the call to `path[0]` (or, with an empty path, adds `amount`),
     /// waits for `after`, and returns the outcome: `ok:<total>` from the hop that added, or
@@ -91,7 +91,7 @@ pub trait SerialHopPeeker {
 pub trait SharedHop {
     fn new(name: String) -> Self;
 
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// See `SerialHop::route`.
     async fn route(
@@ -205,10 +205,12 @@ impl HopState {
         };
         let scheduled = if hop.shared {
             SharedHopClient::upsert(hop.name.clone())
+                .await
                 .schedule_route(None, Vec::new(), 1, None, in_secs(secs))
                 .await
         } else {
             SerialHopClient::upsert(hop.name.clone())
+                .await
                 .schedule_route(None, Vec::new(), 1, None, in_secs(secs))
                 .await
         };
@@ -225,11 +227,13 @@ impl HopState {
         if n > 0 {
             let triggered = if self.shared {
                 SharedHopClient::upsert(self.name.clone())
+                    .await
                     .trigger_chain(n - 1)
                     .await
                     .map(|_| ())
             } else {
                 SerialHopClient::upsert(self.name.clone())
+                    .await
                     .trigger_chain(n - 1)
                     .await
                     .map(|_| ())
@@ -253,11 +257,13 @@ impl HopState {
     async fn schedule_route_on(&self, target: Hop, amount: u64, secs: u64) -> String {
         let scheduled = if target.shared {
             SharedHopClient::upsert(target.name)
+                .await
                 .schedule_route(None, Vec::new(), amount, None, in_secs(secs))
                 .await
                 .map(|_| ())
         } else {
             SerialHopClient::upsert(target.name)
+                .await
                 .schedule_route(None, Vec::new(), amount, None, in_secs(secs))
                 .await
                 .map(|_| ())
@@ -270,6 +276,7 @@ impl HopState {
 
     async fn create_callback(&self, name: String) -> String {
         CallbackOnCreateClient::upsert(name, self.name.clone(), self.shared)
+            .await
             .constructor_outcome()
             .await
     }
@@ -287,10 +294,12 @@ async fn forward(hop: Hop, rest: Vec<Hop>, amount: u64, after: Option<PromiseId>
     if hop.awaited {
         let outcome = if hop.shared {
             SharedHopClient::upsert(hop.name.clone())
+                .await
                 .route(before_next, rest, amount, after_next)
                 .await
         } else {
             SerialHopClient::upsert(hop.name.clone())
+                .await
                 .route(before_next, rest, amount, after_next)
                 .await
         };
@@ -299,10 +308,12 @@ async fn forward(hop: Hop, rest: Vec<Hop>, amount: u64, after: Option<PromiseId>
     }
     let triggered = if hop.shared {
         SharedHopClient::upsert(hop.name.clone())
+            .await
             .trigger_route(before_next, rest, amount, after_next)
             .await
     } else {
         SerialHopClient::upsert(hop.name.clone())
+            .await
             .trigger_route(before_next, rest, amount, after_next)
             .await
     };
@@ -332,8 +343,8 @@ impl SerialHop for SerialHopImpl {
         Self(HopState::new(name, false))
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn route(
@@ -374,6 +385,7 @@ impl SerialHop for SerialHopImpl {
     async fn peek_via(&self, via: String, before: Option<PromiseId>) -> String {
         wait_for(&before).await;
         SharedHopClient::upsert(via)
+            .await
             .peek_on(self.0.name.clone())
             .await
     }
@@ -399,8 +411,8 @@ impl SharedHop for SharedHopImpl {
         Self(HopState::new(name, true))
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn route(
@@ -435,8 +447,11 @@ impl SharedHop for SharedHopImpl {
 
     async fn peek_on(&self, target: String) -> String {
         let peeked = async {
-            let agent_id = SerialHopClient::upsert(target).agent_id().await?;
-            SerialHopPeekerClient::get_by_id(&agent_id)?.peek().await
+            let agent_id = SerialHopClient::upsert(target).await.agent_id().await?;
+            SerialHopPeekerClient::get_by_id(&agent_id)
+                .await?
+                .peek()
+                .await
         };
         match peeked.await {
             Ok(output) => format!("ok:{}", output.value),
@@ -481,9 +496,9 @@ async fn awaited_total(
 impl CallbackOnCreate for CallbackOnCreateImpl {
     async fn new(_name: String, back: String, back_shared: bool) -> Self {
         let triggered = if back_shared {
-            SharedHopClient::upsert(back).trigger_total().await
+            SharedHopClient::upsert(back).await.trigger_total().await
         } else {
-            SerialHopClient::upsert(back).trigger_total().await
+            SerialHopClient::upsert(back).await.trigger_total().await
         };
         Self {
             outcome: awaited_total(triggered).await,
@@ -517,7 +532,9 @@ struct SelfCallingConstructorImpl {
 impl SelfCallingConstructor for SelfCallingConstructorImpl {
     async fn new(name: String, schedule: bool) -> Self {
         let _ = name;
-        let this = SelfCallingConstructorClient::bind_self().expect("bind the constructing agent");
+        let this = SelfCallingConstructorClient::bind_self()
+            .await
+            .expect("bind the constructing agent");
         let outcome = if schedule {
             match this.schedule_bump(in_secs(1)).await {
                 Ok(_) => "scheduled".to_string(),

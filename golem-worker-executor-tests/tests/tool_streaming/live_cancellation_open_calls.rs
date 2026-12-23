@@ -40,7 +40,8 @@ const BODY_TRANSMISSION_FN: &str = "http::types::request::body-transmission";
 const CALLER_RECEIVE_FN: &str = "golem:websocket/client::receive-with-timeout";
 
 /// What `cancel_run_then_receive` returns when the caller cancelled the held body.
-const CANCELLED_RESULT: &str = "open-call-held:Err(ToolRpcError::Cancelled):None";
+const CANCELLED_RESULT: &str =
+    "open-call-held:Err(RpcError::Cancelled(\"tool invocation cancelled\")):None";
 
 /// How often the test reads the oplog while it waits for the open call.
 const OPEN_CALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -524,6 +525,18 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
     )
     .await?;
     let executor = &open.fixture.executor;
+    let live = executor
+        .get_oplog(&open.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let observers = live
+        .starts_of("golem::tool::internal::await-invoke-results")
+        .into_iter()
+        .filter(|entry| live.call(entry.oplog_index).terminal_count() == 0)
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    let [observer] = observers.as_slice() else {
+        anyhow::bail!("expected one pending tool-result observer: {observers:?}");
+    };
     within(
         SETTLE_TIMEOUT,
         "simulated_crash to return",
@@ -531,22 +544,45 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
     )
     .await??;
     open.invocation.abort();
+    let mut claimed = executor.gate_next_replay_access_admission(
+        &open.worker_id.agent_id,
+        "await-invoke-results",
+        ReplayAdmissionStage::AfterStart,
+    );
+    let replay = executor.invoke_and_await_agent_with_key(
+        &open.fixture.caller,
+        &open.agent_id,
+        &open.key,
+        "cancel_run_then_receive",
+        data_value!("open-transmit-wait".to_string(), open.websocket_url.clone()),
+    );
+    tokio::pin!(replay);
+    within(RESTART_CALL_TIMEOUT, "the replay observer to claim its Start", async {
+        tokio::select! {
+            result = &mut replay => anyhow::bail!("the invocation returned before the observer claim: {result:?}"),
+            _ = claimed.entered() => Ok(()),
+        }
+    }).await??;
+    let (validating, release_validation) =
+        executor.gate_next_oplog_read(&open.worker_id.agent_id, *observer);
+    claimed.release();
+    within(
+        RESTART_CALL_TIMEOUT,
+        "the observer request validation to wait on storage",
+        validating,
+    )
+    .await??;
     executor
         .complete_promise(&open.worker_id.environment_id, &open.promise, vec![])
         .await?;
     let result: String = within(
         RESTART_CALL_TIMEOUT,
         "the original invocation to return its result after the crash",
-        executor.invoke_and_await_agent_with_key(
-            &open.fixture.caller,
-            &open.agent_id,
-            &open.key,
-            "cancel_run_then_receive",
-            data_value!("open-transmit-wait".to_string(), open.websocket_url.clone()),
-        ),
+        &mut replay,
     )
     .await??
     .into_typed()?;
+    drop(release_validation);
     drop(open.checkpoints);
     assert_eq!(result, CANCELLED_RESULT);
 
@@ -559,6 +595,30 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         open.http_peer.requests.load(Ordering::SeqCst),
         1,
         "the replayed body sent the held request again"
+    );
+    executor.simulated_crash(&open.worker_id).await?;
+    let probe: String = within(
+        RESTART_CALL_TIMEOUT,
+        "the fresh invocation to complete after replaying the repaired cancellation",
+        executor.invoke_and_await_agent(
+            &open.fixture.caller,
+            &open.agent_id,
+            "replay_probe",
+            data_value!(),
+        ),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(probe, "replayed");
+    let replayed = executor
+        .get_oplog(&open.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_no_error_entries(&replayed, "replaying the repaired cancellation");
+    assert_cancelled_open_call_history(&replayed, open.open_call.body, open.open_call.call);
+    assert_eq!(
+        open.http_peer.requests.load(Ordering::SeqCst),
+        1,
+        "replaying the repaired cancellation sent the held request again"
     );
     executor.delete_worker(&open.worker_id).await?;
     Ok(())

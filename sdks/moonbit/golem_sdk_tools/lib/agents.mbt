@@ -293,7 +293,7 @@ fn extract_agent_mode(attrs : @list.List[@attribute.Attribute]) -> AgentMode {
   let mut result = Durable
   attrs.each(fn(attr) {
     match attr.parsed {
-      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+      Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
             Expr(String(s)) =>
@@ -321,7 +321,7 @@ fn extract_agent_snapshotting(
   let mut result = Disabled
   attrs.each(fn(attr) {
     match attr.parsed {
-      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+      Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
             Labeled("snapshotting", String(s)) => {
@@ -642,8 +642,10 @@ pub fn is_invocation_context_type(pt : ParamType) -> Bool {
     Simple(name) =>
       name == "InvocationContext" ||
       name == "@agents.InvocationContext" ||
+      name == "@actors.InvocationContext" ||
       name == "@caller.InvocationContext" ||
-      name == "@tool.InvocationContext"
+      name == "@tool.InvocationContext" ||
+      name == "@function.InvocationContext"
     _ => false
   }
 }
@@ -654,7 +656,7 @@ pub let live_value_message : String = "Principal and Caller cannot appear in a m
 
 ///|
 /// Returns true if the type is, or contains, a `Principal`, a `Caller` or a `TokenProvenance`
-/// (bare, or qualified with `@common.`, `@agentCommon.`, `@tool.`, `@agents.` or `@caller.`).
+/// (bare, or qualified with `@common.`, `@agentCommon.`, `@actorCommon.`, `@tool.`, `@function.`, `@agents.`, `@actors.` or `@caller.`).
 pub fn contains_live_value_type(pt : ParamType) -> Bool {
   match pt {
     Simple(name) => {
@@ -675,8 +677,11 @@ pub fn contains_live_value_type(pt : ParamType) -> Bool {
         name == bare ||
         name.has_prefix("@common.") ||
         name.has_prefix("@agentCommon.") ||
+        name.has_prefix("@actorCommon.") ||
         name.has_prefix("@tool.") ||
+        name.has_prefix("@function.") ||
         name.has_prefix("@agents.") ||
+        name.has_prefix("@actors.") ||
         name.has_prefix("@caller.")
       )
     }
@@ -1484,6 +1489,7 @@ fn validate_snapshot_loader(
 ///|
 /// Parses agent definitions from source files. Finds `#derive.agent` structs,
 /// their constructors, and public methods.
+#alias(parse_actors)
 pub fn parse_agents(
   files : Array[(String, String)],
 ) -> Array[AgentInfo] raise AgentParseError {
@@ -1526,8 +1532,7 @@ pub fn parse_agents(
         let router = has_http_annotation(type_decl.attrs, "http_router")
         let mut is_agent = false
         type_decl.attrs.each(fn(attr) {
-          if attr.raw == "#derive.agent" ||
-            attr.raw.has_prefix("#derive.agent(") {
+          if derive_props(attr, "agent") is Some(_) {
             is_agent = true
           }
         })

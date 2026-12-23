@@ -2,6 +2,8 @@
 package "golemcloud/golem_sdk_example1/golem_tool_middleware_examples"
 
 import {
+  "golemcloud/golem_sdk/interface/wasi/clocks/system-clock",
+  "golemcloud/golem_sdk/rpc",
   "golemcloud/golem_sdk/tool",
   "golemcloud/golem_sdk/tool-core",
   "golemcloud/golem_sdk/tool-middleware",
@@ -76,9 +78,12 @@ pub(all) struct MessagesClient {
   client : @tool.ToolClient
 }
 pub fn MessagesClient::drop(Self) -> Unit
+pub fn MessagesClient::get_send_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
 pub fn MessagesClient::new() -> Self
 pub fn MessagesClient::new_for(String) -> Self
+pub async fn MessagesClient::schedule_send(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 pub async fn MessagesClient::send(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MessagesClient::trigger_send(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
 pub struct MessagesUnderlying {
   // private fields
@@ -93,9 +98,12 @@ pub(all) struct PublicFilesClient {
   client : @tool.ToolClient
 }
 pub fn PublicFilesClient::drop(Self) -> Unit
+pub fn PublicFilesClient::get_read_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
 pub fn PublicFilesClient::new() -> Self
 pub fn PublicFilesClient::new_for(String) -> Self
 pub async fn PublicFilesClient::read(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PublicFilesClient::schedule_read(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PublicFilesClient::trigger_read(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
 type Storage
 pub fn Storage::fetch(String) -> String
@@ -105,8 +113,11 @@ pub(all) struct StorageClient {
 }
 pub fn StorageClient::drop(Self) -> Unit
 pub async fn StorageClient::fetch(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub fn StorageClient::get_fetch_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
 pub fn StorageClient::new() -> Self
 pub fn StorageClient::new_for(String) -> Self
+pub async fn StorageClient::schedule_fetch(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn StorageClient::trigger_fetch(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
 pub struct StorageUnderlying {
   // private fields

@@ -57,9 +57,10 @@ pub use retry::{
     in_task_retry_loop,
 };
 pub(crate) use retry::{
-    collect_named_retry_policies, evaluate_named_policy_step_resetting_on_invalid_state,
-    merge_named_retry_policy_tiers, retry_backoff_waits_durably, try_trigger_host_trap_retry,
-    wait_recorded_retry_backoff, wait_retry_backoff,
+    collect_named_retry_policies, evaluate_host_trap_retry,
+    evaluate_named_policy_step_resetting_on_invalid_state, merge_named_retry_policy_tiers,
+    retry_backoff_waits_durably, try_trigger_host_trap_retry, wait_recorded_retry_backoff,
+    wait_retry_backoff,
 };
 
 #[derive(Debug)]
@@ -183,11 +184,11 @@ impl TryFrom<PersistedDurableFunctionInvocation>
         let response = value.response.into_typed_schema_value().map_err(|e| {
             anyhow::anyhow!("Failed to render persisted durable function response: {e}")
         })?;
-        let response = golem_common::schema::wit::encode_typed(&response).map_err(|e| {
+        let response = golem_schema::schema::wit::encode_typed(&response).map_err(|e| {
             anyhow::anyhow!("Failed to encode persisted durable function response: {e}")
         })?;
         Ok(durability::PersistedDurableFunctionInvocation {
-            timestamp: value.timestamp.into(),
+            timestamp: crate::wasi_oplog::time::timestamp_to_instant(value.timestamp),
             function_name: value.function_name,
             response,
             function_type: value.function_type.into(),

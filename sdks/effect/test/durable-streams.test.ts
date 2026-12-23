@@ -24,7 +24,8 @@ import { Uint8, Uint64 } from "../src/WitTypes.js"
 const wit = vi.hoisted(() => ({ DurableStreamWriter: vi.fn(), DurableStreamReader: vi.fn() }))
 vi.mock("golem:agent/durable-streams@2.0.0", async (original) => ({
   ...(await original<object>()),
-  ...wit,
+  DurableStreamReader: { open: wit.DurableStreamReader },
+  DurableStreamWriter: { open: wit.DurableStreamWriter },
 }))
 
 const options = { url: "https://streams.example/events", producerId: "producer", maxRetries: 0 }
@@ -82,7 +83,7 @@ describe("Durable Streams", () => {
         drop: ReturnType<typeof vi.fn>
       }[] = []
       const { raw, wrapper } = auth()
-      wit.DurableStreamReader.mockImplementation(function (
+      wit.DurableStreamReader.mockImplementation(async function (
         descriptor: Host.DurableStreamReaderOptions,
         secret: RawSecret,
       ) {
@@ -135,7 +136,7 @@ describe("Durable Streams", () => {
   it.effect("drops a live reader after a typed protocol failure", () =>
     Effect.gen(function* () {
       const drop = vi.fn()
-      wit.DurableStreamReader.mockImplementation(function () {
+      wit.DurableStreamReader.mockImplementation(async function () {
         return { read: () => Promise.reject(failure("permission-denied")), [Symbol.dispose]: drop }
       })
       const error = yield* DS.readBytes(options).pipe(
@@ -159,7 +160,7 @@ describe("Durable Streams", () => {
         started = resolve
       })
       const drop = vi.fn()
-      wit.DurableStreamReader.mockImplementation(function () {
+      wit.DurableStreamReader.mockImplementation(async function () {
         return {
           read: () =>
             new Promise<Host.DurableStreamBatch>((resolve, reject) => {
@@ -195,7 +196,7 @@ describe("Durable Streams", () => {
           drop: ReturnType<typeof vi.fn>
         }[] = []
         const { raw, wrapper } = auth()
-        wit.DurableStreamWriter.mockImplementation(function (
+        wit.DurableStreamWriter.mockImplementation(async function (
           descriptor: Host.DurableStreamWriterOptions,
           secret: RawSecret,
         ) {
@@ -297,7 +298,7 @@ describe("Durable Streams", () => {
       })
     }
     const drop = vi.fn()
-    wit.DurableStreamWriter.mockImplementation(function () {
+    wit.DurableStreamWriter.mockImplementation(async function () {
       return { append, [Symbol.dispose]: drop }
     })
     const scope = await Effect.runPromise(Scope.make())

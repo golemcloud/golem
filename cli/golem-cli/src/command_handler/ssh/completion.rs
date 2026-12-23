@@ -18,7 +18,7 @@
 use super::look::acts_on_the_terminal;
 use super::syntax::{Position, cursor_word, is_reserved_word};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Lists every command name the agent's shell knows, one per line.
 pub const COMMANDS_SCRIPT: &str = "compgen -c";
@@ -77,7 +77,13 @@ pub struct Candidate {
 #[derive(Clone)]
 pub struct Completions {
     view: Arc<Mutex<View>>,
+    /// Held while the command names are fetched, so that a second caller waits for that answer
+    /// instead of sending the script again.
+    loading: Arc<Mutex<()>>,
     fetch: Arc<dyn Fetch>,
+    /// Called when a caller waits for the command names that another caller is fetching.
+    #[cfg(test)]
+    waiting: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Completions {
@@ -88,7 +94,10 @@ impl Completions {
         };
         Self {
             view: Arc::new(Mutex::new(view)),
+            loading: Arc::default(),
             fetch,
+            #[cfg(test)]
+            waiting: None,
         }
     }
 
@@ -113,8 +122,23 @@ impl Completions {
         self.view().commands.clone()
     }
 
-    /// Fetches the agent's command names once.
+    /// Fetches the agent's command names once. A caller that comes while they are fetched waits
+    /// for that answer, and fetches them again only when there was none.
     pub fn load_commands(&self) -> Option<Arc<BTreeSet<String>>> {
+        if let Some(commands) = self.commands() {
+            return Some(commands);
+        }
+        let _loading = match self.loading.try_lock() {
+            Ok(loading) => loading,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(waiting) = &self.waiting {
+                    waiting();
+                }
+                self.loading.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
         if let Some(commands) = self.commands() {
             return Some(commands);
         }
@@ -253,7 +277,10 @@ pub fn escape_word(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{COMMANDS_SCRIPT, Completions, Fetch, Kind, escape_word, listing_script};
-    use std::sync::{Arc, Mutex};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
     use test_r::test;
 
     /// Answers scripts from a table and records every call.
@@ -318,6 +345,65 @@ mod tests {
         );
         let replaced = &completions.complete("ls | l", 6)[0];
         assert_eq!((replaced.start, replaced.end), (5, 6));
+    }
+
+    #[test]
+    fn a_caller_waits_for_the_command_names_already_being_fetched() {
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Run,
+            Wait,
+        }
+
+        /// Reports every script it runs, and holds its first answer until it is let go.
+        struct Held {
+            calls: AtomicUsize,
+            seen: Mutex<mpsc::Sender<Seen>>,
+            go: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Fetch for Held {
+            fn run(&self, _cwd: &str, _script: &str) -> Option<String> {
+                let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                self.seen.lock().unwrap().send(Seen::Run).unwrap();
+                if first {
+                    self.go.lock().unwrap().recv().unwrap();
+                }
+                Some("grep\nls\n".to_string())
+            }
+        }
+
+        let (seen, sees) = mpsc::channel();
+        let (go, held) = mpsc::channel();
+        let waits = seen.clone();
+        let agent = Arc::new(Held {
+            calls: AtomicUsize::new(0),
+            seen: Mutex::new(seen),
+            go: Mutex::new(held),
+        });
+        let mut completions = Completions::new(agent.clone(), "");
+        completions.waiting = Some(Arc::new(move || waits.send(Seen::Wait).unwrap()));
+        let load = || {
+            let completions = completions.clone();
+            std::thread::spawn(move || completions.load_commands())
+        };
+        // Bounds only a failure, where the expected report never comes.
+        let next = || sees.recv_timeout(Duration::from_secs(60)).unwrap();
+        let first = load();
+        assert_eq!(next(), Seen::Run);
+        // The first fetch is held, so the second caller finds no command names. It waits for
+        // that fetch, and does not run the script itself.
+        let second = load();
+        assert_eq!(next(), Seen::Wait);
+        go.send(()).unwrap();
+
+        let commands = Some(Arc::new(BTreeSet::from([
+            "grep".to_string(),
+            "ls".to_string(),
+        ])));
+        assert_eq!(first.join().unwrap(), commands);
+        assert_eq!(second.join().unwrap(), commands);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

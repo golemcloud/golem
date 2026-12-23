@@ -20,10 +20,9 @@ import (
 	"testing"
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/identity"
-	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // TestAgentErrorToGoDistinguishesCases — agentErrorToGo maps each host agent-error case onto a distinguishable Go error
@@ -33,12 +32,12 @@ import (
 func TestAgentErrorToGoDistinguishesCases(t *testing.T) {
 	cases := []struct {
 		name string
-		in   common.AgentError
+		in   types.AgentError
 		want string
 	}{
-		{"invalid input", common.MakeAgentErrorInvalidInput("bad field"), "invalid input: bad field"},
-		{"invalid method", common.MakeAgentErrorInvalidMethod("no such method"), "invalid method: no such method"},
-		{"invalid type", common.MakeAgentErrorInvalidType("no such type"), "invalid type: no such type"},
+		{"invalid input", types.MakeAgentErrorInvalidInput("bad field"), "invalid input: bad field"},
+		{"invalid method", types.MakeAgentErrorInvalidMethod("no such method"), "invalid method: no such method"},
+		{"invalid type", types.MakeAgentErrorInvalidType("no such type"), "invalid type: no such type"},
 	}
 	for _, tc := range cases {
 		if got := agentErrorToGo(tc.in).Error(); got != tc.want {
@@ -63,7 +62,7 @@ func TestAgentErrorIsRecoverable(t *testing.T) {
 	if ae.Kind != AgentCustomError || ae.Message != "boom" {
 		t.Fatalf("AgentError = {Kind:%d Message:%q}, want {Custom, boom}", ae.Kind, ae.Message)
 	}
-	if got := agentErrorToGo(common.MakeAgentErrorInvalidMethod("nope")); got.(*AgentError).Kind != AgentInvalidMethod {
+	if got := agentErrorToGo(types.MakeAgentErrorInvalidMethod("nope")); got.(*AgentError).Kind != AgentInvalidMethod {
 		t.Fatalf("invalid-method kind = %d", got.(*AgentError).Kind)
 	}
 }
@@ -153,11 +152,11 @@ func TestClientKnowsTheIDTheHostReturned(t *testing.T) {
 // of a keyed Create reach the caller as kinds it can test with errors.As.
 func TestNotFoundAndConflictAreTypedRemoteCallErrors(t *testing.T) {
 	for _, c := range []struct {
-		in   host.RpcError
+		in   types.RpcError
 		want RemoteCallErrorKind
 	}{
-		{host.MakeRpcErrorNotFound("no agent of CounterAgent has the ID"), RemoteNotFound},
-		{host.MakeRpcErrorConflict("the key is current"), RemoteConflict},
+		{types.MakeRpcErrorNotFound("no agent of CounterAgent has the ID"), RemoteNotFound},
+		{types.MakeRpcErrorConflict("the key is current"), RemoteConflict},
 	} {
 		var rce *RemoteCallError
 		if err := rpcErrorToGo("CounterAgent", "<create>", c.in); !errors.As(err, &rce) || rce.Kind != c.want || rce.Target != "CounterAgent" {

@@ -1,18 +1,18 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Read-only agent methods
+# Read-only actor methods
 
-Golem lets agent authors mark individual agent methods as **read-only**. A read-only method is one you promise
-performs only a pure read of the agent's state, and Golem caches its result, so read-heavy methods can be served
-without waiting behind slow writes — and without even loading the agent when a cached value is available.
+Golem lets actor authors mark individual actor methods as **read-only**. A read-only method is one you promise
+performs only a pure read of the actor's state, and Golem caches its result, so read-heavy methods can be served
+without waiting behind slow writes — and without even loading the actor when a cached value is available.
 
 This page explains what the runtime actually enforces (and, just as importantly, what it does **not**), how the
 cache policies work, and how to use the marker from each SDK.
 
 ## What "read-only" means
 
-A read-only method must be a **pure function of the agent's already-loaded state and the method inputs**: it must
+A read-only method must be a **pure function of the actor's already-loaded state and the method inputs**: it must
 not change anything, and its result must depend only on its inputs and the current state. That is the contract you
 are promising.
 
@@ -20,15 +20,15 @@ Golem enforces only part of this contract:
 
 | Allowed | Not allowed — runtime-enforced | Not allowed — author's responsibility |
 |---|---|---|
-| Reading the agent's state fields | Writing through durable host APIs (key-value and blob storage, external databases, promises, agent management, …) | Mutating in-memory state (assigning to a field) |
+| Reading the actor's state fields | Writing through durable host APIs (key-value and blob storage, external databases, promises, actor management, …) | Mutating in-memory state (assigning to a field) |
 | Computation over the method inputs | Outgoing HTTP requests | Reading the clock / current time |
-| Returning derived/aggregated values | RPC calls to other agents | Randomness |
+| Returning derived/aggregated values | RPC calls to other actors | Randomness |
 | | | Reading environment variables |
 | | | Remote / blob reads |
-| | | Creating, writing, or deleting the agent's own files |
+| | | Creating, writing, or deleting the actor's own files |
 
 Operations in the middle column trap **before the call runs or any change is persisted**. The invocation
-fails with a typed `ReadOnlyViolation` that identifies the agent method and offending host function.
+fails with a typed `ReadOnlyViolation` that identifies the actor method and offending host function.
 Golem does not detect the operations in the right column: in-memory writes are not host calls, and
 filesystem permissions do not enforce the read-only contract. These operations can make cached
 results incorrect, so you must avoid them yourself. If you need them, use a regular (non-read-only) method.
@@ -38,10 +38,10 @@ In exchange for honoring this contract, Golem provides:
 | Guarantee | What it means |
 |---|---|
 | Cached result | The result is cached per `(method, normalized input, caller)` on the worker. |
-| Queue & loading bypass | A cache hit returns immediately — it never acquires the agent's invocation queue and never loads an evicted agent. |
+| Queue & loading bypass | A cache hit returns immediately — it never acquires the actor's invocation queue and never loads an evicted actor. |
 
 <Callout type="info">
-  A cache **hit** writes nothing to the oplog and does not load the agent. A cache **miss** (or a `no-cache`
+  A cache **hit** writes nothing to the oplog and does not load the actor. A cache **miss** (or a `no-cache`
   method) still runs through the queue and writes the usual `AgentInvocationStarted` / `AgentInvocationFinished`
   markers — needed for oplog visibility, fuel accounting, and idempotency-key result lookup.
 </Callout>
@@ -52,13 +52,13 @@ The cache policy is part of the read-only marker — non-read-only methods canno
 
 | Policy | Behavior |
 |---|---|
-| `until-write` (default) | The cached result is valid until the next non-read-only invocation on the same agent invalidates it. |
+| `until-write` (default) | The cached result is valid until the next non-read-only invocation on the same actor invalidates it. |
 | `ttl(d)` | The cached result expires after duration `d`, even if no write happened in the meantime. |
 | `no-cache` | The method runs every time without caching; the read-only contract still applies. |
 
 After a successful non-read-only invocation commits its completion marker, Golem invalidates cached read-only
-results for that agent. While a mutation is queued or running, readers can still receive the previous cached
-value. Updating or reverting the agent also invalidates its cache; evicting and reloading only the WebAssembly
+results for that actor. While a mutation is queued or running, readers can still receive the previous cached
+value. Updating or reverting the actor also invalidates its cache; evicting and reloading only the WebAssembly
 instance does not. `ttl(d)` entries additionally expire by time. `no-cache` never inserts into the cache.
 
 ## Caching per caller
@@ -209,9 +209,9 @@ not decide HTTP cache visibility; see [HTTP cache headers](#http-cache-headers) 
 
 ## Read-only and ephemeral are mutually exclusive
 
-Read-only methods read the agent's **shared, already-loaded state**. [Ephemeral agents](/next/develop/durability)
+Read-only methods read the actor's **shared, already-loaded state**. [Ephemeral actors](/next/develop/durability)
 get a fresh instance per invocation and have no shared state to read from, so a read-only method on an ephemeral
-agent has no meaning. The host rejects this combination when the agent registers its types; individual SDKs may
+actor has no meaning. The host rejects this combination when the actor registers its types; individual SDKs may
 also reject it earlier.
 
 ## Marking a method read-only
@@ -465,19 +465,19 @@ also reject it earlier.
 
 ## Performance contract
 
-- **Queue bypass.** On a cache hit the result is returned without acquiring the agent's invocation queue, so a
+- **Queue bypass.** On a cache hit the result is returned without acquiring the actor's invocation queue, so a
   read-only call is *not* blocked behind a slow write that is currently being processed.
-- **Agent-loading bypass.** The cache lives on the worker independently of whether the WebAssembly instance is
-  loaded. A cache hit is served even when the agent is currently evicted — no instance loading happens.
+- **Actor-loading bypass.** The cache lives on the worker independently of whether the WebAssembly instance is
+  loaded. A cache hit is served even when the actor is currently evicted — no instance loading happens.
 - **Automatic RPC fast path.** The cache lookup sits at the single invocation entry point shared by the public API
-  and agent-to-agent RPC, so an RPC into a read-only method on the same node hits the cache too.
+  and actor-to-actor RPC, so an RPC into a read-only method on the same node hits the cache too.
 - **Concurrent coalescing.** Many identical first-time reads coalesce into a single execution; the rest wait for
   and share that one result.
 
 ## HTTP cache headers
 
 When a read-only method is mapped to an HTTP `GET` or `HEAD` endpoint (see
-[Exposing agents over HTTP](/next/develop/http)), Golem emits cache-friendly response headers derived from the
+[Exposing actors over HTTP](/next/develop/http)), Golem emits cache-friendly response headers derived from the
 cache policy. For anonymous requests, successful responses use these defaults:
 
 | Cache policy | Response headers |
@@ -496,9 +496,9 @@ HTTP privacy depends on whether the request is authenticated. The executor's cac
 `Golem-Token`. Golem also merges header-bound method parameters and any configured session header into `Vary`.
 
 A request that repeats the returned ETag in `If-None-Match` is revalidated cheaply. The ETag holds a digest of the
-caller, so it never revalidates another caller's request. If it still matches the caller, the agent's current
-agent-instance fingerprint and oplog position, Golem returns `304 Not Modified` without executing
-the agent method or loading its WebAssembly instance.
+caller, so it never revalidates another caller's request. If it still matches the caller, the actor's current
+actor-instance fingerprint and oplog position, Golem returns `304 Not Modified` without executing
+the actor method or loading its WebAssembly instance.
 
 A response a CDN or browser sees for an anonymous request to an `until-write` method therefore looks like:
 

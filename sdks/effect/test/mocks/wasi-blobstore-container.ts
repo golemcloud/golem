@@ -83,7 +83,7 @@ export class Container {
     return { name: this._entry.name, createdAt: this._entry.createdAt }
   }
 
-  getData(name: string, start: bigint, end: bigint): IncomingValue {
+  async getData(name: string, start: bigint, end: bigint): Promise<IncomingValue> {
     const obj = this._entry.objects.get(name)
     maybeFail("getData", obj === undefined, `object ${name} not found`)
     const bytes = obj!.bytes()
@@ -96,28 +96,30 @@ export class Container {
     return new IncomingValue(new Uint8Array(slice))
   }
 
-  writeData(name: string, ov: OutgoingValue): void {
+  async writeData(name: string, ov: OutgoingValue): Promise<void> {
     this._entry.objects.set(name, { bytes: () => ov.__getBytes(), createdAt: BigInt(Date.now()) })
   }
 
-  async *listObjects(): AsyncIterable<string> {
+  async listObjects(): Promise<AsyncIterable<string>> {
     const names = Array.from(this._entry.objects.keys())
-    while (names.length > 0) yield names.pop()!
+    return (async function* () {
+      while (names.length > 0) yield names.pop()!
+    })()
   }
 
-  deleteObject(name: string): void {
+  async deleteObject(name: string): Promise<void> {
     this._entry.objects.delete(name)
   }
 
-  deleteObjects(names: string[]): void {
+  async deleteObjects(names: string[]): Promise<void> {
     for (const n of names) this._entry.objects.delete(n)
   }
 
-  hasObject(name: string): boolean {
+  async hasObject(name: string): Promise<boolean> {
     return this._entry.objects.has(name)
   }
 
-  objectInfo(name: string): ObjectMetadata {
+  async objectInfo(name: string): Promise<ObjectMetadata> {
     const obj = this._entry.objects.get(name)
     maybeFail("objectInfo", obj === undefined, `object ${name} not found`)
     return {
@@ -128,7 +130,7 @@ export class Container {
     }
   }
 
-  clear(): void {
+  async clear(): Promise<void> {
     this._entry.objects.clear()
   }
 }

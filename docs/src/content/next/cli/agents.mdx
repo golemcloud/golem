@@ -1,98 +1,98 @@
 import { Callout } from "nextra/components"
 
-# Golem CLI Agents
+# Golem CLI Actors
 
-Using `golem agent` command you can:
+Using `golem actor` command you can:
 
-- Start and stop agent
-- Resume agents and simulate crashes
-- Invoke agent function
-- Get agent stdout, stderr and logs
-- Update agents
-- Search agents, get metadata, etc.
-- Revert a agent to a previous state
+- Start and stop actor
+- Resume actors and simulate crashes
+- Invoke actor function
+- Get actor stdout, stderr and logs
+- Update actors
+- Search actors, get metadata, etc.
+- Revert an actor to a previous state
 
-## Addressing agents
+## Addressing actors
 
-Every agent has an **agent ID**, a UUID that Golem issues when it creates the agent. An agent can also have a **key**: the agent type and its constructor parameters, such as `CounterAgent("my-counter")`. Only an agent created with a key (a keyed agent) can be found by its key. The agent commands accept these addresses:
+Every actor has an **actor ID**, a UUID that Golem issues when it creates the actor. An actor can also have a **key**: the actor type and its constructor parameters, such as `CounterAgent("my-counter")`. Only an actor created with a key (a keyed actor) can be found by its key. The actor commands accept these addresses:
 
-- `CounterAgent("my-counter")` addresses the keyed agent of these constructor parameters.
-- `CounterAgent[<AGENT_ID>]` and a bare `<AGENT_ID>` address an agent by its agent ID. An agent created without a key is reachable only this way.
+- `CounterAgent("my-counter")` addresses the keyed actor of these constructor parameters.
+- `CounterAgent[<AGENT_ID>]` and a bare `<AGENT_ID>` address an actor by its actor ID. An actor created without a key is reachable only this way.
 
 Each form can be prefixed by the environment name (`<ENVIRONMENT>/`, `<APPLICATION>/<ENVIRONMENT>/` or `<ACCOUNT>/<APPLICATION>/<ENVIRONMENT>/`) if it is not inferrable from the current context.
 
-## Create a new agent
+## Create a new actor
 
-Even though a keyed agent is automatically created on the first invocation by its key, it is possible to explicitly create an agent.
-This allows specifying environment variables (`--env`) and configuration values (`--config`) for the agent.
+Even though a keyed actor is automatically created on the first invocation by its key, it is possible to explicitly create an actor.
+This allows specifying environment variables (`--env`) and configuration values (`--config`) for the actor.
 
-Without `--keyed`, each `agent create` creates a new agent without a key, and prints its agent ID:
-
-```shell copy
-golem agent create 'CounterAgent("my-counter")' --env A=1 --env B=2
-```
-
-With `--keyed`, it creates the keyed agent of the constructor parameters, and fails when that agent already exists:
+Without `--keyed`, each `actor create` creates a new actor without a key, and prints its actor ID:
 
 ```shell copy
-golem agent create --keyed 'CounterAgent("my-counter")' --env A=1 --env B=2
+golem actor create 'CounterAgent("my-counter")' --env A=1 --env B=2
 ```
 
-Use `--idempotency-key` (`-i`) to retry a create safely: a create retried with the same key returns the agent of the first create.
-
-To get the keyed agent, and create it when it does not exist, use `agent upsert`:
+With `--keyed`, it creates the keyed actor of the constructor parameters, and fails when that actor already exists:
 
 ```shell copy
-golem agent upsert 'CounterAgent("my-counter")'
+golem actor create --keyed 'CounterAgent("my-counter")' --env A=1 --env B=2
 ```
 
-## Get agent metadata
+Use `--idempotency-key` (`-i`) to retry a create safely: a create retried with the same key returns the actor of the first create.
 
-You can get the agent metadata, including its agent ID, agent type, key and fingerprint, using any agent address:
+To get the keyed actor, and create it when it does not exist, use `actor upsert`:
 
 ```shell copy
-golem agent get 'CounterAgent("my-counter")'
-golem agent get 'staging/CounterAgent("my-counter")'
-golem agent get 'CounterAgent[<AGENT_ID>]'
+golem actor upsert 'CounterAgent("my-counter")'
 ```
 
-## Search agents
+## Get actor metadata
 
-You can search for agents of some components or agent types using the `agent list` command with one or more `--filter` arguments.
-
-For instance lets find idle agents with component revision older than 2 of the component `example:counter`:
+You can get the actor metadata, including its actor ID, actor type, key and fingerprint, using any actor address:
 
 ```shell copy
-golem agent list --filter "status = Idle" --filter "revision < 2" --component-name example:counter
+golem actor get 'CounterAgent("my-counter")'
+golem actor get 'staging/CounterAgent("my-counter")'
+golem actor get 'CounterAgent[<AGENT_ID>]'
 ```
 
-The `key` property compares the key text of a keyed agent, such as `--filter 'key == CounterAgent("c1")'`; an agent without a key never matches it. The `id` property compares the agent ID.
+## Search actors
+
+You can search for actors of some components or actor types using the `actor list` command with one or more `--filter` arguments.
+
+For instance lets find idle actors with component revision older than 2 of the component `example:counter`:
+
+```shell copy
+golem actor list --filter "status = Idle" --filter "revision < 2" --component-name example:counter
+```
+
+The `key` property compares the key text of a keyed actor, such as `--filter 'key == CounterAgent("c1")'`; an actor without a key never matches it. The `id` property compares the actor ID.
 
 <Callout type="warning">
-  Enumerating agents is a slow operation and should only be used for debugging an administrative
+  Enumerating actors is a slow operation and should only be used for debugging an administrative
   tasks.
 </Callout>
 
-## Invoking agent methods
+## Invoking actor methods
 
-The folowing section shows the basics of invoking agents through the CLI. See the [dedicated invocation with CLI page](/next/invoke/cli) for more details.
+The folowing section shows the basics of invoking actors through the CLI. See the [dedicated invocation with CLI page](/next/invoke/cli) for more details.
 
-An invocation addressed by a key creates the keyed agent when it does not exist. An invocation addressed by an agent ID requires an existing agent. With `--expected-fingerprint <FINGERPRINT>`, the invocation fails and runs nothing unless the agent is the incarnation with this fingerprint (shown by `agent get`).
+An invocation addressed by a key creates the keyed actor when it does not exist. An invocation addressed by an actor ID requires an existing actor. With `--expected-fingerprint <FINGERPRINT>`, the invocation fails and runs nothing unless the actor is the incarnation with this fingerprint (shown by `actor get`).
 
 ### Without waiting for result
 
-You can invoke an agent function without waiting for function result using `agent invoke --trigger` command:
+You can invoke an actor function without waiting for function result using `actor invoke --trigger` command:
 
 ```shell copy
-golem agent invoke --trigger 'CounterAgent("my-counter")' add 5
+golem actor invoke --trigger 'CounterAgent("my-counter")' add 5
 ```
 
 ### Waiting for result
 
-You can invoke an agent method and wait for result using `agent invoke` command:
+You can invoke an actor method and wait for result using `actor invoke` command:
 
 ```shell copy
-golem agent invoke 'CounterAgent("my-counter")' value
+golem actor invoke 'CounterAgent("my-counter")' value
 ```
 
 ```
@@ -100,7 +100,7 @@ Invocation result in TypeScript syntax:
 5
 ```
 
-The result is rendered using the source-language syntax of the agent.
+The result is rendered using the source-language syntax of the actor.
 
 ### Using idempotency key
 
@@ -108,79 +108,79 @@ If you want to make sure function was called only once even if you called CLI mu
 
 You can use any string as idempotency key.
 
-## Live streaming agent logs
+## Live streaming actor logs
 
-You can connect to your running agent and stream its logs using the `agent stream` command:
-
-```shell copy
-golem agent stream 'CounterAgent("my-counter")'
-```
-
-By default, the `invoke` command streams the agent's output. Use the `--no-stream` option to disable this.
-
-## Reading recorded agent logs
-
-The oplog records the agent's stdout, stderr and log output. The `agent log` command reads this recorded output from the start of the oplog that the server still keeps, and exits. It does not load the agent, so it also shows the output of an unloaded or failed agent:
+You can connect to your running actor and stream its logs using the `actor stream` command:
 
 ```shell copy
-golem agent log 'CounterAgent("my-counter")'
+golem actor stream 'CounterAgent("my-counter")'
 ```
 
-Each line shows the invocation that wrote it. Background work that an invocation left running keeps that invocation, also when it writes after the invocation returned, while another invocation runs or while none runs. The live output of `agent stream` shows each write with the invocation that runs at that moment, or with none, so a recorded line can name a different invocation than the live stdout of the same moment.
+By default, the `invoke` command streams the actor's output. Use the `--no-stream` option to disable this.
 
-With `--page`, the command reads one page and prints the cursor of the next page; pass it back with `--cursor` to read the next page. A page can end early when the server's scan budget ends the read, so a page with a cursor can have fewer entries, or none. An entry that is too large for a page shows its oplog index; `golem agent oplog --from <index>` reads it in full.
+## Reading recorded actor logs
 
-## Agent update
-
-To update the agent to a specific component revision, use the `agent update` command:
+The oplog records the actor's stdout, stderr and log output. The `actor log` command reads this recorded output from the start of the oplog that the server still keeps, and exits. It does not load the actor, so it also shows the output of an unloaded or failed actor:
 
 ```shell copy
-golem agent update 'CounterAgent("my-counter")' auto 2
+golem actor log 'CounterAgent("my-counter")'
 ```
 
-## Resume agents
+Each line shows the invocation that wrote it. Background work that an invocation left running keeps that invocation, also when it writes after the invocation returned, while another invocation runs or while none runs. The live output of `actor stream` shows each write with the invocation that runs at that moment, or with none, so a recorded line can name a different invocation than the live stdout of the same moment.
 
-Golem interrupts an agent on its own, for example to clean up an unfinished HTTP request. An interrupted agent continues when it is next used. To continue a suspended, interrupted, or retrying agent at once, use the `resume` command:
+With `--page`, the command reads one page and prints the cursor of the next page; pass it back with `--cursor` to read the next page. A page can end early when the server's scan budget ends the read, so a page with a cursor can have fewer entries, or none. An entry that is too large for a page shows its oplog index; `golem actor oplog --from <index>` reads it in full.
+
+## Actor update
+
+To update the actor to a specific component revision, use the `actor update` command:
 
 ```shell copy
-golem agent resume 'CounterAgent("my-counter")'
+golem actor update 'CounterAgent("my-counter")' auto 2
 ```
 
-A running invocation cannot be stopped from the CLI. To stop all work of an agent, delete the agent.
+## Resume actors
+
+Golem interrupts an actor on its own, for example to clean up an unfinished HTTP request. An interrupted actor continues when it is next used. To continue a suspended, interrupted, or retrying actor at once, use the `resume` command:
+
+```shell copy
+golem actor resume 'CounterAgent("my-counter")'
+```
+
+A running invocation cannot be stopped from the CLI. To stop all work of an actor, delete the actor.
 
 ## Testing crash recovery
 
-There is a special command to simulate a crash on an agent:
+There is a special command to simulate a crash on an actor:
 
 ```shell copy
-golem agent simulate-crash 'CounterAgent("my-counter")'
+golem actor simulate-crash 'CounterAgent("my-counter")'
 ```
 
-The command asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and does not crash the agent:
+The command asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and does not crash the actor:
 
 ```shell copy
-golem agent simulate-crash 'CounterAgent("my-counter")' --yes
+golem actor simulate-crash 'CounterAgent("my-counter")' --yes
 ```
 
-## Deleting agents
+## Deleting actors
 
-Idle agents are not actively consuming resources but they take storage as their state is persisted. An agent can be deleted using the `agent delete` command:
+Idle actors are not actively consuming resources but they take storage as their state is persisted. An actor can be deleted using the `actor delete` command:
 
 ```shell copy
-golem agent delete 'CounterAgent("my-counter")'
+golem actor delete 'CounterAgent("my-counter")'
 ```
 
-This command deletes agent state. It asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and deletes nothing:
+This command deletes actor state. It asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and deletes nothing:
 
 ```shell copy
-golem agent delete 'CounterAgent("my-counter")' --yes
+golem actor delete 'CounterAgent("my-counter")' --yes
 ```
 
-Please note that a next invocation to the same agent will recreate it with fresh state:
+Please note that a next invocation to the same actor will recreate it with fresh state:
 
 ```shell
-golem agent delete 'CounterAgent("my-counter")' --yes
-golem agent invoke 'CounterAgent("my-counter")' value
+golem actor delete 'CounterAgent("my-counter")' --yes
+golem actor invoke 'CounterAgent("my-counter")' value
 ```
 
 ```
@@ -190,38 +190,38 @@ Invocation result in TypeScript syntax:
 
 ## Oplog query
 
-It is possible to **query** an existing agent's oplog for debugging purposes. To get the **full oplog** of an agent, use the `agent oplog` command:
+It is possible to **query** an existing actor's oplog for debugging purposes. To get the **full oplog** of an actor, use the `actor oplog` command:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")'
+golem actor oplog 'CounterAgent("my-counter")'
 ```
 
 With the optional `--from` parameter it is possible to only get oplog entries _after_ a certain oplog index:
 
 ```shell copy
-golem agent oplog --from 100 'CounterAgent("my-counter")'
+golem actor oplog --from 100 'CounterAgent("my-counter")'
 ```
 
-Oplog entries are indexed from 1, and the first entry is always a **create** entry that defines the initial state of the agent.
+Oplog entries are indexed from 1, and the first entry is always a **create** entry that defines the initial state of the actor.
 
 Each invocation entry shows its caller in three lines: `original caller:` is the principal that started the chain of calls, `immediate caller:` is the principal that made this call, and `tokens:` lists the tokens that the call carried. A principal shows as `user <subject> (<issuer>)`, `account <account ID> (<authentication>)`, `agent <agent type> <agent ID> (env <environment ID>)`, `tool <tool name> (env <environment ID>)` or `anonymous`. A user's subject or issuer that contains whitespace, a parenthesis or a quote is shown in quotes. The verified claims of a signed-in user are hidden by default. Add `--show-claims` to show them, in a `claims:` line under the user. In the JSON, YAML and TOON formats, `claims` is an object. The server shows the claims only to a reader who may read the oplog. `--show-claims` cannot be combined with `--obfuscate`, because an obfuscated export never shows claims.
 
 ### Viewing the oplog in a browser
 
-The oplog can be explored in an **interactive HTML viewer** instead of the terminal. The viewer groups the entries by invocation, merges each durable host call's **start** and **end** entries into one foldable row with its duration, nests the entries executed by tool entities under the tool invocation, and marks dropped or skipped oplog regions. It can filter by entry category, log level or index range, search the content of the entries, decode typed payloads, binary and snapshot data, and it shows per-invocation and per-type statistics.
+The oplog can be explored in an **interactive HTML viewer** instead of the terminal. The viewer groups the entries by invocation, merges each durable host call's **start** and **end** entries into one foldable row with its duration, nests the entries executed by function entities under the function invocation, and marks dropped or skipped oplog regions. It can filter by entry category, log level or index range, search the content of the entries, decode typed payloads, binary and snapshot data, and it shows per-invocation and per-type statistics.
 
 The `--serve` parameter starts a local server that hosts the viewer and opens it in the default browser:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --serve
+golem actor oplog 'CounterAgent("my-counter")' --serve
 ```
 
-The served viewer loads the oplog **page by page** through the API, so it works for oplogs of any size. It can run a **Lucene query** on the server (the same syntax as `--query`, see below), load the context around a query hit, jump to any oplog index, and **follow** a running agent by polling for new entries. `--from` and `--query` select the initial position and query of the viewer. Use `--port` to choose the port and `--no-open` to skip opening the browser. The server runs until it is interrupted.
+The served viewer loads the oplog **page by page** through the API, so it works for oplogs of any size. It can run a **Lucene query** on the server (the same syntax as `--query`, see below), load the context around a query hit, jump to any oplog index, and **follow** a running actor by polling for new entries. `--from` and `--query` select the initial position and query of the viewer. Use `--port` to choose the port and `--no-open` to skip opening the browser. The server runs until it is interrupted.
 
 The `--html` parameter writes a **self-contained HTML file** instead, with every selected entry embedded in the page:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --html oplog.html --open
+golem actor oplog 'CounterAgent("my-counter")' --html oplog.html --open
 ```
 
 The generated file has no external dependencies, so it can be opened directly from disk or shared. `--open` opens it in the default browser. Because the page embeds all entries, it is meant for oplogs of moderate size; use `--from` or `--query` to narrow the selection, or `--serve` for large oplogs. The static viewer can also load a dump produced by `--format json` through its _Load JSON_ button.
@@ -231,26 +231,26 @@ The generated file has no external dependencies, so it can be opened directly fr
 The `--obfuscate` parameter exports a report of the oplog that you can attach to a bug report. The CLI replaces the customer values with tokens on your machine:
 
 ```shell
-golem agent oplog <agent> --obfuscate [--keep-scalars] [--keep-shape] [--keep-error-text] [--max-entry-bytes N] [--query Q | --from N] [--html FILE | --serve]
+golem actor oplog <agent> --obfuscate [--keep-scalars] [--keep-shape] [--keep-error-text] [--max-entry-bytes N] [--query Q | --from N] [--html FILE | --serve]
 ```
 
 Write the report into a self-contained HTML file:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --obfuscate --html report.html
+golem actor oplog 'CounterAgent("my-counter")' --obfuscate --html report.html
 ```
 
 Or serve the viewer locally, with each page obfuscated:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --obfuscate --serve
+golem actor oplog 'CounterAgent("my-counter")' --obfuscate --serve
 ```
 
 In the structured formats, the export emits a sequence of documents in place of the `agent.oplog` documents: one `agent.oplog-export-header` document, one `agent.oplog-export-entry` document per oplog entry and one `agent.oplog-export-coverage` document. `--omit-payloads` cannot be used with `--obfuscate`. See [Sharing an Oplog](/next/debug/oplog-export) for what the report keeps, what it removes and what each `--keep-*` parameter leaks.
 
 ### Searching for oplog entries
 
-Use `golem agent oplog --query` to return matching entries. `--query` cannot be combined with `--from`. The query language supports a subset of Lucene syntax:
+Use `golem actor oplog --query` to return matching entries. `--query` cannot be combined with `--from`. The query language supports a subset of Lucene syntax:
 
 - `search terms` requires both terms. Unquoted terms are case-insensitive substring matches.
 - Uppercase `AND`, `OR`, and `NOT` combine or exclude matches. Each condition applies to the same entry, but can match a different value within it.
@@ -273,10 +273,10 @@ The terms and fields are interpreted in the following way:
 | `Cancelled`                                                  | `cancelled`, match on partial value(\*)                                                                                                                       |
 | `CompletionDiscarded` / `CompletionDelivered`                | `completion-discarded` / `completion-delivered`                                                                                                               |
 | `FilesystemOrderingPoint`                                    | `filesystem-ordering-point`                                                                                                                                   |
-| `AgentInvocationStarted`                                     | `agent-invocation-started`, `invoke`, and depending on the invocation kind: `agent-initialization`, `agent-method-invocation`, `external-tool`, `save-snapshot`, `load-snapshot`, `process-oplog-entries`; match on method or tool name, match on idempotency key, match on target revision (manual updates), match on the caller and on the requester of a manual update (see below) |
+| `AgentInvocationStarted`                                     | `agent-invocation-started`, `invoke`, and depending on the invocation kind: `agent-initialization`, `agent-method-invocation`, `external-tool`, `save-snapshot`, `load-snapshot`, `process-oplog-entries`; match on method or function name, match on idempotency key, match on target revision (manual updates), match on the caller and on the requester of a manual update (see below) |
 | `AgentInvocationFinished`                                    | `agent-invocation-finished`, `invoke`, match on consumed fuel                                                                                                 |
 | `AgentInvocationSettled`                                     | `agent-invocation-settled`, match on invocation ID, match on consumed fuel |
-| `PendingAgentInvocation`                                     | `pending-agent-invocation`, `invoke`, and the same invocation kind terms and matches as `AgentInvocationStarted` (pending external tool calls are not matched on idempotency key) |
+| `PendingAgentInvocation`                                     | `pending-agent-invocation`, `invoke`, and the same invocation kind terms and matches as `AgentInvocationStarted` (pending external function calls are not matched on idempotency key) |
 | `Suspend`                                                    | `suspend`                                                                                                                                                     |
 | `Error`                                                      | `error`, match on error message                                                                                                                               |
 | `RecoverySucceeded`                                          | `recovery-succeeded`                                                                                                                                          |
@@ -302,11 +302,11 @@ The terms and fields are interpreted in the following way:
 | `SnapshotConfirmed`                                          | `snapshot-confirmed` |
 | `PeriodicSnapshotRejections`                                | `periodic-snapshot-rejections` |
 | `SpanClosed`                                                 | `span-closed` |
-| `RpcWaiterRegistered` / `RpcWaitersWoken`                   | `rpc-waiter-registered` / `rpc-waiters-woken`; match on the invocation ID, and on the waiter's agent ID for `rpc-waiter-registered` |
+| `RpcWaiterRegistered` / `RpcWaitersWoken`                   | `rpc-waiter-registered` / `rpc-waiters-woken`; match on the invocation ID, and on the waiter's actor ID for `rpc-waiter-registered` |
 | `OplogProcessorCheckpoint`                                   | `oplog-processor-checkpoint`                                                                                                                                  |
 | `BeginRemoteTransaction`, `CommittedRemoteTransaction`, etc. | `begin-remote-transaction`, `pre-commit-remote-transaction`, `pre-rollback-remote-transaction`, `committed-remote-transaction`, `rolled-back-remote-transaction` |
 | Card entries                                                 | `card-installed`, `card-install-failed`, `card-derived`, `card-revoked`, `card-revoked-cascade`, `card-expired`, `card-event-queued`, `card-transfer-started`, `card-transferred`, `card-transfer-confirmed`; match on card ID or transfer ID |
-| Tool attachment entries                                      | `tool-attachment-read`, `tool-attachment-control`; match on typed observation, attachment, or transition values(\*) |
+| Function attachment entries                                      | `tool-attachment-read`, `tool-attachment-control`; match on typed observation, attachment, or transition values(\*) |
 | Stream entries                                               | `host-stream-frame`, `stream-registered`, `stream-items`, `stream-end`, `stream-cancel`, `stream-session`; match on typed frame payload or stream record values(\*) |
 
 Unquoted terms match substrings: `start` also matches `agent-invocation-started`, and `snapshot` also matches `snapshot-confirmed`. These are searchable aliases, not exact entry-type filters; a term can also match a payload. Most entry kinds also match their name without dashes (for example `pendingupdate`), except `CancelPendingInvocation`.
@@ -316,15 +316,15 @@ Two fields match the metadata of an entry and nothing else, so a payload value o
 - `entry-type` matches the type of the entry, as the first column of the table above names it, for example `entry-type:/^(Resumed|ResumeRequested)$/ AND requester:/.+/` finds the resumes that a principal requested.
 - `function-name` matches the name of the host function of a `Start` entry, for example `function-name:/^http::client::send$/`. A `/` in a regular expression is written as `\/`, for example `function-name:/^golem:websocket\/client::receive$/`.
 
-Search does not inspect every displayed field. Displayed metadata such as timestamps and indices does not provide a field qualifier. Search a host function name with `function-name:` or a bare term, and an agent method name with a bare term. Invocation arguments and results are not searched by the invocation entries above.
+Search does not inspect every displayed field. Displayed metadata such as timestamps and indices does not provide a field qualifier. Search a host function name with `function-name:` or a bare term, and an actor method name with a bare term. Invocation arguments and results are not searched by the invocation entries above.
 
-The cases marked with **(\*)** support paths into typed values. For host calls, start with `request`, `response`, or `partial`, followed by record field names, for example `request.product-id:123`. Tuple elements use numeric segments, such as `request.0`; list elements share the list's path rather than adding an index. Field paths are case-insensitive and must match the complete exposed path. Tool attachment and stream records start at their own typed root, without a `request` prefix. A stream handle inside a typed value does not cause search to read the stream's contents.
+The cases marked with **(\*)** support paths into typed values. For host calls, start with `request`, `response`, or `partial`, followed by record field names, for example `request.product-id:123`. Tuple elements use numeric segments, such as `request.0`; list elements share the list's path rather than adding an index. Field paths are case-insensitive and must match the complete exposed path. Function attachment and stream records start at their own typed root, without a `request` prefix. A stream handle inside a typed value does not cause search to read the stream's contents.
 
 Invocation entries also match on their caller. A bare term matches the kind (`user`, `account`, `agent`, `tool` or `anonymous`), the issuer and the subject of both roles, so `account` matches every call that an account made. The fields `caller`, `original`, `immediate`, `caller.original` and `caller.immediate` restrict the match, for example `original:bob` or `caller.immediate:agent`. Claims never match.
 
 Update and control entries also match on their requester, the caller of the request: a `PendingUpdate` entry, the manual update of an `AgentInvocationStarted` or `PendingAgentInvocation` entry, and the `Resumed`, `ResumeRequested`, `CancelPendingInvocation`, `SimulatedCrash`, `Revert`, `ActivatePlugin` and `DeactivatePlugin` entries. A bare term and the fields `original` and `immediate` match the requester as they match a caller, so `account` also matches every update and every control that an account requested. The fields `requester`, `requester.original` and `requester.immediate` match only the requester, for example `requester:account`. The field `caller` does not match a requester. The query `requester:/.+/` finds every control and every update request.
 
-A control writes its requester on the entry that records its effect: a resume that continues an interrupted invocation on `Resumed`, an invocation cancel on each `CancelPendingInvocation` that it writes, and a simulated crash on a `SimulatedCrash` entry before the restart. Every other accepted resume writes a `ResumeRequested` entry before it starts or wakes the agent: a resume of a suspended, idle or retrying agent, a forced resume, and a resume of an interrupted agent without running work. `ResumeRequested` changes no status. A resume that the executor does not accept writes no entry, but it can still cancel a suspension that the agent requested and has not yet carried out. A `Resumed` or `CancelPendingInvocation` entry without a requester records internal work, such as the cancel that cleans up an unfinished HTTP session. An `Interrupted` entry records only its time: only Golem interrupts an agent, for example to delete an environment or to clean up an unfinished HTTP session. A control that the agent refuses or ignores, such as a resume of a failed agent, leaves no entry.
+A control writes its requester on the entry that records its effect: a resume that continues an interrupted invocation on `Resumed`, an invocation cancel on each `CancelPendingInvocation` that it writes, and a simulated crash on a `SimulatedCrash` entry before the restart. Every other accepted resume writes a `ResumeRequested` entry before it starts or wakes the actor: a resume of a suspended, idle or retrying actor, a forced resume, and a resume of an interrupted actor without running work. `ResumeRequested` changes no status. A resume that the executor does not accept writes no entry, but it can still cancel a suspension that the actor requested and has not yet carried out. A `Resumed` or `CancelPendingInvocation` entry without a requester records internal work, such as the cancel that cleans up an unfinished HTTP session. An `Interrupted` entry records only its time: only Golem interrupts an actor, for example to delete an environment or to clean up an unfinished HTTP session. A control that the actor refuses or ignores, such as a resume of a failed actor, leaves no entry.
 
 Span information belongs to host-call entries, not separate `StartSpan`, `FinishSpan`, or `SetSpanAttribute` entries:
 
@@ -339,63 +339,65 @@ For example, `span-started.attributes.region:eu` searches a span attribute named
 To find host-call requests with a `product-id` field whose complete value is `123` or `456`, use an anchored regular expression:
 
 ```shell
-golem agent oplog 'CounterAgent("my-counter")' --query 'request.product-id:/^(123|456)$/'
+golem actor oplog 'CounterAgent("my-counter")' --query 'request.product-id:/^(123|456)$/'
 ```
 
-## Reverting an agent
+## Reverting an actor
 
-It is possible to revert an agent to its previous state. This can be useful if an agent got into a **failed** state to make it usable again, or to undo some accidental invocations or updates.
+**Reverting permanently discards later history.** Use it only when you intend to undo changes to one actor. Verify the environment and actor ID, pause new calls and inspect the oplog before confirming. Reverting cannot undo a completed external write.
 
 There are two possible ways to specify which state to revert to:
 
-- **By index**: The index of the oplog entry to revert to. Use the **oplog query** command to check the agent's oplog and find the index of the desired state.
+- **By index**: The index of the oplog entry to revert to. Use the **oplog query** command to check the actor's oplog and find the index of the desired state.
 - **By undoing the last invocations**: The given number is the number of invocations to revert.
 
-To revert to a given oplog, use the `agent revert` command:
+For example, to keep the history through entry 42, first verify that 42 is the intended recovery point. Then run the command for that actor.
 
 ```shell copy
-golem agent revert 'CounterAgent("my-counter")' --last-oplog-index 42
+golem actor revert 'CounterAgent("my-counter")' --last-oplog-index 42
 ```
 
 To revert some of the last invocations, use the `--number-of-invocations` parameter instead:
 
 ```shell copy
-golem agent revert 'CounterAgent("my-counter")' --number-of-invocations 3
+golem actor revert 'CounterAgent("my-counter")' --number-of-invocations 3
 ```
+
+After the revert, check the actor’s status with `golem actor get` and verify a known value with a read method before allowing new calls.
 
 ## Inspecting and cancelling invocations
 
-The `golem invocation` commands select an invocation by its agent and idempotency key, or by its invocation ID (`<agent ID>.<UUID>`), as listed by `golem invocation list`:
+The `golem invocation` commands select an invocation by its actor and idempotency key, or by its invocation ID (`<agent ID>.<UUID>`), as listed by `golem invocation list`:
 
 ```shell copy
-golem invocation get --agent 'CounterAgent("my-counter")' --idempotency-key my-key
-golem invocation list --agent 'CounterAgent("my-counter")' --status pending --status scheduled
+golem invocation get --actor 'CounterAgent("my-counter")' --idempotency-key my-key
+golem invocation list --actor 'CounterAgent("my-counter")' --status pending --status scheduled
 ```
 
-`invocation get` shows the state of the invocation (`scheduled`, `pending`, `running`, `waiting`, `retrying`, `interrupted`, `completed`, `background-failed`, `failed` or `cancelled`) and, once it finished, its result. A `background-failed` invocation recorded its result, then the agent failed during the background work that the method started: `invocation get` shows the result and the error, and `agent invoke` with the same idempotency key returns the result (addressed by agent ID, it also prints the error as a warning). When the key was used for more than one method of the agent, it shows the invocation of each method, and `--method` selects one. It exits with code 130 when an invocation it shows was cancelled. It also shows the recorded caller in the same three lines as the oplog: `original caller:`, `immediate caller:` and `tokens:`. When the request entry of the invocation is unknown, it shows no caller. The claims of a signed-in user are hidden by default. Add `--show-claims` to show them; the server then checks that you may read the request entry of the invocation in the oplog, and refuses the request if you may not. `invocation list` lists the invocations of an agent, newest change first, and prints a cursor for the next page.
+`invocation get` shows the state of the invocation (`scheduled`, `pending`, `running`, `waiting`, `retrying`, `interrupted`, `completed`, `background-failed`, `failed` or `cancelled`) and, once it finished, its result. A `background-failed` invocation recorded its result, then the actor failed during the background work that the method started: `invocation get` shows the result and the error, and `actor invoke` with the same idempotency key returns the result (addressed by actor ID, it also prints the error as a warning). When the key was used for more than one method of the actor, it shows the invocation of each method, and `--method` selects one. It exits with code 130 when an invocation it shows was cancelled. It also shows the recorded caller in the same three lines as the oplog: `original caller:`, `immediate caller:` and `tokens:`. When the request entry of the invocation is unknown, it shows no caller. The claims of a signed-in user are hidden by default. Add `--show-claims` to show them; the server then checks that you may read the request entry of the invocation in the oplog, and refuses the request if you may not. `invocation list` lists the invocations of an actor, newest change first, and prints a cursor for the next page.
 
 A key is found only for the account that made the invocation, and invocations made through an HTTP route are not found by their key. An invocation ID is resolved in the current environment; select another one with `--environment`.
 
-If an invocation is enqueued or scheduled for an agent, but it has not been started yet, it can be cancelled:
+If an invocation is enqueued or scheduled for an actor, but it has not been started yet, it can be cancelled:
 
 ```shell copy
-golem invocation cancel --agent 'CounterAgent("my-counter")' --idempotency-key my-key
+golem invocation cancel --actor 'CounterAgent("my-counter")' --idempotency-key my-key
 ```
 
 A running invocation cannot be cancelled. An invocation that already finished keeps its result, also while the background work it started still runs.
 
 ### Tracing the calls of an invocation
 
-`golem invocation trace` shows the call tree below an invocation: the agent methods that it called, awaited or with `trigger` and `schedule`, the tools that its code called, and the calls that those made in turn:
+`golem invocation trace` shows the call tree below an invocation: the actor methods that it called, awaited or with `trigger` and `schedule`, the functions that its code called, and the calls that those made in turn:
 
 ```shell copy
 golem invocation trace '<agent ID>.<UUID>'
 ```
 
-The trace follows the calls that each oplog records, one agent at a time. Each agent of the tree needs `oplog : read`. An agent that you may not read shows as `opaque`: the trace shows how its caller called it, and nothing below it. The trace reads the calls of an invocation up to its `AgentInvocationFinished` or `AgentInvocationFailed` entry, or, when that entry has `awaitsSettlement`, up to its `AgentInvocationSettled` entry. A node is `partial` when the scan budget of the server ran out before the trace read all of its calls, or before it read whether the callee accepted a trigger or a schedule, or when its terminal entry awaits a settlement that the oplog does not have yet. A node is also `partial` when the trace needs an oplog entry larger than the entry limit of an oplog export (16 MiB), or when it does not find the start of the invocation and early entries of the agent's oplog expired. A node is `not-started` when the invocation is pending or scheduled, when the callee did not accept the call, or when the host denied the call before it ran. An awaited call shows the callee's invocation ID only when the callee's oplog has the start of that invocation; otherwise its node is `partial` and has no ID, for example when the callee was deleted and created again after the call. A trigger or a schedule shows the invocation ID that the call recorded. When the callee was deleted and created again after the call and its oplog has no start of that invocation, the node is `partial`, not `not-started`. `--max-nodes` (default 100) limits the number of nodes in the tree; a node whose calls did not fit is `partial`.
+The trace follows the calls that each oplog records, one actor at a time. Each actor of the tree needs `oplog : read`. An actor that you may not read shows as `opaque`: the trace shows how its caller called it, and nothing below it. The trace reads the calls of an invocation up to its `AgentInvocationFinished` or `AgentInvocationFailed` entry, or, when that entry has `awaitsSettlement`, up to its `AgentInvocationSettled` entry. A node is `partial` when the scan budget of the server ran out before the trace read all of its calls, or before it read whether the callee accepted a trigger or a schedule, or when its terminal entry awaits a settlement that the oplog does not have yet. A node is also `partial` when the trace needs an oplog entry larger than the entry limit of an oplog export (16 MiB), or when it does not find the start of the invocation and early entries of the actor's oplog expired. A node is `not-started` when the invocation is pending or scheduled, when the callee did not accept the call, or when the host denied the call before it ran. An awaited call shows the callee's invocation ID only when the callee's oplog has the start of that invocation; otherwise its node is `partial` and has no ID, for example when the callee was deleted and created again after the call. A trigger or a schedule shows the invocation ID that the call recorded. When the callee was deleted and created again after the call and its oplog has no start of that invocation, the node is `partial`, not `not-started`. `--max-nodes` (default 100) limits the number of nodes in the tree; a node whose calls did not fit is `partial`.
 
-A tool that agent code calls runs in the oplog of the agent that hosts it, and shows as a node of that agent with the index of its `Start` entry.
+A function that actor code calls runs in the oplog of the actor that hosts it, and shows as a node of that actor with the index of its `Start` entry.
 
 ## Shell access
 
-Use `golem ssh` to run shell commands on an agent. See [Agent Shell Access](/next/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.
+Use `golem ssh` to run shell commands on an actor. See [Actor Shell Access](/next/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.

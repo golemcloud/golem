@@ -25,9 +25,21 @@ use super::{
     ensure_install_permission_in_surface, permissions_types, refused_runtime_card_parent,
     serialize, worker_error_to_permission_error,
 };
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::call_coordinator::{
+    commit_wallet_entry_initiation, process_pending_replay_events_access, run_in_worker_task,
+    with_agent_authority_at_boundary_initiation,
+};
+use crate::durable_host::concurrent::AccessorContext;
+use crate::durable_host::concurrent::initiation::InlineInitiationAccess;
+use crate::services::component::ComponentService;
+use crate::services::oplog::Oplog;
+use crate::services::worker::WorkerService;
 use golem_common::model::AgentStatusRecord;
 use golem_common::model::card::{SourceCardTransferRecords, SourceCardTransferState};
 use golem_common::model::oplog::HostPayloadPair;
+use std::sync::Arc;
+use wasmtime::component::{Accessor, HasSelf};
 
 /// Decodes a value that the durable call whose `Start` is at `start_index` recorded in the oplog of
 /// `agent_id`. A value that does not decode is corrupt history: the error is `OplogFailed` for
@@ -79,7 +91,9 @@ pub(super) fn require_agent_install_target(
     target: permissions_types::Holder,
 ) -> Result<AgentId, permissions_types::PermissionError> {
     match target {
-        permissions_types::Holder::Agent(target) => Ok(target.into()),
+        permissions_types::Holder::Agent(target) => {
+            Ok(golem_component_host::agent::decode_agent_id(target))
+        }
         permissions_types::Holder::Account(_) | permissions_types::Holder::App(_) => {
             Err(permissions_types::PermissionError::NotPermitted(
                 UNSUPPORTED_INSTALL_TARGET_ERROR.to_string(),
@@ -88,14 +102,13 @@ pub(super) fn require_agent_install_target(
     }
 }
 
-pub(super) async fn resolve_install_target_context<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+async fn resolve_install_target_context(
+    worker_service: &dyn WorkerService,
+    component_service: &dyn ComponentService,
+    owned_target: OwnedAgentId,
     target: AgentId,
 ) -> Result<InstallAgentTarget, permissions_types::PermissionError> {
-    let owned_target = OwnedAgentId::new(ctx.owned_agent_id().environment_id(), &target);
-    let target_metadata = ctx
-        .state
-        .worker_service
+    let target_metadata = worker_service
         .get(&owned_target)
         .await
         .map_err(|error| {
@@ -135,9 +148,7 @@ pub(super) async fn resolve_install_target_context<Ctx: WorkerCtx>(
                     .component_revision,
             )
     });
-    let component = ctx
-        .state
-        .component_service
+    let component = component_service
         .get_metadata(component_id, target_revision)
         .await
         .map_err(|error| {
@@ -169,35 +180,70 @@ pub(super) async fn resolve_install_target_context<Ctx: WorkerCtx>(
             },
             owner: RecipientOwnerContext::AgentType(agent_type),
         },
+        source_in_wallet: false,
     })
 }
 
 /// Decides whether the caller may install `source_card` on the `target` agent, and resolves the
-/// target's holder identity that a template card is instantiated for.
-pub(super) async fn decide_install<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+/// target's holder identity that a template card is instantiated for. The target lookups run
+/// without the Store; the authority check runs at the agent's card-event boundary, which also
+/// observes whether the source card is in the owner's wallet.
+pub(super) async fn decide_install_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     source_card: &StoredCard,
     target: AgentId,
-) -> anyhow::Result<Result<InstallAgentTarget, permissions_types::PermissionError>> {
-    let target = match resolve_install_target_context(ctx, target).await {
+) -> anyhow::Result<Result<InstallAgentTarget, permissions_types::PermissionError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    let (owned_target, worker_service, component_service) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (
+                OwnedAgentId::new(ctx.owned_agent_id().environment_id(), &target),
+                ctx.state.worker_service.clone(),
+                ctx.state.component_service.clone(),
+            )
+        });
+    let mut target = match resolve_install_target_context(
+        worker_service.as_ref(),
+        component_service.as_ref(),
+        owned_target,
+        target,
+    )
+    .await
+    {
         Ok(target) => target,
         Err(error) => return Ok(Err(error)),
     };
     let target_recipient = agent_recipient_pattern(&target.holder);
-    if let Err(error) = ctx
-        .with_agent_authority_at_boundary(|ctx| {
-            ensure_install_permission_in_surface(
-                ctx.state.authority().effective_surface(),
-                &ctx.state.created_by_email,
-                source_card.card_id(),
-                &target_recipient,
+    let source_card_id = source_card.card_id();
+    let mut context = AccessorContext::new(accessor, accessor.getter());
+    let (allowed, source_in_wallet) = with_agent_authority_at_boundary_initiation(
+        &mut InlineInitiationAccess::new(&mut context),
+        move |ctx| {
+            (
+                ensure_install_permission_in_surface(
+                    ctx.state.authority().effective_surface(),
+                    &ctx.state.created_by_email,
+                    source_card_id,
+                    &target_recipient,
+                ),
+                ctx.state
+                    .owner_wallet
+                    .snapshot()
+                    .cards
+                    .contains_key(&source_card_id),
             )
-        })
-        .await
-        .map_err(worker_error_to_permission_error)?
-    {
+        },
+    )
+    .await
+    .map_err(worker_error_to_permission_error)?;
+    if let Err(error) = allowed {
         return Ok(Err(error));
     }
+    target.source_in_wallet = source_in_wallet;
     if !card_matches_agent_recipient(source_card, &target.holder) {
         return Ok(Err(
             permissions_types::PermissionError::InstallRecipientMismatch(
@@ -318,17 +364,17 @@ impl CardTransferData {
         })
     }
 
-    pub(super) fn source_holder<Ctx: WorkerCtx>(&self, ctx: &DurableWorkerCtx<Ctx>) -> CardHolder {
+    pub(super) fn source_holder(&self, source: &OwnedAgentId) -> CardHolder {
         CardHolder::Agent(AgentCardHolder {
-            environment_id: ctx.owned_agent_id.environment_id,
-            agent_id: ctx.owned_agent_id.agent_id,
+            environment_id: source.environment_id,
+            agent_id: source.agent_id,
         })
     }
 
     /// Card transfers stay within the source agent's environment.
-    pub(super) fn target_holder<Ctx: WorkerCtx>(&self, ctx: &DurableWorkerCtx<Ctx>) -> CardHolder {
+    pub(super) fn target_holder(&self, source: &OwnedAgentId) -> CardHolder {
         CardHolder::Agent(AgentCardHolder {
-            environment_id: ctx.owned_agent_id.environment_id,
+            environment_id: source.environment_id,
             agent_id: self.target_agent_id,
         })
     }
@@ -396,20 +442,22 @@ fn source_transfer_records(
     }
 }
 
-pub(super) async fn source_transfer_progress<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+/// The progress of the source side of `transfer`, whose call `Start` is at `start_index`, as the
+/// agent status `status` of the source agent `source` records it.
+pub(super) fn source_transfer_progress_in(
+    status: &AgentStatusRecord,
+    source: &OwnedAgentId,
     transfer: &CardTransferData,
     start_index: OplogIndex,
 ) -> Result<SourceTransferProgress, WorkerExecutorError> {
-    let status = ctx.public_state.worker().get_repaired_status().await?;
     let mut progress = SourceTransferProgress::default();
-    let Some(records) = source_transfer_records(&status, transfer.transfer_id, start_index)? else {
+    let Some(records) = source_transfer_records(status, transfer.transfer_id, start_index)? else {
         return Ok(progress);
     };
     let source_card_id = transfer.source_card.card_id();
     let installed_card_id = transfer.installed_card.card_id();
-    let source_holder = transfer.source_holder(ctx);
-    let target_holder = transfer.target_holder(ctx);
+    let source_holder = transfer.source_holder(source);
+    let target_holder = transfer.target_holder(source);
 
     if let Some(card) = &records.derived_card {
         if card.card_id() != installed_card_id
@@ -525,11 +573,11 @@ pub(super) async fn source_transfer_progress<Ctx: WorkerCtx>(
     Ok(progress)
 }
 
-pub(super) async fn load_card_transfer_request<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+pub(super) async fn load_card_transfer_request(
+    oplog: &Arc<dyn Oplog>,
     start_index: OplogIndex,
 ) -> Result<HostRequestPermissionCardTransfer, WorkerExecutorError> {
-    let entry = ctx.state.oplog.read(start_index).await?;
+    let entry = oplog.read(start_index).await?;
     let (function_name, request) = match entry {
         OplogEntry::Start {
             function_name,
@@ -551,16 +599,11 @@ pub(super) async fn load_card_transfer_request<Ctx: WorkerCtx>(
             GolemPermissionsInstallTransfer::FQFN,
         ));
     }
-    let request: HostRequest =
-        ctx.state
-            .oplog
-            .download_payload(request)
-            .await
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to load durable permission-card transfer request: {error}"
-                ))
-            })?;
+    let request: HostRequest = oplog.download_payload(request).await.map_err(|error| {
+        WorkerExecutorError::runtime(format!(
+            "failed to load durable permission-card transfer request: {error}"
+        ))
+    })?;
     request.try_into().map_err(|error| {
         WorkerExecutorError::unexpected_oplog_entry(
             start_index,
@@ -570,128 +613,98 @@ pub(super) async fn load_card_transfer_request<Ctx: WorkerCtx>(
     })
 }
 
-pub(super) async fn complete_source_card_transfer<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entity_parent_start_index: Option<OplogIndex>,
-    transfer_id: Uuid,
-    source_card_id: CardId,
-    installed_card: &StoredCard,
-    target_agent_id: &AgentId,
-    started: bool,
-    remove_source_membership: bool,
-) -> Result<(), WorkerExecutorError> {
-    let target_holder = CardHolder::Agent(AgentCardHolder {
-        environment_id: ctx.owned_agent_id.environment_id,
-        agent_id: *target_agent_id,
-    });
-
-    ensure_source_card_transfer_started(
-        ctx,
-        entity_parent_start_index,
-        transfer_id,
-        source_card_id,
-        &target_holder,
-        started,
-        remove_source_membership,
-    )
-    .await?;
-
-    ctx.worker_proxy()
-        .deliver_card_transfer(
-            target_agent_id,
-            ctx.owned_agent_id.environment_id,
-            transfer_id,
-            source_card_id,
-            installed_card,
-        )
-        .await
-        .map_err(|error| {
-            WorkerExecutorError::runtime(format!(
-                "permission-card transfer delivery failed: {error}"
-            ))
-        })?;
-
-    ctx.public_state
-        .worker()
-        .add_and_commit_oplog(OplogEntry::card_transfer_confirmed(
-            entity_parent_start_index,
-            transfer_id,
-            source_card_id,
-            installed_card.card_id(),
-            target_holder,
-        ))
-        .await?;
-
-    Ok(())
+/// Why a source transfer did not start: the source card left the owner's wallet after the install
+/// decision saw it there, for example because a sibling task installed or revoked it.
+fn source_card_left_wallet(card_id: CardId) -> PermissionCardDeriveError {
+    PermissionCardDeriveError::NotPermitted(format!(
+        "permission card {card_id} is no longer in the wallet"
+    ))
 }
 
-pub(super) async fn ensure_source_card_transfer_started<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entity_parent_start_index: Option<OplogIndex>,
+/// Whether a transfer other than `transfer_id` started transferring the source card `card_id`, as
+/// the agent status `status` records it. The caller refuses the source only when the card is also
+/// absent from the owner's wallet: a concrete card transferred back to the agent keeps its id, and
+/// installing it again is legitimate.
+fn source_card_started_by_another_transfer(
+    status: &AgentStatusRecord,
+    transfer_id: Uuid,
+    card_id: CardId,
+) -> bool {
+    status.source_card_transfers.iter().any(|(id, state)| {
+        *id != transfer_id
+            && matches!(state, SourceCardTransferState::Recorded(records)
+                if records.started.as_ref().is_some_and(|started| started.card_id == card_id))
+    })
+}
+
+/// Why this transfer must not start from its concrete source card, if it must not: the install
+/// decision saw the card in the wallet and it left before the transfer was queued, or the card
+/// is not in the wallet and another transfer started transferring it. A transfer that already
+/// started keeps that outcome. Live admission and the repair of an incomplete call share it, so
+/// a recovered call cannot transfer a card that another transfer owns.
+fn refused_concrete_source(
+    progress: &SourceTransferProgress,
+    status: &AgentStatusRecord,
     transfer_id: Uuid,
     source_card_id: CardId,
-    target_holder: &CardHolder,
-    started: bool,
-    remove_source_membership: bool,
-) -> Result<(), WorkerExecutorError> {
-    if started {
-        return Ok(());
+    source_in_wallet: bool,
+    in_wallet: bool,
+) -> Option<PermissionCardDeriveError> {
+    if progress.started || in_wallet {
+        return None;
     }
-
-    if ctx.state.is_live() {
-        return ctx
-            .commit_wallet_entry(OplogEntry::card_transfer_started(
-                entity_parent_start_index,
-                transfer_id,
-                source_card_id,
-                CardHolder::Agent(AgentCardHolder {
-                    environment_id: ctx.owned_agent_id.environment_id,
-                    agent_id: ctx.owned_agent_id.agent_id,
-                }),
-                target_holder.clone(),
-                0,
-            ))
-            .await;
-    }
-
-    if remove_source_membership
-        && crate::durable_host::remove_wallet_card(
-            &mut ctx.state.agent_wallet_cards,
-            &mut ctx.state.wallet_generation,
-            source_card_id,
-        )?
+    if (source_in_wallet && !progress.queued)
+        || source_card_started_by_another_transfer(status, transfer_id, source_card_id)
     {
-        ctx.rederive_agent_effective_surface_from_wallet();
+        return Some(source_card_left_wallet(source_card_id));
     }
-
-    ctx.public_state
-        .worker()
-        .add_and_commit_oplog(OplogEntry::card_transfer_started(
-            entity_parent_start_index,
-            transfer_id,
-            source_card_id,
-            CardHolder::Agent(AgentCardHolder {
-                environment_id: ctx.owned_agent_id.environment_id,
-                agent_id: ctx.owned_agent_id.agent_id,
-            }),
-            target_holder.clone(),
-            ctx.state.wallet_generation,
-        ))
-        .await?;
-
-    Ok(())
+    None
 }
 
-/// Executes the source side of a card transfer. The card service refuses the installed child of
-/// a template card whose parent is revoked or expired on every attempt, so that refusal is
-/// returned instead of trapping.
-pub(super) async fn execute_source_card_transfer<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+/// What the start of a source transfer under the owner's card-event boundary found.
+enum StartedTransfer {
+    /// The transfer is started, by this call or earlier.
+    Started,
+    /// A sibling task's card-event boundary already confirmed the transfer.
+    Confirmed,
+}
+
+/// Executes the source side of a card transfer for a guest import that runs in a Store task. The
+/// card service refuses the installed child of a template card whose parent is revoked or expired
+/// on every attempt, so that refusal is returned instead of trapping. The steps that
+/// change the owner's wallet run in one worker task that holds the owner's card-event boundary
+/// and opens no Store window: a concrete source card that the install decision saw in the wallet,
+/// as `source_in_wallet` records, is checked to be still there, a concrete source card outside the
+/// wallet is checked not to be started by another transfer, the transfer is queued, and its
+/// start removes the card. A second install or a revoke of the same card therefore either sees
+/// the card gone or runs after this transfer started. The delivery to
+/// the target runs after the boundary is released, because a transfer to the agent itself
+/// receives the card at its own boundary.
+pub(super) async fn execute_source_card_transfer_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     transfer: &CardTransferData,
     start_index: OplogIndex,
-) -> anyhow::Result<Result<(), PermissionCardDeriveError>> {
-    ctx.process_pending_replay_events().await?;
-    let progress = source_transfer_progress(ctx, transfer, start_index).await?;
+    source_in_wallet: bool,
+) -> anyhow::Result<Result<(), PermissionCardDeriveError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    process_pending_replay_events_access(accessor, accessor.getter()).await?;
+    let (worker, owner, owned_agent_id, card_service, worker_proxy, parent) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (
+                ctx.public_state.worker(),
+                ctx.state.owner_wallet.clone(),
+                ctx.owned_agent_id.clone(),
+                ctx.state.card_service.clone(),
+                ctx.worker_proxy(),
+                ctx.entity_parent_start_index(),
+            )
+        });
+    let status = worker.get_repaired_status().await?;
+    let progress = source_transfer_progress_in(&status, &owned_agent_id, transfer, start_index)?;
     if progress.confirmed {
         return Ok(Ok(()));
     }
@@ -701,90 +714,288 @@ pub(super) async fn execute_source_card_transfer<Ctx: WorkerCtx>(
         .clone()
         .or_else(|| progress.derived_card.clone())
         .unwrap_or_else(|| transfer.installed_card.clone());
-    if !progress.queued {
-        if matches!(&transfer.source_card, StoredCard::Polymorphic(_))
-            && progress.derived_card.is_none()
+    let mut derived = None;
+    if !progress.queued
+        && matches!(&transfer.source_card, StoredCard::Polymorphic(_))
+        && progress.derived_card.is_none()
+    {
+        let provenance = transfer
+            .installed_card_provenance
+            .clone()
+            .ok_or_else(|| anyhow!("polymorphic transfer is missing installed child provenance"))?;
+        let persisted = match card_service
+            .create_runtime_card(transfer.installed_card.clone(), provenance)
+            .await
         {
-            let provenance = transfer.installed_card_provenance.clone().ok_or_else(|| {
-                anyhow!("polymorphic transfer is missing installed child provenance")
-            })?;
-            let persisted = match ctx
-                .state
-                .card_service
-                .create_runtime_card(transfer.installed_card.clone(), provenance)
-                .await
-            {
-                Ok(RuntimeCardCreation::Created(persisted)) => *persisted,
-                Ok(RuntimeCardCreation::Revoked) => {
-                    return Ok(Err(PermissionCardDeriveError::CardRevoked(format!(
-                        "installed permission card {} was revoked before the transfer completed",
-                        transfer.installed_card.card_id()
-                    ))));
-                }
-                Err(error) => {
-                    return match refused_runtime_card_parent(
-                        ctx,
-                        &transfer.installed_card,
-                        transfer.source_card.expires_at(),
-                    )
-                    .await
-                    {
-                        Ok(Some(refusal)) => Ok(Err(refusal)),
-                        Ok(None) => Err(error.into()),
-                        Err(lookup_error) => Err(anyhow!(
-                            "{error}; checking the parents of permission card {} also failed: {lookup_error}",
-                            transfer.installed_card.card_id()
-                        )),
-                    };
-                }
-            };
-            if !installed_card_matches_request(
-                &persisted,
-                &transfer.installed_card,
-                transfer.installed_card_provenance.as_ref(),
-            ) {
-                return Err(anyhow!(
-                    "persisted installed permission card {} differs from its durable transfer payload",
-                    persisted.card_id()
-                ));
+            Ok(RuntimeCardCreation::Created(persisted)) => *persisted,
+            Ok(RuntimeCardCreation::Revoked) => {
+                return Ok(Err(PermissionCardDeriveError::CardRevoked(format!(
+                    "installed permission card {} was revoked before the transfer completed",
+                    transfer.installed_card.card_id()
+                ))));
             }
-            installed_card = persisted;
-            ctx.commit_wallet_entry(OplogEntry::CardDerived {
-                timestamp: Timestamp::now_utc(),
-                entity_parent_start_index: ctx.entity_parent_start_index(),
-                card: Box::new(installed_card.clone()),
-                wallet_generation: 0,
-                transfer_id: Some(transfer.transfer_id),
-            })
-            .await?;
+            Err(error) => {
+                return match refused_runtime_card_parent(
+                    card_service.as_ref(),
+                    &transfer.installed_card,
+                    transfer.source_card.expires_at(),
+                )
+                .await
+                {
+                    Ok(Some(refusal)) => Ok(Err(refusal)),
+                    Ok(None) => Err(error.into()),
+                    Err(lookup_error) => Err(anyhow!(
+                        "{error}; checking the parents of permission card {} also failed: {lookup_error}",
+                        transfer.installed_card.card_id()
+                    )),
+                };
+            }
+        };
+        if !installed_card_matches_request(
+            &persisted,
+            &transfer.installed_card,
+            transfer.installed_card_provenance.as_ref(),
+        ) {
+            return Err(anyhow!(
+                "persisted installed permission card {} differs from its durable transfer payload",
+                persisted.card_id()
+            ));
         }
-
-        ctx.public_state
-            .worker()
-            .add_and_commit_oplog(OplogEntry::card_event_queued(
-                ctx.entity_parent_start_index(),
-                Box::new(QueuedCardEvent::transfer_started_with_source(
-                    transfer.transfer_id,
-                    transfer.source_card.card_id(),
-                    installed_card.clone(),
-                    transfer.target_holder(ctx),
-                )),
-            ))
-            .await?;
+        installed_card = persisted.clone();
+        derived = Some(persisted);
     }
 
-    complete_source_card_transfer(
-        ctx,
-        ctx.entity_parent_start_index(),
-        transfer.transfer_id,
-        transfer.source_card.card_id(),
-        &installed_card,
-        &transfer.target_agent_id,
-        progress.started,
-        matches!(&transfer.source_card, StoredCard::Concrete(_)),
-    )
-    .await?;
+    let live = with_import_access(accessor, |mut access| access.get().state.is_live());
+    let source_holder = transfer.source_holder(&owned_agent_id);
+    let target_holder = transfer.target_holder(&owned_agent_id);
+    let concrete_source = matches!(&transfer.source_card, StoredCard::Concrete(_));
+    if live {
+        let task_worker = worker.clone();
+        let started = {
+            let worker = worker.clone();
+            let owner = owner.clone();
+            let owned_agent_id = owned_agent_id.clone();
+            let transfer = transfer.clone();
+            let transfer_id = transfer.transfer_id;
+            let source_card_id = transfer.source_card.card_id();
+            let installed_card = installed_card.clone();
+            let target_holder = target_holder.clone();
+            run_in_worker_task(&task_worker, async move {
+                let (boundary, progress) = loop {
+                    let boundary = owner.lock_boundary().await?;
+                    // A sibling task's card-event boundary may have queued, started or confirmed
+                    // this transfer since the progress above was read, so the progress is read
+                    // again under the boundary before anything is recorded.
+                    let status = worker.get_repaired_status().await?;
+                    let progress = source_transfer_progress_in(
+                        &status,
+                        &owned_agent_id,
+                        &transfer,
+                        start_index,
+                    )?;
+                    if progress.confirmed {
+                        return Ok(Ok(StartedTransfer::Confirmed));
+                    }
+                    if concrete_source
+                        && let Some(refusal) = refused_concrete_source(
+                            &progress,
+                            &status,
+                            transfer_id,
+                            source_card_id,
+                            source_in_wallet,
+                            owner.snapshot().cards.contains_key(&source_card_id),
+                        )
+                    {
+                        return Ok(Err(refusal));
+                    }
+                    // A concrete source leaves the wallet when its transfer starts. While the
+                    // card authorizes a revoke in flight, the transfer waits for that revoke
+                    // outside the boundary, then reads its progress again.
+                    if concrete_source
+                        && !progress.started
+                        && owner.revoke_pins.is_pinned(source_card_id)
+                    {
+                        drop(boundary);
+                        owner.revoke_pins.until_unpinned(source_card_id).await;
+                        continue;
+                    }
+                    break (boundary, progress);
+                };
+                if let Some(card) = derived.filter(|_| progress.derived_card.is_none()) {
+                    owner
+                        .commit(
+                            &worker,
+                            boundary.clone(),
+                            OplogEntry::CardDerived {
+                                timestamp: Timestamp::now_utc(),
+                                entity_parent_start_index: parent,
+                                card: Box::new(card),
+                                wallet_generation: 0,
+                                transfer_id: Some(transfer_id),
+                            },
+                        )
+                        .await?;
+                }
+                if !progress.queued {
+                    worker
+                        .add_and_commit_oplog(OplogEntry::card_event_queued(
+                            parent,
+                            Box::new(QueuedCardEvent::transfer_started_with_source(
+                                transfer_id,
+                                source_card_id,
+                                installed_card,
+                                target_holder.clone(),
+                            )),
+                        ))
+                        .await?;
+                }
+                if !progress.started {
+                    owner
+                        .commit(
+                            &worker,
+                            boundary.clone(),
+                            OplogEntry::card_transfer_started(
+                                parent,
+                                transfer_id,
+                                source_card_id,
+                                source_holder,
+                                target_holder,
+                                0,
+                            ),
+                        )
+                        .await?;
+                }
+                drop(boundary);
+                Ok(Ok(StartedTransfer::Started))
+            })
+            .await?
+        };
+        match started {
+            Err(refusal) => return Ok(Err(refusal)),
+            Ok(StartedTransfer::Confirmed) => return Ok(Ok(())),
+            Ok(StartedTransfer::Started) => {}
+        }
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            ctx.state.invalidate_authority();
+            ctx.state.authority_wallet = ctx.state.owner_wallet.snapshot();
+            ctx.rederive_agent_effective_surface_from_wallet();
+        });
+    } else {
+        // A Store that is not live repairs the transfer of an incomplete call. It applies the
+        // transfer to its own wallet copy and records the history the live run did not record.
+        let source_card_id = transfer.source_card.card_id();
+        let in_wallet = with_import_access(accessor, |mut access| {
+            access
+                .get()
+                .state
+                .agent_wallet_cards
+                .contains_key(&source_card_id)
+        });
+        if concrete_source
+            && let Some(refusal) = refused_concrete_source(
+                &progress,
+                &status,
+                transfer.transfer_id,
+                source_card_id,
+                source_in_wallet,
+                in_wallet,
+            )
+        {
+            return Ok(Err(refusal));
+        }
+        if let Some(card) = derived {
+            let mut context = AccessorContext::new(accessor, accessor.getter());
+            commit_wallet_entry_initiation(
+                &mut InlineInitiationAccess::new(&mut context),
+                OplogEntry::CardDerived {
+                    timestamp: Timestamp::now_utc(),
+                    entity_parent_start_index: parent,
+                    card: Box::new(card),
+                    wallet_generation: 0,
+                    transfer_id: Some(transfer.transfer_id),
+                },
+            )
+            .await?;
+        }
+        if !progress.queued {
+            worker
+                .add_and_commit_oplog(OplogEntry::card_event_queued(
+                    parent,
+                    Box::new(QueuedCardEvent::transfer_started_with_source(
+                        transfer.transfer_id,
+                        transfer.source_card.card_id(),
+                        installed_card.clone(),
+                        target_holder.clone(),
+                    )),
+                ))
+                .await?;
+        }
+        if !progress.started {
+            let generation = with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                if concrete_source
+                    && crate::durable_host::remove_wallet_card(
+                        &mut ctx.state.agent_wallet_cards,
+                        &mut ctx.state.wallet_generation,
+                        source_card_id,
+                    )?
+                {
+                    ctx.rederive_agent_effective_surface_from_wallet();
+                }
+                Ok::<_, WorkerExecutorError>(ctx.state.wallet_generation)
+            })?;
+            worker
+                .add_and_commit_oplog(OplogEntry::card_transfer_started(
+                    parent,
+                    transfer.transfer_id,
+                    source_card_id,
+                    source_holder,
+                    target_holder.clone(),
+                    generation,
+                ))
+                .await?;
+        }
+    }
 
+    worker_proxy
+        .deliver_card_transfer(
+            &transfer.target_agent_id,
+            owned_agent_id.environment_id,
+            transfer.transfer_id,
+            transfer.source_card.card_id(),
+            &installed_card,
+        )
+        .await
+        .map_err(|error| {
+            WorkerExecutorError::runtime(format!(
+                "permission-card transfer delivery failed: {error}"
+            ))
+        })?;
+    // A card-event boundary of a sibling task retries a started transfer that is not confirmed
+    // yet, and confirms it under the boundary. The confirmation is recorded under the same
+    // boundary, and only when no retry recorded it first.
+    let task_worker = worker.clone();
+    let transfer = transfer.clone();
+    run_in_worker_task(&task_worker, async move {
+        let boundary = owner.lock_boundary().await?;
+        let status = worker.get_repaired_status().await?;
+        if !source_transfer_progress_in(&status, &owned_agent_id, &transfer, start_index)?.confirmed
+        {
+            worker
+                .add_and_commit_oplog(OplogEntry::card_transfer_confirmed(
+                    parent,
+                    transfer.transfer_id,
+                    transfer.source_card.card_id(),
+                    installed_card.card_id(),
+                    target_holder,
+                ))
+                .await?;
+        }
+        drop(boundary);
+        Ok(())
+    })
+    .await?;
     Ok(Ok(()))
 }
 

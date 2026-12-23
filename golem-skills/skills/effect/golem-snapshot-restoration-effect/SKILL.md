@@ -1,6 +1,6 @@
 ---
 name: golem-snapshot-restoration-effect
-description: Configures durable snapshots and restoration for Effect Golem agents. Use for recovery, schema state, custom bytes, or SQLite restoration.
+description: Configures durable snapshots and restoration for Effect Golem actors (agents). Use for recovery, schema state, custom bytes, or SQLite restoration.
 ---
 
 # Snapshot restoration
@@ -13,7 +13,7 @@ When SQLite databases are declared, add `databases: state => ({ declaredName: st
 that strategy. The runtime restores database images before constructing methods.
 
 Use `Snapshot.custom({ policy })` with implementation `save`/`restore` only for user-managed bytes.
-Ordinary agents omit `snapshot`. External PostgreSQL, MySQL, and Ignite state is not included.
+Ordinary actors omit `snapshot`. External PostgreSQL, MySQL, and Ignite state is not included.
 
 Use host-backed `Durability` combinators around external effects. Do not add compatibility migration
 envelopes or legacy initialize/restore factories.

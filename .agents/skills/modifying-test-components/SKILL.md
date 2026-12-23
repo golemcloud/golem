@@ -5,27 +5,34 @@ description: Builds or modifies selected test WASM components in test-components
 
 # Modifying Test Components
 
-Test WASMs are normally generated, gitignored artifacts. Build only what the selected tests need; `test-components/build-components.sh` is authoritative for normal Rust, TypeScript, benchmark membership and CI chunking.
+Build only the Wasm files the selected tests need. Start with the test-r discovery report described in **Test Components** in `testing`. A file can exist and still need a rebuild after its SDK, bindings or inherited CLI template changed.
 
 ## Find the Dependency and Build Path
 
-1. Read the component's `AGENTS.md` when present and inspect its `golem.yaml`, `Cargo.toml`, or `package.json`.
-2. Locate consumers with exact artifact/component-name searches in `integration-tests/`, `golem-worker-executor/`, and `golem-test-framework/`.
-3. Locate SDK dependencies recursively without relying on a one-directory glob:
-   `rg -n -g 'Cargo.toml' -g 'package.json' -g 'golem.yaml' 'golem-rust|golem-ts-sdk' test-components/`.
-   Do not classify by language from directory names alone.
-4. Check membership in the arrays at the top of `test-components/build-components.sh`. Use its group/chunk commands for listed applications or the component-specific instructions for an unlisted fixture.
+Read the selected app's `AGENTS.md` and manifest when present. If the report cannot identify one producer, trace the expected export through the manifest's copy rules and inherited templates. One app can produce several exports. Check its SDK dependencies in the manifests rather than inferring the language from its name.
 
-For listed applications, ensure either `golem` or `golem-cli` exists. The script honors `GOLEM_CLI`; otherwise it checks the resolved Cargo target directory's debug and release binaries, then PATH, preferring `golem` within each location. Build with `cargo build -p golem --bin golem` or `cargo build -p golem-cli --bin golem-cli` when needed. Do not hardcode `target/`.
+For listed apps, the script uses `GOLEM_CLI` or searches the Cargo target directory (debug before release), then PATH. **After a CLI template change, rebuild the CLI from the current checkout and set `GOLEM_CLI` to the absolute path of that binary.** The CLI embeds templates at compile time. An older debug `golem` can otherwise win over a rebuilt `golem-cli`. From the repository root, for example (Bash and jq):
 
-All mutating `golem build` commands require `--yes`. Normal release Rust builds are orchestrated by:
+```bash
+set -o pipefail
+GOLEM_CLI=$(cargo build -p golem-cli --bin golem-cli --message-format=json-render-diagnostics |
+  jq -er 'select(.reason == "compiler-artifact" and .target.name == "golem-cli" and .executable) | .executable') || exit 1
+export GOLEM_CLI
+```
+
+After SDK and binding setup, use the application directory from `bash build-components.sh list-apps` in `test-components`. Choose one command per app:
 
 ```shell
 cd test-components
-./build-components.sh rust       # or rust-N / ts / ts-N / benchmarks
+# Missing fixture with current inputs:
+bash build-components.sh --app agent-updates-v2
+# Known or suspected stale output, including SDK, binding or template changes:
+GOLEM_FIXTURE_CACHE= bash build-components.sh rebuild --app agent-updates-v2
 ```
 
-The script builds release Rust artifacts, runs each copy command, and handles TS presets. For one component, follow its current manifest/AGENTS command and verify the copied top-level `test-components/*.wasm`, not merely an intermediate `golem-temp` file.
+The script tries cache restoration before cleaning. Clear `GOLEM_FIXTURE_CACHE` for that invocation and use `rebuild` to clean the app first. Otherwise the CLI can skip compilation and copy the old Wasm when only a path dependency changed. Check the build log for the expected compiler step before trusting the export.
+
+`--app` uses the group's build and copy steps. Keep benchmarks, retention fixtures and tracked Wasms on their dedicated paths. For an unlisted app follow its own build instructions. All mutating `golem build` commands require `--yes`. Verify the copied top-level `test-components/*.wasm`, not just an intermediate `golem-temp` file.
 
 ## Keep Automatic Migrations
 

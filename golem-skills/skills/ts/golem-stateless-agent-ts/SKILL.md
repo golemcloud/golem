@@ -1,22 +1,22 @@
 ---
 name: golem-stateless-agent-ts
-description: "Creating ephemeral (stateless) agents in a TypeScript Golem project. Use when the user wants a stateless agent, a fresh instance per invocation, no shared state between calls, or a request-handler style agent."
+description: "Creating ephemeral (stateless) actors (agents) in a TypeScript Golem project. Use when the user wants a stateless actor, a fresh instance per invocation, no shared state between calls, or a request-handler style actor."
 ---
 
-# Creating Ephemeral (Stateless) Agents (TypeScript)
+# Creating Ephemeral (Stateless) Actors (TypeScript)
 
 ## Overview
 
-An **ephemeral agent** is a Golem agent that gets a **fresh instance for every invocation**. Unlike the default durable agents, ephemeral agents:
+An **ephemeral actor** is a Golem actor that gets a **fresh instance for every invocation**. Unlike the default durable actors, ephemeral actors:
 
 - **No shared state**: Each invocation starts from a fresh `init()` call — state set in one call is gone by the next
-- **No method recovery replay**: An oplog is still recorded lazily (useful for debugging via `golem agent oplog`). If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
-- **No persistence**: The agent's memory is discarded after each invocation completes
-- **Logical target versus concrete identity**: The `id` record selects the logical target; each call uses a fresh, one-shot concrete agent identity
+- **No method recovery replay**: An oplog is still recorded lazily (useful for debugging via `golem actor oplog`). If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
+- **No persistence**: The actor's memory is discarded after each invocation completes
+- **Logical target versus concrete identity**: The `id` record selects the logical target; each call uses a fresh, one-shot concrete actor identity
 
-This makes ephemeral agents ideal for **pure request handlers**, **stateless transformers**, **adapters**, and **serverless-style functions** where each call is independent.
+This makes ephemeral actors ideal for **pure request handlers**, **stateless transformers**, **adapters**, and **serverless-style functions** where each call is independent.
 
-## How to Create an Ephemeral Agent
+## How to Create an Ephemeral Actor
 
 Set `mode: 'ephemeral'` on the `defineAgent(...)` spec:
 
@@ -45,7 +45,7 @@ export const RequestHandlerImpl = RequestHandler.implement({
 
 ## What "Fresh Instance Per Invocation" Means
 
-Consider a durable agent vs an ephemeral one:
+Consider a durable actor vs an ephemeral one:
 
 ```typescript
 // DURABLE (default) — state accumulates across calls
@@ -84,14 +84,14 @@ EphemeralCounter.implement({
 // Call increment() three times → returns 1, 1, 1
 ```
 
-Each invocation of an ephemeral agent:
+Each invocation of an ephemeral actor:
 1. Creates a fresh instance via `init()`
 2. Executes the method
 3. Discards the instance entirely
 
 ## Combining with HTTP Endpoints
 
-Ephemeral agents are a natural fit for HTTP request handlers. Declare an `http` mount on the agent and an `http` endpoint on each method:
+Ephemeral actors are a natural fit for HTTP request handlers. Declare an `http` mount on the actor and an `http` endpoint on each method:
 
 ```typescript
 import { z } from 'zod';
@@ -121,7 +121,7 @@ export const ConverterAgentImpl = ConverterAgent.implement({
 });
 ```
 
-## When to Use Ephemeral Agents
+## When to Use Ephemeral Actors
 
 | Use Case | Why Ephemeral? |
 |----------|---------------|
@@ -131,16 +131,16 @@ export const ConverterAgentImpl = ConverterAgent.implement({
 | Webhook receiver that forwards events | No need to remember previous webhooks |
 | Stateless computation (math, encoding) | No side effects worth persisting |
 
-## When NOT to Use Ephemeral Agents
+## When NOT to Use Ephemeral Actors
 
 - **Counters, accumulators, shopping carts** — need state across calls → use durable (default)
 - **Workflow orchestrators, sagas** — need oplog for recovery → use durable (default)
-- **Agents calling external APIs** where at-least-once semantics matter → use durable (default)
-- **Any agent where one call's result depends on a previous call** → use durable (default)
+- **Actors calling external APIs** where at-least-once semantics matter → use durable (default)
+- **Any actor where one call's result depends on a previous call** → use durable (default)
 
 ## Key Points
 
-- Ephemeral mode is set at the **agent type level** via `mode: 'ephemeral'` — all instances of the type are ephemeral
+- Ephemeral mode is set at the **actor type level** via `mode: 'ephemeral'` — all instances of the type are ephemeral
 - The `id` record defines the logical target, not a reusable concrete instance across calls
-- Ephemeral agents can call other agents via RPC and make HTTP requests, but do not support durable suspension or unlimited waits
-- The oplog is still recorded lazily, so you can inspect what an ephemeral agent did via `golem agent oplog`. If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
+- Ephemeral actors can call other actors via RPC and make HTTP requests, but do not support durable suspension or unlimited waits
+- The oplog is still recorded lazily, so you can inspect what an ephemeral actor did via `golem actor oplog`. If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.

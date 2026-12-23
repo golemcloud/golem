@@ -1,6 +1,7 @@
 warnings = "-44-deprecated_syntax"
 
 import {
+  "golemcloud/golem_sdk/async-core",
   "golemcloud/golem_sdk/interface/wasi/keyvalue/types",
   "golemcloud/golem_sdk/interface/wasi/keyvalue/wasi-keyvalue-error",
 }
@@ -15,10 +16,8 @@ import {
 // END generated backend
 
 // BEGIN generated backend
+
 options(
-  targets: {
-    "ffi.mbt": ["wasm"],
-    "ffi_gc.mbt": ["wasm-gc"],
-  },
+  targets: { "ffi.mbt": [ "wasm" ], "ffi_gc.mbt": [ "wasm-gc" ] },
 )
 // END generated backend

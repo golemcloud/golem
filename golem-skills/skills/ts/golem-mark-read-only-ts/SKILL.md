@@ -1,15 +1,15 @@
 ---
 name: golem-mark-read-only-ts
-description: "Marking TypeScript agent methods as read-only for a side-effect-free guarantee and result caching. Use when the user wants a cacheable query method, a method that must not write to the oplog, or HTTP GET endpoints that emit cache headers."
+description: "Marking TypeScript actor (agent) methods as read-only for a side-effect-free guarantee and result caching. Use when the user wants a cacheable query method, a method that must not write to the oplog, or HTTP GET endpoints that emit cache headers."
 ---
 
-# Marking Agent Methods as Read-Only (TypeScript)
+# Marking Actor Methods as Read-Only (TypeScript)
 
 ## Overview
 
-A **read-only** agent method is one you promise is a **pure read** of the agent's already-loaded state: it must not mutate anything and its result must depend only on its inputs and the current state. Golem enforces the most important part of this contract — **writes to persistent state, outgoing HTTP, and RPC calls trap** at runtime with a `ReadOnlyViolation` agent error before they run — but it does **not** detect every source of impurity (in-memory mutation, clocks, randomness, env reads), so keeping the method pure is partly your responsibility (see [What Works in a Read-Only Method](#what-works-in-a-read-only-method)).
+A **read-only** actor method is one you promise is a **pure read** of the actor's already-loaded state: it must not mutate anything and its result must depend only on its inputs and the current state. Golem enforces the most important part of this contract — **writes to persistent state, outgoing HTTP, and RPC calls trap** at runtime with a `ReadOnlyViolation` actor error before they run — but it does **not** detect every source of impurity (in-memory mutation, clocks, randomness, env reads), so keeping the method pure is partly your responsibility (see [What Works in a Read-Only Method](#what-works-in-a-read-only-method)).
 
-Marking a method read-only also lets the host treat it as a side-effect-free query: it may bypass the invocation queue and agent loading, and read-only methods mapped to `GET`/`HEAD` participate in HTTP caching semantics.
+Marking a method read-only also lets the host treat it as a side-effect-free query: it may bypass the invocation queue and actor loading, and read-only methods mapped to `GET`/`HEAD` participate in HTTP caching semantics.
 
 Mark a method read-only by setting `readOnly: true` on the `method(...)` spec.
 
@@ -49,13 +49,13 @@ export const CounterAgentImpl = CounterAgent.implement({
 
 ## What Works in a Read-Only Method
 
-A read-only method must be a **pure function of the agent's already-loaded state and the method inputs**. The operations in the middle column go through Golem's durability layer and **trap** with a `ReadOnlyViolation` agent error *before* they run and *before* anything is persisted. The operations in the right column are **not** detected — they do not trap, but they still break the contract and must be avoided by you.
+A read-only method must be a **pure function of the actor's already-loaded state and the method inputs**. The operations in the middle column go through Golem's durability layer and **trap** with a `ReadOnlyViolation` actor error *before* they run and *before* anything is persisted. The operations in the right column are **not** detected — they do not trap, but they still break the contract and must be avoided by you.
 
 | Allowed | Not allowed — traps with `ReadOnlyViolation` | Not allowed — not checked, your responsibility |
 |---|---|---|
 | Reading `this` state fields | Writing persistent state (storage, databases, …) | Mutating in-memory state |
 | Computation over inputs | Outgoing HTTP (`fetch`) | Reading the clock / `Date.now()` |
-| Returning derived values | RPC calls to other agents | Randomness (`Math.random()`) |
+| Returning derived values | RPC calls to other actors | Randomness (`Math.random()`) |
 | | | Reading environment variables |
 | | | Remote / blob reads |
 
@@ -67,6 +67,6 @@ A read-only method must be a **pure function of the agent's already-loaded state
 
 ## Key Points
 
-- `readOnly` is per-method; an agent can mix read-only and regular methods freely.
+- `readOnly` is per-method; an actor can mix read-only and regular methods freely.
 - Read-only methods are the natural fit for HTTP `GET`/`HEAD` endpoints (load `golem-add-http-endpoint-ts`).
-- A read-only method cannot call another agent via RPC; do read-only RPC fan-out from a regular method instead (see `golem-call-another-agent-ts`).
+- A read-only method cannot call another actor via RPC; do read-only RPC fan-out from a regular method instead (see `golem-call-another-agent-ts`).

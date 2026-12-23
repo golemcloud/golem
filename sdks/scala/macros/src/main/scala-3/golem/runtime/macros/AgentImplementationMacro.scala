@@ -24,8 +24,6 @@ import golem.runtime.{
   ImplementationMethod,
   InputRecordCodec,
   MethodMetadata,
-  OutputCodec,
-  ParamCodec,
   SnapshotHandlers,
   SnapshotPayload,
   Snapshotting,
@@ -33,15 +31,12 @@ import golem.runtime.{
   WireAgentImplementationType,
   WireImplementationMethod
 }
-import golem.schema.{FromSchema, IntoSchema}
 import golem.schema.wire.ConcreteCodec
 import scala.quoted.*
 
 object AgentImplementationMacro {
-  private val schemaHint: String =
-    "\nHint: IntoSchema/FromSchema are derived from zio.blocks.schema.Schema.\n" +
-      "Define or import an implicit Schema[T] for your type.\n" +
-      "Use `final case class T(...) derives zio.blocks.schema.Schema` (or `given Schema[T] = Schema.derived`).\n"
+  import AgentCodecExprs.*
+
   inline def implementationType[Trait](inline build: => Trait): AgentImplementationType[Trait, Unit] =
     ${ implementationTypeImpl[Trait]('build) }
 
@@ -184,16 +179,7 @@ object AgentImplementationMacro {
     // Determine the Ctor type + wire access mode from the Id-class params (the
     // source of truth for the constructor input record). Multi-param ctors are
     // represented positionally as `Vector[Any]`, matching method inputs.
-    val ctorAccess: MethodParamAccess = idParams match {
-      case Nil      => MethodParamAccess.NoArgs
-      case _ :: Nil => MethodParamAccess.SingleArg
-      case _        => MethodParamAccess.MultiArgs
-    }
-    val ctorTypeRepr: TypeRepr = ctorAccess match {
-      case MethodParamAccess.NoArgs    => TypeRepr.of[Unit]
-      case MethodParamAccess.SingleArg => idParams.head._2
-      case MethodParamAccess.MultiArgs => TypeRepr.of[Vector[Any]]
-    }
+    val (ctorAccess, ctorTypeRepr) = inputShape(idParams)
 
     val result: Expr[Any] = ctorTypeRepr.asType match {
       case '[ctor] =>
@@ -928,25 +914,6 @@ object AgentImplementationMacro {
     }
   }
 
-  private def wireInputCodecExpr[In: Type](using
-    Quotes
-  )(
-    access: MethodParamAccess,
-    params: List[(String, quotes.reflect.TypeRepr)]
-  ): Expr[ConcreteCodec[In]] = {
-    val fields = Expr.ofList(params.map { case (name, tpe) =>
-      tpe.asType match {
-        case '[a] => '{ (${ Expr(name) }, ConcreteCodec.derived[a].asInstanceOf[ConcreteCodec[Any]]) }
-      }
-    })
-    val record = '{ ConcreteCodec.record($fields.toVector) }
-    access match {
-      case MethodParamAccess.NoArgs    => '{ $record.xmap[In](_ => ().asInstanceOf[In], _ => Vector.empty) }
-      case MethodParamAccess.SingleArg => '{ $record.xmap[In](_.head.asInstanceOf[In], value => Vector(value)) }
-      case MethodParamAccess.MultiArgs => record.asExprOf[ConcreteCodec[In]]
-    }
-  }
-
   private def wireImplementationMethodsExpr[Trait: Type](using
     Quotes
   )(
@@ -954,18 +921,13 @@ object AgentImplementationMacro {
   ): Expr[List[WireImplementationMethod[Trait]]] = {
     import quotes.reflect.*
     Expr.ofList(methods.map { method =>
-      val all             = extractParameters(method)
-      val params          = all.filterNot(_._2.dealias.typeSymbol.fullName == "golem.InvocationContext")
-      val (access, input) = params match {
-        case Nil             => MethodParamAccess.NoArgs    -> TypeRepr.of[Unit]
-        case (_, tpe) :: Nil => MethodParamAccess.SingleArg -> tpe
-        case _               => MethodParamAccess.MultiArgs -> TypeRepr.of[Vector[Any]]
-      }
+      val all                    = extractParameters(method)
+      val params                 = all.filterNot(_._2.dealias.typeSymbol.fullName == "golem.InvocationContext")
+      val (access, input)        = inputShape(params)
       val (async, out, returned) = methodReturnInfo(method)
       (input.asType, out.asType) match {
         case ('[in], '[out]) =>
-          val output: Expr[Option[ConcreteCodec[out]]] =
-            if (TypeRepr.of[out] =:= TypeRepr.of[Unit]) '{ None } else '{ Some(ConcreteCodec.derived[out]) }
+          val output                                                                              = wireOutputCodecExpr[out]
           val handler: Expr[(Trait, in, golem.InvocationContext) => scala.concurrent.Future[out]] =
             if (!async) {
               val call = handlerLambda[Trait, in, out](method, access, params, all)
@@ -1000,20 +962,7 @@ object AgentImplementationMacro {
         tpe.dealias.typeSymbol.fullName != contextFullName
       }
 
-      val accessMode: MethodParamAccess =
-        parameterDetails match {
-          case Nil      => MethodParamAccess.NoArgs
-          case _ :: Nil => MethodParamAccess.SingleArg
-          case _        => MethodParamAccess.MultiArgs
-        }
-
-      val inputTypeRepr =
-        accessMode match {
-          case MethodParamAccess.NoArgs    => TypeRepr.of[Unit]
-          case MethodParamAccess.SingleArg => parameterDetails.head._2
-          case MethodParamAccess.MultiArgs => TypeRepr.of[Vector[Any]]
-        }
-
+      val (accessMode, inputTypeRepr)       = inputShape(parameterDetails)
       val (isAsync, payloadTpe, handlerTpe) = methodReturnInfo(methodSymbol)
 
       val methodImpl: Expr[ImplementationMethod[Trait]] =
@@ -1135,91 +1084,6 @@ object AgentImplementationMacro {
         args.headOption
       case _ =>
         None
-    }
-  }
-
-  private enum MethodParamAccess {
-    case NoArgs
-    case SingleArg
-    case MultiArgs
-  }
-
-  private def summonInto[A: Type](position: String)(using Quotes): Expr[IntoSchema[A]] =
-    Expr.summon[IntoSchema[A]].getOrElse {
-      import quotes.reflect.*
-      report.errorAndAbort(s"Unable to summon IntoSchema for $position with type ${Type.show[A]}.$schemaHint")
-    }
-
-  private def summonFrom[A: Type](position: String)(using Quotes): Expr[FromSchema[A]] =
-    Expr.summon[FromSchema[A]].getOrElse {
-      import quotes.reflect.*
-      report.errorAndAbort(s"Unable to summon FromSchema for $position with type ${Type.show[A]}.$schemaHint")
-    }
-
-  /**
-   * Build the `InputRecordCodec[In]` for a constructor/method input from its
-   * user-supplied parameters: `unit` (no args), `single` (one arg), or
-   * `fromParams` (multiple args, encoded positionally as `Vector[Any]`).
-   */
-  private def inputCodecExpr[In: Type](using
-    Quotes
-  )(
-    access: MethodParamAccess,
-    context: String,
-    params: List[(String, quotes.reflect.TypeRepr)]
-  ): Expr[InputRecordCodec[In]] = {
-    import quotes.reflect.*
-    access match {
-      case MethodParamAccess.NoArgs =>
-        '{ InputRecordCodec.unit }.asExprOf[InputRecordCodec[In]]
-      case MethodParamAccess.SingleArg =>
-        val (name, tpe) = params.head
-        tpe.asType match {
-          case '[a] =>
-            val into = summonInto[a](s"input of $context")
-            val from = summonFrom[a](s"input of $context")
-            '{ InputRecordCodec.single[a](${ Expr(name) })($into, $from) }.asExprOf[InputRecordCodec[In]]
-        }
-      case MethodParamAccess.MultiArgs =>
-        val paramCodecs = paramCodecsExpr(context, params)
-        '{ InputRecordCodec.fromParams($paramCodecs) }.asExprOf[InputRecordCodec[In]]
-    }
-  }
-
-  private def paramCodecsExpr(using
-    Quotes
-  )(
-    context: String,
-    params: List[(String, quotes.reflect.TypeRepr)]
-  ): Expr[List[ParamCodec]] = {
-    val entries = params.map { case (name, tpe) =>
-      tpe.asType match {
-        case '[p] =>
-          val into = summonInto[p](s"parameter '$name' of $context")
-          val from = summonFrom[p](s"parameter '$name' of $context")
-          '{
-            ParamCodec(
-              ${ Expr(name) },
-              $into.asInstanceOf[IntoSchema[Any]],
-              $from.asInstanceOf[FromSchema[Any]]
-            )
-          }
-      }
-    }
-    Expr.ofList(entries)
-  }
-
-  /**
-   * Build the `OutputCodec[Out]` for a method's return type: `unit` for `Unit`
-   * (the host returns `none`), otherwise `single` carrying the value codec.
-   */
-  private def outputCodecExpr[Out: Type](using Quotes)(context: String): Expr[OutputCodec[Out]] = {
-    import quotes.reflect.*
-    if (TypeRepr.of[Out] =:= TypeRepr.of[Unit]) '{ OutputCodec.unit[Out] }
-    else {
-      val into = summonInto[Out](s"output of $context")
-      val from = summonFrom[Out](s"output of $context")
-      '{ OutputCodec.single[Out]($into, $from) }
     }
   }
 

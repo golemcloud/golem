@@ -40,11 +40,15 @@ pub mod identity;
 pub mod metrics;
 pub mod model;
 pub mod native_tool;
+mod one_shot;
 pub mod preview2;
+pub mod read_only_lock;
+pub mod resource_runtime;
 pub mod services;
 pub mod storage;
 pub(crate) mod wasi_filesystem;
 pub mod wasi_host;
+pub mod wasi_oplog;
 pub mod worker;
 pub mod workerctx;
 
@@ -162,9 +166,8 @@ use async_trait::async_trait;
 use futures::TryFutureExt;
 use golem_api_grpc::proto;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_server::WorkerExecutorServer;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::golem_issuer::GolemIssuer;
-use golem_common::redis::RedisPool;
+use golem_redis::RedisPool;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager::ExecutorEndpoint;
 use golem_service_base::config::BlobStorageConfig;
@@ -176,6 +179,7 @@ use golem_service_base::storage::blob::s3::{
 };
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
 use golem_service_base::tls::server::GrpcServerTls;
+use golem_service_support::config::DbSqliteConfig;
 use humansize::{BINARY, ISizeFormatter};
 use log::debug;
 use nonempty_collections::NEVec;
@@ -543,6 +547,7 @@ pub trait Bootstrap<Ctx: WorkerCtx> {
             Arc::new(RemoteInvocationRpc::new(
                 worker_proxy.clone(),
                 shard_service.clone(),
+                environment_state_service.clone(),
             )),
             active_agents.clone(),
             engine.clone(),
@@ -587,6 +592,7 @@ pub trait Bootstrap<Ctx: WorkerCtx> {
             Arc::new(RemoteInvocationRpc::new(
                 worker_proxy.clone(),
                 shard_service.clone(),
+                environment_state_service.clone(),
             )),
             direct_invocation_auth_service,
             active_agents.clone(),

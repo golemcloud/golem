@@ -69,6 +69,9 @@ pub async fn schedule<U: Send + 'static, Ctx: WorkerCtx>(
     input: core_wire::SchemaValueTree,
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
     reserve_invocation_id_before_await(accessor, accessor.getter())?;
+    accessor
+        .with(|mut access| access.get().await_quota_snapshots(&input))
+        .await;
     let request = accessor
         .with(|mut access| prepare_schedule(access.get(), &this, datetime, method_name, input))?;
     let (prepared, target, call_target) = match request {
@@ -97,7 +100,7 @@ async fn start<U: Send + 'static, Ctx: WorkerCtx>(
     let request_target = call_target.clone();
     let request_method_name = prepared.rpc.method_name.clone();
     let request_input = prepared.rpc.input_value.clone();
-    let request_datetime: SerializableDateTime = datetime.into();
+    let request_datetime: SerializableDateTime = crate::wasi_oplog::time::record_instant(datetime);
     let handle = ScheduleCall::start_access_with_agent_authority_and_indexed_request(
         accessor,
         accessor.getter(),
@@ -325,7 +328,9 @@ fn accepted<U: Send + 'static, Ctx: WorkerCtx>(
         Ok(id) => Ok(with_import_access(accessor, |mut access| {
             access.get().table().push(InvocationEntry { id })
         })?),
-        Err(error) => Err(InternalRpcError::from(error).into()),
+        Err(error) => Err(with_import_access(accessor, |mut access| {
+            InternalRpcError::from(error).into_wit(access.get())
+        })),
     })
 }
 

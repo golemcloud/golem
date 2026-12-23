@@ -66,7 +66,6 @@ use anyhow::{Context as AnyhowContext, anyhow, bail};
 use futures_util::future::OptionFuture;
 use golem_client::api::ComponentClient;
 use golem_client::model::{ComponentCreation, ComponentDto};
-use golem_common::cache::SimpleCache;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::AgentFileContentHash;
 use golem_common::model::agent::{AgentConfigSource, AgentTypeName};
@@ -94,6 +93,7 @@ use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
 use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use golem_package::PluginSource;
+use golem_service_support::cache::SimpleCache;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -357,6 +357,11 @@ impl ComponentCommandHandler {
                 )
                 .await?;
         }
+        let _application_lock = if build {
+            Some(self.ctx.lock_application_for_writes().await?)
+        } else {
+            None
+        };
         self.ctx
             .app_handler()
             .must_select_components(
@@ -381,7 +386,11 @@ impl ComponentCommandHandler {
             let metadata = if resolved {
                 Some(
                     extract_and_store_component_metadata(
-                        &BuildContext::new(app_ctx, &BuildConfig::new()),
+                        &BuildContext::new(
+                            app_ctx,
+                            &BuildConfig::new(),
+                            &crate::app::build::BuildExecution::default(),
+                        ),
                         &component_name,
                     )
                     .await?,
@@ -936,7 +945,7 @@ impl ComponentCommandHandler {
                     .remote_release_references()
                     .next()
                     .is_some(),
-                app.installed_package_calls.clone(),
+                app.installed_package_calls().clone(),
             )
         };
 
@@ -1833,7 +1842,7 @@ impl ComponentCommandHandler {
         &self,
         app_ctx: &crate::app::context::ApplicationContext,
         component_name: &ComponentName,
-        extracted_metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata,
+        extracted_metadata: golem_common::model::agent::ExtractedComponentMetadata,
         resolved_agents: &crate::model::app::Agents,
         deploy: bool,
     ) -> anyhow::Result<ComponentDeployProperties> {
@@ -1841,7 +1850,7 @@ impl ComponentCommandHandler {
         let tools = extracted_metadata.tools;
         let tool_middlewares = extracted_metadata.tool_middlewares;
         let component = app_ctx.application().component(component_name);
-        let installed = app_ctx.installed_components.get(component_name);
+        let installed = app_ctx.installed_component(component_name);
         let wasm_path =
             installed.map_or_else(|| component.wasm(), |installed| installed.wasm_path.clone());
         validate_component_config_root(&agent_types, component.config().as_ref())?;

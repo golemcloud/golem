@@ -365,12 +365,15 @@ impl PrimaryOplog {
             }
             upload_result
         });
+        let actor = async move { actor.await.map_err(|error| error.to_string()) }
+            .boxed()
+            .shared();
+        let settled = actor.clone();
 
         Self {
             jobs,
-            closed: async move { actor.await.map_err(|error| error.to_string())? }
-                .boxed()
-                .shared(),
+            closed: async move { actor.await? }.boxed().shared(),
+            settled: async move { settled.await.map(|_| ()) }.boxed().shared(),
             tasks: crate::services::oplog::WorkerTasks::default(),
             retired: AtomicBool::new(false),
             key,
@@ -644,6 +647,26 @@ impl Oplog for PrimaryOplog {
         self.run_job(|done| OplogJob::Commit { level, done }).await
     }
 
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        if self
+            .jobs
+            .send(OplogJob::Commit {
+                level: CommitLevel::Always,
+                done,
+            })
+            .is_ok()
+            && reply.await.is_ok()
+        {
+            // A refused commit also settles the actor's earlier writes. The authoritative
+            // read, not its report or its refused buffer, decides whether they persisted.
+            Ok(())
+        } else {
+            // A normal actor exit settles writes even if a payload upload failed.
+            self.settled.clone().await
+        }
+    }
+
     fn set_auto_commit_listener(&self, listener: Weak<crate::services::oplog::AutoCommitCallback>) {
         self.auto_commit_listener.set(listener);
     }
@@ -803,6 +826,26 @@ impl Oplog for PrimaryOplog {
             record_storage_bytes_written(STORAGE_TYPE_OPLOG, data_len);
         }
         result
+    }
+
+    async fn delete_raw_payload(
+        &self,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        // A retired oplog has no actor that gives the blob context.
+        if self.is_retired() {
+            return Err(format!("the oplog of {} is retired", self.owned_agent_id));
+        }
+        let ctx = self.run_job(|done| OplogJob::BlobContext { done }).await;
+        PrimaryOplogService::delete_raw_payload(
+            ctx.blob_storage,
+            &ctx.owned_agent_id,
+            ctx.agent_mode,
+            payload_id,
+            md5_hash,
+        )
+        .await
     }
 
     async fn download_raw_payload(

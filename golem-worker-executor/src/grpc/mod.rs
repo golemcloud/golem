@@ -18,8 +18,9 @@ pub(crate) mod stream_slots;
 
 pub(crate) use invocation::{CanStartWorker, from_proto_invocation_context};
 pub(crate) use invocation_session::{
-    InvocationSessionSender, TransportStreamId, build_durable_streaming_request,
-    capture_method_input, capture_session_acceptance, resumed_input_schema, stream_element_schema,
+    InvocationSessionSender, TransportStreamId, admit_external_tool,
+    build_durable_streaming_request, capture_method_input, capture_session_acceptance,
+    resumed_input_schema,
 };
 
 use crate::model::event::InternalWorkerEvent;
@@ -77,9 +78,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
-use golem_common::metrics::api::{
-    record_closed_grpc_api_active_stream, record_new_grpc_api_active_stream,
-};
+use golem_common::model as common_model;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentMetadataDto, ResolvedRevert, TypedAgentConfigEntry,
@@ -98,13 +97,16 @@ use golem_common::model::{
     AgentStatus, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardDeliveryOutcome, ShardEpoch,
     ShardId, ShardLeaseRevision, Timestamp,
 };
-use golem_common::{model as common_model, recorded_grpc_api_request};
 use golem_service_base::clients::shard_manager::ExecutorEndpoint;
 use golem_service_base::error::worker_executor::*;
 use golem_service_base::grpc::{proto_agent_id_string, proto_promise_id_string};
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::metrics::api::{
+    record_closed_grpc_api_active_stream, record_new_grpc_api_active_stream,
+};
+use golem_service_support::recorded_grpc_api_request;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::marker::PhantomData;

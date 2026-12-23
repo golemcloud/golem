@@ -19,6 +19,7 @@ package golem
 import (
 	"fmt"
 	"reflect"
+	"sync"
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/secretref"
@@ -68,22 +69,38 @@ func (s *Secret[T]) secretBindPath(path []string) {
 // reveals and sending moves.
 func (s *Secret[T]) secretAdopt(h *types.Secret) {
 	held := &h
+	var mu sync.Mutex
+	var borrows uint64
 	s.read = func() (T, error) {
-		if *held == nil {
+		handle, release, err := s.borrow()
+		if err != nil {
 			var zero T
-			return zero, ErrSecretMoved
+			return zero, err
 		}
-		return revealSecret[T](defs, nil, *held)
+		defer release()
+		return revealSecret[T](defs, nil, handle)
 	}
 	s.borrow = func() (*types.Secret, func(), error) {
+		mu.Lock()
+		defer mu.Unlock()
 		if *held == nil {
 			return nil, nil, ErrSecretMoved
 		}
-		return *held, func() {}, nil
+		borrows++
+		return *held, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			borrows--
+		}, nil
 	}
 	s.take = func() (*types.Secret, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		if *held == nil {
 			return nil, ErrSecretMoved
+		}
+		if borrows != 0 {
+			return nil, ErrSecretBorrowed
 		}
 		h := *held
 		*held = nil

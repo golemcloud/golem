@@ -4,8 +4,8 @@
 import { Invocation as HostInvocation, WasmRpc } from 'golem:agent/host@2.0.0';
 import * as wasiEnv from 'wasi:cli/environment@0.3.0';
 import { withSignal } from 'wasm-rquickjs:import-abort';
-import type { SchemaValueTree } from 'golem:core/types@2.0.0';
-import type { Datetime, RpcError } from 'golem:agent/host@2.0.0';
+import type { RpcError, SchemaValueTree } from 'golem:core/types@2.0.0';
+import type { Datetime } from 'golem:agent/host@2.0.0';
 import { throwIfAborted } from '../internal/pollableUtils';
 import {
   SchemaEncodeError,
@@ -21,6 +21,7 @@ import {
   type TypedSchemaValue,
 } from '../internal/schema-model';
 import { AgentId } from '../agentId';
+import { nonEnumerableAliases } from '../internal/nonEnumerableAliases';
 import { InvocationId, invocationMetadataFromHost, type InvocationMetadata } from '../invocationId';
 import type { InputRecord, MethodSpec } from '../method';
 import type { SchemaCodec } from '../schema/codec';
@@ -28,6 +29,7 @@ import { compileSchema } from '../schema/adapter';
 import { borrowScopeCardInternal, type ScopeCard } from '../host/permissions';
 import { PERMISSION_CARD_INTERNAL } from '../internal/schema-model/permissionCardInternal';
 import { restoreGuestPermissionCardHandleFromWire } from '../internal/schema-model/permissionCardHandle';
+import { withWireValueOwnership } from '../tool';
 
 export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'invalid-input'; readonly details: string }
@@ -37,6 +39,11 @@ export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'custom-error'; readonly value: Value };
 
 export type RemoteCallErrorCause<Value = TypedSchemaValue> =
+  | {
+      readonly tag: 'remote-tool-error';
+      readonly error: import('golem:core/types@2.0.0').ToolError;
+    }
+  | { readonly tag: 'resource-exhausted'; readonly details: string }
   | { readonly tag: 'protocol-error'; readonly details: string }
   | { readonly tag: 'denied'; readonly details: string }
   | { readonly tag: 'not-found'; readonly details: string }
@@ -124,6 +131,9 @@ export interface InvocationAwaitOptions {
 }
 
 type DecodeInvocationOutput<T> = (output: SchemaValueTree | undefined) => T;
+type DecodeTerminal<T> = (
+  output: import('golem:core/types@2.0.0').InvocationOutput,
+) => T | Promise<T>;
 
 /** The host handle and release state that every view of one invocation handle shares. */
 interface InvocationResource {
@@ -147,8 +157,7 @@ let invocationFromHost: <T>(
 let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) => Invocation<U>;
 
 /**
- * The handle of an accepted invocation of an agent method, which `trigger` and `schedule`
- * return.
+ * The handle of accepted agent or tool work, which `trigger` and `schedule` return.
  *
  * The ID only locates the invocation; it is not authority. Only the caller that started the
  * invocation, or a caller with the applicable management permission, can observe or cancel it;
@@ -157,8 +166,8 @@ let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) =
  * {@link Invocation.get}. Disposing or dropping the handle, or aborting
  * {@link Invocation.awaitResult}, only detaches: the invocation keeps running.
  *
- * `trigger` and `schedule` reject methods with stream inputs or outputs, and never send a scope
- * card.
+ * Agent `trigger` and `schedule` reject methods with stream inputs or outputs and never send
+ * a scope card.
  * Cancelling a running invocation is not supported: {@link Invocation.cancel} fails with
  * `cannot-cancel-running`.
  */
@@ -166,29 +175,65 @@ export class Invocation<T> {
   /** The ID of the invocation. */
   readonly id: InvocationId;
   readonly #resource: InvocationResource;
-  readonly #decode: DecodeInvocationOutput<T>;
+  readonly #decode: DecodeTerminal<T>;
 
   static {
     invocationFromHost = (raw, decode, id) =>
       new Invocation(
         { raw, disposed: false, released: false, pending: 0 },
-        decode,
+        (output) => {
+          if (output.tag !== 'agent')
+            throw remoteCallError('Invalid invocation output', {
+              tag: 'protocol-error',
+              val: `expected an agent invocation output, got ${output.tag}`,
+            });
+          return decode(output.val);
+        },
         id ?? invocationIdFromHost(raw.id()),
       );
     mapInvocationOutput = <T, U>(invocation: Invocation<T>, f: (value: T) => U) => {
       const decode = invocation.#decode;
-      return new Invocation(invocation.#resource, (output) => f(decode(output)), invocation.id);
+      return new Invocation(
+        invocation.#resource,
+        async (output) => f(await decode(output)),
+        invocation.id,
+        invocation.decodeFailure
+          ? async (error) => f(await invocation.decodeFailure!(error))
+          : undefined,
+      );
     };
   }
 
   private constructor(
     resource: InvocationResource,
-    decode: DecodeInvocationOutput<T>,
+    decode: DecodeTerminal<T>,
     id: InvocationId,
+    private readonly decodeFailure?: (error: RpcError) => T | Promise<T>,
   ) {
     this.#resource = resource;
     this.#decode = decode;
     this.id = id;
+  }
+
+  /** @internal Wrap a tool invocation with its command-specific result and error decoder. */
+  static fromTool<T>(
+    raw: HostInvocation,
+    decode: (
+      result: import('golem:core/types@2.0.0').Result<
+        import('golem:core/types@2.0.0').TypedSchemaValue | undefined,
+        import('golem:core/types@2.0.0').RpcError
+      >,
+    ) => T | Promise<T>,
+  ): Invocation<T> {
+    return new Invocation(
+      { raw, disposed: false, released: false, pending: 0 },
+      (output) => {
+        if (output.tag !== 'tool') throw new Error('Expected a tool invocation output');
+        return decode({ tag: 'ok', val: output.val });
+      },
+      invocationIdFromHost(raw.id()),
+      (error) => decode({ tag: 'err', val: error }),
+    );
   }
 
   /**
@@ -234,7 +279,22 @@ export class Invocation<T> {
     try {
       output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
+      if (signal?.aborted && Object.is(error, signal.reason)) throw error;
+      if (this.decodeFailure) {
+        const rpc = error as RpcError;
+        const payload =
+          rpc?.tag === 'remote-tool-error' && rpc.val.tag === 'custom-error'
+            ? rpc.val.val.payload
+            : undefined;
+        return payload
+          ? withWireValueOwnership(payload, () => this.decodeFailure!(rpc))
+          : this.decodeFailure(rpc);
+      }
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
+    }
+    if (output.tag === 'tool') {
+      const payload = output.val;
+      if (payload) return withWireValueOwnership(payload, () => this.#decode(output));
     }
     return this.#decode(output);
   }
@@ -285,7 +345,7 @@ export class Invocation<T> {
 export function invocationValueById(id: InvocationId): Invocation<SchemaValue | undefined> {
   const context = `Invocation ${id.toString()}`;
   return invocationFromHost(
-    HostInvocation.get({ owner: { tag: 'agent', val: AgentId.toWit(id.agentId) }, id: id.uuid }),
+    HostInvocation.get(id.toWit()),
     (tree) =>
       tree === undefined ? undefined : decodeRemoteSchemaValue(context, schemaValueFromWit, tree),
     id,
@@ -307,13 +367,10 @@ export function mapInvocation<T, U>(invocation: Invocation<T>, f: (value: T) => 
 }
 
 function invocationIdFromHost(id: ReturnType<HostInvocation['id']>): InvocationId {
-  if (id.owner.tag !== 'agent') {
-    throw new RemoteCallError('Invalid invocation handle', {
-      tag: 'protocol-error',
-      details: `invocation ${id.owner.tag} owner is not an agent`,
-    });
-  }
-  return new InvocationId(AgentId.fromWit(id.owner.val), id.id);
+  return new InvocationId(
+    id.owner.tag === 'agent' ? AgentId.fromWit(id.owner.val) : { tool: id.owner.val },
+    id.id,
+  );
 }
 
 function invocationFailure(context: string, error: unknown): unknown {
@@ -404,6 +461,8 @@ function isRpcError(error: unknown): error is RpcError {
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'remote-tool-error':
+    case 'resource-exhausted':
     case 'reentrant-call':
       return true;
     default:
@@ -427,10 +486,13 @@ function mapRemoteCallErrorCause<Value>(
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'resource-exhausted':
     case 'reentrant-call':
       return { tag: error.tag, details: error.val };
     case 'remote-agent-error':
       return { tag: error.tag, error: mapRemoteAgentError(error.val, decode) };
+    case 'remote-tool-error':
+      return { tag: error.tag, error: error.val };
   }
 }
 
@@ -445,8 +507,11 @@ function isRemoteCallErrorCause(cause: unknown): cause is RemoteCallErrorCause {
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'resource-exhausted':
     case 'reentrant-call':
       return typeof tagged.details === 'string';
+    case 'remote-tool-error':
+      return typeof tagged.error === 'object' && tagged.error !== null && 'tag' in tagged.error;
     case 'remote-agent-error':
       return isRemoteAgentError(tagged.error);
     default:
@@ -486,6 +551,7 @@ function mapRemoteAgentError<Value>(
 }
 
 function formatRemoteCallErrorCause(cause: RemoteCallErrorCause<unknown>): string {
+  if (cause.tag === 'remote-tool-error') return `${cause.tag}: ${cause.error.tag}`;
   if (cause.tag !== 'remote-agent-error') return `${cause.tag}: ${cause.details}`;
   return cause.error.tag === 'custom-error'
     ? 'remote-agent-error: custom-error'
@@ -583,12 +649,17 @@ export interface RemoteAgentHandle<Value = SchemaValue> {
   schedule(at: Datetime, method: string, params: Value): Promise<Invocation<Value | undefined>>;
 }
 
-const wireRemotes = new WeakMap<RemoteAgentHandle, RemoteAgentHandle<SchemaValueTree>>();
+/** SDK-produced remote handle with forwarding actor aliases. */
+export interface RemoteAgentHandleView<Value = SchemaValue> extends RemoteAgentHandle<Value> {
+  actorId(): Promise<AgentId>;
+}
+
+const wireRemotes = new WeakMap<RemoteAgentHandle, RemoteAgentHandleView<SchemaValueTree>>();
 
 /** Internal companion transport for prepared, capability-free invocation codecs. */
 export function wireRemoteAgent(
   remote: RemoteAgentHandle,
-): RemoteAgentHandle<SchemaValueTree> | undefined {
+): RemoteAgentHandleView<SchemaValueTree> | undefined {
   return wireRemotes.get(remote);
 }
 
@@ -618,11 +689,11 @@ function configEntriesToWit(entries: readonly AgentConfigEntry[]) {
  * created when it is missing; for an ephemeral target, each invocation runs on a new one-shot
  * instance. Host failures throw a {@link RemoteCallError}.
  */
-export function upsertRemoteAgent(
+export async function upsertRemoteAgent(
   agentTypeName: string,
   constructorValue: SchemaValue,
-): RemoteAgentHandle {
-  const rpc = mapRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
+): Promise<RemoteAgentHandleView> {
+  const rpc = await mapAsyncRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
     WasmRpc.upsert(agentTypeName, schemaValueToWit(constructorValue)),
   );
   return boundRemoteAgent(agentTypeName, rpc);
@@ -636,7 +707,7 @@ export async function createRemoteAgent(
   agentTypeName: string,
   constructorValue: SchemaValue,
   options: RemoteAgentCreateOptions = {},
-): Promise<RemoteAgentHandle> {
+): Promise<RemoteAgentHandleView> {
   const created = await mapAsyncRpcError(`Failed to create remote agent ${agentTypeName}`, () =>
     WasmRpc.create(agentTypeName, schemaValueToWit(constructorValue), {
       keyed: options.keyed ?? false,
@@ -653,9 +724,12 @@ export async function createRemoteAgent(
  * unknown ID, or the ID of an agent of another type, fails with a `not-found`
  * {@link RemoteCallError}.
  */
-export function getRemoteAgentById(agentTypeName: string, agentId: AgentId): RemoteAgentHandle {
+export async function getRemoteAgentById(
+  agentTypeName: string,
+  agentId: AgentId,
+): Promise<RemoteAgentHandleView> {
   const target = `${agentTypeName}[${agentId.toString()}]`;
-  const rpc = mapRpcError(`Failed to connect to remote agent ${target}`, () =>
+  const rpc = await mapAsyncRpcError(`Failed to connect to remote agent ${target}`, () =>
     WasmRpc.getById(agentTypeName, AgentId.toWit(agentId)),
   );
   return boundRemoteAgent(target, rpc);
@@ -667,8 +741,8 @@ export function selfAgentTypeName(): string | undefined {
 }
 
 /** Bind self without creating or initializing a target, retaining its recorded identity. */
-export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandle {
-  const [rawAgentId, rpc] = mapRpcError('Failed to bind self', () => WasmRpc.bindSelf());
+export async function bindSelfRemoteAgent(expectedTypeName: string): Promise<RemoteAgentHandleView> {
+  const [rawAgentId, rpc] = await mapAsyncRpcError('Failed to bind self', () => WasmRpc.bindSelf());
   try {
     const typeName = selfAgentTypeName();
     if (typeName !== expectedTypeName) {
@@ -688,7 +762,7 @@ export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandle
   }
 }
 
-function boundRemoteAgent(target: string, rpc: WasmRpc): RemoteAgentHandle {
+function boundRemoteAgent(target: string, rpc: WasmRpc): RemoteAgentHandleView {
   const agentId = () =>
     mapAsyncRpcError(`Failed to get the ID of remote agent ${target}`, async () =>
       AgentId.fromWit(await rpc.agentId()),
@@ -734,7 +808,7 @@ function remoteTransport<Value>(
   encodeAsync: (value: Value) => Promise<SchemaValueTree>,
   decode: (value: SchemaValueTree) => Value,
   failure: (context: string, error: RpcError) => Error,
-): RemoteAgentHandle<Value> {
+): RemoteAgentHandleView<Value> {
   const mapFailure = (context: string, error: unknown): unknown =>
     isRpcError(error) ? failure(context, error) : error;
   const awaitInvocation = async (
@@ -793,14 +867,18 @@ function remoteTransport<Value>(
       output === undefined ? undefined : decodeRemoteSchemaValue(context, decode, output),
     );
   };
-  return {
-    target,
-    agentId,
-    invokeAndAwait: async (method, params, signal, scopeCard) =>
-      (await awaitInvocation(method, params, signal, scopeCard)).value,
-    invokeAndAwaitWithMetadata: awaitInvocation,
-    trigger: (method, params) => start(method, params, (input) => rpc.trigger(method, input)),
-    schedule: (at, method, params) =>
-      start(method, params, (input) => rpc.schedule(at, method, input)),
-  };
+  return nonEnumerableAliases<RemoteAgentHandleView<Value>>(
+    {
+      target,
+      agentId,
+      actorId: agentId,
+      invokeAndAwait: async (method, params, signal, scopeCard) =>
+        (await awaitInvocation(method, params, signal, scopeCard)).value,
+      invokeAndAwaitWithMetadata: awaitInvocation,
+      trigger: (method, params) => start(method, params, (input) => rpc.trigger(method, input)),
+      schedule: (at, method, params) =>
+        start(method, params, (input) => rpc.schedule(at, method, input)),
+    },
+    'actorId',
+  );
 }

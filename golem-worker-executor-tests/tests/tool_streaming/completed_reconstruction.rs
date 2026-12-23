@@ -1469,9 +1469,9 @@ async fn check_fire_replay_after_restart(
 }
 
 /// A stop accepted during the drain of a method whose result was recorded at its export's return
-/// retires a capable tool child that the drain started and that still runs: the owner fence of
-/// the stop leaves the child's `Start` without a terminal, so the drain ends interrupted and the
-/// method does not settle. The recorded result stays.
+/// retires a capable tool child admitted during the drain:
+/// the owner fence of the stop leaves the child's `Start` without a terminal, so the drain ends
+/// interrupted and the method does not settle. The recorded result stays.
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -2683,6 +2683,14 @@ async fn incomplete_custom_durability_waits_for_completed_reconstruction(
     let mut original_body =
         executor.gate_next_live_entity_body_completion(&worker_id.agent_id, "streaming");
 
+    // The nested call observes its own result from its start. Holding the End of that observer
+    // keeps the result from the guest, so history ends with a completed entity terminal, an
+    // incomplete observer and an incomplete custom call.
+    let (observer_end, release_observer_end) = executor.gate_next_oplog_function_end(
+        &worker_id.agent_id,
+        HostFunctionName::GolemToolAwaitInvokeResults,
+        true,
+    );
     let invocation = executor.invoke_and_await_agent(
         &fixture.caller,
         &agent_id,
@@ -2710,6 +2718,7 @@ async fn incomplete_custom_durability_waits_for_completed_reconstruction(
         let original_custom = caller_checkpoints
             .reach("reconstruction-custom-effect")
             .await?;
+        within(SETTLE_TIMEOUT, "the held observer End", observer_end).await??;
         let original_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         let custom_start = original_oplog
             .iter()
@@ -2745,7 +2754,14 @@ async fn incomplete_custom_durability_waits_for_completed_reconstruction(
             executor.gate_next_completed_entity_reconstruction(&worker_id.agent_id);
         // Keep the original gate unresolved while recovery starts so the custom call cannot gain
         // a terminal during teardown.
-        executor.simulated_crash(&worker_id).await?;
+        let crash = executor.signal_simulated_crash(&worker_id.agent_id).await?;
+        drop(release_observer_end);
+        within(
+            RESTART_CALL_TIMEOUT,
+            "discarding the live Store with the held observer End",
+            crash,
+        )
+        .await??;
         let reconstruction_start = within(
             SETTLE_TIMEOUT,
             "historical reconstruction claim was not reached",
@@ -2842,6 +2858,14 @@ async fn incomplete_custom_durability_waits_for_overlapping_completed_reconstruc
         .await?;
     let owned_agent_id = worker_id.clone();
 
+    // The nested call observes its own result from its start. Holding the End of that observer
+    // keeps the result from the guest, so history ends with a completed entity terminal, an
+    // incomplete observer and an incomplete custom call.
+    let (observer_end, release_observer_end) = executor.gate_next_oplog_function_end(
+        &worker_id.agent_id,
+        HostFunctionName::GolemToolAwaitInvokeResults,
+        true,
+    );
     let invocation = executor.invoke_and_await_agent(
         &fixture.caller,
         &agent_id,
@@ -2870,6 +2894,7 @@ async fn incomplete_custom_durability_waits_for_overlapping_completed_reconstruc
             .await?;
         let entity_start =
             wait_for_completed_entity_terminal(executor, &worker_id.agent_id).await?;
+        within(SETTLE_TIMEOUT, "the held observer End", observer_end).await??;
         let original_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         let custom_start = original_oplog
             .iter()
@@ -2890,7 +2915,14 @@ async fn incomplete_custom_durability_waits_for_overlapping_completed_reconstruc
             executor.gate_next_entity_reconstruction_claim(&worker_id.agent_id);
         let mut reconstruction_body =
             executor.gate_next_completed_entity_reconstruction(&worker_id.agent_id);
-        executor.simulated_crash(&worker_id).await?;
+        let crash = executor.signal_simulated_crash(&worker_id.agent_id).await?;
+        drop(release_observer_end);
+        within(
+            RESTART_CALL_TIMEOUT,
+            "discarding the live Store with the held observer End",
+            crash,
+        )
+        .await??;
         let reconstruction_start = within(
             SETTLE_TIMEOUT,
             "historical reconstruction claim was not reached",

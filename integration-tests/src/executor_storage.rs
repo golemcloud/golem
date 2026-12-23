@@ -15,7 +15,7 @@
 //! The key-value storage of the worker executors that the test framework starts.
 
 use anyhow::anyhow;
-use golem_common::config::DbPostgresConfig;
+use golem_service_support::config::DbPostgresConfig;
 use golem_test_framework::components::rdb::DbInfo;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;

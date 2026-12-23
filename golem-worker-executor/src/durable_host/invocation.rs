@@ -325,7 +325,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             let rejection_recorded = self
                 .oplog
                 .add_pair(
-                    OplogEntry::cancel_pending_invocation(*idempotency_key, None),
+                    OplogEntry::cancel_pending_invocation(*idempotency_key, None, None),
                     Box::new({
                         let error = error.clone();
                         let retry_policy_state = retry_policy_state.clone();
@@ -388,7 +388,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Exit => Some(OplogEntry::exited()),
             TrapType::Error { .. } if rejection_persisted => None,
             TrapType::Error { .. } if rejection => {
-                failed_invocation.map(|key| OplogEntry::cancel_pending_invocation(key, None))
+                failed_invocation.map(|key| OplogEntry::cancel_pending_invocation(key, None, None))
             }
             TrapType::Error {
                 error, retry_from, ..
@@ -1150,7 +1150,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // Status-code-keyed user policies are deliberately skipped here (no
         // `status-code` is present in trap context). The synthesized default
         // policy then provides the fallback.
-        let named_policy = match golem_common::model::NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
+        let named_policy = match golem_common::model::NamedRetryPolicy::resolve(
             &named_retry_policies,
             &properties,
         ) {

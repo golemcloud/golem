@@ -255,6 +255,70 @@ fn rust_variant_pascal_case() {
 }
 
 #[test]
+fn nested_constructors_use_the_active_dialect() {
+    for (language, ty, literal) in [
+        (
+            SourceLanguage::Rust,
+            SchemaType::duration(),
+            "Duration::from_secs(3)",
+        ),
+        (
+            SourceLanguage::MoonBit,
+            SchemaType::datetime(),
+            "Datetime::{ seconds: 3 }",
+        ),
+    ] {
+        let expected = parse_native(literal, ty.clone(), language.clone());
+        let wrapped = SchemaType::variant(vec![case(
+            "wrapped",
+            Some(SchemaType::option(SchemaType::result(ResultSpec {
+                ok: Some(Box::new(ty)),
+                err: None,
+            }))),
+        )]);
+        assert_eq!(
+            parse_native(&format!("Wrapped(Some(Ok({literal})))"), wrapped, language),
+            SchemaValue::Variant(VariantValuePayload {
+                case: 0,
+                payload: Some(Box::new(some(SchemaValue::Result(
+                    ResultValuePayload::Ok {
+                        value: Some(Box::new(expected)),
+                    }
+                )))),
+            })
+        );
+    }
+}
+
+#[test]
+fn rust_and_moonbit_unit_results_and_nested_diagnostics() {
+    let result = SchemaType::result(ResultSpec {
+        ok: None,
+        err: None,
+    });
+    let ty = SchemaType::variant(vec![case("wrapped", Some(SchemaType::option(result)))]);
+    let graph = SchemaGraph::anonymous(ty.clone());
+    for language in [SourceLanguage::Rust, SourceLanguage::MoonBit] {
+        let parse = |input: &str| parse_value_for_language(input, &graph, &ty, &language);
+        for name in ["Ok", "Err"] {
+            assert_eq!(
+                parse(&format!("Wrapped(Some({name}()))")).unwrap(),
+                parse(&format!("Wrapped(Some({name}(())))")).unwrap()
+            );
+        }
+        for (input, message) in [
+            ("Bad", "unknown variant case 'Bad'"),
+            ("Wrapped(Bad)", "expected Some or None, got 'Bad'"),
+            ("Wrapped(Some(Bad))", "expected Ok or Err, got 'Bad'"),
+        ] {
+            let error = parse(input).unwrap_err();
+            assert_eq!(error.position, input.find("Bad").unwrap());
+            assert_eq!(error.message, message);
+        }
+    }
+}
+
+#[test]
 fn rust_result_ok_parsed() {
     let ty = SchemaType::result(ResultSpec {
         ok: Some(Box::new(SchemaType::u32())),
@@ -791,6 +855,7 @@ fn capability_values_render_as_redacted_in_every_language() {
         expected_use: 1,
         last_credit: 0,
         last_credit_at: jiff::Timestamp::now(),
+        transfer_id: None,
     });
     let quota_graph = SchemaGraph::anonymous(quota_ty.clone());
 

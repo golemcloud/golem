@@ -1,11 +1,11 @@
 ---
 name: golem-quota-ts
-description: "Adding resource quotas to a TypeScript Golem agent. Use when the user asks about rate limiting, resource quotas, quota tokens, acquireQuotaToken, withReservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between agents."
+description: "Adding resource quotas to a TypeScript Golem actor (agent). Use when the user asks about rate limiting, resource quotas, quota tokens, acquireQuotaToken, withReservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between actors."
 ---
 
-# Adding Resource Quotas to an Agent (TypeScript)
+# Adding Resource Quotas to an Actor (TypeScript)
 
-Golem provides a distributed resource quota system via `@golemcloud/golem-ts-sdk`. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all agents in a deployment.
+Golem provides a distributed resource quota system via `@golemcloud/golem-ts-sdk`. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all actors in a deployment.
 
 ## 1. Define Resources in the Application Manifest
 
@@ -47,13 +47,13 @@ resourceDefaults:
 
 ### Enforcement Actions
 
-- **`reject`** — returns an error with an optional estimated wait time. The agent must handle the error.
-- **`throttle`** — Golem suspends the agent until capacity is available. Fully automatic, no code needed.
-- **`terminate`** — kills the agent with a failure message.
+- **`reject`** — returns an error with an optional estimated wait time. The actor must handle the error.
+- **`throttle`** — Golem suspends the actor until capacity is available. Fully automatic, no code needed.
+- **`terminate`** — kills the actor with a failure message.
 
 ## 2. Acquire a QuotaToken
 
-Acquire a `QuotaToken` once per resource, typically in the agent's `init` — store it on the agent state so handlers can reuse it:
+Acquire a `QuotaToken` once per resource, typically in the actor's `init` — store it on the actor state so handlers can reuse it:
 
 ```typescript
 import { z } from 'zod';
@@ -117,14 +117,14 @@ const result = await withReservation(token, 4000n, async (reservation) => {
 
 For finer control, use `reserve` and `commit` directly:
 
-`token.reserve(amount)` returns a `Result<Reservation, FailedReservation>`. Inspect it with `.isOk()` / `.isErr()` and read the value with `.unwrap()` / `.unwrapErr()`:
+`token.reserve(amount)` returns a `Promise<Result<Reservation, FailedReservation>>`. Await it, then inspect the result with `.isOk()` / `.isErr()` and read the value with `.unwrap()` / `.unwrapErr()`. `reservation.commit(used)` returns a `Promise<void>`; await it too. Both operations yield to other guest tasks while waiting. Token creation, split, and merge remain synchronous:
 
 ```typescript
-const reservationResult = token.reserve(100n);
+const reservationResult = await token.reserve(100n);
 if (reservationResult.isOk()) {
   const reservation = reservationResult.unwrap();
   const result = doWork();
-  reservation.commit(BigInt(result.actualUsage));
+  await reservation.commit(BigInt(result.actualUsage));
 } else {
   console.warn("Quota unavailable:", reservationResult.unwrapErr());
 }
@@ -160,7 +160,7 @@ here; keep this budget local rather than casting the wrapper into a raw handle.
 
 ## 7. Dynamic Resource Updates via CLI
 
-Modify resource limits at runtime — changes affect running agents immediately:
+Modify resource limits at runtime — changes affect running actors immediately:
 
 ```shell
 golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"minute","max":2000}' --environment prod

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig, RedisConfig};
 use golem_common::model::RetryConfig;
+use golem_service_support::config::{DbPostgresConfig, DbSqliteConfig, RedisConfig};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::path::PathBuf;

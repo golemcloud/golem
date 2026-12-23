@@ -3,9 +3,7 @@ import { BookOpen, Code, LibraryBig, Rocket, SquareFunction, Terminal } from "lu
 
 # Build an app on Golem
 
-Golem runs apps written by you or your AI. Give each household, shopping cart or device an **actor** that remembers its history. Use a **function** for a job like handling an upload. The runtime recovers interrupted actor methods and enforces the permissions you set.
-
-Golem 1.6.5 uses **actor** for what earlier guides called an **agent**. Both names work in the CLI. See [which names to use in code and configuration](/v1.6/terminology).
+Golem is an application cloud for software you write or ask a coding agent to build. Run a check-in desk for one afternoon, a service for thousands of devices or an AI agent that waits for approval. The runtime enforces access limits, recovers interrupted work and releases compute when idle actors unload.
 
 ## Try it locally
 
@@ -14,17 +12,21 @@ Golem 1.6.5 uses **actor** for what earlier guides called an **agent**. Both nam
   <Cards.Card title="Recover a counter after a restart" href="/v1.6/quickstart" icon={<Terminal />} />
 </Cards>
 
-The tracker takes you from a blank TypeScript project to a browser app. Block an upload, add a budget and keep three months of transactions. The shorter quickstart shows recovery in TypeScript, Effect, Rust, Scala, MoonBit or Go.
+The TypeScript tracker lets you verify what an app can do with sample data. Block an upload, recover an interrupted report and add a budget without losing transactions. The quickstart shows recovery in TypeScript, Effect, Rust, Scala, MoonBit or Go.
 
 ## Choose your path
 
 <Cards num={2}>
-  <Cards.Card title="How an app works" href="/v1.6/what-is-golem" icon={<BookOpen />} />
+  <Cards.Card title="Programming model" href="/v1.6/concepts" icon={<BookOpen />} />
   <Cards.Card title="Limit what code can do" href="/v1.6/concepts/permissions" icon={<SquareFunction />} />
   <Cards.Card title="Build and serve an app" href="/v1.6/develop" icon={<Code />} />
+  <Cards.Card title="Build an AI agent" href="/v1.6/concepts/harnesses" icon={<Code />} />
+  <Cards.Card title="Limit a builder to one environment" href="/v1.6/cli/permissions#scope-a-builder-to-one-environment" icon={<Terminal />} />
   <Cards.Card title="Find a recipe" href="/v1.6/how-to-guides" icon={<LibraryBig />} />
 </Cards>
 
-Explore [personal apps, distributed services, workflows and AI harnesses](/v1.6/workloads). If you already have an app, [connect your backend](/v1.6/concepts/artifacts#keeping-an-existing-web-app) or [compare runtimes](/v1.6/comparison).
+Explore [temporary apps, personal apps, distributed services and workflows](/v1.6/workloads). If you already have an app, [connect your backend](/v1.6/concepts/artifacts#keeping-an-existing-web-app) or [compare runtimes](/v1.6/comparison).
 
-[Deploy an application](/v1.6/usage) to a running Golem server, [explore Golem Cloud](/v1.6/deploy/golem-cloud) or [host Golem yourself](/v1.6/deploy). For exact command and SDK spellings, see [names in 1.6.x](/v1.6/terminology).
+[Deploy an application](/v1.6/usage) to a running Golem server, [explore Golem Cloud](/v1.6/deploy/golem-cloud) or [host Golem yourself](/v1.6/deploy).
+
+Earlier guides call actors *agents*. Golem 1.6.5 accepts both CLI names. See [names in 1.6.x](/v1.6/terminology) for the SDK and manifest spellings.

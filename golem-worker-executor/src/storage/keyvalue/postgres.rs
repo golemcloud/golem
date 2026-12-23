@@ -20,10 +20,10 @@ use crate::storage::keyvalue::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
-use golem_common::metrics::db::record_db_serialized_size;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
+use golem_service_support::metrics::db::record_db_serialized_size;
 use include_dir::include_dir;
 use sqlx::{Postgres, QueryBuilder};
 use std::sync::Arc;
@@ -113,63 +113,6 @@ impl PostgresKeyValueStorage {
             .await
     }
 
-    fn namespace(namespace: KeyValueStorageNamespace) -> String {
-        match namespace {
-            KeyValueStorageNamespace::RunningWorkers => "running-workers".to_string(),
-            KeyValueStorageNamespace::Worker { .. } => "worker".to_string(),
-            // agent_id embedded so each agent's split status fields are an isolated key space
-            // (per-agent `keys`/`del_many` select only that agent's rows).
-            KeyValueStorageNamespace::AgentStatus {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent-status:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentInvocationResultIndex {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent-invocation-result-index:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentStatusCheckpoint {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent-status-checkpoint:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent:durable_stream_session_index:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id } => {
-                format!("agent:oplog_retention:{}", owned_agent_id.storage_key())
-            }
-            KeyValueStorageNamespace::Promise {
-                owned_agent_id,
-                fingerprint,
-            } => format!("promises:{}:{fingerprint}", owned_agent_id.storage_key()),
-            KeyValueStorageNamespace::Schedule => "schedule".to_string(),
-            KeyValueStorageNamespace::UserDefined {
-                environment_id,
-                bucket,
-            } => format!("user-defined:{environment_id}:{bucket}"),
-        }
-    }
-
     fn value_hash(value: &[u8]) -> Vec<u8> {
         blake3::hash(value).as_bytes().to_vec()
     }
@@ -190,7 +133,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         record_db_serialized_size(DB_TYPE, svc_name, entity_name, value.len());
         let query =
             sqlx::query("INSERT INTO kv_storage (namespace, key, value) VALUES ($1, $2, $3) ON CONFLICT (namespace, key) DO UPDATE SET value = EXCLUDED.value;")
-                .bind(Self::namespace(namespace))
+                .bind(namespace.sql_name())
                 .bind(key)
                 .bind(value);
 
@@ -228,7 +171,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
             return Ok(());
         }
 
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let pairs: Vec<(String, Vec<u8>)> = pairs
             .iter()
             .map(|(key, value)| {
@@ -276,7 +219,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         deletes: &[&str],
         pairs: &[(&str, &[u8])],
     ) -> Result<bool, KeyValueStorageError> {
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let pairs: Vec<(String, Vec<u8>)> = pairs
             .iter()
             .map(|(key, value)| {
@@ -379,7 +322,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let expires_at = namespace
             .expires_as_a_whole()
             .then(|| expiry_deadline_millis(expiry));
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let sets: Vec<(String, Vec<u8>)> = sets
             .iter()
             .map(|(key, value)| {
@@ -515,7 +458,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query(
             "INSERT INTO kv_storage (namespace, key, value) VALUES ($1, $2, $3) ON CONFLICT (namespace, key) DO NOTHING;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(value);
 
@@ -538,7 +481,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, DBValue>(
             "SELECT value FROM kv_storage WHERE namespace = $1 AND key = $2;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key);
 
         self.pool
@@ -561,7 +504,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
             return Ok(Vec::new());
         }
 
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
 
         self.pool
             .with_tx(svc_name, api_name, |tx| {
@@ -600,7 +543,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, (String, Vec<u8>)>(
             "SELECT key, value FROM kv_storage WHERE namespace = $1;",
         )
-        .bind(Self::namespace(namespace));
+        .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -622,7 +565,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         key: &str,
     ) -> Result<(), KeyValueStorageError> {
         let query = sqlx::query("DELETE FROM kv_storage WHERE namespace = $1 AND key = $2;")
-            .bind(Self::namespace(namespace))
+            .bind(namespace.sql_name())
             .bind(key);
 
         self.pool
@@ -645,7 +588,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         }
 
         let expires_as_a_whole = namespace.expires_as_a_whole();
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         self.pool
             .with_tx(svc_name, api_name, |tx| {
                 async move {
@@ -696,7 +639,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, (bool,)>(
             "SELECT EXISTS(SELECT 1 FROM kv_storage WHERE namespace = $1 AND key = $2);",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key);
 
         self.pool
@@ -716,7 +659,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, (String,)>(
             "SELECT key FROM kv_storage WHERE namespace = $1 ORDER BY key ASC;",
         )
-        .bind(Self::namespace(namespace));
+        .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -738,7 +681,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query(
             "INSERT INTO set_storage (namespace, key, value) VALUES ($1, $2, $3) ON CONFLICT (namespace, key, value) DO NOTHING;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(value);
 
@@ -762,7 +705,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query(
             "DELETE FROM set_storage WHERE namespace = $1 AND key = $2 AND value = $3;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(value);
 
@@ -785,7 +728,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, DBValue>(
             "SELECT value FROM set_storage WHERE namespace = $1 AND key = $2;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key);
 
         self.pool
@@ -810,7 +753,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query(
             "INSERT INTO sorted_set_storage (namespace, key, value_hash, value, score) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (namespace, key, value_hash) DO UPDATE SET value = EXCLUDED.value, score = EXCLUDED.score;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(value_hash)
         .bind(value)
@@ -837,7 +780,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query(
             "DELETE FROM sorted_set_storage WHERE namespace = $1 AND key = $2 AND value_hash = $3 AND value = $4;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(value_hash)
         .bind(value);
@@ -861,7 +804,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, DBScoreValue>(
             "SELECT score, value FROM sorted_set_storage WHERE namespace = $1 AND key = $2 ORDER BY score ASC;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key);
 
         self.pool
@@ -885,7 +828,7 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         let query = sqlx::query_as::<_, DBScoreValue>(
             "SELECT score, value FROM sorted_set_storage WHERE namespace = $1 AND key = $2 AND score BETWEEN $3 AND $4 ORDER BY score ASC;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(min)
         .bind(max);

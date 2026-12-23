@@ -1,12 +1,13 @@
 import {
-  "golemcloud/golem_sdk/async-core" @async-core,
-  "golemcloud/golem_sdk/gen/wit_bindgen_export_lower" @wit_bindgen_export_lower,
-  "golemcloud/golem_sdk/interface/golem/api/host" @host,
-  "golemcloud/golem_sdk/interface/golem/api/oplog" @oplog,
-  "golemcloud/golem_sdk/interface/golem/core/types" @types,
+  "golemcloud/golem_sdk/async-core",
+  "golemcloud/golem_sdk/gen/wit_bindgen_export_lower",
+  "golemcloud/golem_sdk/interface/golem/api/host",
+  "golemcloud/golem_sdk/interface/golem/api/oplog",
+  "golemcloud/golem_sdk/interface/golem/core/types",
 }
 
 warnings = "-44-unused_value-declaration_unimplemented"
+
 supported_targets = "+wasm+wasm-gc"
 
 // BEGIN generated backend
@@ -17,10 +18,8 @@ import {
 // END generated backend
 
 // BEGIN generated backend
+
 options(
-  targets: {
-    "ffi.mbt": ["wasm"],
-    "ffi_gc.mbt": ["wasm-gc"],
-  },
+  targets: { "ffi.mbt": [ "wasm" ], "ffi_gc.mbt": [ "wasm-gc" ] },
 )
 // END generated backend

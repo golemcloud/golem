@@ -1,7 +1,7 @@
 # Using In-Memory Turso from Rust
 
 The currently proven configuration runs Turso's pure-Rust in-memory database inside a
-`wasm32-wasip2` Golem agent. It proves local SQL execution, not Turso Cloud connectivity,
+`wasm32-wasip2` Golem actor. It proves local SQL execution, not Turso Cloud connectivity,
 file-backed persistence, or automatic database snapshotting.
 
 ## Add the dependency
@@ -73,10 +73,10 @@ impl TursoAgent for TursoAgentImpl {
 ## Limitations
 
 - `IoBackend::Memory` stores the whole database in WebAssembly linear memory. The database, query
-  results, caches, and the agent itself share the account's per-agent memory limit. Inspect it with
+  results, caches, and the actor itself share the account's per-actor memory limit. Inspect it with
   `golem account limits show`.
-- This pattern creates a fresh database per invocation and uses no agent disk. It does not prove
+- This pattern creates a fresh database per invocation and uses no actor disk. It does not prove
   durable database state, recovery, file-backed Turso, or remote Turso service access.
 - Treat this as an experimental option and keep an integration test around the SQL operations the
-  agent depends on. Prefer embedded SQLite for the documented file-backed and snapshot-integrated
+  actor depends on. Prefer embedded SQLite for the documented file-backed and snapshot-integrated
   paths, or an external database for shared data.

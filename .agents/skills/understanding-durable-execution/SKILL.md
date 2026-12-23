@@ -19,6 +19,8 @@ model), `streams.md` (durable streams and streaming invocations), `tools.md` (to
 and entity bodies), `retries.md` (in-function versus trap-based retries), and
 `filesystem-inspection.md` (exact-path live reads beside invocations and generation-pinned production).
 
+For tool clients, distinguish native async nested `invoke-and-await` from independent top-level `trigger` and `schedule`. Abandoning a pending nested call cancels its operation; dropping an accepted invocation handle or abandoning its wait only detaches observation. Middleware retains its separate `underlying-tool` and `underlying-invoke-result` operation resources, including explicit `get` and `cancel`. Read `reference/tools.md` for attachment pumping and ownership rules.
+
 ## Three axioms
 
 1. **Replay is deterministic by construction.** The guest is a deterministic function of its
@@ -131,6 +133,9 @@ wake is persisted as a scheduler action before automatic suspension (`worker/sus
 `WakeupScheduler::sleep_until`), and the shard-keyed `RunningWorkers` index is updated
 synchronously so a crash/reshard can enumerate workers with pending work
 (`worker/status_flusher.rs`). The status blob cache is an asynchronously flushed baseline only.
+
+Mid-invocation clean checkpoints capture a non-detached status at the committed boundary, then run the existing checkpointer through `WorkerTasks::spawn_metadata` (`worker/persistence.rs::checkpoint_status_mid_invocation`). The caller awaits the task, but storage keeps progressing if the Store stops being polled or the waiter is dropped. Otherwise a suspended Store can retain a database writer that the status actor needs while the invocation loop waits for that actor. Metadata admission refusal skips this best-effort checkpoint without an inline fallback; awaited task panics propagate. Retirement drains admitted metadata before stopping the actors. Checkpoint eligibility, throttling, serialization, deletion and shard-loss guards remain in `StatusCheckpointer`.
+
 Status, clean-checkpoint, invocation-result-index, and durable-stream-index cache namespaces include
 the current `Create.instance_id` (`AgentFingerprint`). Readers select them only after resolving the
 authoritative `Create` entry, while resident workers carry that fingerprint directly. A delayed
@@ -185,7 +190,74 @@ completion activates only the incarnation that created the promise, through
 `enqueue_exact_existing(.., Resume)`, after it releases the gate; it never creates an agent, and a
 missing or re-created agent is left alone.
 
-Keyed invocation admission checks fatal agent health inside the status actor's append job, after result-generation validation and before appending the pending entry. Acquiring a worker earlier does not authorize work after its constructor fails. A failed or exited agent refuses new immediate and scheduled methods without writing to its oplog. Generation changes return the caller to same-key result lookup first; recorded outcomes keep precedence. If failed health comes from recovery and a startup attempt is pending, ingress waits for that exact attempt's `WorkerLoaded` result without holding the lifecycle guard, then retries result lookup and admission. It does not wait for queued methods to finish or bypass the serialized health check. Keyless manual updates use their separate admission path so failed agents can still be repaired.
+The async guest `complete-promise` import retains its `WriteLocal` call in a Store-owned task. Dropping its guest future does not cancel the completion; the original accessor records delivery or discard. The task captures attribution and activity before yielding and captures authority before admitting remote work. Completed replay uses its recorded result without routing or promise-service calls. Incomplete replay retains its original `Start` and resolves the current owner, capturing live authority if repair must route remotely. First-write-wins, duplicate notification and removal exclusion remain in `PromiseService`.
+
+The async `create-promise` import also retains its `WriteLocal`, non-cancellable call in an attributed Store-owned task. It captures the creating agent and fingerprint before yielding. The original `Start` index determines the promise ID, including on incomplete repair; repair synchronizes live authority before storage creation. Completed replay returns the recorded ID without creating a storage entry. Dropping the guest future discards observation, not the retained creation.
+
+The async `golem:agent/host.create-webhook` import retains its non-cancellable `ReadRemote` call while the deployment lookup waits. Attribution and activity are captured before yielding. Fresh admission authorizes before `Start`; completed and incomplete replay preserve that decision. Completed replay returns the recorded URL without a deployment lookup, and incomplete repair uses the original `Start`. The original accessor records delivery or discard. Dropping the guest future does not cancel registration. URL construction and promise completion remain in their existing services.
+
+The async `golem:agent/host` imports `get-all-agent-types`, `get-agent-type` and `get-agent-type-by-agent-id` capture attribution, activity and environment before yielding. Enumeration and named lookup also capture the owner component revision. A non-cancellable Store-owned task retains each `ReadRemote` lookup and its retries. Completed replay returns the recorded schemas without a provider lookup; incomplete repair keeps the original `Start`. The original accessor encodes schemas and records delivery or discard. Dropping the guest future does not cancel the lookup. SDK-local registration enumeration remains synchronous.
+
+The async `lookup-agent-id` import retains both its type-lookup prelude and its keyed existence read in one attributed Store task. A successful prelude settles without a guest observation marker before the existence `Start`; a typed early result delivers through the prelude at the original accessor. The existence read authorizes View against the resolved owner and checks the stored canonical key without creating an agent. Completed existence replay bypasses the worker service, and incomplete repair keeps the original `Start`. Dropping the guest future abandons observation, not the retained lookup. Preparation errors release owned constructor inputs.
+
+Keyed invocation admission checks fatal agent health inside the status actor's append job, after result-generation validation and before appending the pending entry. Acquiring a worker earlier does not authorize work after its constructor fails. A failed or exited agent refuses new immediate and scheduled methods without writing to its oplog. Generation changes return the caller to same-key result lookup first; recorded outcomes keep precedence. If failed health comes from recovery and a startup attempt is pending, ingress waits for that exact attempt's `WorkerLoaded` result without holding the lifecycle guard, then retries result lookup and admission. It does not wait for queued methods to finish or bypass the serialized health check. Manual updates require the source instance to save a snapshot: dispatch and the serialized admission job refuse them for failed and exited agents before queueing, even with `disable_wakeup`. Dispatch refuses before it fetches the target revision's metadata, so a slow registry or a target that changes the agent's mode does not delay or replace the refusal. An unloaded agent whose failed start left a cached startup error gives the same refusal, not that error, when its repaired status is `Failed` or `Exited`. Error and exit entries that `Worker::add_and_commit_oplog` writes append and commit through the same actor queue, including recovery failures, so a failure queued first is published before manual admission checks health. An invocation rejection (`InvalidRequest` or `PermissionDenied`) appends its error directly, because it does not fail the agent. The status actor never acquires the lifecycle lock. A failed agent can recover with `revert` or an automatic update. Never-live agents refuse manual updates with `AgentNeverLive` before the status policy.
+
+Webhooks and promises of an owner are oplog records (`WebhookCreated`, `PromiseCreated`,
+`WebhookClosed`, `PromiseCompleted`, `WebhookGate`), folded into `AgentStatusRecord::{webhooks,
+promises, webhook_deliveries, finished_targets}` and one shared `next_webhook_or_promise_number`. A
+revert undoes the records in its deleted regions, but their numbers stay used. A delivery whose
+start a revert drops never runs and leaves its webhook; one whose finish it drops runs again and
+still counts. `webhooks` and `promises` keep only the open targets and the closed or used webhooks
+with a queued delivery. A promise finishes at its first send, and a webhook when it is closed or
+used and its last delivery left the queue. The finished record moves to `finished_targets`, ordered
+by the entry that finished it. A durable owner keeps the latest
+`invocation_results.finished_webhooks_and_promises_capacity` of them; an older one leaves the set,
+which then reports `evicted`. An ephemeral owner keeps every one. The status keeps each open
+webhook, open promise and queued delivery in a split field of its own (`wh:`, `pr:`, `wd:`) and the
+finished set in one field, so a status write that changes none of them writes the core only. The
+recovery predicate compares `latest_promise_send`, the `PromiseCompleted` entry of the latest first
+send, with `suspend_index`. The rebuildable webhook and promise index
+(`KeyValueStorageNamespace::AgentWebhookAndPromiseIndex`, one per fingerprint) holds every finished
+target of a durable owner. Its catch-up folds the oplog after its covered index in chunks with the
+same fold, and fails as expired when the oplog no longer keeps one of these entries other than the
+`Create` entry: a fold from the retained start would miss the creation of a target. It carries the
+open records to the next chunk in a field of their own (`open`), which a chunk writes only when its
+fold can have changed them, and records the close of a used webhook that finished in an earlier
+chunk. The `metadata` field holds only the coverage and the revert generation, so a lookup reads
+nothing that grows with the open records. A lookup answers only when the index covers the status and has its revert
+generation, so a revert resets the index. It goes with the cached status, as the invocation result
+index does. A webhook delivery (a `WebhookDelivery` pending invocation) and a promise send enter
+only through `Worker::send_to_owner`: it acquires the existing owner pinned to its fingerprint
+without creating it, checks a promise value against the schema in its `PromiseCreated` entry, and
+runs one status job (`StatusJob::AppendSend`) that checks the record (`send_decision`), appends and
+commits with `CommitLevel::Always` before it answers. When the status after the send tracks the
+owner for recovery and the current status does not (`send_starts_tracking`), the job adds the owner
+to `RunningWorkers` before the append, so a crash between the commit and the index write of the
+published status cannot lose the start. A failed index write fails the send before anything is
+stored. A send that the status refuses as unknown is answered in `send_to_owner` when the status
+evicted a finished record and the number is below the next number and names no open target: from the
+recent set, else from the index after one catch-up. An index that is still incomplete after the
+catch-up is a transient error, never `UnknownWebhook` or `UnknownPromise`. The send runs in a
+`TaskScope` bound to the owner's `WorkerTasks`, so a deletion or a final retirement stops it before
+the owner's oplog stops. After the commit it signals a running owner and requests, without awaiting,
+the start of a sleeping owner that is not failed. The first send to a promise wins; a later send is
+`PromiseAlreadySent` and requests the start again. The fold keeps the index of the `Suspend` entry
+of a suspended owner (`suspend_index`), and recovery after a shard assignment starts a suspended
+owner with a promise value after it, so a start lost after the commit is not lost for good. A
+never-live owner refuses a new send with `AgentNeverLive`. A delivery is deduplicated like keyed
+admission: the lookup reads every result of the owner before the upload, a known invocation ID with
+the same request appends nothing, another request is an `IdempotencyConflict`, a never-live owner
+and the webhook's record refuse a new delivery before its upload, and the job asks for a new lookup
+when the result generations changed or another send stored the delivery. A delivery or a promise
+value that the job refuses after its upload, whose job fails before its append
+(`SendAppendError::NotStored`, such as a failed index write), or whose lifecycle lock fails after
+the upload, deletes its upload (`Oplog::delete_raw_payload`); a failed append or commit keeps it
+(`SendAppendError::MaybeStored`), because its commit outcome is unknown. Unlike keyed admission, the job does not refuse a failed owner: the send is stored, the
+owner stays failed and is not started for it, also by recovery after a shard assignment
+(`has_pending_work_to_recover`), and ordinary invocations are still refused. A delivery leaves its
+webhook's pending count at its `AgentInvocationFinished` or its `CancelPendingInvocation`; only a
+removal of a delivery carries a `removal_reason`. Tests:
+`tests/webhooks_and_promises.rs`, `worker/state_actor/report_tests.rs::a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins`, `worker/status/tests.rs::a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used`, `worker/status/tests.rs::a_reverted_start_drops_a_delivery_and_a_reverted_finish_keeps_it`, `worker/status/tests.rs::finished_webhooks_and_promises_leave_the_status_for_a_bounded_recent_set`, `worker/status/tests.rs::a_send_starts_recovery_tracking_exactly_when_the_status_after_it_is_tracked`, `services/worker/tests.rs::webhook_and_promise_records_stay_out_of_the_core`, `services/worker/tests.rs::webhook_and_promise_index_resumes_across_chunks_and_keeps_a_later_close`, `services/worker/tests.rs::webhook_and_promise_index_is_rebuilt_after_a_revert`.
 
 Durable scheduling commits `PendingAgentInvocation { not_before }` in the target oplog before
 returning acceptance, without starting its guest. Local and remote guest calls use the same target
@@ -228,6 +300,8 @@ wake lost between the pending commit and the wake insert. A cancellation that co
 construction can leave a registered wake behind; its delivery finds no pending entry and is
 acknowledged without effect. A lost wake is not recovered while the target stays unloaded or stays
 resident without another construction.
+
+An ephemeral promise wait cannot suspend its agent. Its `ephemeral_max_sleep` deadline counts from the latest wait on that `PromiseHandle`. Older waits recheck the timestamp when their timers fire. Starting a wait on another promise does not extend the deadline. A guest that leaves host waits running and keeps re-awaiting the same promise can accumulate outstanding waits until completion, expiry or interruption.
 
 Two persistence steps matter for every crash window: **append** puts an entry in the oplog
 buffer; **commit** makes it recoverable (`commit_oplog_and_update_state(CommitLevel)`). The
@@ -473,10 +547,43 @@ revoked/reassigned shard, or an oplog write refused on the shard epoch), and ins
 reconstructing, that generation is retired — stopped without writing its status, dropped from
 this executor and never restarted — and the executor that now holds the shard reconstructs it.
 
+Memory admission compares the larger of measured usage and granted memory with the usable ceiling.
+After an idle-then-warm eviction pass reports any reclaimed bytes, it rechecks the atomic reservation
+every 10 ms for up to 150 ms, including a final check at the deadline, without another eviction pass.
+The cached probe and resident-page release can lag a stop; the eviction tally never grants capacity.
+No reclamation adds no wait. Persistent pressure returns to the startup backoff, or a growth refusal.
+Cancellation during this observation window owns no new reservation; successful admission returns
+its `MemoryGrant` without another await. The window bounds observation after eviction, not eviction
+duration or scheduler delay. Owner: `services/active_agents/admission/mod.rs`.
+
+Attachment writes and external durable-stream batches use the same window. A write retains its
+reservation across ordinary queue notifications, but terminal, fence and discard changes cancel it.
+Stream admission counts against the whole-attempt deadline. After admission returns, the host checks
+that deadline before interpreting a grant or refusal and before charging HTTP quota: expired
+admission returns `Timeout`, drops any grant and sends no request. Refusal before expiry returns
+`Unavailable`.
+
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a worker that is executing or
-holds non-durable in-memory work. A `WarmRunnable` eviction starts the worker again in a spawned
+holds non-durable in-memory work. Memory-pressure eviction owns its entire fence, stop or reopen,
+cleanup and restart sequence in an independent task; cancelling admission only stops waiting for it.
+The task does not belong to the victim's `WorkerTasks`, which stopping the victim can drain.
+`InvocationLoops::spawn_transaction` admits it under the same shutdown gate as worker construction.
+Shutdown refuses new transactions and joins admitted ones before draining worker metadata and oplogs.
+A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
-and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
+and only wait, and the start waits for memory admission. A revert also unloads the agent: it
+stops and retires the generation, and keeps pending the invocations that its dropped region did not
+start (`calculate_pending_invocations`). After the retirement the revert starts the replacing
+generation when that work is due (`AgentStatusRecord::needs_start`, shared with assignment
+recovery: a due pending invocation, a pending update, a promise value sent after the `Suspend` of
+a suspended agent, or a retained running or retrying invocation, but not a webhook delivery alone
+for a failed or exited agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
+update). A rejected cut starts it only when the revert stopped active execution. The start runs in
+the background behind a scheduled `StartPendingWork` that retries a failed start request. Both
+starts check `needs_start` again under the startup instance lock (`Worker::start_for_pending_work`),
+so they never resume an agent that was interrupted after the revert. A revert refused before it
+stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
+Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`). "Started" is durable:
 `Worker::begin_ephemeral_execution` commits a `Restart` entry under the instance mutex before any
@@ -601,7 +708,7 @@ The Wasmtime fork preserves limiter `Err` as an immediate trap. Golem returns `O
 
 The per-Store tracker retains a refusal until another admission attempt, ordinary growth failure, committed growth, instantiation or invocation entry. Terminal `GcHeapOutOfMemory<()>` uses it to distinguish `ExceededMemoryLimit` from `OutOfMemory`; absent a refusal, it is `OutOfMemory`. A guest GC allocation trap exits the component event loop before root completion or settlement, preserving the reason until classification. Primary exports, tool/middleware bodies and core instantiation retain typed memory failures. Collection reclaims objects without reducing allocated capacity. Heap doubling and collector headroom can still reject an allocation whose live bytes are below the plan limit; the limit applies to capacity.
 
-At the replay tail, the tracker synchronously enqueues `MemorySizeReconciled { bytes }` if allocation differs from the saved baseline, and enables subsequent `GrowMemory` recording under the same transition lock. The lifecycle actor orders the absolute reset before later deltas, including growth during reconstruction settlement. `Worker` owns the commit receipts through `MemoryAccounting` in `worker/residency.rs`, keyed by weak references to each tracker's transition identity. Publication and snapshot resets join that tracker's previous receipt before starting another cutover. Cancellation preserves the receipt and a failed commit remains authoritative for that tracker; a replacement Store does not inherit it. Receipt ownership retains no tracker or memory grants, and the next reconciliation prunes expired identities. A fresh, already-live primary enables growth recording when finalization enqueues its initial delta and awaits its commit before exposing the instance. Successful snapshot-only recovery and manual snapshot loading reset the baseline after the load, even when the cursor was already live. Snapshot recovery with a replay suffix waits for the normal replay-tail boundary. Both entries are replay-skippable accounting hints, not assertions that GC capacity must match on replay. Completed entity replay retains historical admission; an incomplete entity acquires its own live reservation before continuation.
+At the replay tail, the tracker synchronously enqueues `MemorySizeReconciled { bytes }` if allocation differs from the saved baseline, and enables subsequent `GrowMemory` recording under the same transition lock. The lifecycle actor orders the absolute reset before later deltas, including growth during reconstruction settlement. `Worker` owns the commit receipts through `MemoryAccounting` in `worker/residency.rs`, keyed by weak references to each tracker's transition identity. Publication and snapshot resets join that tracker's previous receipt before starting another cutover. Cancellation preserves the receipt and a failed commit remains authoritative for that tracker; a replacement Store does not inherit it. Reconciliation runs on an owned task (`MemoryAccounting::reconcile_on_owned_task`): a replaying accessor future that waits for the fair commit mutex could otherwise be granted it while recovery, which holds the Store and so blocks that future's event loop, waits for the same mutex. The task runs to completion after its caller is cancelled and can outlive its Store. It holds a registration of that Store's runtime append fence. The next Store seals the fence and waits for the task before it commits the oplog and fixes its replay horizon, and a revert seals it before it drains the lifecycle actor and reads the tip of the stopped oplog, so a late baseline is committed before the next Store reconciles or the revert cuts, never after. The task runs on the owner's metadata tracker, which the owner joins before it stops its state actors. Receipt ownership retains no tracker or memory grants, and the next reconciliation prunes expired identities. A fresh, already-live primary enables growth recording when finalization enqueues its initial delta and awaits its commit before exposing the instance. Successful snapshot-only recovery and manual snapshot loading reset the baseline after the load, even when the cursor was already live. Snapshot recovery with a replay suffix waits for the normal replay-tail boundary. Both entries are replay-skippable accounting hints, not assertions that GC capacity must match on replay. Completed entity replay retains historical admission; an incomplete entity acquires its own live reservation before continuation.
 
 If accounting starts inside a core initializer, the tracker captures its baseline even when the sample equals the saved baseline and needs no hint. Initializer growth remains unrecorded until enumeration. Final reconciliation records allocation above that sample whether primary live publication has happened or is still pending. Without an accounting sample, replay reconciliation emits no delta and live reconciliation uses the saved startup value. Primary finalization joins the generation's preceding accounting receipt, ends reconciliation once, and enqueues its residual through the lifecycle actor under the tracker transition lock. It retains the final commit receipt before awaiting; retries and forced resets join that receipt rather than repeating the delta, and failed receipts remain authoritative. The actor updates the startup requirement after committing even if the initiating caller was cancelled. Finalization never waits for live publication or native disposal, and entities do not enqueue primary memory hints.
 
@@ -949,6 +1056,36 @@ Read [native wait verification boundaries](../../../golem-worker-executor/native
 and [native wait observations](reference/testing-patterns.md#native-wait-observations-without-worker-hooks).
 
 ### Blobstore and filesystem guest observation
+
+`keyvalue.cache.vacancy.vacancy-fill` asynchronously acquires an outgoing value through a separate ReadLocal admission and its existing cancellable WriteRemote operation. It retains the vacancy's original permit without a new authorization decision. The vacancy is claimed before yielding and never becomes available again after cancellation; a retained claim, not a resource-table rep, marks the operation started. The outgoing value starts without a session. Only actual admission delivery transfers the operation session to it, before acknowledging delivery. Constructing or discarding an undelivered outgoing value therefore writes nothing. After delivery, dropping the outgoing value snapshots its body and runs the existing fill task, including a genuinely empty value. Acquisition alone writes nothing. Reconstruction preserves admission observation and reuses the original fill Start; completed replay performs no provider write. This changes neither liveness nor revocation, TTL or retry policy.
+
+`keyvalue.cache.get`, `keyvalue.cache.exists`, `keyvalue.cache.set`, `keyvalue.cache.get-or-set` and `keyvalue.cache.delete` admit asynchronously and return future-result resources. Their shared retained preparation captures the invocation and starts a separate ReadLocal admission call before authorizing the cache key and starting the cancellable operation: Read/ReadRemote for get and exists, Write/WriteRemote for set, both Read and Write/ReadRemote for get-or-set, Delete/WriteRemote for delete. Set snapshots bytes and length under the same body read lock before awaiting; extending or dropping the outgoing value afterward cannot change the captured write. The admission End and delivery marker record when the guest receives the resource; replay must reproduce that boundary before returning it. Only the resource's independently async getter calls storage, with one provider attempt and unchanged TTL behavior. Get-or-set returns occupied bytes, including empty bytes, or a vacancy that retains the original authorization permit for fill. Reconstruction recreates the vacancy without another provider read and preserves the existing fill and revocation policy. Dropping an acquisition or an unused resource cancels the operation without a provider call; dropping a pending getter disposes its provider, not a write or delete that already happened. Abandoning a published admission preserves its End and records discard, not a competing cancellation. Store teardown leaves unfinished work for repair rather than recording guest abandonment. Recovery reuses the admission and operation Starts that persisted; incomplete set or delete repair may repeat its effect. Completed replay returns the recorded optional bytes, bool or unit without calling storage. Cache denials retain their existing unprefixed trace.
+
+`keyvalue.eventual-batch.delete-many` is an async retained WriteRemote mutation. It captures the ordered keys, including duplicates, and authorizes Delete on every key before entering storage. Empty input still records a call and enters the provider. Its attributed continuation retains authorization, Start, provider work, contextual retries and End after the guest stops waiting. Successful live metrics count requested positions, including absent keys and duplicates; completed replay repeats neither storage nor metrics. Store loss leaves an incomplete call for repair under its original Start, which may repeat effects and adds no atomicity guarantee. Live and repaired denials preserve the raw prefixed trace. Delivery admission and error-resource construction use the original accessor.
+
+`keyvalue.eventual-batch.set-many` is an async retained WriteRemote mutation. Before its first await, it snapshots each input position's already-consumed body bytes. Ordered keys, duplicates, request lengths, retry input and successful metrics come from that same snapshot. It authorizes Write on every key before any provider attempt. Empty batches still record a call and enter storage. Its attributed continuation retains authorization, Start, provider work, contextual retries and End after the guest drops observation. Completed replay repeats neither storage nor metrics; incomplete repair retains the original Start and may repeat writes. It adds no atomicity or rollback guarantee. Live and repaired denials retain the raw prefixed trace. The original accessor admits delivery before constructing an error resource.
+
+`keyvalue.eventual-batch.keys` is an async cancellable ReadRemote import. It authorizes List on the bucket, not Read on each returned key. Provider waits and contextual retry backoff release the Store. Guest cancellation disposes the provider or retry wait; Store loss leaves the original Start incomplete for repair. The live provider vector is not sorted or deduplicated. Completed replay returns that recorded vector without entering storage again. Original-accessor delivery admission precedes returning the keys or constructing an error resource. Live and repaired denials preserve the raw prefixed trace.
+
+`keyvalue.eventual-batch.get-many` is an async cancellable ReadRemote import. It preserves the ordered keys, including duplicates, and authorizes Read on every key before entering storage. Empty input still records a call and enters the provider. Retries reuse the same owned keys and Start. Guest cancellation disposes the provider or retry wait; Store loss leaves the Start incomplete for repair. Completed replay uses recorded values without another provider call. After delivery admission, each present position receives its own consumable incoming-value resource, including duplicate keys and empty bytes; missing positions remain absent. Live and repaired denials preserve the raw error trace.
+
+`keyvalue.eventual.exists` and `keyvalue.eventual.get` are async accessor reads. They capture the bucket name, key and invocation identity before awaiting authorization or storage. Provider waits and contextual retry backoff release the Store. Guest cancellation disposes the pending read and records `Cancelled`; executor interruption leaves the original `Start` incomplete for repair. Completed replay does not query storage or authorize again. Live refusal and incomplete denied-Start repair keep the `key-value permission denied: ` prefix. Exists retains its debug-formatted error trace; get retains the raw trace. Get records exact bytes and distinguishes a missing value from a present empty value. Incoming-value and error resources are constructed only after delivery admission, before terminal observation is armed. The fully materialized get result needs no retained storage permit.
+
+`keyvalue.eventual.set` is an async retained mutation. It snapshots the outgoing value's already-consumed bytes once before awaiting or spawning. That snapshot supplies the request length, denied-call length, provider attempts and successful write metrics. The attributed continuation retains authorization, Start, storage, contextual retries and End after the guest stops waiting. Completed replay repeats neither storage nor metrics. Physical Store loss can leave an incomplete WriteRemote call, which reconstruction repairs under its original Start. Live and repaired denials keep the raw `key-value permission denied: ` trace. The original accessor admits delivery before constructing an error resource and arming observation.
+
+`keyvalue.eventual.delete` captures the bucket name, key and invocation identity before awaiting. Its attributed continuation retains authorization, Start, provider work, contextual retries and End after the guest stops waiting. Successful live deletion records one deleted object even when the key was absent, as before; completed replay repeats neither storage nor metrics. Physical Store loss can leave an incomplete WriteRemote call, which reconstruction repairs under its original Start. Live and repaired denials preserve the raw `key-value permission denied: ` trace. Delivery admission and error-resource construction use the original accessor.
+
+The blobstore reads `container-exists`, `get-container`, `container.has-object`, `container.object-info`, `container.get-data` and `container.list-objects` are async accessor imports. Authorization, provider waits and retry backoff release the Store, so sibling invocations can finish while a read is pending. Guest cancellation drops its provider future and records `Cancelled`; executor interruption leaves its `Start` incomplete for reconstruction. Completed replay consumes its recorded result without reading storage. An incomplete read reuses its original `Start`. Resource and stream construction follows delivery admission and precedes terminal-observer arming, with no await between construction and arming. Get-data retains the live authorization permit in its incoming-value entry. Listing records the complete names vector before exposing a finite snapshot stream; consuming or dropping that stream does not query storage. This read policy does not apply to mutations.
+
+`create-container` is an async accessor import with retained completion. It captures the import's invocation identity, attribution and tail activity before spawning a Store-owned continuation. That continuation owns authorization, Start admission, creation, timestamp readback, contextual retries and End. Dropping the guest future does not cancel it. An abandoned success drops its delivery token and records discard; an abandoned error still traps the Store task. The original import admits delivery before constructing the resource and arming observation. Physical Store loss can destroy the continuation; the service-owned entered mutation still settles its accounting, and reconstruction repairs the incomplete WriteRemote call under its original Start. Completed replay does not create again.
+
+`delete-container` follows the same retained-continuation policy. It captures resource limits and checks the container Delete permission before entering storage. The continuation owns deletion, contextual retries, the successful live deleted-object metric and End even when the guest stops waiting. Completed replay neither deletes nor charges the metric again. An incomplete WriteRemote repair can repeat deletion under the original Start; deleting an already absent container succeeds without another accounting refund. Its unit result needs terminal admission but no resource construction.
+
+`copy-object` and `move-object` also retain authorization, Start, provider work, contextual retries and End after the guest stops waiting. Copy requires source Read and destination Write; move also requires source Delete. Both keep the four original source/destination strings and admit the unit result on the original accessor. Completed replay makes no provider attempt. Incomplete WriteRemote repair can repeat the effect: when an earlier move removed the source, repair returns the existing missing-source error, even if the destination holds the moved bytes. It does not infer success from destination contents. Service-owned mutation accounting remains unchanged.
+
+`container.write-data` snapshots the outgoing value's already-consumed bytes once, before its first await. The same owned bytes determine the request length, denied-call length, provider retry input and successful write metrics. This is not a stream drain: callers must finish transferring the body before invoking write-data. Authorization, Start, provider work, contextual retries and End use a retained continuation, independent of the borrowed outgoing resource after entry. Later stream writes cannot change that snapshot. Completed replay repeats neither storage nor metrics. Incomplete WriteRemote repair rebuilds bytes through guest replay; Start records their length, not their contents.
+
+`container.delete-object` retains authorization, Start, provider work, contextual retries and End after guest cancellation. The continuation owns the container and object names, not the borrowed resource. Deleting a missing object still succeeds; completed replay repeats neither deletion nor metrics. Replay-resolution errors and errors while completing an allowed call keep their existing guest-error conversion. Authorization, Start, unknown provider outcomes, retry/backoff and final delivery failures still propagate as host errors. A softened failure has no fabricated End or delivery marker.
 
 Live blobstore reads in `durable_host/blobstore/{mod,container}.rs` select the composed
 `create_interrupt_signal()`. Provider completion has priority when both read branches are ready.
@@ -1324,12 +1461,14 @@ finalization, joins Store destruction and retained callbacks, then joins those c
 layers. These distinctions prevent an old owner from removing, reopening, or writing lifecycle
 state for its replacement without adding a second recovery path.
 
-The production shutdown token closes construction admission, fences oplogs and cancels worker
+The production shutdown token closes transaction admission, fences oplogs and cancels worker
 tasks through the `InvocationLoops` watcher before gRPC stops. `server.rs` waits for tracked
 shutdown work within `SHUTDOWN_GRACE`, then stops the server join set. This interval can therefore
 refuse requests even though the transport remains open. `wait_for_exit()` also stops worker roots
-and joins cleanup; it is an active drain, not a passive wait. Concurrent drain callers serialize,
-and a failed drain keeps registrations for retry.
+and joins cleanup; it is an active drain, not a passive wait. Worker construction and memory-eviction
+transactions admitted before shutdown finish before worker metadata and captured oplog layers close.
+An explicit drain also closes transaction admission without relying on external token cancellation.
+Concurrent drain callers serialize, and a failed drain keeps registrations for retry.
 
 On executor shutdown, the active-agent cache task removes its cached workers regardless of TTL.
 Each worker owns the service graph that owns the cache, so leaving the entries cached would
@@ -1603,7 +1742,7 @@ existing-only acquisition, reciprocal cold topologies, and reconciler graph shut
 
 Create admission is caller-specific even when construction is shared. After construction completes, `worker/acquisition.rs::ensure_created` checks exclusive followers, warm acquisitions and cold reloads against the original Create under the oplog lifecycle guard. Only the initiating caller whose attempt actually wrote Create gets the new-creation exemption; starting reconstruction does not qualify. That caller completes even if its shard left after Create committed; retirement then gives up the published worker. A caller's rejection never replaces shared construction success. Nonexclusive demand joins after owner-kind validation without taking the lifecycle guard, so maintenance does not block warm invocation acquisition. Exclusive Create without a matching supplied key returns `AgentAlreadyExists` (HTTP 409), even with identical overrides. With the same key, compare request kind, canonical key, the full caller record, environment overrides by name and config overrides by path: equal identity retains the original fingerprint; changed identity returns `CreateIdempotencyKeyConflict` (HTTP 422). Normalize incoming config through each stored override's projected schema, not current deployment defaults. Tracing context is not retry identity. If deletion wins exclusive admission, return a retryable routing error rather than an unknown-agent result; the retry can create after deletion removes the cached generation. The worker-service generates one internal key per logical create outside its routing retry closure; transport and shard retries retain that key and fingerprint. This key is independent of the user's Idempotency-Key. The gRPC preflight is absent; constructor startup and waiting remain separate from admission. Tests: `pre_create_single_flight_admits_each_caller_against_the_winner`, `exclusive_retry_after_partial_construction_uses_the_persisted_identity`, and `create_config_admission.rs::identical_keyed_record_config_retry_is_admitted`.
 
-RPC resolution is separate from reflection. `durable_host/rpc/host.rs::remote_agent_type` records a compact `RpcAgentTypeReference` in a non-cancellable `ReadRemote` call, `golem::rpc::wasm-rpc::resolve-agent-type`, before constructor validation and the upsert connection Start. It retains the type name, type ID and full implementer, including exact component revision and ownership fields; account metadata from a later fetch must not replace those recorded fields. Live execution and replay load that exact revision and find the schema by name, without rediscovering the current deployment or falling back to another revision. Create and get-by-ID retain their existing durable boundaries and record the reference inside their result; get-by-ID pins the existing agent's actual revision. Host validation and stream classification still use the full reconstructed schema. Explicit reflection retains full schema payloads. RPC reconstruction still depends on retaining the selected component metadata, as its stream classification already did.
+RPC resolution is separate from reflection. The async `upsert` and `lookup-agent-id` imports in `durable_host/rpc/host.rs` record a compact `RpcAgentTypeReference` through `golem/agent.rs::lookup_agent_type_access` with `rpc_agent_type_response`, in a non-cancellable `ReadRemote` call, `golem::rpc::wasm-rpc::resolve-agent-type`, before constructor validation and the upsert connection or keyed existence Start. This call is the type-lookup prelude of those imports. It retains the type name, type ID and full implementer, including exact component revision and ownership fields; account metadata from a later fetch must not replace those recorded fields. Live execution and replay load that exact revision and find the schema by name, without rediscovering the current deployment or falling back to another revision. Create and get-by-ID retain their existing durable boundaries and record the reference inside their result; get-by-ID pins the existing agent's actual revision. Host validation and stream classification still use the full reconstructed schema. Explicit reflection retains full schema payloads. RPC reconstruction still depends on retaining the selected component metadata, as its stream classification already did.
 
 Constructor validation is independent of keyed addressing. `ParsedAgentKey::canonical_constructor` validates typed parameters against the implementing schema without a length limit; only constructing an `AgentKey` enforces the 512-byte canonical key limit. Unkeyed and ephemeral targets serialize and decode the constructor directly, including remote dispatch. An ephemeral RPC proxy has a domain-separated logical identity derived from its constructor; that identity never addresses an instance. Each invocation still derives its actual target from its invocation owner key.
 
@@ -2037,8 +2176,8 @@ owner leaves by:
   of the key-value, indexed and scheduler schemas. An agent with a wake that is still due is not
   fully archived: a scheduled invocation is in the oplog, but its `WakeInvocation` row stays in
   the scheduler storage until its deadline, because nothing else loads an unloaded agent then.
-  The same holds for the other timers of an agent (`Resume`, `ExpireDurableStreamSession`,
-  `DeleteFinishedInvocation`).
+  The same holds for the other timers of an agent (`Resume`, `StartPendingWork`,
+  `ExpireDurableStreamSession`, `DeleteFinishedInvocation`).
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and
@@ -2119,7 +2258,10 @@ resolution without holding the guest. Only passive sibling-history waits release
 queued and running cursor work remains active through invocation settlement. It validates the operation's
 terminal kind; a cancellation cannot consume a successful result. If the recorded run never
 terminated it, continuation waits for the natural replay tail, then performs the live disposal
-under the original call. Durable input cancellation likewise waits outside cleanup drains and
+under the original call. A replayed cache-fill handle can outlive the Store's published transition
+to live. Its later drop repairs under that published authority without waiting for another
+invocation; completed entity replay stays non-live and cannot take this path.
+Durable input cancellation likewise waits outside cleanup drains and
 producer drop polling. An exact source terminal also satisfies input disposal, including a
 terminal supplied by session finalization without a consumer cancellation intent. Inspection
 consumes no guest read. Missing cancellation requires the normal published-live transition and
@@ -2471,6 +2613,22 @@ uniqueness. A replacement marker for a retained `End` then survives the next rec
 two visible markers for one `Start` remain corruption. Remote-transaction
 outcome cuts are still rejected. Test: `reverted_completion_marker_can_be_replaced_and_reconstructed`.
 
+### Quota reserve publication and reconstruction
+
+`golem:quota/types.reserve` is an async accessor import (`durable_host/quota/mod.rs`). Its capacity wait holds neither Store access nor the token terminal gate, so a sibling task or invocation can refund an existing reservation on the same token. A pending SDK borrow prevents destructive transfer, not receiver-side split or merge. Publication takes the terminal gate and debits current credit, not the credit snapshot captured before the wait.
+
+`reservation.commit` is also an async accessor import. It consumes the reservation and retains its token while preparing a `QuotaSettlement`. Preparation changes no shared refund or debt; publication applies it only after the End storage acknowledgement. Before terminal acceptance, cancellation abandons the settlement. After acceptance, the coordinator owns accounting even if the guest discards the result. Raw reservation drop leaves the full reservation charged and only deletes the resident handle.
+
+Reserve and commit drain and capture terminal context through `prepare_effect_completion` before acquiring the token gate. `complete_prepared_effect` must not use the Store until publication or abandonment releases the gate. A synchronous split or merge can hold the Store while waiting for that same gate; reacquiring the Store before publication would deadlock. Scope finishing and guest delivery happen after the coordinator receipt.
+
+The allocator's `QuotaGrant` stays refundable until the owned End coordinator establishes persistence. A failed acknowledgement does not prove absence: quota completion first settles admitted writes, then reads the outer oplog service under the original fingerprint. A matching End publishes the original single-use grant or settlement; definite absence abandons it. A settled ephemeral prefix may end before its unpersisted Start. Missing interior history, identity changes and conflicting terminals are not absence. Reads use the finite indexed-storage retry budget. The call already fails with the persistence error, so only its invocation stops. When the history cannot answer, `TerminalEffectRecovery` forfeits the effect (`ReservePublication::forfeit`, or dropping a commit settlement): the grant stays charged and the token keeps its previous interest, so indeterminate capacity is neither published nor refunded. Tool/custom completion callers do not opt into this quota reconciliation.
+
+Caller cancellation does not cancel an accepted writer: a successfully persisted reservation remains charged even if its result is discarded. `QuotaGrantDelivery` then keeps the funding lease alive until actual Wasmtime consumption, discard or Store teardown; it does not delay renewal, because a published debit may be reported as spent. Construct the reservation resource after accessor delivery admission and before arming the observer; a host-local guard that ends when the host future returns does not protect guest delivery. Token drop deletes its table entry without waiting for publication; the coordinator retains the token state it needs.
+
+Renewal waits only for unpublished accounting (`services/quota/mod.rs`). `UnpublishedGrants` admits each grant and prepared refund to the open cohort; a due renewal cuts that cohort and drains only the cohorts up to the cut, so refunds prepared during the drain do not extend it. The drain ends when they settle or at `renewal_settle_deadline`, halfway to lease expiry; the renewal then reports grants still pending as spent, and a refund that publishes after its lease renewed counts as spent, as with an epoch mismatch. A draining lease admits no grant. A waiter whose amount fits the draining lease stays pending without a capacity deadline and is served once the lease renews; other agents are not blocked past the deadline.
+
+Quota replay applies absolute credit in physical retained End order, including unclaimed terminals and tokens materialized later. Do not apply credit in host-resumption order or infer order from timestamps. Split and merge record operand identities and outcomes. Received tokens use durable observation identities; deterministic successor lineage is only for genuinely unbacked single-consumer local transfers. Backed observations override payload lineage, and a later local successor derives from that immediate materialized identity. Re-observing one persisted result must not alias the resulting tokens. Owners: `durable_host/quota/types.rs`, `replay_state/cursor/commit.rs`, `stream_transport.rs`. Runtime regressions: `tests/non_serial.rs` covers sibling refunds and local-transfer/split-merge reconstruction.
+
 ## Replay cursor, claims and strictness
 
 `ReplayCursor` (`replay_state/cursor.rs`) is the single chokepoint: `try_get_oplog_entry` reads
@@ -2491,6 +2649,14 @@ a later delivery cannot postpone the mismatch, since the changed guest may never
 If a sibling already drained that Start into retained history, reject the mismatch before
 waiting at the cursor's next delivery boundary: retained calls precede that boundary.
 This lets incompatible automatic updates fail instead of parking behind their own old history.
+When no `Start` has the invocation id at all, the next terminal of the claiming invocation
+(its `AgentInvocationFinished` or local `AgentInvocationFailed`, from the invocation boundaries)
+bounds the wait while the invocation's export has not returned: every delivery before that
+terminal still comes first, whichever invocation it belongs to, but a delivery after the
+terminal cannot postpone the divergence, because the cursor reaches it only after the guest call
+returns. A snapshot whose load makes the next
+invocation call something it did not call live therefore fails and falls back instead of
+hanging.
 
 **Invocation ids.** Scan-ahead alone cannot tell apart concurrent calls with the same function:
 their host tasks reach the claim in an order that depends on host scheduling (a replayed 600 s
@@ -3062,9 +3228,8 @@ pending entry (`ancestors_here`) and the raw `caller_waits` flag of the entry. T
 decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`): a request whose
 tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
 on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
-it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in a
-synchronous import (`HeldInvocations`, held by `upsert` while the created agent's constructor
-runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
+it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in an
+import (`HeldInvocations`, held by `upsert` while the created agent's constructor runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
 (or listed agent work runs, `AgentWorkWindow`) and the request would wait. Other immediate method
 and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
 invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
@@ -3404,7 +3569,8 @@ divergence: an `AgentInvocationStarted` waits for the replay driver; a terminal,
 `Cancelled`, delivery marker or host stream frame waits for the invocation that owns its `Start`;
 an `AgentInvocationFinished` or `AgentInvocationFailed` waits for its own open invocation. An
 invocation's terminal read and its settlement walk pass another invocation's
-`AgentInvocationSettled`, which only that invocation's close consumes. "Can still consume" ends
+`AgentInvocationSettled`, which only that invocation's close consumes. A passed sibling settlement
+does not stop the walk: the walking invocation's retained End and discard can follow that settlement. "Can still consume" ends
 when the other invocation's close begins (`OpenInvocation::begin_close`): an entry it left
 behind is then a divergence. Two recorded fields name the invocation of entries that are not `Start`s: the
 retry-policy entries (`SetRetryPolicy`, `RemoveRetryPolicy`) record the `DurableInvocationId` of
@@ -3492,7 +3658,7 @@ lent_scope_card_handles_are_refused_after_the_callee_export_return_live_and_afte
 
 ## Durable RPC exactly-once
 
-`wasm-rpc.get-by-id` binds the existing agent's recorded component revision and schema together with its fingerprint. Live binding authorizes against that recorded owner; method validation and stream classification must not use the type's current implementer. The durable result records the schema, type ID, environment and fingerprint. Completed replay reconstructs that binding without current-deployment resolution. A missing or wrong-type ID returns not-found without creation.
+`wasm-rpc.get-by-id` binds the existing agent's recorded component revision and schema together with its fingerprint. Live binding authorizes against that recorded owner; method validation and stream classification must not use the type's current implementer. The durable result records the schema, type ID, environment and fingerprint. Completed replay reconstructs that binding without current-deployment resolution. A missing or wrong-type ID returns not-found without creation. The import is async: the lookup, authorization and binding run in an attributed, non-cancellable Store task, and the original accessor delivers the resource. A not-found or denied result records its span finish in the `End` through `complete_access_deferred_with_span`. The post-`End` schema rebuild runs in `delivery.continue_with`, so its failure suppresses the armed delivery.
 
 Concrete durable client creation calls `Rpc::create_and_initialize` and waits for the child's
 recorded constructor outcome. Explicit creation requires `Invoke` on `Any` for the concrete child;
@@ -3502,7 +3668,10 @@ records success with the actual fingerprint, or a terminal constructor failure o
 refusal. Infrastructure errors and interruption leave the call incomplete. Repair reuses its
 Start and key. Completed replay returns the recorded success or failure without contacting the
 child; a reconstructed successful handle retains that fingerprint for existing-only reactivation.
-`wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and records a separate local binding call. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner.
+
+Async `wasm-rpc.upsert` retains its type-lookup prelude and connection in an attributed, non-cancellable Store task. It captures identity, environment and the owner's pinned metadata before yielding, then synchronizes authority at connection admission after the prelude. A grant revoked during preparation cannot create a target. Successful preludes settle host-internally without a guest observation marker; typed preparation errors deliver through the prelude at the original accessor. Durable targets retain the original Start-derived key, initialization wait, actual demand and recorded environment/fingerprint. Completed replay performs no creation; incomplete repair keeps its original Start. Ephemeral targets remain logical proxies. Dropping the guest future abandons observation, not the admitted work. Binding resources use the same accessor-owned transfer and cleanup as self binding.
+
+Async `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and retains a non-cancellable local binding call in an attributed Store task. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner. The original accessor constructs the resource after delivery admission. A tail-registered terminal-consumed hook transfers ownership on both normal delivery and cancellation of an already-lowered result; the cancelling guest must dispose that result. Abandonment before transfer queues resident cleanup against the captured invocation and span, with a span check before deleting a reused table rep. Completion observation still records delivery or discard independently of resource ownership.
 
 Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself; a schedule sends an empty tree), so replay and repair resend the recorded tree. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
 
@@ -4326,8 +4495,9 @@ the count against newer target history. The count skips the regions that earlier
 entries dropped, both when the cut is resolved and when `append_revert` recomputes it from the
 stopped oplog; a revert whose recomputed cut differs from the resolved one is stale. A dispatch
 of a resolution that an earlier dispatch already applied (the last `Revert` drops everything
-after the resolved cut, and no invocation started after it) succeeds without writing, so a
-repaired or retried revert reports the revert it applied. Resolution failures use the same
+after the resolved cut, and no invocation that was queued after it has started) succeeds without
+writing, so a repaired or retried revert reports the revert it applied. An invocation that the
+revert left pending and that started after it does not make the dispatch stale. Resolution failures use the same
 immutable rejected-call path as permission refusals: `Start.denial` freezes the error and `End`
 returns it. Recovery of either a completed failure or a rejected `Start` without `End` never
 resolves the target again or dispatches the revert.
@@ -4567,6 +4737,7 @@ the exemption until update success is committed, including after the pending des
 Clock-only execution does not guarantee pending card-transfer progress. Permission-sensitive calls
 still synchronize. Replay-transition/cleanup lock contention is not eliminated by this exemption.
 WebSocket connect/send/close use accessor bindings so their asynchronous work releases the Store.
+All three also have an async guest ABI. They capture invocation attribution and activity before spawning retained Store work. Dropping the guest observer does not cancel the effect or its durable outcome; deferred completion records delivery or discard at the guest boundary. Connect owns the socket and pool permit until delivery; an abandoned result releases both without inserting a guest resource. Resource construction precedes the completion marker at the original accessor terminal. Send and close capture a stable connection owner before yielding, including reconstruction metadata, so a dropped guest handle and a reused table slot cannot redirect retained work. Completed replay restores a Replay handle without opening a socket; incomplete repair retains the original Start and rechecks authority. Reconstruction policies and receive cancellation remain unchanged.
 WebSocket drop only removes local state and does not await boundary work.
 Concurrent completions may finish in any host order, but the guest observes
 them in exactly one order per run, and that order is recorded by the `CompletionDelivered` markers.
@@ -4613,7 +4784,7 @@ retains the effect's identity. The repair terminal lies after the running invoca
 Test: `completed_invocation_cache_drops_repair_inside_next_invocation`.
 
 A replayed websocket handle is reconstructed per handle while concurrent accessor calls race to
-use it. `connect` on replay installs `WebSocketConnectionEntry::Replay(Arc<Mutex<()>>)` — the
+use it. `connect` on replay installs an Arc-owned connection with `WebSocketConnectionState::Replay(Arc<Mutex<()>>)` — the
 per-handle reconnect gate — and every `send`/`receive`/`receive-with-timeout`/`close` on that
 handle goes through `ensure_websocket_connection_live_access` in
 `durable_host/websocket/client.rs`.
@@ -4621,12 +4792,10 @@ The helper takes the gate (racing the wait against the interrupt signal via `wai
 re-reads the entry *while still holding it* (`classify_reconnect_entry`), and only a call that
 still sees its own gate in the entry applies the policy. With an explicit
 `reconnect-automatically`, it proceeds to take one pool permit, run the handshake, and
-publish `Live` in a single store window re-verified against the current entry. A queued peer
+publish `Live` under the owner's short state mutex, re-verified against the current entry. A queued peer
 therefore re-reads the entry instead of independently reconnecting: a `Live` entry published by
 the leader means it uses that entry and takes no permit, and a `Terminal` entry fails with the
-recorded error. The handle's calls borrow the resource, so the guest cannot drop the handle while
-one of its calls queues on the gate, and a fresh table after reconstruction discards the queued
-call — a call holding the gate can only ever see its own replay incarnation in the entry, so a
+recorded error. Each call retains the owner independently of its guest resource borrow. Cancelling the guest future can release that borrow while retained send/close work still queues or reconnects. Dropping the handle removes only the table entry; the retained owner keeps its own socket and gate until its operations finish. A fresh Store after reconstruction discards resident work. A call holding the gate can only ever see its own replay incarnation in the owner, so a
 different incarnation is the `InconsistentReplayGate` invariant violation, never a reconnect. A
 failed handshake publishes its terminal through the same re-verified window
 (`mark_websocket_reconnect_failure_terminal`): it only terminally closes the handle when the
@@ -4849,6 +5018,8 @@ Recovery snapshot loads defer stream auth selection, including loads whose curso
 
 Secret handles carry stable environment, typed owner and secret ID, not a revision (`durable_host/secrets/types.rs`). Synchronous metadata reports `version: none`. Each new reveal authorizes against the handle environment's uncached current owner before a Current+Live read. Success records its selected revision, not plaintext; failure records no successful revision. Completed success replay rematerializes Fixed(recorded)+Historical and validates identity and type; a recorded error performs no registry read. Rotation can therefore change the next reveal of one held handle, while deletion returns typed Unavailable. Stream sends retain the existing Reveal/network/entity restrictions and Historical material reads. Tests: `scope_cards::one_secret_handle_selects_each_live_revision_and_replays_recorded_revisions`, the rotation test in `integration-tests/tests/agent_config/shared_agent_config.rs`, and the Rust/TS deletion tests in `shared_agent_config_live_mutation.rs`.
 
+Reveal is an async NotCancellable ReadRemote call. An attributed Store task retains its Start and terminal independently of the caller's await; dropping that await discards the result rather than cancelling revision selection. An incomplete Start selects Current during repair, while a recorded End pins its revision even without a delivery marker. Historical materialization finishes before encoding and delivery on the original accessor. Nested handles require Hold before recording success; infrastructure failures must retain the call's trap context. SDK borrows retain the outer handle across the await without holding its cell lock. Config acquisition and metadata remain synchronous. Tests in `non_serial.rs` cover sibling progress, rotation, persisted prefixes and observer drop; `scope_cards.rs` covers authorization and nested Hold.
+
 Async `golem:secrets/disguise` borrows the core secret resource independently of reveal. Its resolver checks Hold, not Reveal, and returns no material. Environment owners select `secret`; unsupported agent/tool-owned `principal-secret` and tool/entity egress contexts fail closed before bypass. Host-client resolution additionally checks network permission before the internal revision read and checks destinations on the selected revision even under operator authority or snapshot mode; destinations are never a `PermissionTarget`. Its value source is the environment-state cache (`get_agent_secret`, which clones only the entry at the path) only when that cache holds exactly the wanted revision of an environment secret, otherwise `get_agent_secret_revision` in live mode.
 
 P3 HTTP sends substitute stand-ins (`durable_host/http/egress.rs`, `p3/http/send/egress.rs`). The scan reads header values (whole or mid-value), the path and the query of the recorded head, never the body. Only a new live claim resolves them, inside `start_send`'s build closure after the network decision: each stand-in must be in the sender's table, the sender must hold the secret and reach the origin, and the origin must be a destination of the current revision. The `Start` records one `SecretSubstitution` per (secret, location) with that revision; a refusal is the send's recorded `HttpError` with its `golem-egress-auth: <kind>` text and charges no HTTP call, and a network denial of a send with stand-ins is egress-auth `network` instead of `HttpRequestDenied`. Values never enter a record: `convert_physical_send_request` substitutes them once into the physical request head before the first attempt (headers marked sensitive, path and query percent-encoded outside RFC 3986 unreserved), so every attempt sends the same head while the recorded head keeps the stand-in, and any transport `ErrorCode` text that contains a value is dropped. A value that cannot go to its location (a non-string secret, CR, LF or NUL in a header) fails the send there as a conversion `HttpError`, `internal-error("secret value is not valid in <location>")`, which no retry policy sees. A CONNECT request with a stand-in in its path or query fails the same way, because hyper-util logs at `warn` the path that it strips from a CONNECT request. Every resend re-decides its recorded substitutions only when it actually sends: the `Incomplete` resend records a refusal as its `HttpError`; a refused re-issue or Range resume in `resend_recorded_request` returns `Refused`, so the body ends and nothing is sent. Recorded entries are found by secret identity in the resend's own `Start`, never by position. Completed replay reads no secret. Tool and entity Stores, including native tool sends, refuse any stand-in as `hold`. Redirects are followed by the guest, so each hop is a new send. Tests: `scope_cards::secret_egress`.
@@ -4873,7 +5044,7 @@ are *entity bodies*: guest code in its own Wasmtime `Store` with **no oplog or c
 (`durable_host/entity.rs`). They record into the owner's oplog and share its `ReplayState`
 cursor (`OwnerExecution`, `worker/instance/mod.rs`).
 
-- `get_all_tools_model` and `get_tool_model` durably record a
+- `get_all_tools_access` and `get_tool_model_access` durably record a
   `SerializableToolDiscoverySnapshot`: the optional selected deployment revision plus ordered,
   per-import projected MCP observations, including empty tool lists and exclusions. Live selection
   chooses the latest deployment containing the running owner's component ID/revision, not the
@@ -5111,6 +5282,53 @@ cached_handle_reports_card_expired_after_its_lifespan,
 derive_from_a_card_that_expires_before_its_creation_records_card_expired,
 a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_revoked}`.
 
+Every `golem:permissions` import except `kernel-introspection` is an `async func`, registered
+`concurrent | trappable` (`permissions/{handles,inspect,derive,revoke,wallet}.rs`): the `id`,
+`parents` and `expires-at` accessors, `inspect-card`, `derive`, `derive-from-wallet`,
+`derive-scope`, `revoke-card`, `self-wallet`, `self-version` and `install-card`. Each async import
+reads or takes its handles in one import window, then runs its durable calls in a retained,
+attributed Store task (`retained_access`): sibling guest tasks run while it waits, and a guest
+that drops the import does not cancel the calls. A dropped `derive`, `derive-from-wallet`,
+`install-card` or `revoke-card` completes and keeps its effect; only the guest result is
+discarded. Each operation records exactly
+one guest completion marker, on the call whose result ends it. An accessor on a scope-card handle
+runs no durable call, and on a persistent handle its `card-liveness` call delivers. `inspect-card`
+decides first: a denial, a scope-card handle or an invalid handle ends the operation at the
+decision, and an allowed decision on a persistent handle settles host-internal
+(`settle_host_internal`) before the `card-liveness` call, which delivers. `self-wallet` and
+`self-version` deliver their own `ReadLocal` call. `self-wallet` creates its handles at delivery
+(`push_wallet_handles`): the handle of the lent scope card belongs to the attributed invocation and
+is held only while that invocation is still bound to the scope card; otherwise it is created
+retired. The wallet read (`call_coordinator.rs::active_agent_wallet_cards_snapshot_initiation`)
+holds the owner's card-event boundary in one worker task, without a Store window, and then applies
+the scope roots in one Store window only when the admitted scope card is unchanged. `derive`
+decides in a recorded call, resolves the parent's liveness, reads `WallClockNow` and delivers on
+`persist-derived-card`; `derive-from-wallet` does the same after its parent-selection decision.
+Every earlier call settles host-internal, and a refusal ends the operation on the call that refuses.
+`derive-scope` reserves its mint ordinal when the import is called, decides every parent, resolves
+the liveness of each persistent parent and creates the scope handle at delivery. `revoke-card`
+takes its handle at the call and delivers on its single `persist-revoked-cards` call.
+`install-card` takes its handle at the call, resolves liveness, decides, reads the clock for a
+template card and delivers on the transfer call. The install decision records whether the source
+card was in the owner wallet, and the live transfer start refuses a source card that the decision
+saw in the wallet and that has left it since. Tests: `tests/scope_cards/non_serial_imports.rs`.
+
+A lent scope card is decided in the `Start` of the `invoke-and-await` call that lends it. Whether
+a scope-card handle is held or retired follows card-event boundaries, and live execution and
+replay reach those at different points, so no guest-visible outcome may be read from that state
+outside a recorded call. Before any `Start`, the call refuses only a handle that is invalid or
+names no scope card (`permissions::LentScopeHandle::capture`), which depends on the resource
+table alone. A live call decides the lend at a synchronized card-event boundary, together with
+its target permission (`permissions::decide_scope_card_lend`, `concurrent/call/start.rs`): it
+refuses a handle that the attributed invocation does not hold, a card that the export return
+hid, and a card with a root in the owner's revoked set or an expired root. A refusal is the
+`Start`'s denial (`denied_rpc_request`), so the call records one `Start`, one `End` and one
+marker, dispatches nothing, and the guest gets `rpc-error::denied`; an allowed lend records the
+scope card in the request. Replay and incomplete repair claim the `Start` by its identity, take
+the recorded denial or the recorded scope card (`RpcCall::lending`) and never decide again. A
+call that lends no scope card records no lend. Tests:
+`tests/scope_cards/non_serial_imports.rs::{scope_card_lend_*, scope_card_lend_after_a_sibling_revoked_its_root_is_recorded_denied}`.
+
 Source transfer progress is status state, not an oplog scan. The fold keeps
 `AgentStatusRecord::source_card_transfers` (`worker/status/fields.rs::calculate_source_card_transfers`):
 per transfer ID the first `CardDerived` (linked by its `transfer_id`), queued `TransferStarted`
@@ -5246,23 +5464,25 @@ the guest-requested reason. It becomes `AgentError::DeterministicTrap` and is ne
 This rule does not change the retry-policy handling of generic `AgentError::Unknown` errors.
 Do not predicate retry policies on `is-idempotent`; the host no longer supplies that property.
 
-A failed durable call has two recovery paths (`durable_host/durability.rs`):
+A failed durable call has two retry paths (`durable_host/durability/retry/mod.rs`):
 
 - **In-function retry** re-runs the effect inside the same host call under the same `Start`.
-  `InFunctionRetryState::decide_retry_with_properties` allows it only when the function type is
-  `is_eligible_for_internal_retry` (`ReadLocal`/`ReadRemote`/`WriteLocal`/`WriteRemote`), the resolved
-  `NamedRetryPolicy` still permits an attempt, and the delay is ≤ `max_in_function_retry_delay`
-  or the call waits durably (an accessor call with a runtime activity on a durable agent outside
-  snapshotting mode, which waits on a runtime timer that the suspension coordinator treats as
-  passive). Each attempt appends and commits an
+  A transient failure can enter this loop for any of `ReadLocal`, `ReadRemote`, `WriteLocal`,
+  or `WriteRemote` unless the protocol excludes it. The resolved `NamedRetryPolicy` must permit
+  another attempt. The delay must fit `max_in_function_retry_delay` or, for a call that waits
+  durably, `MAX_DURABLE_RETRY_WAIT`. Each attempt appends and commits an
   `OplogEntry::Error { retry_from, retry_at, retrying_start_index, .. }` hint; repair of a
   `Start` left incomplete during the wait first waits the rest of the backoff until the
   `retry_at` that names it, which its `End` or `Cancelled` ends.
   RDBMS transaction statements bypass this loop: transaction membership and statement retry
   refusal belong to the RDBMS protocol, independently of incomplete-repair authorization.
-- **Trap-based retry** is the fallback (`FallBackToTrap`/`Exhausted` →
-  `try_trigger_host_trap_retry`): the invocation traps, `on_invocation_failure` produces a
-  `RetryDecision`, and the whole worker is reconstructed and replayed to `retry_from`.
+- **Trap-based retry** is the fallback when the controller returns `FallBackToTrap`. If the
+  invocation traps, `on_invocation_failure` decides whether to reconstruct the worker and replay
+  to `retry_from`. On `Exhausted`, the inline loop returns the failure for persistence.
+
+**Incomplete-call repair** is a separate decision during replay. `can_reexecute_on_incomplete_replay`
+allows a top-level call to repair its own `Start`. A child needs authorization from its protocol
+owner, which decides whether to repeat the effect or record typed resource loss.
 
 For a selected policy containing a `TimeBox`, the persisted retry state also carries the
 sequence's first-decision timestamp and a monotonic elapsed high-water mark. Policy evaluation
@@ -5270,15 +5490,14 @@ uses `max(previous_elapsed, now - started_at)`, so restart/replay and a backward
 cannot reset the elapsed budget. The first decision sees zero elapsed, and the canonical
 `elapsed >= limit` boundary gives up. Policies without a `TimeBox` retain their existing state.
 
-In-function retry is the large optimisation over trap-based reconstruction; a new or changed
-durable function must pick its `DurableFunctionType` with that eligibility in mind. Decision
-table and tests: `reference/retries.md`.
+See `reference/retries.md` for the retry rules and tests.
 
 ## Review checklist for executor changes
 
 1. Does every new nondeterministic host interaction go through `begin_durable_function` and a
-   `DurableCallSession`, with a `DurableFunctionType` chosen for both its incomplete-replay
-   re-execution and its in-function retry eligibility (the same predicate)?
+   `DurableCallSession`? Check two decisions independently:
+   - On a transient failure, do the protocol, retry policy and delay permit inline retry?
+   - On replay of an incomplete `Start`, is the call top-level or did its protocol owner authorize child repair?
 2. Does the replay path claim by identity and fail on missing `Start` rather than skipping?
 3. Is guest observation recorded (`CompletionDelivered`/`Discarded`) as the tail op of the host
    function, and is the replay boundary preserved?

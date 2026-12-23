@@ -211,6 +211,7 @@ fn leaf_paired() -> BoxedStrategy<(SchemaType, SchemaValue)> {
                     expected_use: 1,
                     last_credit: 0,
                     last_credit_at: Timestamp::now(),
+                    transfer_id: None,
                 }),
             )
         }),
@@ -586,12 +587,51 @@ fn union_discriminator_mismatch_is_reported() {
 }
 
 #[test]
-fn multimodal_list_of_variant_values_validates() {
-    // Multimodal is modelled as a list of tagged `variant` parts. Each part
-    // carries its alternative case index, and the outer `Role::Multimodal`
-    // marker is advisory metadata: validation uses the generic list/variant
-    // rules and allows repeated or missing modalities.
-    let variant = SchemaType::variant(vec![
+fn secret_schema_rejects_plaintext_value() {
+    let ty = SchemaType::secret(SecretSpec::default());
+    let graph = SchemaGraph::anonymous(ty.clone());
+
+    let errors = validate_value(
+        &graph,
+        &ty,
+        &SchemaValue::String("plaintext-secret".to_string()),
+    )
+    .expect_err("plaintext must not validate as a secret handle");
+
+    assert_eq!(errors.len(), 1);
+    assert!(matches!(
+        &errors[0],
+        ValueError::ShapeMismatch { expected, found, .. }
+            if expected == "secret" && found == "string"
+    ));
+}
+
+#[test]
+fn secret_category_mismatch_is_reported() {
+    let ty = SchemaType::secret(SecretSpec {
+        inner: Box::new(SchemaType::string()),
+        category: Some("api-key".to_string()),
+    });
+    let graph = SchemaGraph::anonymous(ty.clone());
+    let value = SchemaValue::Secret(SecretValuePayload {
+        secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: crate::schema::schema_value::SecretOwner::Environment,
+        config_key: Some(vec!["secret".to_string()]),
+        resolved_at: Timestamp::new(0, 0).unwrap(),
+        category: Some("password".to_string()),
+    });
+
+    let errors = validate_value(&graph, &ty, &value)
+        .expect_err("secret category must match the schema category");
+    assert_eq!(
+        errors[0].to_string(),
+        "secret value at  expected category `api-key`, found `password`"
+    );
+}
+
+fn multimodal_part() -> SchemaType {
+    SchemaType::variant(vec![
         VariantCaseType {
             name: "caption".to_string(),
             payload: Some(SchemaType::string()),
@@ -602,8 +642,28 @@ fn multimodal_list_of_variant_values_validates() {
             payload: Some(SchemaType::string()),
             metadata: Default::default(),
         },
-    ]);
-    let mut ty = SchemaType::list(variant);
+    ])
+}
+
+#[test]
+fn multimodal_variant_value_validates() {
+    let mut ty = multimodal_part();
+    ty.metadata_mut().role = Some(crate::schema::metadata::Role::Multimodal);
+    let graph = SchemaGraph::anonymous(ty.clone());
+    let value = SchemaValue::Variant(VariantValuePayload {
+        case: 0,
+        payload: Some(Box::new(SchemaValue::String("hello world".to_string()))),
+    });
+    validate_value(&graph, &ty, &value).expect("multimodal scalar body must validate");
+}
+
+#[test]
+fn multimodal_list_of_variant_values_validates() {
+    // Multimodal is modelled as a list of tagged `variant` parts. Each part
+    // carries its alternative case index, and the outer `Role::Multimodal`
+    // marker is advisory metadata: validation uses the generic list/variant
+    // rules and allows repeated or missing modalities.
+    let mut ty = SchemaType::list(multimodal_part());
     ty.metadata_mut().role = Some(crate::schema::metadata::Role::Multimodal);
     let graph = SchemaGraph::anonymous(ty.clone());
     let value = SchemaValue::List {

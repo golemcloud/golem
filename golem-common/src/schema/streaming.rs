@@ -45,7 +45,7 @@ fn union_branch_index(
     path: &[StreamValuePathStep],
     tag: &str,
 ) -> Result<u32, String> {
-    let current = schema_type_at_path(graph, root, path)?;
+    let current = schema_type_at_path(graph, root, path, "pinned schema")?;
     let SchemaType::Union { spec, .. } = current else {
         return Err("union value path does not match the pinned schema".to_string());
     };
@@ -57,10 +57,43 @@ fn union_branch_index(
     u32::try_from(index).map_err(|_| "union branch index does not fit in u32".to_string())
 }
 
+/// Returns the declared element without resolving its references. Only an untyped stream yields `None`.
+pub fn stream_element_schema<'a>(
+    graph: &'a SchemaGraph,
+    root: &'a SchemaType,
+    path: &[StreamValuePathStep],
+) -> Result<Option<&'a SchemaType>, String> {
+    stream_element_at_path(graph, root, path, "pinned schema")
+}
+
+/// Like [`stream_element_schema`], with invocation input diagnostics.
+pub fn input_stream_element_schema<'a>(
+    graph: &'a SchemaGraph,
+    root: &'a SchemaType,
+    path: &[StreamValuePathStep],
+) -> Result<Option<&'a SchemaType>, String> {
+    stream_element_at_path(graph, root, path, "pinned input schema")
+}
+
+fn stream_element_at_path<'a>(
+    graph: &'a SchemaGraph,
+    root: &'a SchemaType,
+    path: &[StreamValuePathStep],
+    context: &str,
+) -> Result<Option<&'a SchemaType>, String> {
+    match schema_type_at_path(graph, root, path, context)? {
+        SchemaType::Stream { inner, .. } => Ok(inner.as_deref()),
+        _ => Err(format!(
+            "stream reference is not at a stream node in the {context}"
+        )),
+    }
+}
+
 fn schema_type_at_path<'a>(
     graph: &'a SchemaGraph,
     root: &'a SchemaType,
     path: &[StreamValuePathStep],
+    context: &str,
 ) -> Result<&'a SchemaType, String> {
     let mut current = root;
     for step in path {
@@ -119,7 +152,7 @@ fn schema_type_at_path<'a>(
                     .ok_or_else(|| "stream union path is out of range".to_string())?
                     .body
             }
-            _ => return Err("stream value path does not match the pinned schema".to_string()),
+            _ => return Err(format!("stream value path does not match the {context}")),
         };
     }
     graph
@@ -623,9 +656,69 @@ mod tests {
     use super::*;
     use golem_schema::schema::schema_value::UnionValuePayload;
     use golem_schema::schema::{
-        DiscriminatorRule, FieldDiscriminator, NamedFieldType, UnionBranch, UnionSpec,
+        DiscriminatorRule, FieldDiscriminator, NamedFieldType, SchemaTypeDef, TypeId, UnionBranch,
+        UnionSpec,
     };
     use test_r::test;
+
+    #[test]
+    fn stream_lookup_resolves_path_references_but_preserves_the_element_reference() {
+        let element = SchemaType::ref_to(TypeId::new("Item"));
+        let graph = SchemaGraph {
+            root: SchemaType::ref_to(TypeId::new("Root")),
+            defs: vec![
+                SchemaTypeDef {
+                    id: TypeId::new("Root"),
+                    name: None,
+                    body: SchemaType::map(
+                        SchemaType::string(),
+                        SchemaType::ref_to(TypeId::new("Values")),
+                    ),
+                },
+                SchemaTypeDef {
+                    id: TypeId::new("Values"),
+                    name: None,
+                    body: SchemaType::stream(Some(element.clone())),
+                },
+                SchemaTypeDef {
+                    id: TypeId::new("Item"),
+                    name: None,
+                    body: SchemaType::u32(),
+                },
+            ],
+        };
+        let entry = |side| [StreamValuePathStep::MapEntry { index: 3, side }];
+        assert_eq!(
+            stream_element_schema(&graph, &graph.root, &entry(StreamMapSide::Value)),
+            Ok(Some(&element))
+        );
+        assert_eq!(
+            stream_element_schema(&graph, &graph.root, &entry(StreamMapSide::Key)).unwrap_err(),
+            "stream reference is not at a stream node in the pinned schema"
+        );
+    }
+
+    #[test]
+    fn untyped_stream_is_distinct_from_an_invalid_path_or_non_stream() {
+        let graph = SchemaGraph::anonymous(SchemaType::option(SchemaType::stream(None)));
+        let root = &graph.root;
+        let path = [StreamValuePathStep::OptionSome];
+        assert_eq!(input_stream_element_schema(&graph, root, &path), Ok(None));
+        assert_eq!(stream_element_schema(&graph, root, &path), Ok(None));
+        assert_eq!(
+            input_stream_element_schema(&graph, root, &[]).unwrap_err(),
+            "stream reference is not at a stream node in the pinned input schema"
+        );
+        let invalid = [StreamValuePathStep::ResultOk];
+        assert_eq!(
+            input_stream_element_schema(&graph, root, &invalid).unwrap_err(),
+            "stream value path does not match the pinned input schema"
+        );
+        assert_eq!(
+            stream_element_schema(&graph, root, &invalid).unwrap_err(),
+            "stream value path does not match the pinned schema"
+        );
+    }
 
     fn union_with_stream_in_second_branch() -> SchemaType {
         let field = |name: &str, body| NamedFieldType {
@@ -677,6 +770,15 @@ mod tests {
             StreamValuePathStep::UnionBranch(1),
             StreamValuePathStep::RecordField(1),
         ];
+        assert_eq!(
+            stream_element_schema(&graph, &root, &expected_path),
+            Ok(Some(&SchemaType::u32()))
+        );
+        assert_eq!(
+            input_stream_element_schema(&graph, &root, &[StreamValuePathStep::UnionBranch(2)])
+                .unwrap_err(),
+            "stream union path is out of range"
+        );
 
         let encoded =
             encode_recursive_stream_value_with_schema(&value, &graph, &root, |_, path| {

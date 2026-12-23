@@ -35,6 +35,8 @@ use tracing::warn;
 pub enum ExactExistingDelivery {
     WakeInvocation(InvocationId),
     Resume,
+    /// Starts the agent only when its status leaves work that only a start runs.
+    StartPendingWork,
     CompletePromise(PromiseId),
 }
 
@@ -669,6 +671,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
                     .map_err(WorkerExecutorError::runtime)?;
             }
             ExactExistingDelivery::Resume => {}
+            ExactExistingDelivery::StartPendingWork => {
+                Worker::start_for_pending_work(worker).await?;
+                return Ok(true);
+            }
             ExactExistingDelivery::CompletePromise(promise_id) => {
                 let oplog_service = self.all.oplog_service();
                 let lifecycle = oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await;

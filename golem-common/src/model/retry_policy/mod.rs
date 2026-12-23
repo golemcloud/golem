@@ -21,7 +21,6 @@ mod protobuf;
 mod serde;
 #[cfg(test)]
 mod tests;
-mod wit;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -43,6 +42,44 @@ pub struct RetryConfig {
     pub max_delay: Duration,
     pub multiplier: f64,
     pub max_jitter_factor: Option<f64>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self::max_attempts_5()
+    }
+}
+
+impl RetryConfig {
+    pub fn max_attempts_3() -> RetryConfig {
+        Self {
+            max_attempts: 3,
+            min_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(1),
+            multiplier: 3.0,
+            max_jitter_factor: Some(0.15),
+        }
+    }
+
+    pub fn max_attempts_5() -> RetryConfig {
+        Self {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(2),
+            multiplier: 2.0,
+            max_jitter_factor: Some(0.15),
+        }
+    }
+
+    pub fn no_retries() -> RetryConfig {
+        Self {
+            max_attempts: 0,
+            min_delay: Duration::from_millis(0),
+            max_delay: Duration::from_millis(0),
+            multiplier: 1.0,
+            max_jitter_factor: None,
+        }
+    }
 }
 
 impl SafeDisplay for RetryConfig {
@@ -147,6 +184,17 @@ pub enum Predicate {
     True,
     /// A predicate that always evaluates to false.
     False,
+}
+
+/// The result of evaluating a predicate against the available retry properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredicateMatch {
+    /// The available properties satisfy the predicate.
+    Matched,
+    /// The available properties do not satisfy the predicate.
+    NotMatched,
+    /// A required property is absent and no operand decides the result.
+    MissingProperty,
 }
 
 #[derive(
@@ -286,7 +334,7 @@ pub enum RetryVerdict {
     Retry(Duration),
     /// The policy decided to give up (retries exhausted or not applicable).
     GiveUp,
-    /// An error occurred while evaluating the policy (e.g. missing property).
+    /// An error occurred while evaluating the policy (e.g. coercion failure).
     Error(RetryEvaluationError),
 }
 

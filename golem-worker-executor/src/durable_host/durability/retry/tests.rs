@@ -481,34 +481,49 @@ async fn elapsed_time_policy_returns_exhausted() {
     assert_eq!(ctx.retry_entries_appended, 0);
 }
 
-// WriteRemote is always eligible for in-function retry.
 #[test]
-async fn in_function_retry_eligible_for_write_remote() {
-    let mut ctx = MockDurabilityHost::new();
-    ctx.named_retry_policies = vec![NamedRetryPolicy {
-        name: "default".to_string(),
-        priority: 0,
-        predicate: Predicate::True,
-        policy: RetryPolicy::CountBox {
-            max_retries: 5,
-            inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(1))),
-        },
-    }];
-    let mut controller = make_retry_controller(&mut ctx, DurableFunctionType::WriteRemote).await;
+async fn transient_failures_retry_inline_for_all_top_level_function_types() {
+    for function_type in [
+        DurableFunctionType::ReadRemote,
+        DurableFunctionType::ReadLocal,
+        DurableFunctionType::WriteLocal,
+        DurableFunctionType::WriteRemote,
+    ] {
+        let mut ctx = MockDurabilityHost::new();
+        ctx.named_retry_policies = vec![NamedRetryPolicy {
+            name: "default".to_string(),
+            priority: 0,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 5,
+                inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(1))),
+            },
+        }];
+        let mut controller = make_retry_controller(&mut ctx, function_type.clone()).await;
+        assert!(
+            controller.can_reexecute_on_incomplete_replay(),
+            "{function_type:?}"
+        );
 
-    let result: Result<String, String> = Err("timeout".to_string());
-    let action = controller
-        .try_trigger_retry_or_loop_with_properties(
-            &mut ctx,
-            &result,
-            |_| HostFailureKind::Transient,
-            RetryProperties::new(),
-        )
-        .await
-        .expect("should not propagate error");
+        let result: Result<String, String> = Err("timeout".to_string());
+        let action = controller
+            .try_trigger_retry_or_loop_with_properties(
+                &mut ctx,
+                &result,
+                |_| HostFailureKind::Transient,
+                RetryProperties::new(),
+            )
+            .await
+            .expect("should not propagate error");
 
-    assert_eq!(action, InternalRetryResult::RetryInternally);
-    assert_eq!(ctx.trap_triggered_count, 0);
+        assert_eq!(
+            action,
+            InternalRetryResult::RetryInternally,
+            "{function_type:?}"
+        );
+        assert_eq!(ctx.retry_entries_appended, 1, "{function_type:?}");
+        assert_eq!(ctx.trap_triggered_count, 0, "{function_type:?}");
+    }
 }
 
 // Test 2: Fallback to trap when delay exceeds max_in_function_retry_delay
@@ -943,36 +958,6 @@ async fn decide_retry_for_named_policy_resets_stale_state_shape() {
         "stale retry state from a different policy shape must not exhaust the status policy; got {decision:?}"
     );
     assert_eq!(ctx.retry_entries_appended, 1);
-}
-
-// Test: is_eligible_for_internal_retry covers all DurableFunctionType variants
-#[test]
-fn eligibility_matrix() {
-    let cases = vec![
-        (DurableFunctionType::ReadRemote, true),
-        (DurableFunctionType::ReadLocal, true),
-        (DurableFunctionType::WriteLocal, true),
-        (DurableFunctionType::WriteRemote, true),
-    ];
-
-    for (ft, expected) in cases {
-        let ctx = MockDurabilityHost::new();
-        let controller = InFunctionRetryController::new(
-            ft.clone(),
-            ctx.durable_execution_state(),
-            KeyvalueEventualGet::FQFN,
-        );
-        assert_eq!(
-            controller.is_eligible_for_internal_retry(),
-            expected,
-            "ft={ft:?}"
-        );
-        assert_eq!(
-            controller.can_reexecute_on_incomplete_replay(),
-            expected,
-            "ft={ft:?}"
-        );
-    }
 }
 
 /// Bug B reproducer: when the in-function HTTP status retry exhausts

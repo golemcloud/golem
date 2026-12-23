@@ -52,10 +52,10 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
             .invocation_context
             .get(&span_id)
             .map_err(|err| anyhow!(err))?;
-        Ok(span
+        let start = span
             .start()
-            .ok_or_else(|| anyhow!("Span has no start timestamp"))?
-            .into())
+            .ok_or_else(|| anyhow!("Span has no start timestamp"))?;
+        Ok(crate::wasi_oplog::time::timestamp_to_instant(start))
     }
 
     async fn set_attribute(

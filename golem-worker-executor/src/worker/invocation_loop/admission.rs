@@ -226,9 +226,9 @@ impl AdmissionPolicy {
     ///   `await()` on it while it would wait is refused by [`Self::await_reenters`].
     /// - On a serial agent, any other request whose call tree lists the agent is a reentrant
     ///   call: every invocation of a serial agent waits for the one before it.
-    /// - A request whose call tree lists an invocation that `held` reports blocked in a
-    ///   synchronous import is a reentrant call: nothing of that invocation's Store runs until
-    ///   the import returns, and the import waits for the request.
+    /// - A request whose call tree lists an invocation that `held` reports blocked in an
+    ///   import is a reentrant call: that invocation does not progress until the import
+    ///   returns, and the import waits for the request.
     /// - On an agent that is not serial, a listed invocation that runs or settles, or listed
     ///   agent work while `agent_work_runs`, occupies the agent. A request that occupies it and
     ///   would wait is a reentrant call; one that would not wait is appended, and never counts
@@ -364,10 +364,10 @@ impl AdmissionPolicy {
     }
 }
 
-/// The invocations of an agent that wait in a synchronous host import, such as `upsert`
-/// waiting for the constructor of the agent it creates. No other code of the agent's Store runs
-/// until the import returns, so a call that descends from such an invocation and must start
-/// before the import returns never starts. The set is resident: it describes the running Store,
+/// The invocations of an agent that wait in a host import, such as `upsert` waiting for the
+/// constructor of the agent it creates. The invocation does not progress until the import
+/// returns, so a call that descends from such an invocation and must start before the import
+/// returns never starts. The set is resident: it describes the running Store,
 /// and a reconstructed Store starts with none.
 #[derive(Debug, Default)]
 pub struct HeldInvocations(std::sync::Mutex<std::collections::BTreeMap<InvocationId, usize>>);
@@ -382,7 +382,7 @@ impl HeldInvocations {
         }
     }
 
-    /// Whether one of `ancestors_here` is an invocation held in a synchronous import.
+    /// Whether one of `ancestors_here` is an invocation held in an import.
     pub fn holds_any(&self, ancestors_here: &BTreeSet<AncestorInvocation>) -> bool {
         let held = self.0.lock().unwrap();
         ancestors_here.iter().any(|ancestor| match ancestor {
@@ -392,7 +392,7 @@ impl HeldInvocations {
     }
 }
 
-/// An invocation held in a synchronous import; see [`HeldInvocations::hold`].
+/// An invocation held in an import; see [`HeldInvocations::hold`].
 pub struct HeldInvocation {
     held: std::sync::Arc<HeldInvocations>,
     invocation: InvocationId,
