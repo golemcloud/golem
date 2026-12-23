@@ -83,7 +83,7 @@ recovery scenario must produce a snapshot after every successful invocation.
 
 ### Snapshot Kind
 
-`kind` chooses what a periodic snapshot holds: `"application"` (the state that the strategy saves) or `"runtime-image"`. Without it, `Snapshot.custom` and `Snapshot.multipart` take `"application"`, because their strategies are custom code, and `Snapshot.define` takes `"runtime-image"`, because its schema derives the snapshot. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. Pass `kind` to `Snapshot.define`, `Snapshot.custom` or `Snapshot.multipart`, or use `Snapshot.runtimeImage` for an actor with no snapshot strategy:
+`kind` chooses what a periodic snapshot holds: `"application"` (the state that the strategy saves) or `"runtime-image"`. Without it, `Snapshot.custom` and `Snapshot.multipart` take `"application"`, because their strategies are custom code, and so does `Snapshot.define` when the implementation's `snapshot` strategy has a handwritten `save` or `restore`. `Snapshot.define` with schema-shaped state or `Snapshot.ref()` takes `"runtime-image"`, because its schema derives the snapshot. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. Pass `kind` to `Snapshot.define`, `Snapshot.custom` or `Snapshot.multipart`, or use `Snapshot.runtimeImage` for an actor with no snapshot strategy:
 
 ```ts
 snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.periodic("30 seconds") }),

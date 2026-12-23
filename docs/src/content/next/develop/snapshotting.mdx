@@ -24,10 +24,10 @@ Snapshotting also enables **manual actor updates** between incompatible versions
 Each language SDK can generate JSON saving and loading when the complete actor state has an explicit JSON-deserialization contract. Automatic loading is not generated for arbitrary state: use custom snapshotting when your SDK cannot deserialize the complete state.
 
 <Callout type="info">
-    By default, the automatic snapshots of these actors are **runtime images**, images of the actor's WebAssembly state. Custom save and load hooks select application snapshots. In TypeScript, Effect, Scala and MoonBit the generated JSON still serves manual snapshot-based updates. In Rust and Go, declare the `application` kind to use the generated JSON: without it, the save declines and a manual snapshot-based update fails. See [Choosing what a periodic snapshot holds](#choosing-what-a-periodic-snapshot-holds).
+    Without a declared kind, the automatic snapshots of these actors are **runtime images**, images of the actor's WebAssembly state, because only custom save and load hooks select application snapshots. The examples below therefore declare the `application` kind, so that their automatic snapshots hold the generated JSON. Without it, TypeScript, Effect, Scala and MoonBit still use the generated JSON for manual snapshot-based updates, while in Rust and Go the save declines and a manual snapshot-based update fails. See [Choosing what a periodic snapshot holds](#choosing-what-a-periodic-snapshot-holds).
 </Callout>
 
-These counters use the default JSON implementation, without custom byte encoding. Each example requests a snapshot after every successful invocation to make the behavior easy to try. This is an example schedule, not the server's default snapshotting policy; see [Configuring snapshot-based recovery](#configuring-snapshot-based-recovery) for other schedules.
+These counters use the default JSON implementation, without custom byte encoding, and declare the `application` kind. Each example requests a snapshot after every successful invocation to make the behavior easy to try. This is an example schedule, not the server's default snapshotting policy; see [Configuring snapshot-based recovery](#configuring-snapshot-based-recovery) for other schedules.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -43,6 +43,7 @@ These counters use the default JSON implementation, without custom byte encoding
           snapshotting: {
             state: z.object({ value: z.number() }),
             policy: { everyNInvocations: 1 },
+            kind: 'application',
           },
           methods: {
             increment: method({ input: {}, returns: z.number() }),
@@ -60,7 +61,7 @@ These counters use the default JSON implementation, without custom byte encoding
         });
         ```
 
-        Only the schema-defined `value` is saved. On restoration, the SDK decodes it into fresh state without calling `init`. A bare enabled policy without `state` requires a custom `save`/`load` pair.
+        Only the schema-defined `value` is saved. On restoration, the SDK decodes it into fresh state without calling `init`. A bare enabled policy without `state` and without a `snapshot` block takes runtime images; with `kind: 'application'`, it requires a custom `save`/`load` pair.
     </Tabs.Tab>
     <Tabs.Tab>
         Declare the saved value with `Snapshot.define(...)` and use a matching implementation strategy such as `Snapshot.ref()`:
@@ -75,6 +76,7 @@ These counters use the default JSON implementation, without custom byte encoding
           snapshotting: Snapshot.define({
             schema: Schema.Struct({ value: Schema.Number }),
             policy: Snapshot.policy.everyN(1),
+            kind: "application",
           }),
           methods: {
             increment: method({ input: {}, success: Schema.Number }),
@@ -101,7 +103,7 @@ These counters use the default JSON implementation, without custom byte encoding
         use golem_rust::{agent_definition, agent_implementation};
         use golem_rust::serde::{Deserialize, Serialize};
 
-        #[agent_definition(snapshotting = "every(1)")]
+        #[agent_definition(snapshotting = "every(1)", snapshot_kind = "application")]
         trait Counter {
             fn new(name: String) -> Self;
             fn increment(&mut self) -> u32;
@@ -138,7 +140,7 @@ These counters use the default JSON implementation, without custom byte encoding
         import zio.blocks.schema.Schema
         import scala.concurrent.Future
 
-        @agentDefinition(snapshotting = "every(1)")
+        @agentDefinition(snapshotting = "every(1)", snapshotKind = "application")
         trait Counter extends BaseAgent {
           class Id(val value: String)
           def increment(): Future[Int]
@@ -175,7 +177,7 @@ These counters use the default JSON implementation, without custom byte encoding
         If your actor struct derives `ToJson` and `@json.FromJson`, the SDK auto-generates JSON saving and a restoration factory.
 
         ```moonbit
-        #derive.agent(snapshotting="every_n(1)")
+        #derive.agent(snapshotting="every_n(1)", snapshot_kind="application")
         pub(all) struct Counter {
           name : String
           mut value : Int
@@ -209,7 +211,7 @@ These counters use the default JSON implementation, without custom byte encoding
 
         var Agent = golem.DefineAgent[ID](golem.Spec{
             Name: "Counter",
-            Snapshot: golem.SnapshotEveryN(1),
+            Snapshot: golem.SnapshotEveryN(1).WithKind(golem.SnapshotApplication),
         })
         var Increment = Agent.Method[golem.Unit, int64]("increment")
 
@@ -961,7 +963,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
         snapshotting: { policy: { periodicSeconds: 5 }, kind: 'runtime-image' },
         ```
 
-        Without `kind`, an implementation with a `snapshot` block (`save` and `load`, or only `load` next to a state schema) and the `multipart` form take `application`. A bare policy without hooks and a `state` schema without hooks take `runtime-image`. Declare `kind: 'application'` to keep the schema-derived snapshot for periodic snapshots.
+        Without `kind`, an implementation with a `snapshot` block (`save` and `load`, or only `load` next to a state schema) and the `multipart` form take `application`. A bare policy without hooks and a `state` schema without hooks take `runtime-image`. A `snapshot` block with only `save` is invalid. Declare `kind: 'application'` to keep the schema-derived snapshot for periodic snapshots.
 
         `kind` is also accepted next to `state` or `multipart`. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A kind needs `policy`, `state` or `multipart` next to it and an enabled policy: `{ kind }`, `{ periodicSeconds: 5, kind }` and `{ policy: 'disabled', kind }` are definition errors. The `multipart` form needs both hooks, also with `runtime-image`.
     </Tabs.Tab>
@@ -1053,7 +1055,7 @@ Without filesystem snapshots, automatic snapshots work only while the files are 
 
 ## Observability
 
-When using the default (JSON-based) snapshotting implementation, snapshot entries recorded in the oplog contain the serialized JSON state of the actor. This makes it easy to inspect actor state at any snapshot point for debugging purposes. A runtime image entry shows its kind, the component revision it belongs to, its base and its size, but not the image bytes.
+When an actor with `application` snapshots uses the default (JSON-based) snapshotting implementation, snapshot entries recorded in the oplog contain the serialized JSON state of the actor. This makes it easy to inspect actor state at any snapshot point for debugging purposes. A runtime image entry shows its kind, the component revision it belongs to, its base and its size, but not the image bytes.
 
 <Callout type="info">
     Snapshotting is also used when [updating actors](/next/develop/updating) across incompatible versions, allowing Golem to capture the actor's state before applying the update.
