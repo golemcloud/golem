@@ -103,7 +103,7 @@ where
 }
 
 pub(in crate::durable_host::p3::http) fn http_retry_properties<Ctx, U>(
-    _store: &impl DurableAccess<U, DurableP3<Ctx>>,
+    store: &impl DurableAccess<U, DurableP3<Ctx>>,
     method: &str,
     uri: &str,
     status_code: Option<u16>,
@@ -114,7 +114,13 @@ where
     Ctx: WorkerCtx,
     U: Send + 'static,
 {
-    RetryContext::http_with_response(method, uri, status_code, error_type)
+    let mut properties = RetryContext::http_with_response(method, uri, status_code, error_type);
+    store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .state
+            .enrich_retry_properties(&mut properties)
+    });
+    properties
 }
 
 pub(in crate::durable_host::p3::http) fn inline_retry_eligible_for_method<Ctx, U>(
@@ -160,10 +166,7 @@ where
                 || policy.policy.references_property("status-code")
         })
         .collect();
-    match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-        &status_policies,
-        &properties,
-    ) {
+    match NamedRetryPolicy::resolve(&status_policies, &properties) {
         Ok(policy) => policy.cloned(),
         Err(error) => {
             tracing::warn!(?error, "Failed resolving p3 HTTP status retry policy");

@@ -978,11 +978,9 @@ fn a_retry_policy_can_select_a_full_pending_bound() {
             user_policy.clone(),
         ];
         let selected = |properties: &RetryProperties| {
-            NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-                &policies, properties,
-            )
-            .unwrap()
-            .map(|policy| policy.name.clone())
+            NamedRetryPolicy::resolve(&policies, properties)
+                .unwrap()
+                .map(|policy| policy.name.clone())
         };
         assert_eq!(selected(&full), Some(user_policy.name.clone()));
         assert!(!user_policy.policy.is_bounded());

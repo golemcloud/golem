@@ -2528,6 +2528,118 @@ async fn standalone_native_http_cancel_keeps_context_usable_and_replays_a_bodyle
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
+async fn standalone_native_http_delayed_status_retry_keeps_selected_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = LocalHttpServer::serve(Router::new().route(
+        "/retry",
+        post({
+            let requests = requests.clone();
+            move |headers: http::HeaderMap, body: Bytes| {
+                let requests = requests.clone();
+                async move {
+                    let attempt = {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push((headers["idempotency-key"].clone(), body));
+                        requests.len()
+                    };
+                    let status = if attempt == 1 {
+                        http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        http::StatusCode::OK
+                    };
+                    (status, format!("attempt-{attempt}"))
+                }
+            }
+        }),
+    ))
+    .await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    fixture.environment.set_retry_policies(vec![
+        NamedRetryPolicy {
+            name: "get-only".into(),
+            priority: 30,
+            predicate: Predicate::True,
+            policy: RetryPolicy::FilteredOn {
+                predicate: Predicate::PropEq {
+                    property: "verb".into(),
+                    value: PredicateValue::Text("GET".into()),
+                },
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        },
+        NamedRetryPolicy {
+            name: "native-status".into(),
+            priority: 20,
+            predicate: Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            },
+            policy: RetryPolicy::CountBox {
+                max_retries: 1,
+                // The native call cannot wait durably; exceed the default 20 s inline limit.
+                inner: Box::new(RetryPolicy::Periodic(Duration::from_secs(21))),
+            },
+        },
+    ]);
+
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            "exchange",
+            &IdempotencyKey::fresh(),
+            ExchangeInput {
+                uri: server.url("/retry"),
+                body: "delayed-status-body".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
+    let result = call.result(&executor).await?;
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing delayed status retry result");
+    };
+    let PublicExternalToolResult::Success(result) =
+        PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("failed delayed status retry result");
+    };
+    assert_eq!(
+        result.result.unwrap().value(),
+        &SchemaValue::String("200|attempt-2|none".into()),
+        "the trap must retain the status policy instead of selecting the GET-only policy"
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, requests[1].0);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.1 == "delayed-status-body")
+        );
+    }
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(history.starts_of("http::client::send").len(), 1);
+    assert_eq!(
+        history.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        1
+    );
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
 async fn standalone_native_http_status_retry_reuses_nonempty_request_body_and_key(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

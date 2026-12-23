@@ -84,6 +84,10 @@ const REQUEST_BODY_RECORDING_WINDOW: usize = 4;
 /// the budget fall back to oplog loads, keeping resend memory bounded.
 const REQUEST_BODY_RESEND_CACHE_BYTES: usize = 256 * 1024;
 
+/// Time allowed for a finite upload to end before retrying an incomplete send.
+/// A writer that needs the response before closing must not block that retry forever.
+const REQUEST_BODY_TRANSPORT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Durable recorder and resend source for the outgoing request body of a p3
 /// `client::send`.
 ///
@@ -293,7 +297,7 @@ impl DurableRequestBody {
     /// failure, or unrecorded pulled frames refuse the resend.
     pub(super) fn can_replay_after_send_failure(&self) -> bool {
         let state = self.lock_state();
-        if state.recording_failed.is_some() {
+        if state.recording_failed.is_some() || state.pending_recordings != 0 {
             return false;
         }
         match &state.terminal {
@@ -358,6 +362,21 @@ impl DurableRequestBody {
         futures::future::poll_fn(|cx| self.poll_drain(cx)).await
     }
 
+    /// Give a finite upload time to finish, without waiting forever for a writer
+    /// that needs the response before closing. Accepted recordings finish before
+    /// the caller hands an incomplete send back to reconstruction.
+    pub(super) async fn drain_for_transport_retry(
+        &self,
+    ) -> Result<DurableRequestBodyDrainOutcome, tokio::time::error::Elapsed> {
+        let outcome = tokio::time::timeout(
+            REQUEST_BODY_TRANSPORT_DRAIN_TIMEOUT,
+            self.drain_to_terminal(),
+        )
+        .await;
+        self.recovery.settle_recordings().await;
+        outcome
+    }
+
     fn poll_drain(&self, cx: &mut Context<'_>) -> Poll<DurableRequestBodyDrainOutcome> {
         let mut state = self.lock_state();
         loop {
@@ -398,7 +417,10 @@ impl DurableRequestBody {
                     state.live_polled = true;
                     self.record_terminal(&mut state, RequestBodyTerminal::End);
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    state.park(cx);
+                    return Poll::Pending;
+                }
             }
         }
     }
@@ -2047,6 +2069,40 @@ mod tests {
         while body.has_pending_recordings() {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn terminal_body_waits_for_accepted_recordings_before_transport_retry() {
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
+        let oplog = FrameTestOplog::gated();
+        let durable = DurableRequestBody::new(
+            frame_body(vec![Frame::data(Bytes::from_static(b"upload"))], None),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        let (data, _) = collect_view(durable.replayer()).await;
+        assert_eq!(data, b"upload");
+        assert!(durable.has_pending_recordings());
+        assert!(durable.recovery.error().is_none());
+
+        assert!(
+            !durable.can_replay_after_send_failure(),
+            "a terminal body must not bypass recording settlement before a transport retry"
+        );
+        let drain = durable.drain_for_transport_retry();
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        oplog.fail_uploads();
+        drain.await.unwrap();
+
+        assert!(matches!(
+            durable.recovery.error(),
+            Some(WorkerExecutorError::RecoveryRequired { .. })
+        ));
+        assert!(!durable.can_replay_after_send_failure());
     }
 
     #[test]
