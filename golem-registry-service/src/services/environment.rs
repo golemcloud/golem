@@ -407,14 +407,6 @@ impl EnvironmentService {
             .map_err(|err| parent_application_error(err, application_id))
     }
 
-    /// Loads only the environment's ownership triple, **without** enforcing
-    /// `EnvironmentVerb::View`.
-    ///
-    /// This is for building the permission target of a *narrower*, resource-scoped grant
-    /// (by-path / by-name lookups), so that a caller holding only the resource permission is
-    /// authorized against the resource directly — matching the behaviour of the ID-based
-    /// lookups. The returned owner is always passed to a subsequent resource authorization
-    /// check; never return the `Environment` itself (or any non-ownership data) from here.
     /// The environment, without an access check.
     pub async fn get_unchecked(
         &self,
@@ -428,6 +420,14 @@ impl EnvironmentService {
             .try_into()?)
     }
 
+    /// Loads only the environment's ownership triple, **without** enforcing
+    /// `EnvironmentVerb::View`.
+    ///
+    /// This is for building the permission target of a *narrower*, resource-scoped grant
+    /// (by-path / by-name lookups), so that a caller holding only the resource permission is
+    /// authorized against the resource directly — matching the behaviour of the ID-based
+    /// lookups. The returned owner is always passed to a subsequent resource authorization
+    /// check; never return the `Environment` itself (or any non-ownership data) from here.
     pub async fn get_owner_unchecked(
         &self,
         environment_id: EnvironmentId,
