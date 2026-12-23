@@ -84,9 +84,13 @@ impl Session {
                 let (line, cut) = match read_whole_line(&input).await {
                     Ok(Some(line)) => line,
                     Ok(None) => break true,
-                    // As in bash, the unfinished command is dropped and a new prompt starts.
+                    // As in bash, the unfinished command is dropped and a new prompt starts,
+                    // unless a hang-up ended the shell meanwhile.
                     Err(Cancelled) => {
-                        self.execute_program(Work::Cancelled, output).await;
+                        let status = self.execute_program(Work::Cancelled, output).await;
+                        if self.ended {
+                            return status;
+                        }
                         continue 'commands;
                     }
                 };

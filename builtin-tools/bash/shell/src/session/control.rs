@@ -58,8 +58,10 @@ mod tests {
         Input(&'static str),
         Control(ControlItem),
         Wait,
+        /// The caller's stdin fails (see [`SessionInput::hang_up`]).
+        InputFails,
     }
-    use Step::{Control, Input, Wait};
+    use Step::{Control, Input, InputFails, Wait};
 
     /// How long a step waits: long enough for the shell to take its turns.
     const TURN: Duration = Duration::from_millis(100);
@@ -115,6 +117,7 @@ mod tests {
                             Input(text) => input.push(text.as_bytes()),
                             Control(item) => input.control(item),
                             Wait => tokio::time::sleep(TURN).await,
+                            InputFails => input.hang_up(),
                         }
                     }
                     std::future::pending::<()>().await;
@@ -234,6 +237,36 @@ mod tests {
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (0, "$ > $ next 130\n$ ", "\nexit\n")
         );
+    }
+
+    /// A file name that no other test uses.
+    fn unique_file(name: &str) -> String {
+        format!(
+            "/tmp/control-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    /// When stdin fails while the shell handles a cancel at the continuation prompt, the session
+    /// ends once: the EXIT trap runs once, as when stdin fails with no cancel. The default
+    /// prompt, which runs nothing, does not end the shell for it.
+    #[test]
+    fn a_stdin_failure_with_a_cancel_at_the_continuation_prompt_runs_the_exit_trap_once() {
+        let log = unique_file("exit-trap");
+        let setup = format!("unset PS1; trap 'echo ran >> {log}' EXIT\n").leak();
+        let run = session(vec![
+            Input(setup),
+            Input("for i in 1; do\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            InputFails,
+        ]);
+        let runs = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!((run.code, runs.as_str()), (129, "ran\n"));
     }
 
     /// Ctrl+C while `cat` waits for input stops it: the prompt returns, and `$?` is 130.
