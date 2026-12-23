@@ -59,7 +59,6 @@ struct LastFull {
 pub struct PendingImage {
     pub image: RuntimeImage,
     pub host_handles: Vec<HandleInfo>,
-    links: u32,
 }
 
 /// The compressed page bytes of `image`, which decide when a link has grown as large as its full
@@ -149,6 +148,7 @@ impl AgentImages {
             image: RuntimeImage {
                 binding,
                 base,
+                links,
                 memories,
                 globals: captured.globals,
                 tables: captured.tables,
@@ -159,7 +159,6 @@ impl AgentImages {
                 host_state: HostState::default(),
             },
             host_handles: captured.host_handles,
-            links,
         })
     }
 
@@ -198,7 +197,7 @@ impl AgentImages {
             }
             ImageBase::Link { base } => match &mut self.last {
                 Some(last) if last.index == base => {
-                    last.links = pending.links;
+                    last.links = pending.image.links;
                     last.link_bytes = bytes;
                 }
                 _ => self.last = None,
@@ -293,7 +292,7 @@ impl AgentImages {
                 self.last = Some(LastFull {
                     index: *full_index,
                     bases,
-                    links: (chain.len() - 1) as u32,
+                    links: last.links,
                     full_bytes: page_bytes(full),
                     link_bytes: if chain.len() > 1 { page_bytes(last) } else { 0 },
                 });

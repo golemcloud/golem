@@ -390,8 +390,8 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
 }
 
 /// An executor that did not capture an image restores it from the oplog alone, and its next
-/// image is a link on the restored one that a third executor restores in turn. The first
-/// executor is released, so no memory base it built survives into the second.
+/// image is a link on the full image of the restored chain that a third executor restores in
+/// turn. The first executor is released, so no memory base it built survives into the second.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]

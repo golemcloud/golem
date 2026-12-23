@@ -36,8 +36,9 @@ pub struct OplogConfig {
     pub default_snapshotting: SnapshotPolicy,
     /// What a periodic snapshot holds for an agent type that leaves the kind to the server.
     pub default_snapshot_kind: SnapshotKind,
-    /// How many runtime images follow a full image as links on the image before them, before
-    /// the next image is full again.
+    /// How many runtime images follow a full image as links on it, before the next image is
+    /// full again. The links are counted across restores. A link as large as its full image also
+    /// makes the next image full.
     pub runtime_image_links_per_full: u32,
     pub oplog_processor_snapshotting: SnapshotPolicy,
     /// Maximum number of oplog commits before the ForwardingOplog flushes
