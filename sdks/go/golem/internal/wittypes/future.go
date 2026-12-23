@@ -98,6 +98,13 @@ func (self *FutureReader[T]) ObserveWeak(notify func(T)) {
 		})
 }
 
+// KeepAlive makes a pending weak observation keep the export alive until the
+// export's closure returns. Call it before a goroutine waits for the outcome of
+// the observation; otherwise the export exits when nothing else can resume it.
+func (self *FutureReader[T]) KeepAlive() {
+	self.owner.KeepAlive()
+}
+
 // Notify the host that the FutureReader is no longer being used.
 func (self *FutureReader[T]) Drop() {
 	handle := self.handle.TakeOrNil()

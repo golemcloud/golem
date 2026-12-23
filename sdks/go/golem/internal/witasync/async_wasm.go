@@ -77,6 +77,9 @@ type taskState struct {
 	// closed records that the task exited, after which a weak observation
 	// cannot start.
 	closed bool
+	// keepWeak records that a goroutine may wait for a weak observation, after
+	// which a pending one keeps the unfinished task alive.
+	keepWeak bool
 }
 
 var state *taskState = nil
@@ -212,7 +215,7 @@ func callback(event0, event1, event2 uint32) uint32 {
 				contextSet(unsafe.Pointer(state))
 				return CALLBACK_CODE_YIELD
 			}
-			if state.pending == 0 && timer == timerNone && (state.done || !state.hasWeak()) {
+			if state.pending == 0 && timer == timerNone && (state.done || !state.keepWeak || !state.hasWeak()) {
 				state.closed = true
 				state.closeWeak()
 				cancelTimers()
@@ -295,6 +298,16 @@ func CurrentWeakOwner() WeakOwner {
 		return WeakOwner{}
 	}
 	return WeakOwner{state}
+}
+
+// KeepAlive records that a goroutine may wait for a weak observation of this
+// export. From then on, a pending observation keeps the export alive until its
+// closure returns. Without it, an export whose goroutines all block exits, and
+// the host reports that it produced no result.
+func (o WeakOwner) KeepAlive() {
+	if o.task != nil {
+		o.task.keepWeak = true
+	}
 }
 
 // ObserveWeak starts an observation only at its creating export's root.
@@ -577,10 +590,15 @@ func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
 	waitableJoin(subtask, s.waitableSet)
 	channel := make(chan uint32, 1)
 	s.await(subtask, waiter{channel: channel})
+	// The subtask itself keeps the task alive during this wait. A Done that
+	// calls KeepAlive must not keep it alive after the wait.
+	keepWeak := s.keepWeak
+	done := ctx.Done()
+	s.keepWeak = keepWeak
 	select {
 	case <-channel:
 		return STATUS_RETURNED, nil
-	case <-ctx.Done():
+	case <-done:
 		// The callback may already have removed this waiter and queued the
 		// response. Do not cancel a completed or subsequently reused handle.
 		if int(subtask) >= len(s.waiters) || s.waiters[subtask].channel != channel {

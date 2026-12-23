@@ -30,6 +30,7 @@ func SubtaskWaitContext(context.Context, uint32) (uint32, error) {
 type WeakOwner struct{}
 
 func CurrentWeakOwner() WeakOwner { return WeakOwner{} }
+func (WeakOwner) KeepAlive()      {}
 func ObserveWeak(WeakOwner, func() (uint32, int32), func() uint32, func(uint32, bool)) {
 	panic("golem: weak future observation requires WebAssembly")
 }

@@ -572,7 +572,9 @@ func (c *InvocationContext) baseContext() context.Context {
 // Deadline returns the deadline inherited from the invocation context.
 func (c *InvocationContext) Deadline() (time.Time, bool) { return c.baseContext().Deadline() }
 
-// Done closes when cancellation is delivered.
+// Done closes when cancellation is delivered. Once a handler asks for it, also
+// through a context derived from this one, a handler whose goroutines all block
+// waits for a cancel request instead of failing.
 func (c *InvocationContext) Done() <-chan struct{} { return c.baseContext().Done() }
 
 // Err returns context.Canceled after cancellation is delivered.

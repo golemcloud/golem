@@ -105,7 +105,7 @@ pub mod go_dep {
     // SDK's own go.mod does not reach the components that depend on it.
     pub const GO_PKG_MODULE: &str = "go.bytecodealliance.org/pkg";
     pub const GO_PKG_FORK: &str =
-        "github.com/golemcloud/go-pkg v0.2.4-0.20261223152726-6bb1781006cf";
+        "github.com/golemcloud/go-pkg v0.2.4-0.20261223165058-a37ac2bfa025";
 }
 
 pub mod effect_dep {
