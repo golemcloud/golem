@@ -1781,8 +1781,9 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     }
 
     async fn lend_scope_to_held_resources(&self, target: String) -> Result<bool, String> {
-        let scope_card = derive_scope_card();
+        let scope_card = derive_scope_card().await;
         crate::held_resources::HeldResourcesClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .hold_lent_scope_card()
             .await
