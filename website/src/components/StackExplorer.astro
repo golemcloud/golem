@@ -6,8 +6,8 @@ import StackDiagram from "./StackDiagram.astro";
 
 <section id="stack" class="frame pad" aria-labelledby="stack-title">
   <p class="kicker">Infrastructure</p>
-  <h2 id="stack-title">An entire cloud stack in two primitives.</h2>
-  <p class="lead">So simple to deploy and operate, even the agent that wrote your app can do it.</p>
+  <h2 id="stack-title">Add features without adding services.</h2>
+  <p class="lead">Much of what used to be infrastructure can now be ordinary application code.</p>
   <div class="explorer" role="radiogroup" aria-label="Explore infrastructure by service">
     {
       services.map((item, i) => (
@@ -56,7 +56,7 @@ import StackDiagram from "./StackDiagram.astro";
     }
   </div>
   <p class="payoff">
-    <strong>Actors and functions scale to zero.</strong>
+    <strong>Keep the app without keeping it running.</strong>
     Once all function calls finish and all actors unload, the app uses zero CPU and RAM. Your data stays
     in storage, including your actors’ SQLite files.
   </p>
