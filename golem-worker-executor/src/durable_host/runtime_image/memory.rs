@@ -16,27 +16,24 @@
 //!
 //! An agent keeps the bytes of each linear memory at two points: right after its core
 //! initializer, the base of full images, and at its last image, the base of the next link. A base
-//! is a shared copy of the memory's data image and the pages in which the base differs from it.
+//! is the data image of the memory's module and the pages in which the base differs from it.
 //!
-//! Wasmtime maps the data image of a memory copy-on-write. A page that the guest has not written
-//! since the instance was created still holds the data image's bytes, and
-//! [`super::pagemap::written_pages`] lists the pages that were written. Every page in which a base
-//! differs from the data image was written in the live memory before the base was taken, and a
-//! written page stays written, because the live memory is never mapped again. So a page that the
-//! pagemap does not list holds the same bytes in the live memory and in every base of the agent,
-//! and only the listed pages need a comparison or a copy.
-//!
-//! The data image is the same for every instance of a component, so one copy of it is shared by
-//! the agents of the component in this process. The copy is taken from the first instance, whose
-//! guest may already have written some pages; those pages are not the data image's, so each
-//! agent copies them from its own memory. Where the pagemap cannot be read, a base is a copy of
-//! the whole memory, and a link compares every page.
+//! Wasmtime maps the data image of a memory copy-on-write when it creates the instance, and the
+//! module keeps the image's bytes. A page that the guest has not written since then still holds
+//! the image's bytes, or zeros outside the image, and [`super::pagemap::written_pages`] lists the
+//! pages that were written. Every page in which a base differs from the data image was written in
+//! the live memory before the base was taken, and a written page stays written, because the live
+//! memory is never mapped again. So a page that the pagemap does not list holds the same bytes in
+//! the live memory and in every base of the agent, and only the listed pages need a comparison or
+//! a copy. A base reads the data image where the module keeps it, so the agents of a module share
+//! it and no base copies it. Where the pagemap cannot be read, a base is a copy of the whole
+//! memory, and a link compares every page.
 
 use super::codec::{PAGE, Pages};
 use super::pagemap::written_pages;
-use golem_common::base_model::diff::Hash;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::Arc;
+use wasmtime::snapshot::DataImage;
 
 /// The bytes of one page.
 pub type Page = [u8; PAGE];
@@ -45,72 +42,39 @@ pub type Page = [u8; PAGE];
 #[derive(Clone)]
 pub struct MemoryBase {
     byte_len: usize,
-    shared: Arc<SharedCell>,
-    /// The pages that differ from `shared`.
+    /// The bytes of every page that is not in `pages`.
+    under: Under,
+    /// The pages that differ from `under`.
     pages: HashMap<u32, Arc<Page>>,
-    /// Whether the pages that the pagemap does not list in the live memory hold this base's
-    /// bytes.
-    tracks_writes: bool,
 }
 
-/// A copy of a memory, which several bases may share.
-struct SharedImage {
-    /// The copied bytes. Zero pages are not written, so they cost no memory.
-    bytes: Box<[u8]>,
-    /// The pages that the guest had written when the copy was taken. The copy holds zeros there,
-    /// like every page past the data image, because a memory that grows over such a page later
-    /// gets a zero page.
-    written: Vec<u32>,
+#[derive(Clone)]
+enum Under {
+    /// The data image of the module, which the pages that the pagemap does not list in the live
+    /// memory still hold. Every page outside it is zero.
+    DataImage(Option<DataImage>),
+    /// A copy of the whole memory, taken where the pagemap cannot be read.
+    Copy(Arc<[u8]>),
 }
-
-/// The shared copy of one memory. The first caller that finds the cell empty takes the copy;
-/// the other callers for the same memory wait for it and share it.
-type SharedCell = OnceLock<SharedImage>;
-
-/// The memory that the shared data images belong to: the component's code, the core instance
-/// position and the memory index.
-pub type ImageKey = (Hash, u32, u32);
-
-/// The cells of the shared copies, by memory. The lock is held only to find or add a cell, never
-/// while a copy is taken, so the copy of one memory does not block another memory. The bases that
-/// share a copy hold its cell; the map holds only a weak reference.
-static SHARED: LazyLock<Mutex<HashMap<ImageKey, Weak<SharedCell>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl MemoryBase {
     /// The base of `memory`, a live memory whose guest has not run since its instance was
-    /// created except for the core initializer. `key` names the memory's data image.
-    pub fn initial(key: ImageKey, memory: &[u8]) -> MemoryBase {
-        let Some(written) = written_pages(memory) else {
+    /// created except for the core initializer. `image` is the data image that Wasmtime mapped
+    /// into it, `None` when it mapped none, or `Err` when Wasmtime cannot tell.
+    pub fn initial(memory: &[u8], image: Result<Option<DataImage>, String>) -> MemoryBase {
+        let (Some(written), Ok(image)) = (written_pages(memory), image) else {
             return MemoryBase::copy(memory);
         };
-        let cell = {
-            let mut cells = SHARED
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match cells.get(&key).and_then(Weak::upgrade) {
-                Some(cell) => cell,
-                None => {
-                    let cell = Arc::new(SharedCell::new());
-                    cells.retain(|_, cell| cell.strong_count() > 0);
-                    cells.insert(key, Arc::downgrade(&cell));
-                    cell
-                }
-            }
-        };
-        let shared = cell.get_or_init(|| SharedImage::new(memory, written.clone()));
         let page_count = memory.len() / PAGE;
         let pages = written
-            .iter()
-            .chain(&shared.written)
-            .filter(|page| (**page as usize) < page_count)
-            .map(|page| (*page, page_of(memory, *page as usize)))
+            .into_iter()
+            .filter(|page| (*page as usize) < page_count)
+            .map(|page| (page, page_of(memory, page as usize)))
             .collect();
         MemoryBase {
             byte_len: memory.len(),
-            shared: cell,
+            under: Under::DataImage(image),
             pages,
-            tracks_writes: true,
         }
     }
 
@@ -118,9 +82,8 @@ impl MemoryBase {
     fn copy(memory: &[u8]) -> MemoryBase {
         MemoryBase {
             byte_len: memory.len(),
-            shared: Arc::new(SharedCell::from(SharedImage::new(memory, Vec::new()))),
+            under: Under::Copy(Arc::from(memory)),
             pages: HashMap::new(),
-            tracks_writes: false,
         }
     }
 
@@ -136,19 +99,10 @@ impl MemoryBase {
     /// The pages of `current`, the live memory this base was made from, that may differ from this
     /// base, or `None` for every page.
     pub fn candidates(&self, current: &[u8]) -> Option<Vec<u32>> {
-        if self.tracks_writes {
-            written_pages(current)
-        } else {
-            None
+        match self.under {
+            Under::DataImage(_) => written_pages(current),
+            Under::Copy(_) => None,
         }
-    }
-}
-
-impl MemoryBase {
-    fn shared(&self) -> &SharedImage {
-        self.shared
-            .get()
-            .expect("a base holds a cell only after its copy was taken")
     }
 }
 
@@ -161,34 +115,21 @@ impl Pages for MemoryBase {
         if page >= self.byte_len / PAGE {
             return &ZERO;
         }
-        match self.pages.get(&(page as u32)) {
-            Some(bytes) => &bytes[..],
-            None => self.shared().bytes.page(page),
+        if let Some(bytes) = self.pages.get(&(page as u32)) {
+            return &bytes[..];
+        }
+        match &self.under {
+            Under::Copy(bytes) => bytes.page(page),
+            Under::DataImage(None) => &ZERO,
+            Under::DataImage(Some(image)) => (page * PAGE)
+                .checked_sub(image.offset())
+                .and_then(|start| image.bytes().get(start..start + PAGE))
+                .unwrap_or(&ZERO),
         }
     }
 }
 
 static ZERO: Page = [0; PAGE];
-
-impl SharedImage {
-    fn new(memory: &[u8], written: Vec<u32>) -> SharedImage {
-        let mut bytes = vec![0u8; memory.len()].into_boxed_slice();
-        for (to, from) in bytes
-            .as_chunks_mut::<PAGE>()
-            .0
-            .iter_mut()
-            .zip(memory.as_chunks::<PAGE>().0)
-        {
-            if from.iter().any(|byte| *byte != 0) {
-                to.copy_from_slice(from);
-            }
-        }
-        for page in &written {
-            bytes[*page as usize * PAGE..(*page as usize + 1) * PAGE].fill(0);
-        }
-        SharedImage { bytes, written }
-    }
-}
 
 fn page_of(memory: &[u8], page: usize) -> Arc<Page> {
     let mut bytes = [0u8; PAGE];

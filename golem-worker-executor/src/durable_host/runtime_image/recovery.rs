@@ -37,6 +37,7 @@ use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, Run
 use golem_common::model::agent::SnapshotKind;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
+use std::time::{Duration, Instant};
 use wasmtime::AsContextMut;
 use wasmtime::component::Instance;
 
@@ -85,24 +86,35 @@ pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
 ) {
-    let wasm_hash = {
-        let context = store.as_context();
-        let ctx = context.data().durable_ctx();
-        takes_runtime_images(ctx)
-            .then(|| {
-                ctx.component_metadata()
-                    .map(|component| component.wasm_hash)
-            })
-            .flatten()
-    };
-    let kept = wasm_hash.map(|wasm_hash| {
-        AgentImages::after_initializer(&mut store.as_context_mut(), instance, wasm_hash)
+    let takes_images = takes_runtime_images(store.as_context().data().durable_ctx());
+    let kept = takes_images.then(|| {
+        let started = Instant::now();
+        let images = AgentImages::after_initializer(&mut store.as_context_mut(), instance);
+        tracing::debug!(
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "Kept the bases of runtime images"
+        );
+        images
     });
     store
         .as_context_mut()
         .data_mut()
         .durable_ctx_mut()
         .runtime_images = kept;
+}
+
+/// How long each part of a restore took.
+#[derive(Debug)]
+pub(crate) struct RestoreTimes {
+    /// Reading and decoding the chain's entries and payloads.
+    pub read: Duration,
+    /// The images in the chain.
+    pub images: usize,
+    /// Recreating the held host resources.
+    pub recipes: Duration,
+    pub decode: Duration,
+    pub write: Duration,
+    pub state: Duration,
 }
 
 /// Why a selected image record did not restore.
@@ -134,7 +146,7 @@ pub(crate) async fn restore<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
     index: OplogIndex,
-) -> Result<(), RestoreFailure> {
+) -> Result<RestoreTimes, RestoreFailure> {
     let Some(mut images) = store
         .as_context_mut()
         .data_mut()
@@ -160,7 +172,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     instance: &Instance,
     index: OplogIndex,
     images: &mut AgentImages,
-) -> Result<(), RestoreFailure> {
+) -> Result<RestoreTimes, RestoreFailure> {
     let (binding, recorded) = {
         let context = store.as_context();
         let ctx = context.data().durable_ctx();
@@ -173,9 +185,12 @@ async fn restore_with<Ctx: WorkerCtx>(
             }
         }
     };
+    let started = Instant::now();
     let chain = read_chain(store, index, &binding, &recorded).await?;
+    let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
 
+    let started = Instant::now();
     let recipes = recipes::recipes::<Ctx>();
     let held = super::state::held_host_handles(&mut store.as_context_mut(), instance)
         .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
@@ -198,9 +213,10 @@ async fn restore_with<Ctx: WorkerCtx>(
     )
     .await
     .map_err(RestoreFailure::Miss)?;
+    let recipes_time = started.elapsed();
 
     let budget = memory_budget(store, instance);
-    let dropped = images
+    let restored = images
         .restore(
             &mut store.as_context_mut(),
             instance,
@@ -214,7 +230,7 @@ async fn restore_with<Ctx: WorkerCtx>(
 
     let mut context = store.as_context_mut();
     let ctx = context.data_mut().durable_ctx_mut();
-    for info in dropped {
+    for info in restored.dropped {
         if let Some(recipe) = recipes
             .iter()
             .find(|recipe| recipe.resource_type() == info.ty)
@@ -223,7 +239,14 @@ async fn restore_with<Ctx: WorkerCtx>(
         }
     }
     restore_host_state(ctx, &last.host_state);
-    Ok(())
+    Ok(RestoreTimes {
+        read,
+        images: chain.len(),
+        recipes: recipes_time,
+        decode: restored.decode,
+        write: restored.write,
+        state: restored.state,
+    })
 }
 
 /// The agent-wide host state of `ctx` that an image carries.
