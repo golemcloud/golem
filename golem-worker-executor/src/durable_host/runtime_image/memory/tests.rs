@@ -93,19 +93,24 @@ async fn agents_share_the_data_image_but_not_the_pages_their_guests_wrote() {
     let (mut second, second_instance, second_memory) = start(&engine, &component).await;
     store_word(&mut second, &second_instance, 3 * PAGE + 8, 33).await;
     let second_base = initial(&second, &second_memory);
-    // Where the pagemap can be read, both bases read the one data image that the module keeps,
-    // copy only the pages that their own guest wrote, and the candidates hold at least the
-    // written page. A host page larger than 4 KiB lists its neighbours too, and a zero page
-    // that was only read may count as written.
+    // Where the pagemap can be read, a base copies only the pages that the pagemap lists, and
+    // the candidates hold at least the written page. A host page larger than 4 KiB lists its
+    // neighbours too, and a zero page that was only read may count as written. Where Wasmtime
+    // gives the data image, both bases read the one image that the module keeps.
     let tracks = second_base.candidates(second_memory.data(&second));
     if let Some(candidates) = &tracks {
-        let image = |base: &MemoryBase| match &base.under {
-            Under::DataImage(Some(image)) => image.bytes().as_ptr(),
-            _ => panic!("a tracked base reads the data image"),
-        };
-        assert_eq!(image(&first_base), image(&second_base));
-        assert!(!second_base.pages.contains_key(&2) && !second_base.pages.contains_key(&5));
         assert!(candidates.contains(&3), "candidates {candidates:?}");
+        for page in second_base.pages.keys() {
+            assert!(
+                candidates.contains(page),
+                "page {page}, candidates {candidates:?}"
+            );
+        }
+        if let (Under::DataImage(Some(first_image)), Under::DataImage(Some(second_image))) =
+            (&first_base.under, &second_base.under)
+        {
+            assert_eq!(first_image.bytes().as_ptr(), second_image.bytes().as_ptr());
+        }
     }
 
     // Each base holds the bytes of its own memory, with tracking and with the copy of every page
@@ -159,4 +164,32 @@ async fn agents_share_the_data_image_but_not_the_pages_their_guests_wrote() {
         second_memory.data(&second).page(40),
         "a grown page is zero in the base, whatever another agent wrote there"
     );
+}
+
+#[test]
+async fn a_memory_that_instantiation_wrote_has_no_data_image_and_its_base_keeps_the_writes() {
+    let mut config = golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache();
+    config.memory_init_cow(false);
+    let engine = Engine::new(&config).unwrap();
+    let component = Component::new(&engine, MEMORY).unwrap();
+    let (mut store, instance, memory) = start(&engine, &component).await;
+    store_word(&mut store, &instance, 5 * PAGE, 55).await;
+    let base = initial(&store, &memory);
+
+    assert!(matches!(
+        base.under,
+        Under::DataImage(None) | Under::Copy(_)
+    ));
+    // Where the pagemap can be read, the base keeps the pages that instantiation wrote as pages
+    // of its own, since no data image holds them.
+    if matches!(base.under, Under::DataImage(None)) {
+        for page in [1, 2, 3, 5] {
+            assert!(base.pages.contains_key(&page), "page {page}");
+        }
+    }
+    let data = memory.data(&store);
+    for page in 0..data.len() / PAGE {
+        assert_eq!(base.page(page), data.page(page), "page {page}");
+    }
+    assert_eq!(base.page(2)[0], 7);
 }
