@@ -18,6 +18,21 @@ impl P3HttpSendSpan {
     pub(crate) fn claim_closure(&self) -> bool {
         !self.closure_claimed.swap(true, Ordering::AcqRel)
     }
+
+    /// The span of a response that a runtime image restore recreates. As after the replay of
+    /// the send, nothing claimed its closure yet.
+    pub(crate) fn restored(span_id: SpanId, persisted: bool, send_start_index: OplogIndex) -> Self {
+        Self {
+            span_id,
+            persisted,
+            send_start_index,
+            closure_claimed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn closure_is_claimed(&self) -> bool {
+        self.closure_claimed.load(Ordering::Acquire)
+    }
 }
 
 /// Deterministically derives the span id of a p3 send's

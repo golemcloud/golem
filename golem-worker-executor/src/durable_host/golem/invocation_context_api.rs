@@ -14,6 +14,7 @@
 
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::concurrent::record_released_resource_span;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{
     CallReplayOutcome, DurabilityHost, DurableCallSession, DurableFunctionType, DurableWorkerCtx,
     NotCancellable,
@@ -142,7 +143,7 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
                 trace_id: entry.trace_id.clone(),
                 span: parent.clone(),
             };
-            let result = self.table().push(parent_entry)?;
+            let result = self.table().push_resource(parent_entry)?;
             Ok(Some(result))
         } else {
             Ok(None)
@@ -321,7 +322,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             creation_index,
             finished: false,
         };
-        let result = self.table().push(entry)?;
+        let result = self.table().push_resource(entry)?;
         Ok(result)
     }
 
@@ -341,7 +342,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             .get(&self.state.invocation_state().current_span_id)
             .map_err(|err| anyhow!(err))?;
         let entry = InvocationContextEntry { trace_id, span };
-        let result = self.table().push(entry)?;
+        let result = self.table().push_resource(entry)?;
         Ok(result)
     }
 
@@ -361,9 +362,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 }
 
 pub struct SpanEntry {
-    span_id: golem_common::model::invocation_context::SpanId,
-    creation_index: Option<OplogIndex>,
-    finished: bool,
+    pub(crate) span_id: golem_common::model::invocation_context::SpanId,
+    pub(crate) creation_index: Option<OplogIndex>,
+    pub(crate) finished: bool,
 }
 
 fn guest_span_started<Ctx: WorkerCtx>(
@@ -530,8 +531,8 @@ async fn set_guest_span_attributes<Ctx: WorkerCtx>(
 }
 
 pub struct InvocationContextEntry {
-    trace_id: TraceId,
-    span: Arc<InvocationContextSpan>,
+    pub(crate) trace_id: TraceId,
+    pub(crate) span: Arc<InvocationContextSpan>,
 }
 
 impl From<golem_common::model::invocation_context::AttributeValue> for AttributeValue {

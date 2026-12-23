@@ -189,6 +189,7 @@ impl<Ctx: WorkerCtx> HostPollable for DurableWorkerCtx<Ctx> {
         // Only unclassify after the resource is really gone: reps are recycled by the
         // resource table, and a failed drop leaves the pollable live.
         self.state.p2_timer_deadlines.remove(&child_rep);
+        self.state.pollable_origins.remove(&child_rep);
 
         Ok(())
     }
@@ -307,8 +308,11 @@ fn is_suspend_for_sleep<T>(result: &Result<T, wasmtime::Error>) -> Option<jiff::
 }
 
 #[cfg(test)]
+// The tests push fake entries that no guest can hold, so they bypass the recipe guard.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::durable_host::runtime_image::resources::PushResource;
     use std::future::pending;
     use std::time::{Duration as StdDuration, Instant};
     use test_r::test;
@@ -333,10 +337,10 @@ mod tests {
         let (a, mut send_a) = tokio::io::duplex(8);
         let (b, mut send_b) = tokio::io::duplex(8);
         let a = table
-            .push(Box::new(AsyncReadStream::new(a)) as InputStream)
+            .push_resource(Box::new(AsyncReadStream::new(a)) as InputStream)
             .unwrap();
         let b = table
-            .push(Box::new(AsyncReadStream::new(b)) as InputStream)
+            .push_resource(Box::new(AsyncReadStream::new(b)) as InputStream)
             .unwrap();
         let pa = HostInputStream::subscribe(&mut table, Resource::new_borrow(a.rep())).unwrap();
         let pb = HostInputStream::subscribe(&mut table, Resource::new_borrow(b.rep())).unwrap();

@@ -31,6 +31,7 @@ use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
 use crate::durable_host::durability::{HostFailureKind, InternalRetryResult};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::HostInvocation;
@@ -82,7 +83,7 @@ impl<Ctx: WorkerCtx> HostInvocation for DurableWorkerCtx<Ctx> {
             ),
         };
         let id = OwnedInvocationId::new(owner, InvocationId(id.id.into()));
-        Ok(self.table().push(InvocationEntry { id })?)
+        Ok(self.table().push_resource(InvocationEntry { id })?)
     }
 
     async fn id(

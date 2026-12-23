@@ -41,7 +41,7 @@ impl<Ctx: WorkerCtx> HostError for DurableWorkerCtx<Ctx> {
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 
 pub struct ErrorEntry {
-    trace: String,
+    pub(super) trace: String,
 }
 
 impl ErrorEntry {

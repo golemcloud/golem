@@ -212,21 +212,37 @@ async fn restore_with<Ctx: WorkerCtx>(
     let held = super::state::held_host_handles(&mut store.as_context_mut(), instance)
         .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
     for info in &held {
-        if !recipes
+        let Some(recipe) = recipes
             .iter()
-            .any(|recipe| recipe.resource_type() == info.ty)
-        {
+            .find(|recipe| recipe.resource_type() == info.ty)
+        else {
             return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the core initializer holds a host resource at handle {} of instance {} that no \
                  recipe can delete",
                 info.index, info.instance
             ))));
-        }
+        };
+        recipe
+            .check_displaced(
+                store.as_context_mut().data_mut().durable_ctx_mut(),
+                info.rep,
+            )
+            .map_err(|error| {
+                RestoreFailure::Miss(ImageMiss::Shape(format!(
+                    "the core initializer's host resource at handle {} of instance {} cannot be \
+                     deleted after the restore: {error}",
+                    info.index, info.instance
+                )))
+            })?;
     }
+    let image_handles =
+        super::state::image_host_handles(&mut store.as_context_mut(), instance, &last.handles)
+            .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
     let host_reps = recipes::recreate(
         store.as_context_mut().data_mut().durable_ctx_mut(),
         &recipes,
         &last.host_resources,
+        &image_handles,
     )
     .await
     .map_err(RestoreFailure::Miss)?;
@@ -247,14 +263,7 @@ async fn restore_with<Ctx: WorkerCtx>(
 
     let mut context = store.as_context_mut();
     let ctx = context.data_mut().durable_ctx_mut();
-    for info in restored.dropped {
-        if let Some(recipe) = recipes
-            .iter()
-            .find(|recipe| recipe.resource_type() == info.ty)
-        {
-            recipe.discard(ctx, info.rep);
-        }
-    }
+    recipes::discard_displaced(ctx, &recipes, restored.dropped).map_err(RestoreFailure::Broken)?;
     restore_host_state(ctx, &last.host_state);
     Ok(RestoreTimes {
         read,

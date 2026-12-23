@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod container;
+pub(crate) mod recipe;
 pub mod types;
 
 use golem_common::model::oplog::{
@@ -32,6 +33,7 @@ use crate::durable_host::concurrent::{
     access_invocation_id, reserve_invocation_id_before_await,
 };
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurableWorkerCtx, InternalRetryResult};
 use crate::metrics::storage::{STORAGE_TYPE_BLOB_STORE, record_storage_objects_deleted};
 use crate::preview2::wasi::blobstore::blobstore::{
@@ -584,7 +586,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             .get()
                             .as_wasi_view()
                             .table()
-                            .push(ContainerEntry::new(name, created_at))?;
+                            .push_resource(ContainerEntry::new(name, created_at))?;
                         Ok(Ok(container))
                     }),
                     Err(error) => Ok(Err(error)),
@@ -678,7 +680,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             .get()
                             .as_wasi_view()
                             .table()
-                            .push(ContainerEntry::new(name, created_at))?;
+                            .push_resource(ContainerEntry::new(name, created_at))?;
                         Ok(Ok(container))
                     }),
                     Ok(None) => Ok(Err("Container not found".to_string())),

@@ -47,6 +47,7 @@ use crate::durable_host::concurrent::{AccessorContext, InvocationIdSource, acces
 use crate::durable_host::execution_state::ScopeHandleReservation;
 use crate::durable_host::golem::v1x::retained_access;
 use crate::durable_host::permissions::creation::persist_runtime_card_access;
+use crate::durable_host::runtime_image::resources::PushResource;
 use golem_schema::schema::schema_value::PermissionCardValuePayload;
 use wasmtime::component::{Accessor, HasSelf};
 
@@ -442,7 +443,7 @@ fn push_persistent_card<Ctx: WorkerCtx>(
     created: StoredCard,
 ) -> anyhow::Result<permissions_types::PersistentCard> {
     let template = matches!(&created, StoredCard::Polymorphic(_));
-    let handle = ctx.table().push(PermissionCardHandleRep::new(
+    let handle = ctx.table().push_resource(PermissionCardHandleRep::new(
         PermissionCardEntry::from_card(created),
     ))?;
     Ok(if template {
@@ -671,7 +672,9 @@ fn push_scope_card<Ctx: WorkerCtx>(
     if !held {
         entry.retire();
     }
-    let handle = ctx.table().push(PermissionCardHandleRep::new(entry))?;
+    let handle = ctx
+        .table()
+        .push_resource(PermissionCardHandleRep::new(entry))?;
     if held {
         ctx.state
             .authority_mut()

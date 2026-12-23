@@ -1032,7 +1032,6 @@ use iso8601_timestamp as iso_ts;
 use proptest::collection::vec;
 use proptest::option::of;
 use proptest::prelude::*;
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Add;
 use std::time::{Duration, SystemTime};
@@ -1696,10 +1695,10 @@ fn p3_http_client_send_host_payload_pairs_roundtrip() {
         scheme: Some(SerializableP3HttpScheme::Https),
         authority: Some("example.com".to_string()),
         path_with_query: Some("/path?query=1".to_string()),
-        headers: HashMap::from([(
+        headers: vec![(
             "x-custom".to_string(),
             vec![b"value".to_vec(), b"other".to_vec()],
-        )]),
+        )],
         options: Some(SerializableP3HttpRequestOptions {
             connect_timeout_nanos: Some(5_000_000_000),
             first_byte_timeout_nanos: Some(10_000_000_000),
@@ -1723,10 +1722,10 @@ fn p3_http_client_send_host_payload_pairs_roundtrip() {
             result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                 headers: SerializableResponseHeaders {
                     status: 200,
-                    headers: HashMap::from([(
+                    headers: vec![(
                         "content-type".to_string(),
                         vec![b"application/json".to_vec()],
-                    )]),
+                    )],
                 },
                 recording_complete_at_end: true,
             },
@@ -1756,7 +1755,7 @@ fn p3_http_client_send_host_payload_pairs_roundtrip() {
                 scheme: Some(SerializableP3HttpScheme::Other("foo".to_string())),
                 authority: None,
                 path_with_query: None,
-                headers: HashMap::new(),
+                headers: Vec::new(),
                 options: None,
                 substitutions: Vec::new(),
             },
@@ -1776,10 +1775,10 @@ fn p3_http_client_consume_body_host_payload_pairs_roundtrip() {
     assert_host_payload_pair_roundtrip::<host_functions::P3HttpClientConsumeBody>(
         HostRequestNoInput {},
         HostResponseP3HttpClientConsumeBodyResult {
-            result: SerializableP3HttpConsumeBodyResult::Trailers(Some(HashMap::from([(
+            result: SerializableP3HttpConsumeBodyResult::Trailers(Some(vec![(
                 "x-trailer".to_string(),
                 vec![b"trailer-value".to_vec()],
-            )]))),
+            )])),
         },
     );
 
@@ -1876,7 +1875,7 @@ fn p3_http_client_send_recorded_request_body_result_roundtrips() {
             scheme: Some(SerializableP3HttpScheme::Https),
             authority: Some("example.com".to_string()),
             path_with_query: Some("/upload".to_string()),
-            headers: HashMap::new(),
+            headers: Vec::new(),
             options: None,
             substitutions: Vec::new(),
         },
@@ -1890,7 +1889,7 @@ fn p3_http_client_send_recorded_request_body_result_roundtrips() {
             result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                 headers: SerializableResponseHeaders {
                     status: 201,
-                    headers: HashMap::from([("etag".to_string(), vec![b"\"abc\"".to_vec()])]),
+                    headers: vec![("etag".to_string(), vec![b"\"abc\"".to_vec()])],
                 },
                 recording_complete_at_end: true,
             },
@@ -1905,7 +1904,7 @@ fn p3_http_client_send_recorded_request_body_result_roundtrips() {
             result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                 headers: SerializableResponseHeaders {
                     status: 200,
-                    headers: HashMap::new(),
+                    headers: Vec::new(),
                 },
                 recording_complete_at_end: false,
             },
@@ -1927,10 +1926,10 @@ fn p3_http_request_body_frame_host_request_roundtrips() {
             bytes: Vec::new(),
         },
         SerializableP3HttpRequestBodyFrame::Trailers(None),
-        SerializableP3HttpRequestBodyFrame::Trailers(Some(HashMap::from([(
+        SerializableP3HttpRequestBodyFrame::Trailers(Some(vec![(
             "grpc-status".to_string(),
             vec![b"0".to_vec(), b"1".to_vec()],
-        )]))),
+        )])),
         SerializableP3HttpRequestBodyFrame::End,
         SerializableP3HttpRequestBodyFrame::Error(SerializableHttpErrorCode::ConnectionTerminated),
         SerializableP3HttpRequestBodyFrame::Error(SerializableHttpErrorCode::InternalError(Some(

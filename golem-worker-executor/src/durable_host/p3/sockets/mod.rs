@@ -21,6 +21,7 @@ use wasmtime_wasi::p3::sockets::SocketError;
 use wasmtime_wasi::sockets::WasiSocketsView;
 
 mod dns;
+pub(crate) mod recipe;
 mod tcp;
 mod udp;
 

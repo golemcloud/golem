@@ -33,6 +33,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::deferred_bytes::DeferredByteProducer;
 use crate::durable_host::durability::{GuestTaskContext, TerminalCallError};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, LiveAuthorizationPermit};
 use crate::preview2::wasi::keyvalue::types::{
@@ -139,7 +140,10 @@ impl<Ctx: WorkerCtx> HostBucket for DurableWorkerCtx<Ctx> {
         name: String,
     ) -> anyhow::Result<Result<Resource<BucketEntry>, Resource<Error>>> {
         self.observe_function_call("keyvalue::types::bucket", "open");
-        let bucket = self.as_wasi_view().table().push(BucketEntry::new(name))?;
+        let bucket = self
+            .as_wasi_view()
+            .table()
+            .push_resource(BucketEntry::new(name))?;
         Ok(Ok(bucket))
     }
 
@@ -156,7 +160,7 @@ impl<Ctx: WorkerCtx> HostOutgoingValue for DurableWorkerCtx<Ctx> {
         let outgoing_value = self
             .as_wasi_view()
             .table()
-            .push(OutgoingValueEntry::new())?;
+            .push_resource(OutgoingValueEntry::new())?;
         Ok(outgoing_value)
     }
 
@@ -464,7 +468,7 @@ pub(crate) struct CacheFillState {
 }
 
 pub struct IncomingValueEntry {
-    body: Arc<RwLock<Vec<u8>>>,
+    pub(super) body: Arc<RwLock<Vec<u8>>>,
 }
 
 impl IncomingValueEntry {

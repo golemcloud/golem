@@ -4164,6 +4164,94 @@ successful preparation clears the set (`Worker::settle_exclusions_after_prepare`
 snapshot cannot be skipped: its load failure is terminal, wrapped as failure to resume while
 retaining the underlying cause.
 
+### Runtime images: host resources
+
+A runtime image (`durable_host/runtime_image/`) holds the guest's handle tables, but an `own`
+handle of a host-defined resource names an entry of the executor's `ResourceTable`, which a new
+instance does not have. At capture, the recipe of each held resource's type
+(`runtime_image/recipes.rs::recipes`) records it; at restore, it recreates the resource in the
+state that a full replay of the oplog up to the image leaves it in. A recipe reuses the replay
+reconstruction of its type and adds no behaviour of its own:
+
+- A connected P2 TCP socket comes back `Lost`, with the stand-in streams that a replayed
+  `finish-connect` pushes. A stream whose operation failed before the image, live or in replay,
+  comes back failed (`OpenTcpStream::failed`), so its next operation reports `closed`, as the
+  stand-in that replay leaves after the recorded failure does. Sockets are rebuilt from their
+  `SocketEntry` with the options the guest set; nothing connects or binds again.
+- A file stream comes back on its file at its offset; a preopen is matched by guest path and
+  access, an opened descriptor by its path, kind and access, and a pollable is subscribed again
+  on the recreated resource (a timer at the same guest-clock deadline).
+- A quota token comes back pending through `restore_quota_token`, with its `QuotaTokenId`, as
+  replay keeps every token. Every live quota call records the credit that it leaves, so the
+  live credit is the credit that replay gives. A reservation names its token by the table rep
+  of the `reserve` call (`ReservationEntry::token_rep`), so a capture declines when that slot
+  no longer holds the same token.
+- A span, an invocation context and an RPC client record their spans as the agent's invocation
+  context holds them (attributes, and whether the context holds each span, with its trace
+  origin); the restore puts those spans back, so handles share them and the next RPC call finds
+  its connection span's origin. A finished span stays out of the context.
+- An RPC client of a durable agent comes back as `reconstruct_wasm_rpc_resource` rebuilds it.
+  Oplog readers and agent listings keep the position their recorded batches left.
+- A scope-card handle is recorded once the cleanup after its invocation's drain has retired it
+  (the export's return only cuts off the lent authority). A live custom durable invocation, a
+  custom invocation context and a scope-card handle that is not retired yet decline.
+- Key-value and blob storage values come back without a live authorization permit, as replay
+  rebuilds them; a key-value cache future is recorded only after the guest took its result. An
+  RDBMS connection comes back from its pool key without a pool, a closed transaction from its
+  pool key, ID, begin index and selected terminal, so a second commit or rollback fails as on a
+  live agent (an open one declines), and a result stream as the lost stream
+  that replay makes, whose reads report `resource-lost`.
+- A Postgres lazy value shares its children's table entries with the handles that its `get`
+  gave the guest. `Recipe::record_among` gets a `CaptureScope` with the representations that
+  the image's handles hold: a held child is a dependency of its parent, and an unheld child is
+  inside the parent's record. Each record claims its unheld children in the scope once per
+  capture, so a second claim (an unheld child of two parents) declines without a scan of the
+  other trees, because a restore cannot give both parents one entry. A tree that names a dropped
+  child declines too. Before recreation, a restore calls `Recipe::check_displaced` for every
+  handle that the core initializer holds; the Postgres recipes check that the initializer's tree
+  names no dropped child, because the discard of that tree would delete an entry whose slot a
+  recreated resource took. A failed check is a miss.
+- HTTP fields keep their entries and whether they are mutable; request options keep their
+  timeouts. A response from `client.send` comes back as the replay of the send makes it: the
+  recorded head with a placeholder body and the open response state (span, request head, send
+  `Start`), so the first body read resends the recorded request. Its send span goes back into the
+  invocation context through the span chain helpers of the Golem API recipes. A request, which
+  always holds the guest's body stream, declines.
+- A websocket comes back as the replay placeholder registered with its connect request and the
+  connect's `Start` (kept for live connects too), so its first use follows the reconstruction
+  policy; a terminal connection keeps its error. A durable stream reader or writer is its
+  recorded request with the selected revision, checked against its resource identity. A tool RPC
+  is remade for the current owner and checked against the recorded owner.
+- Tool attachment endpoints, a running tool call, the entity-store-only underlying tool
+  resources and schema value stream handles decline.
+- Every host resource enters the table through `PushResource::push_resource` (or
+  `push_child_resource`), which takes only a `HostResource`; an entry that no guest holds a handle
+  of goes through `push_internal`, which takes only an `InternalResource`. The markers are
+  sealed: the one `resource_list!` in `runtime_image/resources.rs` implements them for the listed
+  types and registers the recipe modules, a unit test checks the listed host types one to one
+  against `recipes()`, and `clippy.toml` forbids `ResourceTable::push` and `push_child`. A new
+  resource type therefore needs a recipe before it can be pushed.
+
+A payload holds no representation. A record names the resources it refers to (the socket of a
+stream, the stream of a pollable) only in `depends`, by their capture-time representations, and
+`recreate` gets their new representations in that order. A restore checks the records against
+the image's own host handles one to one, by (sub)instance, handle, representation and type, and
+checks the number and the types of each record's dependencies (`Recipe::dependencies`) before
+anything is recreated; Wasmtime's `push_child` checks only that a parent exists, so a pollable
+attached to a parent of another type would trap at its first poll. Recreation runs in dependency
+order, and a failure deletes what it recreated, children first. The handles that the core
+initializer opened and the restored tables no longer hold are deleted children first too
+(`recipes::discard_displaced`); a `discard` that fails keeps the resource and its executor state,
+and the restore fails instead of leaking it.
+
+A resource that replay does not rebuild the same way declines the capture, so no image is taken
+that interval: a descriptor whose path names another object now, a non-UTF-8 path, a directory
+listing that holds a failed entry, an error that is not a filesystem or a TCP stream error, and a
+stream or pollable of a type that has no recipe yet. Tests: `tests/runtime_image_recipes/`
+(records of recreated resources against replayed ones, and socket getters),
+`tests/runtime_images.rs::{a_restart_restores_the_wasi_resources_an_agent_keeps_from_its_runtime_image,
+a_second_restart_restores_tcp_streams_that_already_failed}`.
+
 ### Filesystem snapshots
 
 `filesystem` groups the low-level volume, sandbox and host-directory modules as siblings. Their

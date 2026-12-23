@@ -119,7 +119,7 @@ impl TestEntityBoundaryClaim {
 #[cfg(any(test, feature = "test-utils"))]
 pub use replay_state::ReplayEvent as TestReplayEvent;
 pub(crate) mod revision_update;
-pub(crate) mod runtime_image;
+pub mod runtime_image;
 pub mod schema_value_stream;
 mod secrets;
 pub use schema_value_stream::CoreTypesHost;
@@ -726,6 +726,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         drop(self.filesystem_preopen.take());
         self.state.open_filesystem_input_streams.clear();
         self.state.open_filesystem_output_streams.clear();
+        self.state.pollable_origins.clear();
         drop(self.file_locks.take());
     }
 
@@ -768,6 +769,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     pub fn register_filesystem_input_stream(&mut self, rep: u32, stream: FileInputStream) {
         self.state.open_filesystem_input_streams.insert(rep, stream);
+    }
+
+    pub(crate) fn registered_file_input_stream(&self, rep: u32) -> Option<&FileInputStream> {
+        self.state.open_filesystem_input_streams.get(&rep)
+    }
+
+    pub(crate) fn registered_file_output_stream(&self, rep: u32) -> Option<&FileOutputStream> {
+        self.state.open_filesystem_output_streams.get(&rep)
     }
 
     pub fn register_filesystem_output_stream(&mut self, rep: u32, stream: FileOutputStream) {
@@ -1207,8 +1216,11 @@ struct PrivateDurableWorkerState {
     secret_stand_ins: secrets::disguise::StandIns,
     /// The resolver of the Store's `golem:network/dns` lookups, built at the first lookup.
     dns_resolver: Option<hickory_resolver::TokioResolver>,
-    open_tcp_input_streams: HashSet<u32>,
-    open_tcp_output_streams: HashSet<u32>,
+    /// The P2 TCP streams, by the rep of their resource.
+    open_tcp_input_streams: HashMap<u32, sockets::tcp::OpenTcpStream>,
+    open_tcp_output_streams: HashMap<u32, sockets::tcp::OpenTcpStream>,
+    /// What each P2 pollable the guest holds subscribes to, by the rep of its resource.
+    pollable_origins: HashMap<u32, io::recipe::PollableOrigin>,
     /// Deadlines of executor-owned P2 timer pollables, removed only after resource deletion.
     p2_timer_deadlines: HashMap<u32, std::time::Instant>,
 

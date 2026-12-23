@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::io::recipe::PollableOrigin;
+use crate::durable_host::runtime_image::resources::PushResource;
 use futures::{FutureExt, executor::block_on};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
@@ -30,7 +32,9 @@ use golem_common::model::oplog::{
 use wasmtime_wasi::clocks::WasiClocksView as _;
 use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as WasiMonotonicClockHost;
 
-struct TimerDeadline(std::time::Instant);
+/// The deadline that a clock pollable waits on, as the parent of the pollable. No guest handle
+/// names it; the pollable recipe makes it again.
+pub(crate) struct TimerDeadline(std::time::Instant);
 
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]
@@ -42,7 +46,7 @@ impl wasmtime_wasi::Pollable for TimerDeadline {
     }
 }
 
-fn subscribe_timer<Ctx: WorkerCtx>(
+pub(crate) fn subscribe_timer<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     when: Instant,
 ) -> wasmtime::Result<Resource<Pollable>> {
@@ -53,12 +57,16 @@ fn subscribe_timer<Ctx: WorkerCtx>(
     let remaining = std::time::Duration::from_nanos(when.saturating_sub(now));
     let Some(deadline) = std::time::Instant::now().checked_add(remaining) else {
         let mut view = ctx.as_wasi_view();
-        return block_on(WasiMonotonicClockHost::subscribe_instant(
+        let pollable = block_on(WasiMonotonicClockHost::subscribe_instant(
             &mut view.clocks(),
             when,
-        ));
+        ))?;
+        ctx.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::Timer(when));
+        return Ok(pollable);
     };
-    let parent = ctx.table().push(TimerDeadline(deadline))?;
+    let parent = ctx.table().push_internal(TimerDeadline(deadline))?;
     let pollable = wasmtime_wasi::subscribe(ctx.table(), parent, Some(deadline))?;
     if remaining.is_zero() {
         ctx.table()
@@ -68,6 +76,9 @@ fn subscribe_timer<Ctx: WorkerCtx>(
     ctx.state
         .p2_timer_deadlines
         .insert(pollable.rep(), deadline);
+    ctx.state
+        .pollable_origins
+        .insert(pollable.rep(), PollableOrigin::Timer(when));
     Ok(pollable)
 }
 

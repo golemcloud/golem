@@ -22,6 +22,8 @@
 //! streams it again to the recorded remote address. When the address is not free, the socket
 //! becomes `Lost`, and every later operation fails with `connection-reset`.
 
+use crate::durable_host::io::recipe::PollableOrigin;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::wasi_oplog::sockets as wire;
 use wasmtime::component::Resource;
 
@@ -64,16 +66,16 @@ const P2_CONNECTION_LOST: ErrorCode = ErrorCode::ConnectionReset;
 /// The guest's incoming datagram stream. It has a native stream once the native socket holds the
 /// endpoint of the entry; a replayed `stream` returns it without one.
 pub(crate) struct DurableIncomingDatagramStream {
-    socket: u32,
-    native: Option<IncomingDatagramStream>,
+    pub(super) socket: u32,
+    pub(super) native: Option<IncomingDatagramStream>,
 }
 
 /// The guest's outgoing datagram stream; see [`DurableIncomingDatagramStream`].
 pub(crate) struct DurableOutgoingDatagramStream {
-    socket: u32,
-    native: Option<OutgoingDatagramStream>,
+    pub(super) socket: u32,
+    pub(super) native: Option<OutgoingDatagramStream>,
     /// The number of datagrams that the last `check-send`, live or replayed, permitted.
-    permit: u64,
+    pub(super) permit: u64,
 }
 
 /// Without a native stream the stream is ready at once: its next operation rebuilds the endpoint
@@ -163,14 +165,14 @@ fn push_streams<Ctx: WorkerCtx>(
         None => (None, None),
     };
     let parent = Resource::<UdpSocket>::new_borrow(socket);
-    let incoming = ctx.table().push_child(
+    let incoming = ctx.table().push_child_resource(
         DurableIncomingDatagramStream {
             socket,
             native: incoming,
         },
         &parent,
     )?;
-    let outgoing = ctx.table().push_child(
+    let outgoing = ctx.table().push_child_resource(
         DurableOutgoingDatagramStream {
             socket,
             native: outgoing,
@@ -602,7 +604,13 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         value: u8,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::udp", "set_unicast_hop_limit");
-        HostUdpSocket::set_unicast_hop_limit(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        HostUdpSocket::set_unicast_hop_limit(&mut self.as_wasi_view().sockets(), self_, value)?;
+        udp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .hop_limit = Some(value);
+        Ok(())
     }
 
     async fn receive_buffer_size(
@@ -619,7 +627,13 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         value: u64,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::udp", "set_receive_buffer_size");
-        HostUdpSocket::set_receive_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        HostUdpSocket::set_receive_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)?;
+        udp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .receive_buffer_size = Some(value);
+        Ok(())
     }
 
     async fn send_buffer_size(&mut self, self_: Resource<UdpSocket>) -> Result<u64, SocketError> {
@@ -633,12 +647,23 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         value: u64,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::udp", "set_send_buffer_size");
-        HostUdpSocket::set_send_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        HostUdpSocket::set_send_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)?;
+        udp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .send_buffer_size = Some(value);
+        Ok(())
     }
 
     fn subscribe(&mut self, self_: Resource<UdpSocket>) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::udp", "subscribe");
-        HostUdpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)
+        let socket = self_.rep();
+        let pollable = HostUdpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)?;
+        self.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::UdpSocket(socket));
+        Ok(pollable)
     }
 
     fn drop(&mut self, rep: Resource<UdpSocket>) -> wasmtime::Result<()> {
@@ -680,7 +705,7 @@ impl<Ctx: WorkerCtx> HostIncomingDatagramStream for DurableWorkerCtx<Ctx> {
                     .ok_or_else(|| wasmtime::Error::msg("UDP stream has no native stream"))?;
                 // The native stream is in the table only for this call. The push takes the head
                 // of the free list and the delete gives it back, so no other rep changes.
-                let native = ctx.table().push(native)?;
+                let native = ctx.table().push_internal(native)?;
                 let received = {
                     let mut wasi = ctx.as_wasi_view();
                     HostIncomingDatagramStream::receive(
@@ -729,11 +754,17 @@ impl<Ctx: WorkerCtx> HostIncomingDatagramStream for DurableWorkerCtx<Ctx> {
         self_: Resource<IncomingDatagramStream>,
     ) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::udp", "subscribe");
-        wasmtime_wasi::p2::subscribe(
+        let stream = self_.rep();
+        let pollable = wasmtime_wasi::p2::subscribe(
             self.table(),
-            Resource::<DurableIncomingDatagramStream>::new_borrow(self_.rep()),
+            Resource::<DurableIncomingDatagramStream>::new_borrow(stream),
             None,
-        )
+        )?;
+        self.state.pollable_origins.insert(
+            pollable.rep(),
+            PollableOrigin::IncomingDatagramStream(stream),
+        );
+        Ok(pollable)
     }
 
     async fn drop(&mut self, rep: Resource<IncomingDatagramStream>) -> wasmtime::Result<()> {
@@ -744,7 +775,7 @@ impl<Ctx: WorkerCtx> HostIncomingDatagramStream for DurableWorkerCtx<Ctx> {
                 rep.rep(),
             ))?;
         if let Some(native) = stream.native {
-            let native = self.table().push(native)?;
+            let native = self.table().push_internal(native)?;
             HostIncomingDatagramStream::drop(&mut self.as_wasi_view().sockets(), native).await?;
         }
         Ok(())
@@ -887,11 +918,17 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
         self_: Resource<OutgoingDatagramStream>,
     ) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::udp", "subscribe");
-        wasmtime_wasi::p2::subscribe(
+        let stream = self_.rep();
+        let pollable = wasmtime_wasi::p2::subscribe(
             self.table(),
-            Resource::<DurableOutgoingDatagramStream>::new_borrow(self_.rep()),
+            Resource::<DurableOutgoingDatagramStream>::new_borrow(stream),
             None,
-        )
+        )?;
+        self.state.pollable_origins.insert(
+            pollable.rep(),
+            PollableOrigin::OutgoingDatagramStream(stream),
+        );
+        Ok(pollable)
     }
 
     async fn drop(&mut self, rep: Resource<OutgoingDatagramStream>) -> wasmtime::Result<()> {
@@ -903,7 +940,7 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
             ))?;
         if let Some(native) = stream.native {
             // The native drop waits for a send that is still in progress.
-            let native = self.table().push(native)?;
+            let native = self.table().push_internal(native)?;
             HostOutgoingDatagramStream::drop(&mut self.as_wasi_view().sockets(), native).await?;
         }
         Ok(())
@@ -925,7 +962,7 @@ async fn with_native_outgoing<Ctx: WorkerCtx, R>(
         .native
         .take()
         .ok_or_else(|| wasmtime::Error::msg("UDP stream has no native stream"))?;
-    let native = ctx.table().push(native)?;
+    let native = ctx.table().push_internal(native)?;
     let result = call(ctx, Resource::new_borrow(native.rep())).await;
     let native = ctx.table().delete(native)?;
     table_entry::<DurableOutgoingDatagramStream, _>(ctx, rep)?.native = Some(native);

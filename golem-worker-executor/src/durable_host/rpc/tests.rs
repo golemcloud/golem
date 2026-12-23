@@ -14,6 +14,7 @@
 
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::durable_stream::SessionError;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::oplog::CommitLevel;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcDemand;
@@ -675,11 +676,11 @@ fn rejected_rpc_creation_drains_every_config_handle() {
     };
     let first = dropper
         .table
-        .push(QuotaTokenHandleRep::new(()))
+        .push_resource(QuotaTokenHandleRep::new(()))
         .expect("first config quota token should be inserted");
     let second = dropper
         .table
-        .push(QuotaTokenHandleRep::new(()))
+        .push_resource(QuotaTokenHandleRep::new(()))
         .expect("second config quota token should be inserted");
     let first_rep = first.rep();
     let second_rep = second.rep();
@@ -1147,6 +1148,8 @@ async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyho
             "replacement",
             |mut store: wasmtime::StoreContextMut<'_, State>, (): ()| {
                 let state = store.data_mut();
+                // The test pushes a permit, not a host resource, to exercise the reuse of a rep.
+                #[allow(clippy::disallowed_methods)]
                 let resource = state.table.push(state.pool.clone().try_acquire_owned()?)?;
                 assert_eq!(Some(resource.rep()), state.first_rep, "exercise rep reuse");
                 Ok((resource,))
@@ -1175,6 +1178,8 @@ async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyho
                             || {
                                 accessor.with(|mut access| {
                                     let state = access.get();
+                                    // The test pushes a permit, not a host resource, to exercise the reuse of a rep.
+                                    #[allow(clippy::disallowed_methods)]
                                     let resource = state
                                         .table
                                         .push(state.pool.clone().try_acquire_owned()?)?;

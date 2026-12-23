@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod recipe;
 pub mod types;
 
 use crate::durable_host::attribution::with_import_access;
@@ -22,6 +23,7 @@ use crate::durable_host::concurrent::{
 use crate::durable_host::quota::types::{
     LeaseInterestHandle, QuotaTokenEntry, QuotaTokenHandle, ReservationEntry,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::quota::types::{
     FailedReservation, Host, HostReservation, HostReservationWithStore, HostWithStore,
@@ -339,6 +341,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                     reserve_start,
                     token_id: token,
                     token: entry.clone(),
+                    token_rep: self_.rep(),
                 };
                 return delivery
                     .deliver_at_accessor_terminal_with_result(
@@ -348,7 +351,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                                 access
                                     .get()
                                     .table()
-                                    .push(res_entry)
+                                    .push_resource(res_entry)
                                     .map(Ok)
                                     .map_err(anyhow::Error::from)
                             })
@@ -887,7 +890,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             self.state.replay_state.register_quota_token(id, &entry)?;
         }
         self.table()
-            .push(QuotaTokenHandleRep::new(entry))
+            .push_resource(QuotaTokenHandleRep::new(entry))
             .map_err(|e| {
                 WorkerExecutorError::runtime(format!("failed to create quota-token handle: {e}"))
             })

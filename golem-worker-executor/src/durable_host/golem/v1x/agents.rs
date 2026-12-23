@@ -25,6 +25,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, DurableCallSession,
     NotCancellable, access_invocation_id,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::host::AgentAnyFilter;
 use crate::preview2::golem_api_1_x::host::GetAgents;
@@ -61,7 +62,7 @@ impl<Ctx: WorkerCtx> HostGetAgents for DurableWorkerCtx<Ctx> {
                 .map_err(|e: String| anyhow!(e))?,
             precise,
         );
-        let resource = self.as_wasi_view().table().push(entry)?;
+        let resource = self.as_wasi_view().table().push_resource(entry)?;
         Ok(resource)
     }
 
@@ -289,13 +290,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
 }
 
 pub struct GetAgentsEntry {
-    agent_type_name: AgentTypeName,
-    filter: Option<golem_common::model::AgentFilter>,
-    precise: bool,
-    count: u64,
+    pub(crate) agent_type_name: AgentTypeName,
+    pub(crate) filter: Option<golem_common::model::AgentFilter>,
+    pub(crate) precise: bool,
+    pub(crate) count: u64,
     /// The cursor of the next page, `None` after the last page. A page read holds it until the
     /// page is delivered, so the pages of one resource are read one at a time.
-    next_cursor: Arc<tokio::sync::Mutex<Option<ScanCursor>>>,
+    pub(crate) next_cursor: Arc<tokio::sync::Mutex<Option<ScanCursor>>>,
 }
 
 impl GetAgentsEntry {

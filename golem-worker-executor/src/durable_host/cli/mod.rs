@@ -14,6 +14,7 @@
 
 pub mod environment;
 pub mod exit;
+pub(crate) mod recipe;
 pub mod stderr;
 pub mod stdin;
 pub mod stdout;

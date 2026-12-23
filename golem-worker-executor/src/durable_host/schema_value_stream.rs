@@ -20,6 +20,7 @@ use crate::durable_host::durable_session::{
     DurableInputEndpoint, DurableInputEvent, DurableInputProducer, DurableInputReceiveAdmission,
     ForwardedDurableInput,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::stream_transport::{
     LiveInputProducer, LiveStreamEndpoint, accounted_output_stream_pair, relay_stream_pair,
 };
@@ -570,7 +571,7 @@ impl<Ctx: WorkerCtx> SchemaValueStreamResolver for DurableWorkerCtx<Ctx> {
         stream: SchemaValueStream,
     ) -> Result<Resource<SchemaValueStreamHandleRep>, Self::Error> {
         self.table()
-            .push(SchemaValueStreamHandleRep::new(stream))
+            .push_resource(SchemaValueStreamHandleRep::new(stream))
             .map_err(|error| {
                 WorkerExecutorError::runtime(format!(
                     "failed to create schema-value-stream handle: {error}"
@@ -638,7 +639,7 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                         return access
                             .get()
                             .table()
-                            .push(SchemaValueStreamHandleRep::new(
+                            .push_resource(SchemaValueStreamHandleRep::new(
                                 SchemaValueStream::from_host_endpoint(forwarded),
                             ))
                             .map_err(|error| wasmtime::Error::msg(error.to_string()));
@@ -670,7 +671,7 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                 access
                     .get()
                     .table()
-                    .push(SchemaValueStreamHandleRep::new(stream))
+                    .push_resource(SchemaValueStreamHandleRep::new(stream))
                     .map_err(|error| wasmtime::Error::msg(error.to_string()))
             })
             .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -754,6 +755,23 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostWithStore<T> for CoreTypesHost<Ctx> {
         let uuid: uuid::Uuid = uuid.into();
         Ok(uuid.to_string())
     }
+}
+
+/// The recipe of the schema value stream handles. A handle wraps the live host endpoint of a
+/// stream inside a schema value, such as the stdin of an invocation or a projected tool output.
+/// Replay rebuilds the endpoint only by delivering the value that carries the stream again, so a
+/// held handle declines the capture.
+pub(crate) fn add_recipes<Ctx: WorkerCtx>(
+    recipes: &mut Vec<Box<dyn crate::durable_host::runtime_image::recipes::Recipe<Ctx>>>,
+) {
+    recipes.push(Box::new(
+        crate::durable_host::runtime_image::recipes::Declining::<SchemaValueStreamHandleRep> {
+            name: "golem:core/types.schema-value-stream",
+            reason: "a schema value stream handle wraps a live host endpoint, which replay \
+                     rebuilds only by delivering the value that carries the stream again",
+            _type: PhantomData,
+        },
+    ));
 }
 
 #[cfg(test)]

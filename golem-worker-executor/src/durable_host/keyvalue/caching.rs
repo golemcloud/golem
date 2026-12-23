@@ -42,6 +42,7 @@ use crate::durable_host::keyvalue::error::ErrorEntry;
 use crate::durable_host::keyvalue::types::{
     CACHE_BUCKET, CacheFillState, IncomingValueEntry, OutgoingValueEntry,
 };
+use crate::durable_host::runtime_image::resources::{HostResource, PushResource};
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, LiveAuthorizationPermit};
 use crate::preview2::wasi::keyvalue::cache::{
     Error, FutureExistsResult, FutureGetOrSetResult, FutureGetResult, FutureResult, GetOrSetEntry,
@@ -53,45 +54,45 @@ use crate::preview2::wasi::keyvalue::cache::{
 use crate::workerctx::WorkerCtx;
 
 pub struct CacheFutureGetResultEntry {
-    handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGet, Cancellable>>>>,
-    environment_id: EnvironmentId,
-    key: Key,
-    denied: Option<HostResponseKVGet>,
+    pub(super) handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGet, Cancellable>>>>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) denied: Option<HostResponseKVGet>,
 }
 
 pub struct CacheFutureExistsResultEntry {
-    handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheExists, Cancellable>>>>,
-    environment_id: EnvironmentId,
-    key: Key,
-    denied: Option<HostResponseKVDelete>,
+    pub(super) handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheExists, Cancellable>>>>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) denied: Option<HostResponseKVDelete>,
 }
 
 pub struct CacheFutureResultEntry {
-    operation: CacheFutureResultOperation,
+    pub(super) operation: CacheFutureResultOperation,
 }
 
 pub struct CacheFutureGetOrSetResultEntry {
-    handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGetOrSet, Cancellable>>>>,
-    environment_id: EnvironmentId,
-    key: Key,
-    permit: Option<LiveAuthorizationPermit>,
-    denied: Option<HostResponseKVGet>,
+    pub(super) handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGetOrSet, Cancellable>>>>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) permit: Option<LiveAuthorizationPermit>,
+    pub(super) denied: Option<HostResponseKVGet>,
 }
 
 pub struct CacheVacancyEntry {
-    environment_id: EnvironmentId,
-    key: Key,
-    claim: Arc<Mutex<CacheVacancyClaim>>,
-    permit: Option<LiveAuthorizationPermit>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) claim: Arc<Mutex<CacheVacancyClaim>>,
+    pub(super) permit: Option<LiveAuthorizationPermit>,
 }
 
-enum CacheVacancyClaim {
+pub(super) enum CacheVacancyClaim {
     Available,
     Claimed,
     Started,
 }
 
-enum CacheFutureResultOperation {
+pub(super) enum CacheFutureResultOperation {
     Set {
         handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheSet, Cancellable>>>>,
         environment_id: EnvironmentId,
@@ -126,14 +127,14 @@ fn push_error<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     error: String,
 ) -> anyhow::Result<Resource<Error>> {
-    Ok(ctx.table().push(ErrorEntry::new(error))?)
+    Ok(ctx.table().push_resource(ErrorEntry::new(error))?)
 }
 
 fn push_incoming_value<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     value: Vec<u8>,
 ) -> anyhow::Result<Resource<IncomingValue>> {
-    Ok(ctx.table().push(IncomingValueEntry::new(value))?)
+    Ok(ctx.table().push_resource(IncomingValueEntry::new(value))?)
 }
 
 impl<Ctx: WorkerCtx> HostFutureGetResult for DurableWorkerCtx<Ctx> {}
@@ -564,7 +565,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostFutureGetOrSetResultWithStore<U>
                 value,
             )?))),
             Ok(None) => {
-                let vacancy = access.get().table().push(CacheVacancyEntry {
+                let vacancy = access.get().table().push_resource(CacheVacancyEntry {
                     environment_id,
                     key,
                     claim: Arc::new(Mutex::new(CacheVacancyClaim::Available)),
@@ -680,7 +681,7 @@ where
     P: DeniablePair,
     P::Req: Clone + Sync,
     A: HostPayloadPair<Req = P::Req, Resp = HostResponseCacheAdmissionUnit>,
-    T: Send + 'static,
+    T: HostResource,
 {
     cache_admission_with_start::<P, A, T, U, Ctx, _>(
         accessor,
@@ -739,7 +740,7 @@ where
     P: HostPayloadPair,
     P::Req: Clone + Sync,
     A: HostPayloadPair<Req = P::Req, Resp = HostResponseCacheAdmissionUnit>,
-    T: Send + 'static,
+    T: HostResource,
     D: FnOnce() + Send + 'static,
 {
     let invocation_id = access_invocation_id(accessor, accessor.getter())?;
@@ -875,8 +876,9 @@ where
         .deliver_at_accessor_terminal_with_result(
             accessor,
             || {
-                accessor
-                    .with(|mut access| Ok::<_, anyhow::Error>(access.get().table().push(entry)?))
+                accessor.with(|mut access| {
+                    Ok::<_, anyhow::Error>(access.get().table().push_resource(entry)?)
+                })
             },
             Box::new(move |_| {
                 on_delivered();

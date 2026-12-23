@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod disguise;
+pub(crate) mod recipe;
 pub(crate) mod resolver;
 pub mod types;
 
@@ -25,6 +26,7 @@ use crate::durable_host::concurrent::{
     NotCancellable, access_invocation_id,
 };
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::secrets::types::SecretEntry;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, InternalRetryResult};
 use crate::preview2::golem::secrets::reveal;
@@ -427,9 +429,11 @@ impl<Ctx: WorkerCtx> SecretResolver for DurableWorkerCtx<Ctx> {
     ) -> Result<Resource<SecretHandleRep>, Self::Error> {
         let entry = SecretEntry::from_snapshot(snapshot)
             .map_err(|e| WorkerExecutorError::runtime(format!("invalid secret snapshot: {e}")))?;
-        self.table().push(SecretHandleRep::new(entry)).map_err(|e| {
-            WorkerExecutorError::runtime(format!("failed to create secret handle: {e}"))
-        })
+        self.table()
+            .push_resource(SecretHandleRep::new(entry))
+            .map_err(|e| {
+                WorkerExecutorError::runtime(format!("failed to create secret handle: {e}"))
+            })
     }
 
     fn drop_secret_handle(&mut self, handle: Resource<SecretHandleRep>) {

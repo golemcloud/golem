@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::runtime_image::resources::PushResource;
 use std::future::Future;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -54,6 +55,8 @@ use golem_common::model::oplog::{
     HostResponsePermissionCheck, OplogIndex,
 };
 
+use crate::durable_host::runtime_image::codec::Decline;
+use crate::wasi_filesystem::recipe::{DescriptorRecord, record_descriptor, recreate_descriptor};
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, FilesystemInterruptSignal,
     advance_write_placement, agent_descriptor_guest_path, calculate_metadata_hash_parts,
@@ -891,6 +894,188 @@ impl FileOutputStream {
     }
 }
 
+/// What a file stream is, for its recreation: its file, where it reads or writes next, and the
+/// permission check whose ordering points its effects take.
+#[derive(desert_rust::BinaryCodec)]
+struct FileStreamRecord {
+    descriptor: DescriptorRecord,
+    ended: bool,
+    anchor: OplogIndex,
+    next_point: u64,
+}
+
+#[derive(desert_rust::BinaryCodec)]
+pub(crate) struct FileInputStreamRecord {
+    stream: FileStreamRecord,
+    offset: u64,
+}
+
+#[derive(desert_rust::BinaryCodec)]
+pub(crate) struct FileOutputStreamRecord {
+    stream: FileStreamRecord,
+    /// The offset of the next write, or `None` when the stream appends.
+    offset: Option<u64>,
+}
+
+/// The parts of a file stream that its record keeps.
+struct FileStreamParts {
+    descriptor: AgentDescriptor,
+    ended: bool,
+    anchor: OplogIndex,
+    history: EffectHistory,
+    next_point: u64,
+}
+
+impl FileStreamParts {
+    fn of(
+        descriptor: &AgentDescriptor,
+        state: &FileStreamState,
+        effects: &FileStreamEffects,
+    ) -> Self {
+        Self {
+            descriptor: descriptor.clone(),
+            ended: matches!(state, FileStreamState::Ended),
+            anchor: effects.permit.anchor,
+            history: effects.permit.history,
+            next_point: effects.next_point,
+        }
+    }
+
+    async fn record<Ctx: WorkerCtx>(
+        self,
+        ctx: &DurableWorkerCtx<Ctx>,
+    ) -> Result<FileStreamRecord, Decline> {
+        if let EffectHistory::Unpersisted = self.history {
+            return Err(Decline(
+                "the file stream was opened while durability did not record".to_string(),
+            ));
+        }
+        Ok(FileStreamRecord {
+            descriptor: record_descriptor(ctx, &self.descriptor).await?,
+            ended: self.ended,
+            anchor: self.anchor,
+            next_point: self.next_point,
+        })
+    }
+}
+
+/// The descriptor, state and effects of a recreated file stream. Replay checks the permission
+/// again from its recorded `Start`, so the stream's effects take recorded ordering points while
+/// there are any, and live ones after them.
+async fn recreate_file_stream<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    record: FileStreamRecord,
+) -> Result<(AgentDescriptor, FileStreamState, FileStreamEffects), String> {
+    let descriptor = recreate_descriptor(ctx, &record.descriptor).await?;
+    let state = if record.ended {
+        FileStreamState::Ended
+    } else {
+        FileStreamState::Open
+    };
+    let effects = FileStreamEffects {
+        permit: P2Permit {
+            _authorization: None,
+            order: ctx.filesystem_order(EffectRelease::InStoreHoldingCall),
+            anchor: record.anchor,
+            history: EffectHistory::Recorded,
+        },
+        next_point: record.next_point,
+    };
+    Ok((descriptor, state, effects))
+}
+
+/// Records the file input stream at `rep`.
+pub(crate) async fn record_file_input_stream<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    rep: u32,
+) -> Result<FileInputStreamRecord, Decline> {
+    let (parts, offset) = {
+        let stream = ctx
+            .registered_file_input_stream(rep)
+            .ok_or_else(|| Decline("the file input stream is gone".to_string()))?;
+        (
+            FileStreamParts::of(&stream.descriptor, &stream.state, &stream.effects),
+            stream.offset,
+        )
+    };
+    Ok(FileInputStreamRecord {
+        stream: parts.record(ctx).await?,
+        offset,
+    })
+}
+
+/// Records the file output stream at `rep`.
+pub(crate) async fn record_file_output_stream<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    rep: u32,
+) -> Result<FileOutputStreamRecord, Decline> {
+    let (parts, placement) = {
+        let stream = ctx
+            .registered_file_output_stream(rep)
+            .ok_or_else(|| Decline("the file output stream is gone".to_string()))?;
+        (
+            FileStreamParts::of(&stream.descriptor, &stream.state, &stream.effects),
+            stream.placement,
+        )
+    };
+    Ok(FileOutputStreamRecord {
+        stream: parts.record(ctx).await?,
+        offset: match placement {
+            WritePlacement::At(offset) => Some(offset),
+            WritePlacement::Append => None,
+        },
+    })
+}
+
+/// Recreates a file input stream from `record` and returns the rep of its resource.
+pub(crate) async fn recreate_file_input_stream<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    record: FileInputStreamRecord,
+) -> Result<u32, String> {
+    let (descriptor, state, effects) = recreate_file_stream(ctx, record.stream).await?;
+    let resource: wasmtime_wasi::p2::DynInputStream = Box::new(FileStreamResource);
+    let resource = ctx
+        .table()
+        .push_resource(resource)
+        .map_err(|error| error.to_string())?;
+    ctx.register_filesystem_input_stream(
+        resource.rep(),
+        FileInputStream {
+            descriptor,
+            offset: record.offset,
+            state,
+            effects,
+        },
+    );
+    Ok(resource.rep())
+}
+
+/// Recreates a file output stream from `record` and returns the rep of its resource.
+pub(crate) async fn recreate_file_output_stream<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    record: FileOutputStreamRecord,
+) -> Result<u32, String> {
+    let (descriptor, state, effects) = recreate_file_stream(ctx, record.stream).await?;
+    let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
+    let resource = ctx
+        .table()
+        .push_resource(resource)
+        .map_err(|error| error.to_string())?;
+    ctx.register_filesystem_output_stream(
+        resource.rep(),
+        FileOutputStream {
+            descriptor,
+            placement: match record.offset {
+                Some(offset) => WritePlacement::At(offset),
+                None => WritePlacement::Append,
+            },
+            state,
+            effects,
+        },
+    );
+    Ok(resource.rep())
+}
+
 /// The guest's resource of a file stream. The durable host runs every operation of a file stream
 /// on its [`FileInputStream`] or [`FileOutputStream`], so this resource only answers polls, which
 /// are ready at once.
@@ -1022,7 +1207,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let resource: wasmtime_wasi::p2::DynInputStream = Box::new(FileStreamResource);
-        let resource = self.table().push(resource)?;
+        let resource = self.table().push_resource(resource)?;
         self.register_filesystem_input_stream(
             resource.rep(),
             FileInputStream {
@@ -1052,7 +1237,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
-        let resource = self.table().push(resource)?;
+        let resource = self.table().push_resource(resource)?;
         self.register_filesystem_output_stream(
             resource.rep(),
             FileOutputStream {
@@ -1081,7 +1266,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
-        let resource = self.table().push(resource)?;
+        let resource = self.table().push_resource(resource)?;
         self.register_filesystem_output_stream(
             resource.rep(),
             FileOutputStream {
@@ -1280,7 +1465,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
 
         Ok(self
             .table()
-            .push(ReaddirIterator::new(entries.into_iter().map(Ok)))?)
+            .push_resource(ReaddirIterator::new(entries.into_iter().map(Ok)))?)
     }
 
     async fn sync(&mut self, self_: Resource<Descriptor>) -> Result<(), FsError> {

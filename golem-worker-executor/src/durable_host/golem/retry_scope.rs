@@ -23,6 +23,7 @@
 //! host call.
 
 use crate::durable_host::durability::{GuestTaskContext, RetryPolicyScope};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem_api_1_x::retry::NamedRetryPolicy as WitNamedRetryPolicy;
 use crate::preview2::golem_api_1_x::retry_scope::{
@@ -37,7 +38,7 @@ use wasmtime::component::{Access, HasSelf, Resource};
 /// The guest's handle to an open retry policy scope.
 #[derive(Debug)]
 pub struct RetryPolicyScopeEntry {
-    scope_id: u64,
+    pub(crate) scope_id: u64,
 }
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
@@ -69,7 +70,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostRetryPolicyScopeWithStore<U>
         Ok(access
             .get()
             .table()
-            .push(RetryPolicyScopeEntry { scope_id })?)
+            .push_resource(RetryPolicyScopeEntry { scope_id })?)
     }
 
     fn drop(
