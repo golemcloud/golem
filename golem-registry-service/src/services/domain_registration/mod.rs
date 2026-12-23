@@ -275,7 +275,6 @@ impl DomainRegistrationService {
             .collect();
 
         // Each registration that the listing hands out gets its own view decision on its host.
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(domain_registrations.len());
         for domain_registration in domain_registrations {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -289,7 +288,7 @@ impl DomainRegistrationService {
                 Some(&domain_registration.domain),
                 EnvironmentDomainRegistrationVerb::View,
             );
-            if rows.decide_row(auth, row, check).await? {
+            if self.decisions.decide_row(auth, row, check).await? {
                 visible.push(domain_registration);
             }
         }

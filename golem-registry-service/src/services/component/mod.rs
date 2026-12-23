@@ -492,7 +492,6 @@ impl ComponentService {
         auth: &AuthCtx,
     ) -> Result<Vec<Component>, ComponentError> {
         let listing = list_components(environment);
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(components.len());
         for component in components {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -504,7 +503,7 @@ impl ComponentService {
                 ComponentVerb::View,
                 ComponentResourcePattern::Any,
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(component);
             }
         }

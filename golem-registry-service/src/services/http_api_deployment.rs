@@ -558,7 +558,6 @@ impl HttpApiDeploymentService {
         auth: &AuthCtx,
     ) -> Result<Vec<HttpApiDeployment>, HttpApiDeploymentError> {
         let listing = list_http_api_deployments(environment);
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(http_api_deployments.len());
         for http_api_deployment in http_api_deployments {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -572,7 +571,7 @@ impl HttpApiDeploymentService {
                 Some(&http_api_deployment.domain),
                 EnvironmentHttpApiDeploymentVerb::View,
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(http_api_deployment);
             }
         }

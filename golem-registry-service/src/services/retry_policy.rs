@@ -348,7 +348,6 @@ impl RetryPolicyService {
         // Each retry policy that the listing hands out gets its own view decision on its name;
         // one that the caller may not view is left out without a record or a metric.
         let listing = list_retry_policies(environment);
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(result.len());
         for retry_policy in result {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -362,7 +361,7 @@ impl RetryPolicyService {
                 Some(&retry_policy.name),
                 EnvironmentRetryPolicyVerb::View,
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(retry_policy);
             }
         }

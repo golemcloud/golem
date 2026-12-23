@@ -431,7 +431,6 @@ impl ResourceDefinitionService {
             .collect::<Result<_, _>>()?;
 
         let listing = list_resource_definitions(environment);
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(resource_definitions.len());
         for resource_definition in resource_definitions {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -445,7 +444,7 @@ impl ResourceDefinitionService {
                 Some(&resource_definition.name),
                 EnvironmentResourceDefinitionVerb::View,
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(resource_definition);
             }
         }

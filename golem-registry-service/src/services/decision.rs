@@ -127,16 +127,16 @@ impl Decisions {
         .map_err(|error| hide_refusal(error, &view, not_found))
     }
 
-    /// Decides one row of a listing with these row decisions: whether the caller may see it. A
-    /// row whose audit record cannot be written fails the listing; a row that the caller may not
-    /// see is left out.
+    /// Decides one row of a listing as a row (see [`Self::rows`]): whether the caller may see
+    /// it. A row whose audit record cannot be written fails the listing; a row that the caller
+    /// may not see is left out, and writes no record.
     pub async fn decide_row(
         &self,
         auth: &AuthCtx,
         row: Result<Operation, OperationShapeError>,
         check: PermissionTarget,
     ) -> Result<bool, AuthorizationError> {
-        match self.decide(auth, row, check).await {
+        match self.rows().decide(auth, row, check).await {
             Ok(_) => Ok(true),
             Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error),
             Err(_) => Ok(false),
@@ -1259,5 +1259,92 @@ mod tests {
         let _ = super::test_decisions()
             .decide_parts(&AuthCtx::System, operation, vec![])
             .await;
+    }
+
+    /// A row of a listing that the caller may not see writes no record, also when the listing
+    /// passes decisions that are not its row decisions. A row that the caller may see writes one.
+    #[test]
+    async fn a_hidden_row_writes_no_record() {
+        use golem_common::model::card::recipient::RecipientPattern;
+        use golem_common::model::card::{EffectiveSurface, parse_permission};
+        use golem_service_base::model::auth::AuthCtx;
+        use golem_service_base::model::auth::audit::{
+            AuditRecord, AuditSink, AuditSinkError, DecisionAudit,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Operations(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl AuditSink for Operations {
+            async fn record(&self, record: AuditRecord) -> Result<(), AuditSinkError> {
+                self.0.lock().unwrap().push(record.operation.clone());
+                Ok(())
+            }
+        }
+
+        let environment = Environment {
+            owner_account_email: AccountEmail::new("acme"),
+            application_name: ApplicationName::try_from("shop").unwrap(),
+            name: EnvironmentName::try_from("prod").unwrap(),
+            ..test_environment()
+        };
+        let sink = Arc::new(Operations::default());
+        let decisions = super::Decisions::new(
+            "https://golem.test".parse().unwrap(),
+            DecisionAudit::new(sink.clone(), std::time::Duration::from_secs(5)),
+        );
+        let caller = |grants: &[&str]| {
+            let grants = grants
+                .iter()
+                .map(|grant| parse_permission(grant).unwrap())
+                .collect::<Vec<_>>();
+            let surface = EffectiveSurface::from_grants(
+                &grants,
+                &[],
+                &[],
+                &[],
+                &RecipientPattern::parse("acme").unwrap(),
+            )
+            .unwrap();
+            AuthCtx::agent_with_effective_surface(
+                environment.owner_account_id,
+                environment.owner_account_email.clone(),
+                surface,
+            )
+        };
+        let row = || {
+            Operation::single(
+                CatalogOperation::ListEnvironments,
+                Resource::None,
+                application_target(environment.owner_account_id, environment.application_id),
+            )
+            .and_then(|listing| listing.row(environment_target_of(&environment)))
+        };
+        let view = environment::environment_view_check(&environment);
+
+        assert!(
+            !decisions
+                .decide_row(&caller(&[]), row(), view.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(*sink.0.lock().unwrap(), Vec::<String>::new());
+
+        assert!(
+            decisions
+                .decide_row(
+                    &caller(&["environment(acme/shop/prod) @ acme : view : *"]),
+                    row(),
+                    view
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec!["view-environment".to_string()]
+        );
     }
 }

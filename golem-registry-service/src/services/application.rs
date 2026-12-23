@@ -430,13 +430,13 @@ impl ApplicationService {
 
         // Each application that the listing hands out gets its own view decision. An application
         // that the caller may not view is left out without a record or a metric.
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(result.len());
         for application in result {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
                 listing.row(application_target(application.account_id, application.id))
             });
-            if rows
+            if self
+                .decisions
                 .decide_row(auth, row, application_view_check(&application))
                 .await?
             {

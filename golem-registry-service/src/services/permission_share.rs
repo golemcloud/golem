@@ -510,7 +510,6 @@ impl PermissionShareService {
         account: &Account,
         shares: Vec<PermissionShare>,
     ) -> Result<Vec<PermissionShare>, PermissionShareError> {
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(shares.len());
         for share in shares {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -524,7 +523,7 @@ impl PermissionShareService {
                 AccountPermissionShareVerb::View,
                 AccountPermissionShareResourcePattern::Name(share.name.clone()),
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(share);
             }
         }

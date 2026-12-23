@@ -656,7 +656,6 @@ impl McpDeploymentService {
         auth: &AuthCtx,
     ) -> Result<Vec<McpDeployment>, McpDeploymentError> {
         let listing = list_mcp_deployments(environment);
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(mcp_deployments.len());
         for mcp_deployment in mcp_deployments {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -670,7 +669,7 @@ impl McpDeploymentService {
                 Some(&mcp_deployment.domain),
                 EnvironmentMcpDeploymentVerb::View,
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(mcp_deployment);
             }
         }

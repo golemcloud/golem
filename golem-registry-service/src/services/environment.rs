@@ -529,14 +529,14 @@ impl EnvironmentService {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(environments.len());
         for environment in environments {
             let row = listing
                 .as_ref()
                 .map_err(Clone::clone)
                 .and_then(|listing| listing.row(environment_target_of(&environment)));
-            if rows
+            if self
+                .decisions
                 .decide_row(auth, row, environment_view_check(&environment))
                 .await?
             {
@@ -582,7 +582,6 @@ impl EnvironmentService {
             .collect::<Result<Vec<_>, _>>()?;
 
         // The repo fetches candidates; card authorization decides visibility.
-        let rows = self.decisions.rows();
         let mut visible = Vec::with_capacity(candidates.len());
         for environment in candidates {
             let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
@@ -598,7 +597,7 @@ impl EnvironmentService {
                 &environment.environment.name,
                 EnvironmentVerb::View,
             );
-            if rows.decide_row(auth, row, view).await? {
+            if self.decisions.decide_row(auth, row, view).await? {
                 visible.push(environment);
             }
         }
