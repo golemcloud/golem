@@ -426,6 +426,69 @@ async fn a_read_of_a_missing_target_writes_no_audit_record() {
     }
 }
 
+/// A read inside a deployment looks the deployment up before the read's own check, as today's
+/// code does. A caller who may view the deployments of an environment, but not its agent types,
+/// gets "deployment not found" for a missing deployment, and the refusal of the agent types for
+/// a deployment that exists.
+#[test]
+#[timeout("120s")]
+async fn a_missing_deployment_is_not_found_before_the_refusal_of_the_read() {
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::deployment::DeploymentRevision;
+
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let email = AccountEmail::new("bob@test.invalid");
+    let grants = [
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view : *",
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view-deployment : *",
+    ]
+    .map(|grant| parse_permission(grant).unwrap());
+    let bob = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email.clone(),
+        EffectiveSurface::from_grants(
+            &grants,
+            &[],
+            &[],
+            &[],
+            &RecipientPattern::Account { account: email },
+        )
+        .unwrap(),
+    );
+    let read = async |revision: u64| {
+        fixture
+            .services
+            .deployment_service
+            .get_deployment_agent_type(
+                fixture.environment_id,
+                DeploymentRevision::new(revision).unwrap(),
+                &AgentTypeName("Missing".into()),
+                &bob,
+            )
+            .await
+    };
+
+    let missing = read(deployment + 100).await;
+    assert!(
+        matches!(missing, Err(DeploymentError::DeploymentNotFound(_))),
+        "{missing:?}"
+    );
+    let existing = read(deployment).await;
+    assert!(
+        matches!(
+            existing,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ),
+        "{existing:?}"
+    );
+}
+
 /// The worker service asks the registry over gRPC whether a caller may view an environment. The
 /// registry answers with today's check and makes no decision: the answer writes no record, and
 /// it does not change when no audit record can be written.
