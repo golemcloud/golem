@@ -450,6 +450,33 @@ mod tests {
         );
     }
 
+    /// Ctrl+C while the shell expands a slow `PS2` under an INT trap stops the expansion but keeps
+    /// the unfinished command, as in bash: the lines after it complete the loop, and `$?` stays.
+    /// Unlike bash, the trap does not run at the prompt.
+    #[test]
+    fn a_cancel_in_the_expansion_of_ps2_with_an_int_trap_keeps_the_unfinished_command() {
+        let flag = unique_file("slow-ps2-int-trap");
+        let setup = format!(
+            "trap 'echo caught' INT; touch {flag}; PS2='$(if [ -e {flag} ]; then rm {flag}; sleep 30; fi)> '\n"
+        );
+        let run = session(vec![
+            Input(setup.leak()),
+            Input("for i in 1; do\n"),
+            Wait,
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo after=$?\n"),
+            Input("done\n"),
+            Input("echo last=$?\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ $ > > after=0\n$ last=0\n$ ", "exit\n")
+        );
+    }
+
     /// Ctrl+C while `cat` waits for input stops it: the prompt returns, and `$?` is 130.
     #[test]
     fn a_cancel_stops_a_command_that_waits_for_input() {
