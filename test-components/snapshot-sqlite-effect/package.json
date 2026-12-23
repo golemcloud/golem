@@ -4,7 +4,7 @@
   "type": "module",
   "dependencies": {
     "@golemcloud/effect-golem": "file:../../sdks/effect",
-    "effect": "4.0.0"
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@types/node": "24.3.1",

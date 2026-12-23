@@ -229,13 +229,8 @@ describe("Retry.toSchedule — combinators", () => {
           { code: 500 }, // filtered active → 50
         ]
         const { decisions } = yield* collect(schedule, inputs)
-        // Effect's `Schedule.while` is per-step, not permanent — when the
-        // predicate is false for one input the branch yields `Cause.done`
-        // for that step, and `Schedule.min` emits only the other side's
-        // delay. On the next input the predicate is re-evaluated; if true
-        // the branch participates again. This matches host semantics for
-        // `filtered-on` inside `policy-union` more closely than a
-        // permanent extinguish would.
+        // Predicate rejection skips this input without removing the branch
+        // from the union. The next matching input can use its delay again.
         expect(decisions.map((d) => d.delayMillis)).toEqual([50, 200, 50, 50])
       }),
   )
