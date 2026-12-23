@@ -4242,7 +4242,7 @@ mod tests {
         );
         assert!(
             client_source
-                .contains("def getById(agentId: _root_.golem.AgentId): AlphaAgentRemote =")
+                .contains("def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[AlphaAgentRemote] =")
         );
         assert!(client_source.contains(
             "def agentId(): _root_.scala.concurrent.Future[_root_.golem.AgentId] = resolved.agentId()"
