@@ -27,8 +27,14 @@ pub trait HttpClient4 {
     /// response-body read completes.
     async fn put_with_p3_body_open_until_response_read(&self) -> String;
 
-    /// Writes a second upload chunk after receiving the response head.
+    /// Retries early 503 responses and writes a second chunk after the response head.
     async fn put_with_p3_body_continued_after_response_head(&self) -> String;
+
+    /// Reports a failed response read before finishing the upload, optionally with an error.
+    async fn put_with_p3_status_retry_and_response_failure(
+        &self,
+        late_upload_error: bool,
+    ) -> String;
 
     /// Retries early 503 responses while keeping the upload open until the response is read.
     async fn put_with_p3_status_retry_body_open_until_response_read(&self, delay_ms: u64)
@@ -195,7 +201,7 @@ pub trait EphemeralHttpClient4 {
     /// Keeps the request writer open until the response body is read.
     async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String;
 
-    /// Writes a second upload chunk after receiving the response head.
+    /// Retries early 503 responses and writes a second chunk after the response head.
     async fn put_with_p3_body_continued_after_response_head(&self, port: u16) -> String;
 }
 
@@ -212,15 +218,17 @@ impl EphemeralHttpClient4 for EphemeralHttpClient4Impl {
     }
 
     async fn put_with_p3_status_retry_body_open_until_response_read(&self, port: u16) -> String {
-        do_put_with_p3_status_retry_body_open_until_response_read(port.to_string(), 0, false).await
+        do_put_with_p3_status_retry_body_open_until_response_read(port.to_string(), 0, false, false)
+            .await
     }
 
     async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String {
-        do_put_with_p3_body_open_until_response_read(port.to_string(), false).await
+        do_put_with_p3_body_open_until_response_read(port.to_string(), false, false).await
     }
 
     async fn put_with_p3_body_continued_after_response_head(&self, port: u16) -> String {
-        do_put_with_p3_status_retry_body_open_until_response_read(port.to_string(), 0, true).await
+        do_put_with_p3_status_retry_body_open_until_response_read(port.to_string(), 0, true, false)
+            .await
     }
 }
 
@@ -322,12 +330,21 @@ impl HttpClient4 for HttpClient4Impl {
 
     async fn put_with_p3_body_open_until_response_read(&self) -> String {
         let port = std::env::var("PORT").unwrap_or("9999".to_string());
-        do_put_with_p3_body_open_until_response_read(port, false).await
+        do_put_with_p3_body_open_until_response_read(port, false, false).await
     }
 
     async fn put_with_p3_body_continued_after_response_head(&self) -> String {
         let port = std::env::var("PORT").unwrap_or("9999".to_string());
-        do_put_with_p3_status_retry_body_open_until_response_read(port, 0, true).await
+        do_put_with_p3_status_retry_body_open_until_response_read(port, 0, true, false).await
+    }
+
+    async fn put_with_p3_status_retry_and_response_failure(
+        &self,
+        late_upload_error: bool,
+    ) -> String {
+        let port = std::env::var("PORT").unwrap_or("9999".to_string());
+        do_put_with_p3_status_retry_body_open_until_response_read(port, 0, false, late_upload_error)
+            .await
     }
 
     async fn put_with_p3_status_retry_body_open_until_response_read(
@@ -335,7 +352,8 @@ impl HttpClient4 for HttpClient4Impl {
         delay_ms: u64,
     ) -> String {
         let port = std::env::var("PORT").unwrap_or("9999".to_string());
-        do_put_with_p3_status_retry_body_open_until_response_read(port, delay_ms, false).await
+        do_put_with_p3_status_retry_body_open_until_response_read(port, delay_ms, false, false)
+            .await
     }
 
     async fn put_with_p3_declared_small_body_open_until_response(&self) -> String {
@@ -1381,6 +1399,7 @@ async fn do_put_with_p3_status_retry_body_open_until_response_read(
     port: String,
     delay_ms: u64,
     continue_upload: bool,
+    late_upload_error: bool,
 ) -> String {
     let policy = NamedPolicy::named(
         "open-upload-status",
@@ -1388,7 +1407,7 @@ async fn do_put_with_p3_status_retry_body_open_until_response_read(
     )
     .applies_when(Predicate::eq(Props::STATUS_CODE, 503u16));
     with_named_policy_async(&policy, || async {
-        do_put_with_p3_body_open_until_response_read(port, continue_upload).await
+        do_put_with_p3_body_open_until_response_read(port, continue_upload, late_upload_error).await
     })
     .await
     .unwrap()
@@ -1397,6 +1416,7 @@ async fn do_put_with_p3_status_retry_body_open_until_response_read(
 async fn do_put_with_p3_body_open_until_response_read(
     port: String,
     continue_upload: bool,
+    late_upload_error: bool,
 ) -> String {
     use futures_concurrency::prelude::*;
     use golem_rust::wasip3::http::{client, types};
@@ -1447,18 +1467,29 @@ async fn do_put_with_p3_body_open_until_response_read(
     };
 
     drop(body_tx);
-    trailers_tx
-        .write(Ok(None))
-        .await
-        .expect("failed to finish request trailers");
+    let trailers_result = trailers_tx
+        .write(if late_upload_error {
+            Err(types::ErrorCode::InternalError(Some(
+                "late retry upload error".to_string(),
+            )))
+        } else {
+            Ok(None)
+        })
+        .await;
     let transmit_result = transmit.await;
     drop(body);
-    response_trailers.await.expect("response trailers failed");
+    let response_result = response_trailers.await;
     response_done_tx
         .write(Ok(()))
         .await
         .expect("failed to acknowledge response body");
 
+    if let Err(error) = response_result {
+        return format!("response-read=Err({error:?}) transmit={transmit_result:?}");
+    }
+    if !late_upload_error {
+        trailers_result.expect("failed to finish request trailers");
+    }
     format!(
         "{status} {} transmit={transmit_result:?}",
         String::from_utf8_lossy(&response_bytes)

@@ -52,6 +52,8 @@ references `status-code`; a catch-all policy does not retry HTTP responses.
 
 An early retryable response does not require request-body EOF. Revoke the rejected attempt, settle its accepted frame recordings, then replay the recorded prefix and continue the same live writer. Durable and ephemeral agents use this inline path under the existing retry budget and HTTP key. Recording settlement and backoff observe interruption; a durable interrupted send retains its incomplete `Start` for ordinary reconstruction.
 
+Response-read recovery in the same session requires a complete request-body recording. If the upload is still open, return `HttpResponseIncomplete` without waiting for EOF or resending. The transmission future still belongs to the original send; response recovery must not report success for a different upload. Restart reconstruction continues to use recorded frames.
+
 An observational send evaluates the selected status policy with the original HTTP properties
 and carries its verdict and state into trap recovery. It does not resolve the policies again
 with a generic transient error. A non-matching body filter or an exhausted status policy returns

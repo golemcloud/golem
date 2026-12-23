@@ -70,11 +70,32 @@ use super::http_servers::{
 #[test]
 #[timeout("60s")]
 #[tracing::instrument]
-async fn p3_response_retry_continues_after_status_retry_with_request_writer_open(
+async fn p3_response_retry_refuses_open_upload(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    response_retry_refuses_open_upload(last_unique_id, deps, http_tests, false).await
+}
+
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn p3_response_retry_refuses_open_upload_with_late_body_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    response_retry_refuses_open_upload(last_unique_id, deps, http_tests, true).await
+}
+
+async fn response_retry_refuses_open_upload(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    late_upload_error: bool,
 ) -> anyhow::Result<()> {
     let server = start_open_upload_retry_http_server_with_truncated_response(
         vec![Some(503), Some(200), Some(200)],
@@ -116,8 +137,8 @@ async fn p3_response_retry_continues_after_status_retry_with_request_writer_open
     let invocation = executor.invoke_and_await_agent(
         &component,
         &agent_id,
-        "put_with_p3_status_retry_body_open_until_response_read",
-        data_value!(0u64),
+        "put_with_p3_status_retry_and_response_failure",
+        data_value!(late_upload_error),
     );
     tokio::pin!(invocation);
     let result = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await;
@@ -129,9 +150,17 @@ async fn p3_response_retry_continues_after_status_retry_with_request_writer_open
     let result = result
         .expect("response resend waited for upload EOF while the guest awaited the response")?
         .into_typed::<String>()?;
-    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    assert!(
+        result.starts_with("response-read=Err(ErrorCode::HttpResponseIncomplete)"),
+        "{result}"
+    );
+    assert!(result.contains("transmit=Err("), "{result}");
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests.len(),
+        2,
+        "an open upload must not be resent for response recovery"
+    );
     let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
     assert!(requests.iter().all(|request| {
         request.idempotency_key.as_ref() == Some(key) && request.body == b"hello"

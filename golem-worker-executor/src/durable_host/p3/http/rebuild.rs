@@ -44,9 +44,8 @@ pub(crate) struct P3HttpSendRebuild {
     pub(super) recorded_request_body: OplogIndex,
     /// The live send's in-memory request-body recorder, present only in the
     /// session that performed the send (a replayed response carries `None`).
-    /// A resend in the same session replays the recorded prefix, then continues
-    /// the live writer through this handle; after a restart the body is
-    /// reconstructed from the recorded frames instead.
+    /// Response recovery in the same session requires a complete recording;
+    /// after a restart the body is reconstructed from the recorded frames instead.
     pub(super) durable_body: Option<DurableRequestBody>,
     /// Completion of replay's request-body drain when the recorded frame stream was incomplete at
     /// the send terminal. It proves the final reproduced body length and trailer presence after
@@ -329,13 +328,17 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
         .map(|body| body.recovery.clone())
         .unwrap_or_default();
     let body = if let Some(durable_body) = &rebuild.durable_body {
-        // The guest may keep uploading until it reads the response. Settle the
-        // accepted recordings, then replay the prefix and the same live writer
-        // without waiting for upload EOF.
-        durable_body.abandon_active_live_view();
+        // Response recovery cannot wait for a writer that needs the response
+        // before closing, or move its transmission result to another attempt.
+        // Only resend a complete recording in the same session.
         let replayable = durable_body.prepare_for_retry().await;
         if let Some(error) = recovery.error() {
             return ResendOutcome::RecoveryRequired(error);
+        }
+        if !durable_body.recording_complete() {
+            return ResendOutcome::Refused(
+                "the request body is still open or incomplete".to_string(),
+            );
         }
         if !replayable {
             return ResendOutcome::Refused(
@@ -344,6 +347,7 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
                     .to_string(),
             );
         }
+        durable_body.abandon_active_live_view();
         durable_body.replayer().boxed_unsync()
     } else {
         let send_start_index = rebuild.recorded_request_body;
