@@ -717,6 +717,8 @@ export type ToolMiddlewareInvocationContext<
 > = Simplify<
   {
     readonly caller: Caller;
+    /** Aborts when a cancel request of the middleware call reaches the guest code. */
+    readonly signal: AbortSignal;
     readonly underlying: ToolUnderlying<UnderlyingDefinition>;
     readonly parameters: Parameters;
   } & StreamContextField<'stdin', Stdin, AsyncIterable<number>>
@@ -917,6 +919,8 @@ export interface UniversalToolMiddlewareInvocation {
   readonly stdout?: ToolOutputWriter;
   readonly stderr?: ToolOutputWriter;
   readonly caller: Caller;
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal;
 }
 
 /** SDK-produced callback metadata, including forwarding function aliases. */

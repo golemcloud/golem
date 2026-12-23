@@ -155,7 +155,7 @@ describe("registered tool guest runtime", () => {
           Effect.gen(function* () {
             expect(context.signal.aborted).toBe(false)
             entered()
-            yield* Effect.never
+            return yield* Effect.never
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {

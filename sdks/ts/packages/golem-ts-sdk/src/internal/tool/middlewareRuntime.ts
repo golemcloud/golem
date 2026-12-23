@@ -226,6 +226,7 @@ export interface MonomorphicToolMiddlewareInvocation {
   readonly stdout?: ToolOutputWriter;
   readonly stderr?: ToolOutputWriter;
   readonly caller: Caller;
+  readonly signal: AbortSignal;
 }
 
 export async function invokeMonomorphicToolMiddleware(
@@ -233,7 +234,7 @@ export async function invokeMonomorphicToolMiddleware(
   invocation: MonomorphicToolMiddlewareInvocation,
   raw: RawUnderlyingTool,
 ): Promise<WireInvocationResult> {
-  const { commandPath, input, parameters, stdin: rawStdin, caller } = invocation;
+  const { commandPath, input, parameters, stdin: rawStdin, caller, signal } = invocation;
   return withInvocationScopedUnderlying(
     raw,
     rawStdin,
@@ -264,6 +265,7 @@ export async function invokeMonomorphicToolMiddleware(
 
       const context: Record<string, unknown> = {
         caller,
+        signal,
         parameters: decodeMiddlewareParameters(source.parameterCodec, parameters),
         underlying: createToolUnderlyingForExtendedTool(
           source.expected,
@@ -342,6 +344,7 @@ export async function invokeUniversalToolMiddleware(
               stdout: invocation.stdout,
               stderr: invocation.stderr,
               caller: invocation.caller,
+              signal: invocation.signal,
             },
             'functionName',
             'functionMetadata',

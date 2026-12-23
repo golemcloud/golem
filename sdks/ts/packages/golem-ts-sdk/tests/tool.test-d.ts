@@ -947,6 +947,7 @@ type OptionalMiddlewareContext = Parameters<
 >[1];
 const optionalMiddlewareContextWithoutStdin: OptionalMiddlewareContext = {
   caller: undefined as never,
+  signal: undefined as never,
   underlying: undefined as never,
   parameters: {},
 };
