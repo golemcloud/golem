@@ -757,6 +757,23 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostWithStore<T> for CoreTypesHost<Ctx> {
     }
 }
 
+/// The recipe of the schema value stream handles. A handle wraps the live host endpoint of a
+/// stream inside a schema value, such as the stdin of an invocation or a projected tool output.
+/// Replay rebuilds the endpoint only by delivering the value that carries the stream again, so a
+/// held handle declines the capture.
+pub(crate) fn add_recipes<Ctx: WorkerCtx>(
+    recipes: &mut Vec<Box<dyn crate::durable_host::runtime_image::recipes::Recipe<Ctx>>>,
+) {
+    recipes.push(Box::new(
+        crate::durable_host::runtime_image::recipes::Declining::<SchemaValueStreamHandleRep> {
+            name: "golem:core/types.schema-value-stream",
+            reason: "a schema value stream handle wraps a live host endpoint, which replay \
+                     rebuilds only by delivering the value that carries the stream again",
+            _type: PhantomData,
+        },
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,25 +1120,4 @@ mod tests {
             }
         }
     }
-}
-
-/// The recipe of the schema value stream handles. A handle wraps the live host endpoint of a
-/// stream inside a schema value, such as the stdin of an invocation or a projected tool output.
-/// Replay rebuilds the endpoint only by delivering the value that carries the stream again, so a
-/// held handle declines the capture.
-pub(crate) fn add_recipes<Ctx: crate::workerctx::WorkerCtx>(
-    recipes: &mut Vec<Box<dyn crate::durable_host::runtime_image::recipes::Recipe<Ctx>>>,
-) {
-    recipes.push(Box::new(
-        crate::durable_host::runtime_image::recipes::Declining::<SchemaValueStreamHandleRep> {
-            name: "golem:core/types.schema-value-stream",
-            reason: "a schema value stream handle wraps a live host endpoint, which replay \
-                     rebuilds only by delivering the value that carries the stream again",
-            _type: std::marker::PhantomData,
-        },
-    ));
-}
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    SchemaValueStreamHandleRep,
 }

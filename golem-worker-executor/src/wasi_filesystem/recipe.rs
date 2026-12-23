@@ -322,8 +322,3 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
         delete::<Ctx, ReaddirIterator>(ctx, rep).map(drop)
     }
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    AgentDescriptor as Descriptor,
-    DirectoryEntryStream,
-}

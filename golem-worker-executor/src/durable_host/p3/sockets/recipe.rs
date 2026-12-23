@@ -179,8 +179,3 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for UdpSocketRecipe {
         Ok(())
     }
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    TcpSocket,
-    UdpSocket,
-}

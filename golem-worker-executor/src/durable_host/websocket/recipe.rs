@@ -158,7 +158,3 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(WebSocketRecipe));
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    WebSocketConnectionEntry,
-}

@@ -199,8 +199,3 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(QuotaTokenRecipe));
     recipes.push(Box::new(ReservationRecipe));
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    ReservationEntry,
-    QuotaTokenHandleRep,
-}

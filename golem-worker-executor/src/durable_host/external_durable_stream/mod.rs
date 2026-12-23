@@ -67,6 +67,9 @@ mod tests;
 struct StreamAuth {
     secret: SecretValuePayload,
     selection: Arc<Mutex<Option<Result<AgentSecretRevision, DurableStreamError>>>>,
+    /// A snapshot load made the entry, so its resource identity holds no authentication, and the
+    /// first live call selects the revision.
+    deferred: bool,
 }
 
 impl StreamAuth {
@@ -85,6 +88,7 @@ impl StreamAuth {
         Self {
             secret,
             selection: Arc::new(Mutex::new(None)),
+            deferred: true,
         }
     }
 
@@ -116,6 +120,7 @@ impl From<DurableStreamAuth> for StreamAuth {
         Self {
             secret: auth.secret,
             selection: Arc::new(Mutex::new(Some(auth.revision))),
+            deferred: false,
         }
     }
 }
