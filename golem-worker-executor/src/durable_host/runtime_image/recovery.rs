@@ -188,8 +188,8 @@ impl std::fmt::Display for RestoreFailure {
 /// Restores the image record at `index` into `instance`, whose core initializer has just run.
 /// An agent that takes no runtime images, such as one whose agent type has disabled snapshotting
 /// or the application kind since it took the image, keeps no bases: the restore then takes the
-/// bases from the instance, which nothing changed since the initializer, and drops them after it.
-/// The temporary bases take executor memory like kept bases; without it, the image is
+/// bases from the instance, in which no guest code ran since the initializer, and drops them
+/// after it. The temporary bases take executor memory like kept bases; without it, the image is
 /// unavailable for this start.
 pub(crate) async fn restore<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
