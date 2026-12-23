@@ -1078,7 +1078,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetOplogWithStore<U>
 
 /// A `get-oplog` resource. A batch read holds the position of the reader until the batch is
 /// delivered, so the batches of one reader are read one at a time.
-pub struct GetOplogReader(Arc<tokio::sync::Mutex<GetOplogEntry>>);
+pub struct GetOplogReader(pub(crate) Arc<tokio::sync::Mutex<GetOplogEntry>>);
 
 #[derive(Debug, Clone)]
 pub struct GetOplogEntry {
@@ -1203,7 +1203,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostSearchOplogWithStore<U>
 
 /// A `search-oplog` resource. A batch read holds the position of the search until the batch is
 /// delivered, so the batches of one search are read one at a time.
-pub struct SearchOplogReader(Arc<tokio::sync::Mutex<SearchOplogEntry>>);
+pub struct SearchOplogReader(pub(crate) Arc<tokio::sync::Mutex<SearchOplogEntry>>);
 
 #[derive(Debug, Clone)]
 pub struct SearchOplogEntry {
