@@ -16,6 +16,7 @@
 //! and the restore at a start in place of the guest's `load-snapshot`.
 
 use crate::Tracing;
+use crate::external_durable_stream::{Server, bearer_secret, json_lexemes};
 use crate::runtime_image_recipes::http::{HTTP_PEER_BODY, HttpPeer};
 use crate::runtime_image_recipes::wasi::TcpPeer;
 use crate::scope_cards::{
@@ -47,6 +48,7 @@ use golem_worker_executor::filesystem_snapshot_testing::{
 use golem_worker_executor::services::golem_config::{
     FilesystemSnapshotUploadConfig, SnapshotPolicy,
 };
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -72,6 +74,10 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("external_durable_streams")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("gc_heap")]
     PrecompiledComponent
 );
@@ -82,16 +88,16 @@ inherit_test_dep!(
 inherit_test_dep!(Tracing);
 
 /// How long a test waits for automatic snapshots and for snapshot recovery events.
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a test waits for an agent to reach a status.
-const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A snapshot after every second invocation: increments 1 and 2 give a full image, 3 and 4 a
 /// link on it, and a fifth increment is the tail that a restart replays.
 const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
 /// The retry policy that the guest sets before an image.
 const IMAGE_POLICY: &str = "set-before-the-image";
 /// A snapshot after every invocation, so the last image holds every resource the agent keeps.
-const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
+pub(crate) const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,7 +148,7 @@ async fn start_image_fixture(
 }
 
 /// The runtime image records of `oplog`, in order, with whether each is a link.
-fn image_records(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, bool)> {
+pub(crate) fn image_records(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, bool)> {
     oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -164,7 +170,7 @@ fn image_records(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, bool)>
 /// invocation, so it must be called after the first invocation on the recovered agent: a record
 /// that restored but was rejected later, when its replayed tail diverged, fails the test, as
 /// does any failed recovery.
-async fn kept_recovery(events: &mut UnboundedReceiver<LogEvent>) -> OplogIndex {
+pub(crate) async fn kept_recovery(events: &mut UnboundedReceiver<LogEvent>) -> OplogIndex {
     within(SNAPSHOT_TIMEOUT, "the snapshot recovery event", async {
         let mut restored = None;
         while let Some(event) = events.recv().await {
@@ -190,7 +196,7 @@ async fn kept_recovery(events: &mut UnboundedReceiver<LogEvent>) -> OplogIndex {
 }
 
 /// The oplog of the agent is a settled history.
-async fn assert_settled(
+pub(crate) async fn assert_settled(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<()> {
@@ -1022,58 +1028,76 @@ impl HeldResourcesFixture {
     }
 
     /// Waits until the runtime image after the last finished invocation is usable, and gives its
-    /// index. A start restores only a usable image: one whose filesystem snapshot is confirmed,
-    /// or one without a filesystem snapshot.
+    /// index.
     async fn image_after_last_invocation(&self) -> anyhow::Result<OplogIndex> {
-        let oplog = self
-            .executor
-            .wait_for_oplog(
-                &self.worker_id,
-                SNAPSHOT_TIMEOUT,
-                "the runtime image after the last invocation",
-                |oplog| {
-                    let finished = oplog.iter().rev().find_map(|entry| {
-                        matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                            .then_some(entry.oplog_index)
-                    });
-                    let image = oplog.iter().rev().find_map(|entry| match &entry.entry {
-                        PublicOplogEntry::Snapshot(params) => {
-                            Some((entry.oplog_index, params.filesystem_snapshot.is_some()))
-                        }
-                        _ => None,
-                    });
-                    let confirmed = oplog.iter().rev().find_map(|entry| {
-                        matches!(entry.entry, PublicOplogEntry::SnapshotConfirmed(_))
-                            .then_some(entry.oplog_index)
-                    });
-                    // A record without a filesystem snapshot needs no confirmation.
-                    match (finished, image) {
-                        (Some(finished), Some((image, named))) if image > finished => {
-                            !named || confirmed.is_some_and(|confirmed| confirmed > image)
-                        }
-                        _ => false,
-                    }
-                },
-            )
-            .await?;
-        Ok(image_records(&oplog).last().expect("an image exists").0)
+        image_after_last_invocation(&self.executor, &self.worker_id).await
     }
 
     /// Restarts the executor over the same storage and waits until the agent is idle. The next
     /// invocation checks that the start restored the image at `image` and kept it.
     async fn restart_from(self, image: OplogIndex) -> anyhow::Result<Self> {
-        let executor = self.executor.restart(Teardown::Drop).await?;
-        let events = executor.capture_output(&self.worker_id).await?;
-        executor.resume(&self.worker_id, false).await?;
-        executor
-            .wait_for_status(&self.worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
-            .await?;
+        let (executor, events) = restart_and_resume(self.executor, &self.worker_id).await?;
         Ok(Self {
             executor,
             recovery: Some((events, image)),
             ..self
         })
     }
+}
+
+/// Waits until the runtime image after the last finished invocation is usable, and gives its
+/// index. A start restores only a usable image: one whose filesystem snapshot is confirmed,
+/// or one without a filesystem snapshot.
+pub(crate) async fn image_after_last_invocation(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<OplogIndex> {
+    let oplog = executor
+        .wait_for_oplog(
+            worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the last invocation",
+            |oplog| {
+                let finished = oplog.iter().rev().find_map(|entry| {
+                    matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                        .then_some(entry.oplog_index)
+                });
+                let image = oplog.iter().rev().find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Snapshot(params) => {
+                        Some((entry.oplog_index, params.filesystem_snapshot.is_some()))
+                    }
+                    _ => None,
+                });
+                let confirmed = oplog.iter().rev().find_map(|entry| {
+                    matches!(entry.entry, PublicOplogEntry::SnapshotConfirmed(_))
+                        .then_some(entry.oplog_index)
+                });
+                // A record without a filesystem snapshot needs no confirmation.
+                match (finished, image) {
+                    (Some(finished), Some((image, named))) if image > finished => {
+                        !named || confirmed.is_some_and(|confirmed| confirmed > image)
+                    }
+                    _ => false,
+                }
+            },
+        )
+        .await?;
+    Ok(image_records(&oplog).last().expect("an image exists").0)
+}
+
+/// Restarts `executor` over the same storage, resumes the agent and waits until it is idle. The
+/// events of the agent give the recovery to [`kept_recovery`].
+pub(crate) async fn restart_and_resume(
+    executor: TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<(TestWorkerExecutor, UnboundedReceiver<LogEvent>)> {
+    let executor = executor.restart(Teardown::Drop).await?;
+    let events = executor.capture_output(worker_id).await?;
+    executor.resume(worker_id, false).await?;
+    executor
+        .wait_for_status(worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    Ok((executor, events))
 }
 
 /// An agent that keeps WASI resources restarts from its runtime image, and the restored resources
@@ -1733,7 +1757,7 @@ type HeldHttpReads = (Vec<String>, bool, Option<u64>, u16, String);
 /// An agent that keeps HTTP, websocket, durable stream and tool resources restarts from its
 /// runtime image and uses them as replay leaves them. The unread response gives its recorded
 /// status, and its first body read sends the recorded request again, so the peer sees a second
-/// request and the body arrives. The fields keep their entry and accept an append, the response
+/// request with the recorded body, idempotency key and trace parent, and the body arrives. The fields keep their entry and accept an append, the response
 /// headers refuse one, and the options keep their timeout. The websocket that reports a lost
 /// connection reports a lost session without a new connection; the one that reconnects connects
 /// again and sends.
@@ -1801,11 +1825,31 @@ async fn restores_the_http_and_websocket_resources(
         body, HTTP_PEER_BODY,
         "the first body read of the restored response sends the recorded request again"
     );
+    let [original, resent] = http_peer
+        .received()
+        .try_into()
+        .map_err(|received: Vec<_>| {
+            anyhow::anyhow!(
+                "the body read after the restore sends the request a second time: {received:?}"
+            )
+        })?;
     assert_eq!(
-        http_peer.requests(),
-        2,
-        "the body read after the restore sends the request a second time"
+        (original.body.as_slice(), resent.body.as_slice()),
+        (b"held request".as_slice(), b"held request".as_slice()),
+        "the resend carries the recorded request body"
     );
+    for header in ["idempotency-key", "traceparent"] {
+        assert_eq!(
+            original.header(header).len(),
+            1,
+            "the send has one {header}"
+        );
+        assert_eq!(
+            resent.header(header),
+            original.header(header),
+            "the resend has the {header} of the send"
+        );
+    }
     let sent: (String, String) = fixture
         .call("use_held_websockets", data_value!("after".to_string()))
         .await?;
@@ -1821,4 +1865,130 @@ async fn restores_the_http_and_websocket_resources(
         "only the websocket that reconnects connects again"
     );
     assert_settled(&fixture.executor, &fixture.worker_id).await
+}
+
+/// An agent that keeps an authenticated durable stream reader and writer restarts from its
+/// runtime image and uses them. The read and the append after the restore send the credential
+/// that `new` selected, and the append continues the producer sequence, so the peer takes it as a
+/// new effect and gives the next offset.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_authenticated_durable_streams_an_agent_keeps_from_its_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("external_durable_streams")] external_durable_streams: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_authenticated_durable_streams(
+            last_unique_id,
+            deps,
+            external_durable_streams,
+            &store,
+        )
+        .await
+    })
+    .await
+}
+
+async fn restores_the_authenticated_durable_streams(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    external_durable_streams: &PrecompiledComponent,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    secrets.set_agent_secret(bearer_secret(
+        context.default_environment_id,
+        "image-credential",
+    )?);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            filesystem_snapshot_store: Some((
+                store.clone(),
+                FilesystemSnapshotUploadConfig::default(),
+            )),
+            environment_state_service: Some(secrets.clone()),
+            ..TestExecutorOverrides::configured(|config| {
+                config.oplog.default_snapshotting = EVERY_INVOCATION;
+                config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+            })
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, external_durable_streams)
+        .store()
+        .await?;
+    let agent = agent_key!("AuthenticatedDurableStreams", "image-restart");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "open_reader",
+            data_value!(server.url.clone()),
+        )
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "open_writer",
+            data_value!(server.url.clone()),
+        )
+        .await?;
+    let appended = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "append_open_writer",
+            data_value!("1".to_string()),
+        )
+        .await?
+        .into_typed::<Result<Option<String>, String>>()?;
+    assert_eq!(appended, Ok(Some("receipt-1".to_string())));
+    let image = image_after_last_invocation(&executor, &worker).await?;
+
+    let (executor, mut events) = restart_and_resume(executor, &worker).await?;
+    let read = executor
+        .invoke_and_await_agent(&component, &agent, "read_open_reader", data_value!())
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        image,
+        "the start restores the image after the append and keeps it"
+    );
+    assert_eq!(read, Ok(json_lexemes()), "the restored reader reads");
+    let appended = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "append_open_writer",
+            data_value!("2".to_string()),
+        )
+        .await?
+        .into_typed::<Result<Option<String>, String>>()?;
+    assert_eq!(
+        appended,
+        Ok(Some("receipt-2".to_string())),
+        "the restored writer appends a new effect at the next sequence"
+    );
+    for (authorizations, what) in [
+        (&server.peer.read_authorization, "read"),
+        (&server.peer.append_authorization, "append"),
+    ] {
+        assert_eq!(
+            authorizations.lock().unwrap().last().map(String::as_str),
+            Some("Bearer image-credential"),
+            "the {what} after the restore sends the credential that `new` selected"
+        );
+    }
+    assert_settled(&executor, &worker).await
 }
