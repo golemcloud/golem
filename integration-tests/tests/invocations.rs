@@ -478,6 +478,7 @@ async fn standalone_tool_invocations_answer_only_their_starter(
         assert_looks_unknown(route, &seen, &unknown, &id, &missing_id);
     }
     // Another caller's lookup by the starter's key → the answer of a key without an invocation.
+    // The key names the caller's own scope, so this checks the key scope only.
     let missing_key = Uuid::new_v4().to_string();
     let seen = call.lookup(other, IDEMPOTENCY_KEY).await?;
     let unknown = call.lookup(other, &missing_key).await?;
@@ -487,23 +488,31 @@ async fn standalone_tool_invocations_answer_only_their_starter(
     // caller, and NOT_AN_AGENT for the starter.
     let owner = call.owner.to_string();
     let missing_owner = call.missing_owner.to_string();
-    for (route, method, suffix) in [
-        ("delete", Method::DELETE, ""),
-        ("oplog", Method::GET, "/oplog?count=10"),
+    let promise = json!({ "oplogIdx": 7, "fingerprint": Uuid::new_v4(), "data": [] });
+    for (route, method, suffix, request) in [
+        ("delete", Method::DELETE, "", None),
+        ("oplog", Method::GET, "/oplog?count=10", None),
+        ("complete", Method::POST, "/complete", Some(&promise)),
     ] {
         let seen = call
-            .rest(other, method.clone(), &format!("agents/{owner}{suffix}"))
+            .rest_with_body(
+                other,
+                method.clone(),
+                &format!("agents/{owner}{suffix}"),
+                request,
+            )
             .await?;
         let unknown = call
-            .rest(
+            .rest_with_body(
                 other,
                 method.clone(),
                 &format!("agents/{missing_owner}{suffix}"),
+                request,
             )
             .await?;
         assert_looks_unknown(route, &seen, &unknown, &owner, &missing_owner);
         let (status, body) = call
-            .rest(starter, method, &format!("agents/{owner}{suffix}"))
+            .rest_with_body(starter, method, &format!("agents/{owner}{suffix}"), request)
             .await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "starter, {route}: {body}");
         assert_eq!(

@@ -7474,10 +7474,12 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                 );
             }
         }
+        // Tag 43 names a tool. A missing owner of its standalone invocations denies every caller.
+        let tool = tag == 43;
         for (auth, allowed) in [
-            (authorized.clone(), true),
+            (authorized.clone(), !tool),
             (agent_only.clone(), false),
-            (environment_only.clone(), tag != 42),
+            (environment_only.clone(), tag != 42 && !tool),
             (auth_ctx_with_permissions(vec![]), false),
         ] {
             let read = harness
@@ -10222,9 +10224,9 @@ async fn send_every_owner_id_request(
 
 /// A request that names the owner of a standalone tool invocation by its agent ID is refused
 /// with no effect. A caller other than the starter gets the answer of the unknown target that
-/// the request names, so the answer does not tell that the owner exists. The starter and the
-/// system get `NotAnAgent`. Alice has no agent grant, so a route that reached the 1.6 check would
-/// deny her instead.
+/// the request names, and the same answer for a missing owner of the same tool, so the answer
+/// does not tell that the owner exists. The starter and the system get `NotAnAgent`. Alice has no
+/// agent grant, so a route that reached the 1.6 check would deny her instead.
 #[test]
 async fn owner_id_routes_hide_a_standalone_owner_then_refuse_it() {
     use crate::api::common::{ApiEndpointError, RestDenials};
@@ -10243,11 +10245,18 @@ async fn owner_id_routes_hide_a_standalone_owner_then_refuse_it() {
     let bob = scoped_invocation_auth();
     harness.worker_client.effects.lock().unwrap().clear();
 
+    let missing_owner = AgentId::standalone_tool_invocation(
+        harness.environment_id,
+        owner.type_id().unwrap(),
+        golem_common::model::InvocationId::new(),
+    );
     let mut wrong = Vec::new();
-    for (route, unknown, error) in send_every_owner_id_request(&harness, owner, &bob).await {
-        let got = answer(error.into());
-        if got != answer(RestDenials.unknown(&unknown)) {
-            wrong.push(format!("bob, {route}: {got:?}"));
+    for (caller, target) in [("bob", owner), ("bob, missing owner", missing_owner)] {
+        for (route, unknown, error) in send_every_owner_id_request(&harness, target, &bob).await {
+            let got = answer(error.into());
+            if got != answer(RestDenials.unknown(&unknown)) {
+                wrong.push(format!("{caller}, {route}: {got:?}"));
+            }
         }
     }
     for (caller, auth) in [("alice", alice), ("system", AuthCtx::system())] {

@@ -51,8 +51,8 @@ pub struct StandaloneToolCall {
     pub other: TestUserContext<EnvBasedTestDependencies>,
     pub env: Environment,
     pub invocation_id: OwnedInvocationId,
-    /// The agent ID of the invocation's owner. No REST answer shows it, so it is derived from
-    /// the tool's type ID, as the worker service derives it.
+    /// The agent ID of the invocation's owner, derived from the tool's type ID as the worker
+    /// service derives it.
     pub owner: AgentId,
     /// The agent ID of an owner of the same tool that does not exist.
     pub missing_owner: AgentId,
@@ -141,7 +141,19 @@ impl StandaloneToolCall {
         method: Method,
         path: &str,
     ) -> anyhow::Result<(StatusCode, String)> {
-        self.send(token, method, path, None).await
+        self.send(token, method, path, None, None).await
+    }
+
+    /// The status and body of the REST request `method` on `path`, as [`Self::rest`], with
+    /// `body` as its JSON body.
+    pub async fn rest_with_body(
+        &self,
+        token: &TokenSecret,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<(StatusCode, String)> {
+        self.send(token, method, path, None, body).await
     }
 
     /// The status and body of the lookup of the command `no-stream` of [`TOOL_NAME`] by the
@@ -152,7 +164,7 @@ impl StandaloneToolCall {
         key: &str,
     ) -> anyhow::Result<(StatusCode, String)> {
         let path = format!("invocations/lookup?tool={TOOL_NAME}&command=no-stream");
-        self.send(token, Method::GET, &path, Some(key)).await
+        self.send(token, Method::GET, &path, Some(key), None).await
     }
 
     async fn send(
@@ -161,6 +173,7 @@ impl StandaloneToolCall {
         method: Method,
         path: &str,
         idempotency_key: Option<&str>,
+        body: Option<&serde_json::Value>,
     ) -> anyhow::Result<(StatusCode, String)> {
         let service = self.starter.deps.worker_service();
         let mut request = service
@@ -178,6 +191,9 @@ impl StandaloneToolCall {
             .bearer_auth(token.secret());
         if let Some(key) = idempotency_key {
             request = request.header("Idempotency-Key", key);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
         }
         let response = request.send().await?;
         Ok((response.status(), response.text().await?))

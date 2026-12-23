@@ -33,8 +33,9 @@
 //! - system calls;
 //! - calls on an oplog processor, which `authorize_typeless_owner_with_1_6_check` answers with the
 //!   1.6 card model;
-//! - a request that names the owner of a standalone tool invocation by its agent ID, which the
-//!   check of the invocation's starter hides and then refuses;
+//! - a request that names the owner of a standalone tool invocation by its agent ID, other than a
+//!   lookup of one of its invocations: the check of the invocation's starter hides an existing
+//!   owner and then refuses it, and a missing owner denies every caller;
 //! - the session-resume and Durable Streams attachment paths behind `AgentAccess::unclassified`,
 //!   which keep today's check until their operations are named;
 //! - the description of a component's tool, and tool calls, whose tool name is not a valid tool

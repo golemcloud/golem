@@ -1605,6 +1605,16 @@ impl WorkerService {
             .tagged(agent_id.environment_id, agent_id.agent_id)
             .await?
         else {
+            // A missing owner of a standalone tool invocation has no starter, so every caller
+            // gets the denial that an existing owner gives a caller other than its starter.
+            if agent_id.agent_id.type_id().is_some()
+                && !self
+                    .agent_types
+                    .is_agent_address(agent_id.environment_id, agent_id.agent_id)
+                    .await?
+            {
+                return Err(denied());
+            }
             return Ok(());
         };
         let Some(implementer) = tagged.implemented_by else {
