@@ -250,7 +250,7 @@ async fn card_list_shows_the_cards_that_past_deployments_and_the_creation_revisi
         updated_revision
     );
 
-    let at_creation = creation_card(&ctx, &[], actor).await;
+    let at_creation = initial_card_at_creation(&ctx, &[], actor).await;
     assert!(!at_creation.forked);
     assert_eq!(at_creation.card.agent_type, "CounterAgent");
     assert_eq!(at_creation.card.component_revision, created_revision);
@@ -302,7 +302,7 @@ async fn card_list_shows_the_cards_that_past_deployments_and_the_creation_revisi
 
     // A fork copies the first oplog entry of its source.
     let fork = fork(&ctx, actor, &created).await;
-    let forked = creation_card(&ctx, &[], &fork).await;
+    let forked = initial_card_at_creation(&ctx, &[], &fork).await;
     assert!(forked.forked);
     assert_eq!(forked.card.component_revision, created_revision);
     assert!(
@@ -418,9 +418,9 @@ async fn card_list_history_views_show_only_what_the_reader_may_view(_tracing: &T
     })
     .await;
 
-    // The reader with all reads sees the creation card, so the refusals below come from the
-    // missing grants.
-    let card = creation_card(&ctx, &all_reads, &actor_id).await;
+    // The reader with all reads sees the initial card at creation, so the refusals below come
+    // from the missing grants.
+    let card = initial_card_at_creation(&ctx, &all_reads, &actor_id).await;
     assert!(
         has_resource(&card.card.lower_positive, FIRST_RESOURCE),
         "{card:?}"
@@ -440,7 +440,7 @@ async fn card_list_history_views_show_only_what_the_reader_may_view(_tracing: &T
             .await;
         assert!(
             !output.success(),
-            "a reader without {missing} got the creation card"
+            "a reader without {missing} got the initial card at creation"
         );
         for grant_text in ["/first-deployment/**", "Lower positive", "lowerPositive"] {
             assert!(
@@ -529,7 +529,7 @@ async fn deployment_cards(
 
 /// `card list --actor <actor> --at-creation`, with the arguments of a reader profile in front, or
 /// none for the owner.
-async fn creation_card(
+async fn initial_card_at_creation(
     ctx: &TestContext,
     profile: &[String],
     actor: &str,
