@@ -80,11 +80,12 @@ impl CreationRecord {
     ///
     /// A grantor presented through a token also gives the token's expiry as a time bound and
     /// its source networks as one more condition. A session-bound token is refused, because a
-    /// card cannot keep a session. A confined record must name its invocation as
-    /// `creating_instance`, or have neither a creator nor a creating instance: an anonymous
-    /// creation, whose token presents the card until the invocation ends. Every other holder
-    /// could never use the card. Each time bound has whole milliseconds, the precision that the
-    /// stores keep, so the stored record gives back the card that this call returns.
+    /// card cannot keep a session. A confined record is refused when `creating_instance` names
+    /// another invocation, whose invocation wallet refuses the card. The card of a creator
+    /// without a creating instance enters no wallet, so it keeps the confinement, and only code
+    /// running for that invocation can use it. Each time bound has whole milliseconds, the
+    /// precision that the stores keep, so the stored record gives back the card that this call
+    /// returns.
     ///
     /// An empty `grantors` is an issuance that needs no grant, such as creating one's own
     /// promise; it carries the token permission. Admission and the freshness of the grantors
@@ -132,10 +133,9 @@ impl CreationRecord {
                 }
             }
         }
-        let anonymous = request.creator.is_none() && request.creating_instance.is_none();
-        if confinement.as_ref().is_some_and(|confined| {
-            !anonymous && request.creating_instance.as_ref() != Some(confined)
-        }) {
+        if let (Some(confined), Some(holder)) = (&confinement, &request.creating_instance)
+            && holder != confined
+        {
             return Err(CreationError::IncompatibleConfinement);
         }
         if request

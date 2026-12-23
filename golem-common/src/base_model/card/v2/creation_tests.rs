@@ -346,30 +346,30 @@ fn creation_keeps_the_confinement_of_its_grantors() {
     assert_eq!(record.creating_instance, Some(confined_to.clone()));
     assert_eq!(record.card().confinement, record.confinement);
 
-    // An anonymous creation has no holder: its token presents the card until the invocation
-    // ends.
+    // A creation card of a signed-in or anonymous creator enters no wallet, so it keeps the
+    // confinement, and only code running for the invocation can use it.
     let mut anonymous = held_by(None);
     anonymous.creator = None;
-    let record = CreationRecord::issue(
-        anonymous,
-        &supports(&[free.clone(), confined.clone()]),
-        now(),
-    )
-    .unwrap();
-    assert_eq!(record.confinement, Some(confined_to.clone()));
-
-    // A signed-in creator outside the invocation, or another invocation, could never use it.
-    for holder in [None, Some(agent_invocation(41))] {
-        assert_eq!(
-            CreationRecord::issue(
-                held_by(holder.clone()),
-                &supports(&[free.clone(), confined.clone()]),
-                now()
-            ),
-            Err(CreationError::IncompatibleConfinement),
-            "{holder:?}"
-        );
+    for issuance in [held_by(None), anonymous] {
+        let creator = issuance.creator.clone();
+        let record = CreationRecord::issue(
+            issuance,
+            &supports(&[free.clone(), confined.clone()]),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(record.confinement, Some(confined_to.clone()), "{creator:?}");
     }
+
+    // The invocation wallet of another invocation refuses a card confined elsewhere.
+    assert_eq!(
+        CreationRecord::issue(
+            held_by(Some(agent_invocation(41))),
+            &supports(&[free.clone(), confined.clone()]),
+            now()
+        ),
+        Err(CreationError::IncompatibleConfinement)
+    );
 
     let mut elsewhere = source(3, vec![], vec![], true);
     elsewhere.confinement = Some(agent_invocation(42));
