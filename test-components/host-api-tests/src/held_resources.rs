@@ -619,13 +619,17 @@ impl HeldResources for HeldResourcesImpl {
         outgoing
             .outgoing_value_write_body_sync(&value)
             .map_err(|error| error.trace())?;
-        golem_rust::bindings::wasi::keyvalue::eventual::set(&bucket, "key", &outgoing)
+        golem_rust::bindings::wasi::keyvalue::eventual::set(&bucket, "key".to_string(), &outgoing)
+            .await
             .map_err(|error| error.trace())?;
-        let incoming = golem_rust::bindings::wasi::keyvalue::eventual::get(&bucket, "key")
+        let incoming = golem_rust::bindings::wasi::keyvalue::eventual::get(&bucket, "key".to_string())
+            .await
             .map_err(|error| error.trace())?
             .ok_or("the key has no value")?;
 
-        let container = blobstore::create_container("held").map_err(error)?;
+        let container = blobstore::create_container("held".to_string())
+            .await
+            .map_err(error)?;
         let blob_outgoing = BlobOutgoing::new_outgoing_value();
         let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
         blob_outgoing
@@ -637,12 +641,16 @@ impl HeldResources for HeldResourcesImpl {
         }
         drop(writer);
         container
-            .write_data("object", &blob_outgoing)
+            .write_data("object".to_string(), &blob_outgoing)
+            .await
             .map_err(error)?;
         let last = (value.len() as u64)
             .checked_sub(1)
             .ok_or("the value is empty")?;
-        let blob_incoming = container.get_data("object", 0, last).map_err(error)?;
+        let blob_incoming = container
+            .get_data("object".to_string(), 0, last)
+            .await
+            .map_err(error)?;
 
         let connection = PgConnection::open(postgres).await.map_err(error)?;
         let stream = connection
