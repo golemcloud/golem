@@ -738,9 +738,12 @@ mod tests {
                 ],
             ),
             (
-                "create an application, its account view",
+                "create an application",
                 Op::CreateApplication,
-                vec![account(AccountVerb::View)],
+                vec![
+                    account(AccountVerb::View),
+                    application(ApplicationVerb::Create),
+                ],
             ),
             (
                 "get an application",
@@ -772,9 +775,17 @@ mod tests {
                 vec![account(AccountVerb::View)],
             ),
             (
-                "create an environment, its application view",
+                "create an environment",
                 Op::CreateEnvironment,
-                vec![application(ApplicationVerb::View)],
+                vec![
+                    application(ApplicationVerb::View),
+                    environment::environment_permission_target(
+                        email,
+                        &environment.application_name,
+                        &environment.name,
+                        EnvironmentVerb::Create,
+                    ),
+                ],
             ),
             (
                 "get an environment",
@@ -1346,5 +1357,56 @@ mod tests {
             *sink.0.lock().unwrap(),
             vec!["view-environment".to_string()]
         );
+    }
+
+    /// Every management call site passes checks that can decide its part: a caller that holds
+    /// all of them is allowed. A call site whose checks the rule of the part refuses would refuse
+    /// every caller, and its listing would hide every row.
+    #[test]
+    fn every_management_call_site_allows_a_caller_that_passes_its_checks() {
+        use golem_common::model::card::recipient::RecipientPattern;
+        use golem_common::model::card::{EffectiveSurface, checks_allow, parse_permission};
+
+        let environment = Environment {
+            owner_account_email: AccountEmail::new("acme"),
+            application_name: ApplicationName::try_from("shop").unwrap(),
+            name: EnvironmentName::try_from("prod").unwrap(),
+            ..test_environment()
+        };
+        let grants = [
+            "account(acme) @ acme : * :",
+            "account.usage(acme) @ acme : * :",
+            "account.permission-share(acme) @ acme : * : *",
+            "application(acme/shop) @ acme : * :",
+            "environment(acme/shop/prod) @ acme : * : *",
+            "environment.domain-registration(acme/shop/prod) @ acme : * : *",
+            "environment.http-api-deployment(acme/shop/prod) @ acme : * : *",
+            "environment.mcp-deployment(acme/shop/prod) @ acme : * : *",
+            "environment.resource-definition(acme/shop/prod) @ acme : * : *",
+            "environment.retry-policy(acme/shop/prod) @ acme : * : *",
+            "environment.security-scheme(acme/shop/prod) @ acme : * : *",
+            "component(acme/shop/prod/shop) @ acme : * : *",
+        ]
+        .iter()
+        .map(|grant| parse_permission(grant).unwrap())
+        .collect::<Vec<_>>();
+        let surface = EffectiveSurface::from_grants(
+            &grants,
+            &[],
+            &[],
+            &[],
+            &RecipientPattern::parse("acme").unwrap(),
+        )
+        .unwrap();
+
+        for (site, name, checks) in management_call_sites(&environment) {
+            for check in &checks {
+                assert!(surface.authorize(check).unwrap(), "{site}: {check:?}");
+            }
+            assert!(
+                checks_allow(&surface, name, name.parts()[0].verb, &checks),
+                "{site}: the rule of the part refuses {checks:?}"
+            );
+        }
     }
 }
