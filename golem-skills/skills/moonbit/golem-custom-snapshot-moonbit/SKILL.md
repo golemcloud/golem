@@ -56,7 +56,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the JSON or custom state) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs enabled `snapshotting`.
+`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the JSON or custom state) or `"runtime-image"`. Without it, an actor that implements `@agents.Snapshottable` or `@agents.MultipartSnapshottable` takes `application`, and any other actor, also one that derives `ToJson` and `FromJson`, takes `runtime-image`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. It needs enabled `snapshotting`.
 
 ```moonbit
 #derive.agent(snapshotting="every_n(5)", snapshot_kind="runtime-image")

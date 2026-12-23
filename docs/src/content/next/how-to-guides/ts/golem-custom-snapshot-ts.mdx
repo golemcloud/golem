@@ -46,7 +46,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, the server default applies, which is `'application'`. Set it in the object form, next to `policy`, `state` or `multipart`; a kind alone, a kind inside a policy object such as `{ periodicSeconds: 30, kind }`, or a kind with a `'disabled'` policy is a definition error. The `multipart` form needs both hooks, also with `'runtime-image'`.
+`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, an implementation with a `snapshot` block and the `multipart` form take `'application'`, and a bare policy or a `state` schema without hooks takes `'runtime-image'`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. Set it in the object form, next to `policy`, `state` or `multipart`; a kind alone, a kind inside a policy object such as `{ periodicSeconds: 30, kind }`, or a kind with a `'disabled'` policy is a definition error. The `multipart` form needs both hooks, also with `'runtime-image'`.
 
 ```typescript
 snapshotting: { policy: { periodicSeconds: 30 }, kind: 'runtime-image' },

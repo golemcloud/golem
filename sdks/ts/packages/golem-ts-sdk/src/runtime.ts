@@ -377,8 +377,15 @@ function snapshotPolicyOf(spec: SnapshottingSpec | undefined): {
   return { policy: spec, kind: undefined };
 }
 
-/** Map the {@link SnapshottingSpec} to the WIT `snapshotting` variant. */
-function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
+/**
+ * Map the {@link SnapshottingSpec} to the WIT `snapshotting` variant. Without a declared kind,
+ * `customHooks` selects it: custom save and load hooks or the multipart form select
+ * `application`, and otherwise periodic snapshots are runtime images.
+ */
+export function toWitSnapshotting(
+  spec: SnapshottingSpec | undefined,
+  customHooks: boolean,
+): Snapshotting {
   const { policy, kind } = snapshotPolicyOf(spec);
   if (kind !== undefined && kind !== 'application' && kind !== 'runtime-image')
     throw new SnapshotError(
@@ -401,8 +408,10 @@ function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
             ),
           }
         : { tag: 'every-n-invocation', val: policy.everyNInvocations };
-  // Without a kind, the server default decides what a periodic snapshot holds.
-  return { tag: 'enabled', val: kind === undefined ? { trigger } : { trigger, kind } };
+  return {
+    tag: 'enabled',
+    val: { trigger, kind: kind ?? (customHooks ? 'application' : 'runtime-image') },
+  };
 }
 
 /**
@@ -735,7 +744,7 @@ function assembleAgentType(
     }
   } else if (
     metadata.mode === 'ephemeral' &&
-    toWitSnapshotting(metadata.snapshotting).tag === 'enabled'
+    toWitSnapshotting(metadata.snapshotting, false).tag === 'enabled'
   ) {
     throw new Error(
       `Agent "${name}" is ephemeral and declares snapshotting, but ephemeral agents take no ` +
@@ -838,7 +847,11 @@ function assembleAgentType(
     mode: metadata.mode ?? 'durable',
     serial: metadata.serial ?? true,
     httpMount,
-    snapshotting: toWitSnapshotting(metadata.snapshotting),
+    // The multipart form always has custom hooks; `implement` resolves the other forms.
+    snapshotting: toWitSnapshotting(
+      metadata.snapshotting,
+      typeof metadata.snapshotting === 'object' && 'multipart' in metadata.snapshotting,
+    ),
     config: configDeclarations.map((d) => ({
       source: d.source,
       path: d.path,

@@ -333,17 +333,20 @@ object AgentImplementationMacro {
             }
         }
 
+        val snapshottedState = detectSnapshottedStateType(implRepr)
+        val partsHooks       = detectCustomSnapshotHooks(implSymbol, false, multipart = true)
+        if (
+          partsHooks.isDefined && (snapshottedState.isDefined ||
+            implSymbol.declaredMethod("saveSnapshot").nonEmpty ||
+            implSymbol.companionModule.declaredMethod("loadSnapshot").nonEmpty)
+        )
+          report.errorAndAbort("Multipart snapshot hooks cannot be combined with byte hooks or Snapshotted[S]")
+        val customHooks = detectCustomSnapshotHooks(implSymbol, snapshottedState.isDefined)
+        // Byte and multipart hooks are custom code; `Snapshotted[S]` derives its JSON from `Schema[S]`.
+        val customSnapshotHooks = partsHooks.isDefined || customHooks.isDefined
+
         val snapshotHandlersExpr: Expr[Option[SnapshotHandlers[Trait]]] = {
-          val snapshottedState = detectSnapshottedStateType(implRepr)
-          val partsHooks       = detectCustomSnapshotHooks(implSymbol, false, multipart = true)
-          if (
-            partsHooks.isDefined && (snapshottedState.isDefined ||
-              implSymbol.declaredMethod("saveSnapshot").nonEmpty ||
-              implSymbol.companionModule.declaredMethod("loadSnapshot").nonEmpty)
-          )
-            report.errorAndAbort("Multipart snapshot hooks cannot be combined with byte hooks or Snapshotted[S]")
-          val customHooks  = detectCustomSnapshotHooks(implSymbol, snapshottedState.isDefined)
-          val snapshotting = extractSnapshottingFromTrait(traitSymbol)
+          val snapshotting = extractSnapshottingFromTrait(traitSymbol).resolveKind(customSnapshotHooks)
           // Runtime image snapshots call no snapshot hook, so they need none.
           val snapshottingEnabled = snapshotting match {
             case Snapshotting.Enabled(_, kind) => !kind.contains(SnapshotKind.RuntimeImage)
@@ -513,7 +516,10 @@ object AgentImplementationMacro {
         lazy val wireMethods = wireImplementationMethodsExpr[Trait](methodSymbols)
         if (wire) '{
           WireAgentImplementationType[Trait, ctor](
-            metadata = AgentDefinitionMacro.generateWire[Trait],
+            metadata = {
+              val metadata = AgentDefinitionMacro.generateWire[Trait]
+              metadata.copy(snapshotting = metadata.snapshotting.resolveKind(${ Expr(customSnapshotHooks) }))
+            },
             ctorCodec = $wireCtor,
             buildInstance = (input: ctor, context: golem.InvocationContext) => $buildInstanceExpr(input, context),
             methods = $wireMethods,
@@ -524,7 +530,9 @@ object AgentImplementationMacro {
         }
         else
           '{
-            val metadata = $metadataExpr
+            val definition = $metadataExpr
+            val metadata   =
+              definition.copy(snapshotting = definition.snapshotting.resolveKind(${ Expr(customSnapshotHooks) }))
             AgentImplementationType[Trait, ctor](
               metadata = metadata,
               ctorCodec = $ctorCodecExpr,
@@ -561,7 +569,9 @@ object AgentImplementationMacro {
     val configBuilderExpr = detectConfigBuilder[Trait]()
 
     '{
-      val metadata = $metadataExpr
+      // An implementation built from a function has no snapshot hooks.
+      val definition = $metadataExpr
+      val metadata   = definition.copy(snapshotting = definition.snapshotting.resolveKind(false))
       AgentImplementationType[Trait, Unit](
         metadata = metadata,
         ctorCodec = InputRecordCodec.unit,
@@ -623,7 +633,9 @@ object AgentImplementationMacro {
     val configBuilderExpr = detectConfigBuilder[Trait]()
 
     '{
-      val metadata = $metadataExpr
+      // An implementation built from a function has no snapshot hooks.
+      val definition = $metadataExpr
+      val metadata   = definition.copy(snapshotting = definition.snapshotting.resolveKind(false))
       AgentImplementationType[Trait, Ctor](
         metadata = metadata,
         ctorCodec = $ctorCodecExpr,

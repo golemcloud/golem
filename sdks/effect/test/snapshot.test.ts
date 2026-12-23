@@ -268,9 +268,10 @@ describe("snapshotting", () => {
     Effect.gen(function* () {
       const types = yield* Effect.sync(() => guest.discoverAgentTypes())
       const t = types.find((t) => t.typeName === "AutoSnapshotCounter")!
+      // A schema-derived snapshot without a declared kind takes runtime images.
       expect(t.snapshotting).toEqual({
         tag: "enabled",
-        val: { trigger: { tag: "every-n-invocation", val: 5 } },
+        val: { trigger: { tag: "every-n-invocation", val: 5 }, kind: "runtime-image" },
       })
     }),
   )
@@ -281,7 +282,8 @@ describe("snapshotting", () => {
       const t = types.find((t) => t.typeName === "CustomSnapshotAgent")!
       expect(t.snapshotting.tag).toBe("enabled")
       if (t.snapshotting.tag !== "enabled") throw new Error()
-      expect(t.snapshotting.val.kind).toBeUndefined()
+      // Custom save and restore strategies without a declared kind take application snapshots.
+      expect(t.snapshotting.val.kind).toBe("application")
       const trigger = t.snapshotting.val.trigger
       expect(trigger.tag).toBe("periodic")
       if (trigger.tag !== "periodic") throw new Error()
@@ -338,9 +340,10 @@ describe("snapshotting", () => {
         tag: "enabled",
         val: { trigger: { tag: "default" }, kind: "application" },
       })
-      const unset = snapshotting("AutoSnapshotCounter")
-      if (unset.tag !== "enabled") throw new Error("expected enabled snapshotting")
-      expect("kind" in unset.val).toBe(false)
+      expect(snapshotting("AutoSnapshotCounter")).toEqual({
+        tag: "enabled",
+        val: { trigger: { tag: "every-n-invocation", val: 5 }, kind: "runtime-image" },
+      })
     }),
   )
 

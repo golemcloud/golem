@@ -20,7 +20,7 @@ use axum::Router;
 use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
+use golem_common::model::agent::SnapshotKind;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
@@ -79,8 +79,8 @@ struct ProbeStatus {
     load_calls_now: u32,
 }
 
-/// An executor whose server default snapshot kind is the runtime image, and the Rust SDK test
-/// component, whose `SnapshotLoadProbe` leaves the kind to the server.
+/// An executor whose server default snapshot kind is the application snapshot, and the Rust SDK
+/// test component, whose `RuntimeImageProbe` declares runtime images, so the declared kind wins.
 struct ImageFixture {
     executor: TestWorkerExecutor,
     component: ComponentDto,
@@ -92,25 +92,17 @@ async fn start_image_fixture(
     agent_sdk_rust: &PrecompiledComponent,
 ) -> anyhow::Result<ImageFixture> {
     let context = TestContext::new(last_unique_id);
-    let marker = format!("image-{}", context.redis_prefix());
     let executor = start_with_overrides(
         deps,
         &context,
         TestExecutorOverrides::configured(|config| {
             config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
-            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+            config.oplog.default_snapshot_kind = SnapshotKind::Application;
         }),
     )
     .await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .with_agent_config(
-            "SnapshotLoadProbe",
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: serde_json::Value::String(marker).into(),
-            }],
-        )
         .store()
         .await?;
     Ok(ImageFixture {
@@ -232,7 +224,7 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "image");
+    let agent_id = agent_key!("RuntimeImageProbe", "image");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -298,7 +290,7 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "host-state");
+    let agent_id = agent_key!("RuntimeImageProbe", "host-state");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -402,7 +394,7 @@ async fn a_second_executor_restores_the_image_and_links_its_next_image_on_it(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "moved");
+    let agent_id = agent_key!("RuntimeImageProbe", "moved");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -502,7 +494,7 @@ async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_be
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "corrupt");
+    let agent_id = agent_key!("RuntimeImageProbe", "corrupt");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;

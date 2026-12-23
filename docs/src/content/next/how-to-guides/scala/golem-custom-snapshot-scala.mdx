@@ -38,7 +38,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`snapshotKind` chooses what a periodic snapshot holds: `"application"` (the state that `Snapshotted[S]` or the custom hooks save) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs enabled `snapshotting`. `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime` hold the two values.
+`snapshotKind` chooses what a periodic snapshot holds: `"application"` (the state that `Snapshotted[S]` or the custom hooks save) or `"runtime-image"`. Without it, an implementation with `saveSnapshot`/`loadSnapshot` byte hooks or `saveSnapshotParts`/`loadSnapshotParts` takes `"application"`, and any other implementation, also one that mixes in `Snapshotted[S]`, takes `"runtime-image"`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. It needs enabled `snapshotting`. `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime` hold the two values.
 
 ```scala
 @agentDefinition(snapshotting = "periodic(30 seconds)", snapshotKind = SnapshotKind.runtimeImage)

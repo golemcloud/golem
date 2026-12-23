@@ -304,6 +304,21 @@ object SnapshottingSpec extends ZIOSpecDefault {
   private lazy val applicationDefn: AgentDefinition[ApplicationSnapshotAgent] =
     AgentImplementation.registerClass[ApplicationSnapshotAgent, ApplicationSnapshotAgentImpl]
 
+  // No snapshot hooks and no declared kind: the agent takes runtime images.
+  @agentDefinition("undeclared-kind-snapshot-agent", snapshotting = "every(4)")
+  trait UndeclaredKindSnapshotAgent extends BaseAgent {
+    class Id()
+    def ping(): Future[String]
+  }
+
+  @agentImplementation()
+  final class UndeclaredKindSnapshotAgentImpl() extends UndeclaredKindSnapshotAgent {
+    override def ping(): Future[String] = Future.successful("pong")
+  }
+
+  private lazy val undeclaredKindDefn: AgentDefinition[UndeclaredKindSnapshotAgent] =
+    AgentImplementation.registerClass[UndeclaredKindSnapshotAgent, UndeclaredKindSnapshotAgentImpl]
+
   // Every argument is positional, so the trigger and the kind come from their positions.
   @agentDefinition(
     "positional-snapshot-agent",
@@ -355,8 +370,19 @@ object SnapshottingSpec extends ZIOSpecDefault {
         val enabled      = snapshotting.asInstanceOf[JsSnapshottingEnabled].value
         assertTrue(
           snapshotting.tag == "enabled",
-          enabled.trigger.tag == "default",
-          js.isUndefined(enabled.asInstanceOf[js.Dynamic].kind)
+          enabled.trigger.tag == "default"
+        )
+      },
+      test("an undeclared snapshot kind follows the snapshot hooks") {
+        def kindOf(defn: AgentDefinition[?]): String =
+          defn.agentType.snapshotting.asInstanceOf[JsSnapshottingEnabled].value.kind.getOrElse("<none>")
+        assertTrue(
+          // Byte hooks are custom code.
+          kindOf(customDefn) == "application",
+          // Snapshotted[S] derives its JSON from Schema[S].
+          kindOf(autoDefn) == "runtime-image",
+          kindOf(undeclaredKindDefn) == "runtime-image",
+          undeclaredKindDefn.snapshotHandlers.isEmpty
         )
       },
       test("disabled snapshotting agent has tag 'disabled' in agentType") {
@@ -399,6 +425,21 @@ object SnapshottingSpec extends ZIOSpecDefault {
           for {
             _ <- FutureInterop.fromPromise(
                    guest.initialize("runtime-image-snapshot-agent", input).asInstanceOf[js.Promise[Unit]]
+                 )
+            error <- FutureInterop.fromPromise(Guest.SaveSnapshot.save()).failed
+            _      = Guest.resetForTesting()
+          } yield assertTrue(error.getMessage.contains("has no snapshot hooks"))
+        }
+      },
+      test("save of an agent without snapshot hooks and without a declared kind returns an error") {
+        ZIO.fromFuture { implicit ec =>
+          val _     = undeclaredKindDefn
+          val guest = Guest.golemAgent200Guest
+          val input = SchemaPayload.encode[Unit](())(InputRecordCodec.unit).asInstanceOf[js.Dynamic]
+          Guest.resetForTesting()
+          for {
+            _ <- FutureInterop.fromPromise(
+                   guest.initialize("undeclared-kind-snapshot-agent", input).asInstanceOf[js.Promise[Unit]]
                  )
             error <- FutureInterop.fromPromise(Guest.SaveSnapshot.save()).failed
             _      = Guest.resetForTesting()

@@ -1588,7 +1588,11 @@ test "parse_agents passes a declared snapshot kind to the agent type" {
     content="Some(RuntimeImage)",
   )
   debug_inspect(by_name("AppAgent").snapshot_kind, content="Some(Application)")
-  debug_inspect(by_name("UnsetAgent").snapshot_kind, content="None")
+  // Derived ToJson/FromJson state is not a custom hook, so it takes runtime images.
+  debug_inspect(
+    by_name("UnsetAgent").snapshot_kind,
+    content="Some(RuntimeImage)",
+  )
   let image = @formatter.impls_to_string(
     generate_agent_registration([by_name("ImageAgent")]),
   )
@@ -1600,11 +1604,7 @@ test "parse_agents passes a declared snapshot kind to the agent type" {
   let unset = @formatter.impls_to_string(
     generate_agent_registration([by_name("UnsetAgent")]),
   )
-  assert_true(
-    unset.contains(
-      "{ trigger: @common.SnapshottingConfig::Default, kind: None }",
-    ),
-  )
+  assert_true(unset.contains("kind: Some(@common.SnapshotKind::RUNTIME_IMAGE)"))
 }
 
 ///|
@@ -1638,11 +1638,11 @@ test "parse_agents rejects a snapshot kind without a trigger, with an unknown va
 }
 
 ///|
-test "parse_agents rejects enabled snapshotting without restoration support" {
+test "parse_agents rejects application snapshots without restoration support" {
   for policy in ["default", "periodic(100)", "every_n(5)"] {
     for derives in ["", " derive(ToJson)", " derive(FromJson)"] {
       let content =
-        $|#derive.agent(snapshotting="\{policy}")
+        $|#derive.agent(snapshotting="\{policy}", snapshot_kind="application")
         $|pub(all) struct Counter { value : Int }\{derives}
         $|pub fn Counter::new() -> Counter { { value: 0 } }
       try parse_agents([("counter.mbt", content)]) catch {
@@ -1661,6 +1661,18 @@ test "parse_agents rejects enabled snapshotting without restoration support" {
 }
 
 ///|
+test "parse_agents takes runtime images for enabled snapshotting without restoration support" {
+  for derives in ["", " derive(ToJson)"] {
+    let content =
+      $|#derive.agent(snapshotting="every_n(5)")
+      $|pub(all) struct Counter { value : Int }\{derives}
+      $|pub fn Counter::new() -> Counter { { value: 0 } }
+    let agents = parse_agents([("counter.mbt", content)])
+    debug_inspect(agents[0].snapshot_kind, content="Some(RuntimeImage)")
+  }
+}
+
+///|
 test "parse_agents accepts enabled snapshotting with custom saver and loader" {
   for policy in ["default", "periodic(100)", "every_n(5)"] {
     let content =
@@ -1674,6 +1686,8 @@ test "parse_agents accepts enabled snapshotting with custom saver and loader" {
     let agents = parse_agents([("counter.mbt", content)])
     assert_true(agents[0].has_snapshottable)
     assert_false(agents[0].has_json_derives)
+    // A Snapshottable implementation is custom code: application snapshots.
+    debug_inspect(agents[0].snapshot_kind, content="Some(Application)")
     let output = @formatter.impls_to_string(generate_agent_registration(agents))
     assert_true(output.contains("load_snapshot: Some"))
   }
