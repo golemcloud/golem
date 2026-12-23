@@ -50,6 +50,8 @@ Transport retries, opt-in `status-code` retries, request-body reconstruction and
 resumption remain host responsibilities. Status retries require a predicate that explicitly
 references `status-code`; a catch-all policy does not retry HTTP responses.
 
+An early retryable response does not require request-body EOF. Revoke the rejected attempt, settle its accepted frame recordings, then replay the recorded prefix and continue the same live writer. Durable and ephemeral agents use this inline path under the existing retry budget and HTTP key. Recording settlement and backoff observe interruption; a durable interrupted send retains its incomplete `Start` for ordinary reconstruction.
+
 An observational send evaluates the selected status policy with the original HTTP properties
 and carries its verdict and state into trap recovery. It does not resolve the policies again
 with a generic transient error. A non-matching body filter or an exhausted status policy returns

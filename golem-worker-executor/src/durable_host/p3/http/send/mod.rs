@@ -839,31 +839,42 @@ where
                             drop(response);
                             drop(io);
                             physical.body.abandon_active_live_view();
-                            match physical.body.drain_to_terminal().await {
-                                DurableRequestBodyDrainOutcome::Replayable => {
-                                    if let Err(kind) = wait_retry_backoff(store, delay).await {
-                                        handle.abandon_for_trap();
-                                        let error: anyhow::Error = kind.into();
-                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
-                                            error,
-                                        )));
-                                    }
-                                    continue;
-                                }
-                                // Recording failures need recovery; guest body errors
-                                // refuse the inline retry through the post-loop handling.
-                                DurableRequestBodyDrainOutcome::NotReplayable => {
-                                    if let Some(error) = physical.body.recovery.error() {
-                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
-                                            handle.trap(error),
-                                        )));
-                                    }
-                                    break Err(ErrorCode::InternalError(Some(
-                                        "request body could not be replayed in-function"
-                                            .to_string(),
+                            let interrupt = store.with(|mut access| {
+                                durable_worker_ctx::<Ctx, U>(access.data_mut())
+                                    .create_interrupt_signal()
+                            });
+                            let replayable = match select(
+                                Box::pin(physical.body.prepare_for_status_retry()),
+                                interrupt,
+                            )
+                            .await
+                            {
+                                Either::Left((replayable, _)) => replayable,
+                                Either::Right((kind, _)) => {
+                                    handle.abandon_for_trap();
+                                    let error: anyhow::Error = kind.into();
+                                    return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                        error,
                                     )));
                                 }
+                            };
+                            if replayable && let Err(kind) = wait_retry_backoff(store, delay).await
+                            {
+                                handle.abandon_for_trap();
+                                let error: anyhow::Error = kind.into();
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
                             }
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
+                            }
+                            if !replayable {
+                                break Err(ErrorCode::InternalError(Some(
+                                    "request body could not be replayed in-function".to_string(),
+                                )));
+                            }
+                            continue;
                         }
                         AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                             let status = response.status().as_u16();
