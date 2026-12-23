@@ -17,7 +17,7 @@ use golem_common::model::caller::Caller;
 
 use super::Worker;
 use super::invocation_loop::{EphemeralStart, ephemeral_start_decision};
-use super::state_actor::StoredAppend;
+use super::state_actor::{StoredAppend, cancel_unfinished_invocation};
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::{HasAll, HasOplogService, HasWorkerService};
 use crate::workerctx::WorkerCtx;
@@ -26,7 +26,9 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey};
 use golem_common::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginPriority};
-use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex, OplogPayload};
+use golem_common::model::oplog::{
+    AwaitedRpcRecord, DroppedRpcCancelDisposition, OplogEntry, OplogErrorKind, OplogIndex,
+};
 use golem_common::model::{
     AgentFingerprint, AgentStatus, OwnedAgentId, PendingUpdateKind, Timestamp,
 };
@@ -1937,13 +1939,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         requester: Caller,
     ) -> Result<Box<[FilesystemSnapshotName]>, WorkerExecutorError> {
         let requester = Box::new(requester);
-        use crate::services::oplog::{DurableStreamOplogRecord, OplogServiceOps, UnreadableOplog};
+        use crate::services::oplog::{DurableStreamOplogRecord, OplogOps};
 
         let region_end = self.oplog.current_oplog_index().await;
         // The preflight folds the status after the revert from a default baseline, so it reads
         // the whole history from index 1. When the retained start is above 1, the read fails as
         // expired.
-        let mut entries = self
+        let entries = self
             .oplog
             .read_exact(OplogIndex::INITIAL, region_end.as_u64())
             .await?;
@@ -2028,34 +2030,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .and_then(OplogEntry::specifies_component_revision)
         })
         .ok_or_else(|| WorkerExecutorError::runtime("The oplog has no Create entry"))?;
-
-        for (index, entry) in entries.range_mut(region_start..) {
-            if !last_known_status
-                .deleted_regions
-                .is_in_deleted_region(*index)
-                && let OplogEntry::AwaitedRpc { record, .. } = entry
-            {
-                let decoded = self
-                    .oplog_service()
-                    .download_payload(&self.owned_agent_id, self.agent_mode(), record.clone())
-                    .await
-                    .map_err(|error| {
-                        UnreadableOplog::of_payload(
-                            &self.owned_agent_id.agent_id,
-                            "awaited RPC revert payload",
-                            *index,
-                            error,
-                        )
-                    })?;
-                *record = OplogPayload::Inline(Box::new(decoded));
-            }
-        }
-        cut_point::validate_reverted_awaited_rpc(
-            &entries,
-            last_oplog_index,
-            &last_known_status.deleted_regions,
-        )
-        .map_err(WorkerExecutorError::invalid_request)?;
 
         {
             cut_point::validate_snapshot_update_boundaries(
@@ -2215,6 +2189,52 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         cancelled_by_cut.push(*key);
                     }
                 }
+            }
+            // The source of a dropped call does not cancel it again once it has the answer, so the
+            // revert keeps every answer it would remove, and cancels an invocation that it makes
+            // pending or running again. An undropped call reserves before each dispatch, so its
+            // reservation is not kept.
+            for (id, reservation) in &last_known_status.awaited_rpc.reservations {
+                let Some(disposition) = reservation.disposition else {
+                    continue;
+                };
+                if retained_status
+                    .awaited_rpc
+                    .reservations
+                    .get(id)
+                    .is_some_and(|retained| retained.disposition.is_some())
+                {
+                    continue;
+                }
+                if matches!(
+                    disposition,
+                    DroppedRpcCancelDisposition::Withdrawn | DroppedRpcCancelDisposition::Requested
+                ) && let Some(cancellation) = cancel_unfinished_invocation(
+                    &retained_status,
+                    self.agent_mode(),
+                    self.initial_worker_metadata.fingerprint,
+                    *id,
+                ) {
+                    revert_entries.extend(
+                        cancellation
+                            .entries
+                            .into_iter()
+                            .map(DurableStreamOplogRecord::InlineEntry),
+                    );
+                    cancelled_by_cut.extend(cancellation.withdrawn);
+                }
+                let record = self
+                    .oplog
+                    .upload_payload_owned(AwaitedRpcRecord::CarriedDisposition {
+                        invocation_id: *id,
+                        binding_digest: reservation.binding_digest,
+                        disposition,
+                    })
+                    .await
+                    .map_err(WorkerExecutorError::runtime)?;
+                revert_entries.push(DurableStreamOplogRecord::InlineEntry(
+                    OplogEntry::awaited_rpc(record),
+                ));
             }
             self.state_actor
                 .revert(

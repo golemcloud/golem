@@ -1662,3 +1662,51 @@ async fn awaited_rpc_cancellation_distinguishes_running_settling_and_final_work(
         fixture.close().await;
     }
 }
+
+#[test]
+#[timeout("60s")]
+async fn a_dispatch_whose_reservation_was_reverted_is_retryable_and_can_reserve_again() {
+    use crate::services::oplog::DurableStreamOplogRecord;
+    use crate::services::rpc::RpcError;
+    use golem_common::model::regions::OplogRegion;
+
+    let fixture =
+        Fixture::with_epoch(AgentMode::Durable, Some(golem_common::model::ShardEpoch(0))).await;
+    let reserved = fixture.reserve().await.unwrap();
+    fixture
+        .actor
+        .revert(
+            reserved,
+            vec![DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
+                OplogRegion {
+                    start: reserved,
+                    end: reserved,
+                },
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ))],
+            false,
+        )
+        .await
+        .unwrap();
+    let Err(error) = fixture
+        .actor
+        .begin_invocation_admission(
+            &fixture.invocation,
+            Some(VerifiedAwaitedRpc {
+                binding: fixture.binding.clone(),
+            }),
+        )
+        .await
+    else {
+        panic!("a dispatch without a reservation must not be admitted");
+    };
+    assert!(
+        matches!(RpcError::from(error), RpcError::RemoteInternalError { .. }),
+        "the source's retry policy must send the call again"
+    );
+    let reserved_again = fixture.reserve().await.unwrap();
+    assert!(reserved_again > reserved);
+    assert!(fixture.admit(reserved_again).await.is_ok());
+    fixture.close().await;
+}

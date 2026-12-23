@@ -813,6 +813,9 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         return Err(WorkerExecutorError::invalid_request("Awaited RPC dispatch differs from its reservation"));
                                     }
                                 }
+                                // A revert of this agent removed the reservation after the
+                                // source made it. The source's retry reserves again.
+                                (Some(_), None) => return Err(WorkerExecutorError::runtime("Awaited RPC dispatch has no reservation")),
                                 _ => return Err(WorkerExecutorError::invalid_request("Invocation identity is protected by an awaited RPC reservation")),
                             }
                             let reservation_index = status.awaited_rpc.reservations.get(&id).map(|reservation| reservation.index);
@@ -981,54 +984,29 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             if let Some(disposition) = reservation.disposition {
                                 return Ok((disposition, Vec::new()));
                             }
-                            let pending = status
-                                .pending_invocations
-                                .iter()
-                                .any(|pending| pending.has_idempotency_key(&id));
-                            let started = (!super::invocations::runs_no_more(&status)
-                                && status
-                                    .running
-                                    .get(&id)
-                                    .is_some_and(|running| running.accepts_cancel_request()))
-                                || (pending
-                                    && state.agent_mode == AgentMode::Ephemeral
-                                    && status.ephemeral_execution_begun);
-                            let (disposition, cancellation) = if reservation.observation.is_some() {
-                                (DroppedRpcCancelDisposition::ObserverDetached, None)
-                            } else if started {
-                                (
-                                    DroppedRpcCancelDisposition::Requested,
-                                    (!status.cancel_requests.contains_key(&id.into()))
-                                        .then(|| OplogEntry::invocation_cancel_requested(id, None)),
+                            let cancellation = if reservation.observation.is_some() {
+                                None
+                            } else {
+                                cancel_unfinished_invocation(
+                                    &status,
+                                    state.agent_mode,
+                                    state.fingerprint,
+                                    id,
                                 )
-                            } else if pending {
-                                (
-                                    DroppedRpcCancelDisposition::Withdrawn,
-                                    Some(OplogEntry::cancel_pending_invocation(id, None, None)),
-                                )
+                            };
+                            let disposition = if let Some(cancellation) = &cancellation {
+                                cancellation.disposition
+                            } else if reservation.observation.is_some() {
+                                DroppedRpcCancelDisposition::ObserverDetached
                             } else if state.has_recorded_result(&status, &id).await? {
-                                (DroppedRpcCancelDisposition::Finished, None)
+                                DroppedRpcCancelDisposition::Finished
                             } else if status.is_executing(&id) {
                                 return Err(WorkerExecutorError::recovery_required(
                                     "Cannot establish the final state of the awaited RPC",
                                 ));
                             } else {
-                                (DroppedRpcCancelDisposition::Fenced, None)
+                                DroppedRpcCancelDisposition::Fenced
                             };
-                            let mut withdrawn = Vec::new();
-                            if disposition == DroppedRpcCancelDisposition::Withdrawn {
-                                let constructor = InvocationId::constructor(state.fingerprint);
-                                if state.agent_mode == AgentMode::Ephemeral
-                                    && !status.ephemeral_execution_begun
-                                    && status
-                                        .pending_invocations
-                                        .iter()
-                                        .any(|pending| pending.has_idempotency_key(&constructor))
-                                {
-                                    withdrawn.push(constructor);
-                                }
-                                withdrawn.push(id);
-                            }
                             let reservation_index = reservation.index;
                             drop(status);
                             let record = state
@@ -1041,29 +1019,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 .await
                                 .map_err(WorkerExecutorError::runtime)?;
                             let receipt = OplogEntry::awaited_rpc(record);
-                            if let Some(cancellation) = cancellation {
-                                let mut entries = Vec::new();
-                                for key in &withdrawn {
-                                    if *key != id {
-                                        entries.push(OplogEntry::cancel_pending_invocation(
-                                            *key, None, None,
-                                        ));
-                                    }
-                                }
-                                entries.push(cancellation);
-                                entries.push(receipt);
-                                state
-                                    .oplog
-                                    .add_atomic_batch(entries)
-                                    .await
-                                    .inspect_err(|error| state.retire_if_fenced(error))?;
-                            } else {
-                                state
-                                    .oplog
-                                    .add(receipt)
-                                    .await
-                                    .inspect_err(|error| state.retire_if_fenced(error))?;
-                            }
+                            let (withdrawn, mut entries) = cancellation
+                                .map(|cancellation| (cancellation.withdrawn, cancellation.entries))
+                                .unwrap_or_default();
+                            entries.push(receipt);
+                            state
+                                .oplog
+                                .add_atomic_batch(entries)
+                                .await
+                                .inspect_err(|error| state.retire_if_fenced(error))?;
                             state
                                 .commit_and_update_state(CommitLevel::Always, None)
                                 .await?;
@@ -3054,6 +3018,64 @@ impl AppendAdmission {
             }),
         }
     }
+}
+
+/// How a target cancels the invocation of a dropped call that has not finished.
+pub struct DroppedInvocationCancellation {
+    pub disposition: DroppedRpcCancelDisposition,
+    /// The pending invocations that `entries` cancel, whose waiters must be woken.
+    pub withdrawn: Vec<InvocationId>,
+    pub entries: Vec<OplogEntry>,
+}
+
+/// Withdraws the invocation `id` when it is pending, or requests the cancellation of one that
+/// started. `None` when it is neither.
+pub fn cancel_unfinished_invocation(
+    status: &AgentStatusRecord,
+    agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
+    id: InvocationId,
+) -> Option<DroppedInvocationCancellation> {
+    let is_pending = |id: &InvocationId| {
+        status
+            .pending_invocations
+            .iter()
+            .any(|pending| pending.has_idempotency_key(id))
+    };
+    let pending = is_pending(&id);
+    let started = (!super::invocations::runs_no_more(status)
+        && status
+            .running
+            .get(&id)
+            .is_some_and(|running| running.accepts_cancel_request()))
+        || (pending && agent_mode == AgentMode::Ephemeral && status.ephemeral_execution_begun);
+    if started {
+        return Some(DroppedInvocationCancellation {
+            disposition: DroppedRpcCancelDisposition::Requested,
+            withdrawn: Vec::new(),
+            entries: (!status.cancel_requests.contains_key(&id.into()))
+                .then(|| OplogEntry::invocation_cancel_requested(id, None))
+                .into_iter()
+                .collect(),
+        });
+    }
+    if !pending {
+        return None;
+    }
+    let constructor = InvocationId::constructor(fingerprint);
+    let mut withdrawn = Vec::new();
+    if agent_mode == AgentMode::Ephemeral && is_pending(&constructor) {
+        withdrawn.push(constructor);
+    }
+    withdrawn.push(id);
+    Some(DroppedInvocationCancellation {
+        disposition: DroppedRpcCancelDisposition::Withdrawn,
+        entries: withdrawn
+            .iter()
+            .map(|id| OplogEntry::cancel_pending_invocation(*id, None, None))
+            .collect(),
+        withdrawn,
+    })
 }
 
 fn validate_admission(

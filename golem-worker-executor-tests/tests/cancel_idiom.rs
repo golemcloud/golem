@@ -2438,16 +2438,31 @@ async fn archived_external_drop_recovery_crosses_tonic_without_adopting_fork_aut
         .position(|entry| matches!(entry, OplogEntry::AwaitedRpc { .. }))
         .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
         .unwrap();
-    let error = executor
+    executor
         .revert(
             &dropped.callee,
             RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
                 last_oplog_index: reservation.previous(),
             }),
         )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("target protection"), "{error}");
+        .await?;
+    let reverted = executor
+        .attached_agent_status(&dropped.callee.agent_id)
+        .await?;
+    assert_eq!(
+        reverted
+            .awaited_rpc
+            .reservations
+            .get(&dropped.callee_invocation)
+            .and_then(|reservation| reservation.disposition),
+        Some(golem_common::model::oplog::DroppedRpcCancelDisposition::Requested),
+        "the answer to the dropped call outlives the revert that removed its reservation"
+    );
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        0,
+        "the revert removed the effect of the dropped call"
+    );
     Ok(())
 }
 
@@ -2642,6 +2657,161 @@ async fn a_durable_fence_refuses_the_original_dispatch_released_after_source_ack
         assert_eq!(cancel_ack_count(&executor, &caller).await?, 1);
         executor.release().await?;
     }
+    Ok(())
+}
+
+/// A dispatch that was sent before the drop can arrive after the source acknowledged the target's
+/// fence and the target was reverted to before it, twice.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_a_target_past_its_fence_still_refuses_the_delayed_dispatch(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+    use golem_common::model::oplog::DroppedRpcCancelDisposition;
+
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let callee_name = "revert-fence-callee";
+    let callee_key = agent_key!("RpcBlockingCounter", callee_name);
+    let callee = executor
+        .start_agent(&component.id, callee_key.clone())
+        .await?;
+    let caller_key = agent_key!("CancelTester", "revert-fence-caller");
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let promise = create_promise(&executor, &component, &callee_key).await?;
+    let drop_after = create_promise(&executor, &component, &caller_key).await?;
+    let before_reservation = executor.get_oplog_last_index(&callee).await?;
+    held.delay_next_dispatch();
+    executor
+        .invoke_agent(
+            &component,
+            &caller_key,
+            "drop_cooperative_call_when_released",
+            crate::raw_params(vec![
+                callee_name.to_value(),
+                promise,
+                4u64.to_value(),
+                drop_after.clone(),
+            ]),
+        )
+        .await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while !held.has_delayed_dispatch() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    executor
+        .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+        .await?;
+    held.release();
+    wait_for_cancel_ack(&executor, &caller).await?;
+
+    for _ in 0..2 {
+        executor
+            .revert(
+                &callee,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(before_reservation),
+                }),
+            )
+            .await?;
+        let dispositions = executor
+            .attached_agent_status(&callee.agent_id)
+            .await?
+            .awaited_rpc
+            .reservations
+            .values()
+            .map(|reservation| reservation.disposition)
+            .collect::<Vec<_>>();
+        assert_eq!(dispositions, [Some(DroppedRpcCancelDisposition::Fenced)]);
+    }
+
+    held.release_dispatch()
+        .await
+        .expect_err("the fence must refuse the dispatch after the reverts");
+    assert!(
+        started_invocation(&executor, &callee, "add_unless_cancelled")
+            .await?
+            .is_none(),
+        "the dropped call must never start"
+    );
+    assert_eq!(get_value(&executor, &component, &callee_key).await?, 0);
+    executor.release().await?;
+    Ok(())
+}
+
+/// The cut keeps the started invocation of the dropped call and removes its cancel request. The
+/// invocation runs again and would wait for its promise forever without a new request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_a_target_past_the_cancel_request_cancels_the_resumed_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "revert-request", &held).await?;
+    held.release();
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    let request = executor
+        .stored_oplog(&dropped.callee.agent_id)
+        .await
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::InvocationCancelRequested { .. }))
+        .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
+        .expect("the target must record the cancel request");
+
+    executor
+        .revert(
+            &dropped.callee,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: request.previous(),
+            }),
+        )
+        .await?;
+
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        2,
+        "the revert removed the first request and recorded one of its own"
+    );
+    assert_eq!(cancel_ack_count(&executor, &dropped.caller).await?, 1);
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        4,
+        "the resumed invocation stopped before its second effect"
+    );
+    executor.release().await?;
     Ok(())
 }
 
