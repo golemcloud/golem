@@ -304,6 +304,49 @@ mod tests {
         );
     }
 
+    /// Ctrl+C while the shell expands `PS1` stops the expansion, as in bash: the shell writes a
+    /// newline, sets `$?` to 130 and shows a new prompt. `PS1` here waits only once.
+    #[test]
+    fn a_cancel_stops_the_expansion_of_ps1() {
+        let flag = unique_file("slow-ps1");
+        let setup =
+            format!("touch {flag}; PS1='$(if [ -e {flag} ]; then rm {flag}; sleep 30; fi)$ '\n");
+        let run = session(vec![
+            Input(setup.leak()),
+            Wait,
+            Wait,
+            Control(ControlItem::Cancel),
+            Input("echo after=$?\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ $ after=130\n$ ", "\nexit\n")
+        );
+    }
+
+    /// Ctrl+C while the shell expands `PS2` stops the expansion and drops the unfinished
+    /// command, as in bash: one newline, `$?` 130, and a new `PS1` prompt.
+    #[test]
+    fn a_cancel_stops_the_expansion_of_ps2_and_drops_the_unfinished_command() {
+        let flag = unique_file("slow-ps2");
+        let setup =
+            format!("touch {flag}; PS2='$(if [ -e {flag} ]; then rm {flag}; sleep 30; fi)> '\n");
+        let run = session(vec![
+            Input(setup.leak()),
+            Input("for i in 1; do\n"),
+            Wait,
+            Wait,
+            Control(ControlItem::Cancel),
+            Input("echo after=$?\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ $ $ after=130\n$ ", "\nexit\n")
+        );
+    }
+
     /// Ctrl+C while `cat` waits for input stops it: the prompt returns, and `$?` is 130.
     #[test]
     fn a_cancel_stops_a_command_that_waits_for_input() {

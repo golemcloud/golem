@@ -494,22 +494,30 @@ impl Session {
     }
 
     /// Expands `PS1`, or `PS2` when `continuation`, into `prompt` as a run of the shell, so what
-    /// stops a command (a hang-up of the session's input) also stops a command that the prompt
-    /// runs. What that run writes goes to `output`. `$?` stays as it was.
+    /// stops a command (a hang-up of the session's input, or a cancel) also stops a command that
+    /// the prompt runs. What that run writes goes to `output`. `$?` stays as it was.
     pub(super) async fn expand_prompt(
         &mut self,
         continuation: bool,
         prompt: &mut String,
         output: &mut impl SessionOutput,
     ) -> u8 {
-        self.execute_program(
-            Work::Prompt {
-                continuation,
-                prompt,
-            },
-            output,
-        )
-        .await
+        if let Some(input) = &self.input {
+            input.prompt_started();
+        }
+        let status = self
+            .execute_program(
+                Work::Prompt {
+                    continuation,
+                    prompt,
+                },
+                output,
+            )
+            .await;
+        if let Some(input) = &self.input {
+            input.prompt_ended();
+        }
+        status
     }
 
     /// Does what one run of the shell does.
@@ -773,6 +781,7 @@ impl Session {
         let dispositions =
             brush_core::execution::process::Dispositions::from_traps(self.shell.traps());
         let completed = std::cell::Cell::new(false);
+        let prompt = matches!(work, Work::Prompt { .. });
         let time_limit = self.time_limit;
         // Taken before the script borrows the session for as long as it runs.
         let control = self.control.take();
@@ -816,6 +825,17 @@ impl Session {
                     // trap, and the shell starts a new line with nothing of the stopped line left
                     // behind, such as the options that `local -` saved or an enclosing loop.
                     self.shell.return_to_top_level();
+                    // A cancel that stops a prompt's expansion drops the unfinished command, as
+                    // in bash: the line reader writes the newline and sets `$?` (see
+                    // `SessionInput::prompt_stopped`).
+                    if prompt
+                        && self
+                            .input
+                            .as_ref()
+                            .is_some_and(SessionInput::prompt_stopped)
+                    {
+                        return result;
+                    }
                     use std::io::Write as _;
                     let _ = params.stderr(&self.shell).write_all(b"\n");
                     // INT that stops the EXIT trap ends the shell with the status it exits with,

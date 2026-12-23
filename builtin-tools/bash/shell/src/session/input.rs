@@ -41,13 +41,17 @@ struct Shared {
     ends_of_input: VecDeque<EndOfInput>,
     /// Whether a line runs (see [`SessionInput::line_started`]).
     line_runs: bool,
+    /// Whether the shell expands a prompt (see [`SessionInput::prompt_started`]).
+    prompt_runs: bool,
+    /// Whether a cancel came while the shell expanded the prompt.
+    prompt_cancelled: bool,
     /// Whether the line reader has read part of a command since the `$` prompt (see
     /// [`SessionInput::new_command`]).
     command_begun: bool,
     /// Whether the line reader holds part of a line, with no end of input after it yet.
     line_begun: bool,
-    /// Whether a cancel came while the line reader held part of a command, and the line reader
-    /// has not seen it yet.
+    /// Whether a cancel came while the line reader held part of a command, or stopped a prompt's
+    /// expansion, and the line reader has not seen it yet.
     cancelled: bool,
     ended: bool,
     hung_up: bool,
@@ -225,18 +229,22 @@ impl SessionInput {
     /// typed. While a line runs, `cancel` drops everything sent and not read yet, ends of input
     /// included, as a terminal flushes its input on Ctrl+C. It sends INT to the command that runs
     /// and everything it started: without an INT trap the command ends with status 130, and the
-    /// session reads its next command; with one, the trap runs and the command goes on. Once the
-    /// line reader holds part of a command (at the `>` prompt, or part of a long line), `cancel`
-    /// also drops what was sent, and sends no signal: the line reader drops the unfinished
-    /// command, and `$?` becomes 130, as in bash without an INT trap. At the `$` prompt, before
-    /// the line reader has read any of the next command, `cancel` changes nothing: the input
-    /// sent before it runs, and `$?` stays. `end-of-input` ends the input of the command that
-    /// runs once; at the prompt it ends the session (see [`super::Session::interact`]).
-    /// `hang-up` has no effect yet.
+    /// session reads its next command; with one, the trap runs and the command goes on. While
+    /// the shell expands a prompt, `cancel` acts in the same way on what the expansion runs:
+    /// without an INT trap the expansion stops, and the line reader drops the unfinished command
+    /// and starts a new prompt with `$?` 130. Once the line reader holds part of a command (at
+    /// the `>` prompt, or part of a long line), `cancel` also drops what was sent, and sends no
+    /// signal: the line reader drops the unfinished command, and `$?` becomes 130, as in bash
+    /// without an INT trap. At the `$` prompt, before the line reader has read any of the next
+    /// command, `cancel` changes nothing: the input sent before it runs, and `$?` stays.
+    /// `end-of-input` ends the input of the command that runs once; at the prompt it ends the
+    /// session (see [`super::Session::interact`]). `hang-up` has no effect yet.
     pub fn control(&self, item: ControlItem) {
         match item {
             ControlItem::Cancel => {
-                if !self.with(|shared| shared.line_runs || shared.command_begun) {
+                if !self
+                    .with(|shared| shared.line_runs || shared.prompt_runs || shared.command_begun)
+                {
                     return;
                 }
                 self.discard();
@@ -274,13 +282,14 @@ impl SessionInput {
     }
 
     /// Drops everything sent and not read yet, ends of input included, as a terminal flushes its
-    /// input on Ctrl+C. What is sent later is kept. While no line runs, the line reader also drops
-    /// the part of a command it has read (see [`SessionInput::read_line`]).
+    /// input on Ctrl+C. What is sent later is kept. While no line runs and no prompt expands, the
+    /// line reader also drops the part of a command it has read (see [`SessionInput::read_line`]).
     fn discard(&self) {
         let waiting = self.with(|shared| {
             shared.buffer.clear();
             shared.ends_of_input.clear();
-            shared.cancelled |= !shared.line_runs;
+            shared.cancelled |= !shared.line_runs && !shared.prompt_runs;
+            shared.prompt_cancelled |= shared.prompt_runs;
             // A sender waits for the room this made, and the line reader for the cancel.
             std::mem::take(&mut shared.waiting)
         });
@@ -294,6 +303,34 @@ impl SessionInput {
             shared.command_begun = false;
             shared.line_begun = false;
         });
+    }
+
+    /// Marks that the shell starts to expand a prompt: a cancel then sends INT to what the
+    /// expansion runs, as to a line that runs.
+    pub(crate) fn prompt_started(&self) {
+        self.with(|shared| {
+            shared.prompt_runs = true;
+            shared.prompt_cancelled = false;
+        });
+    }
+
+    /// Marks that the prompt's expansion ended.
+    pub(crate) fn prompt_ended(&self) {
+        self.with(|shared| {
+            shared.prompt_runs = false;
+            shared.prompt_cancelled = false;
+        });
+    }
+
+    /// Marks that INT stopped the prompt's expansion. When a cancel sent it, the line reader drops
+    /// the unfinished command at its next read, as after a cancel at the `>` prompt, and this
+    /// returns true.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn prompt_stopped(&self) -> bool {
+        self.with(|shared| {
+            shared.cancelled |= shared.prompt_cancelled;
+            shared.prompt_cancelled
+        })
     }
 
     /// Marks that a line starts to run: an end of input from now on belongs to the line.
