@@ -1,5 +1,5 @@
 /**
- * Workflow conformance case — runs the engine-neutral scenarios of Effect 4.0.0's own workflow
+ * Workflow conformance case — runs the engine-neutral scenarios of Effect 4.2.1's own workflow
  * test suites on Golem (see `components/agents/src/workflow-conformance.ts`), and one Golem
  * scenario that crashes a runner while three activities run concurrently.
  *
@@ -185,6 +185,6 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
 
 export const case_ = defineCase(
   "workflowConformance",
-  "GolemWorkflow: Effect 4.0.0 workflow test scenarios and concurrent activities across a crash",
+  "GolemWorkflow: Effect 4.2.1 workflow test scenarios and concurrent activities across a crash",
   run,
 )

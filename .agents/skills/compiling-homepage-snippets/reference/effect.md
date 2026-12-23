@@ -54,7 +54,7 @@ rule and compile step, so they never count toward width.
 
   ```sh
   cd sdks/effect
-  npm ci          # installs effect@4.0.0, typescript@5.9.3, @types/node, rollup, ...
+  npm ci          # installs effect@4.2.1, typescript@5.9.3, @types/node, rollup, ...
   npm run build   # produces dist/ (dist/effect-golem*.d.ts, dist/src/**/*.d.ts)
   ```
 
@@ -67,7 +67,7 @@ rule and compile step, so they never count toward width.
 
   ```sh
   cd .amp/in/snippets/effect/vendor
-  npm install --save-exact --legacy-peer-deps @effect/ai-openai@4.0.0 @effect/ai-anthropic@4.0.0
+  npm install --save-exact --legacy-peer-deps @effect/ai-openai@4.2.1 @effect/ai-anthropic@4.2.1
   ```
 
   `vendor/package.json` pins both; `check.sh` runs `npm install --legacy-peer-deps` there when
@@ -92,7 +92,7 @@ stubs/_guest.ts          GuestMethod / Get types copied from the Effect guest br
 stubs/research-agent-guest-client.ts, stubs/slack-agent-guest-client.ts,
 stubs/bash-tool-guest-client.ts,
 stubs/crm-find-customer-tool-guest-client.ts  stand-ins for `golem build` generated clients
-vendor/                  npm project holding @effect/ai-openai@4.0.0 and @effect/ai-anthropic@4.0.0
+vendor/                  npm project holding @effect/ai-openai@4.2.1 and @effect/ai-anthropic@4.2.1
 node_modules/            symlinks created by check.sh:
   effect                    -> sdks/effect/node_modules/effect
   @golemcloud/effect-golem  -> sdks/effect
@@ -196,8 +196,8 @@ Nothing was invented for Effect; every library is real.
   (`ai/LanguageModel.ts:272`), `Chat.fromPrompt` (`ai/Chat.ts:610`) and finish reason
   `"tool-calls"` (`ai/Response.ts:2362`); the Golem Effect SDK's own `src/Ai.ts:3` builds on the
   same `effect/ai` `Tool`/`Toolkit`; all paths under `sdks/effect/node_modules/effect/src/`) with
-  `@effect/ai-openai@4.0.0` (`OpenAiLanguageModel.model("gpt-4.1")`) and
-  `@effect/ai-anthropic@4.0.0` (`AnthropicLanguageModel.model("claude-sonnet-4-5")`).
+  `@effect/ai-openai@4.2.1` (`OpenAiLanguageModel.model("gpt-4.1")`) and
+  `@effect/ai-anthropic@4.2.1` (`AnthropicLanguageModel.model("claude-sonnet-4-5")`).
 - HTTP: `effect/http` (`HttpClientRequest`, `HttpClient.execute`, `HttpClientResponse`,
   `FetchHttpClient.layer`).
 - Durable sleep: `Effect.sleep("7 days")`. The Effect SDK has no dedicated sleep API; Effect's

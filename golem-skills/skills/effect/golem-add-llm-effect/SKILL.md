@@ -33,7 +33,7 @@ Effect packages use matching versions. Inspect the exact installed `effect` vers
 the same `@effect/ai-openai` version. For the current template:
 
 ```shell
-npm install --save-exact @effect/ai-openai@4.0.0
+npm install --save-exact @effect/ai-openai@4.2.1
 ```
 
 Do not add the provider to `@golemcloud/effect-golem` or the common project template. Install it only
@@ -320,8 +320,8 @@ and returned text. Also verify that replay does not unexpectedly resend a record
 
 ## Authoritative API Sources
 
-- [Effect v4 `LanguageModel`](https://github.com/Effect-TS/effect/blob/effect@4.0.0/packages/effect/src/ai/LanguageModel.ts)
-- [Effect v4 fetch client](https://github.com/Effect-TS/effect/blob/effect@4.0.0/packages/effect/src/http/FetchHttpClient.ts)
-- [`@effect/ai-openai` client](https://github.com/Effect-TS/effect/blob/effect@4.0.0/packages/ai/openai/src/OpenAiClient.ts)
-- [`@effect/ai-openai` language model](https://github.com/Effect-TS/effect/blob/effect@4.0.0/packages/ai/openai/src/OpenAiLanguageModel.ts)
+- [Effect v4 `LanguageModel`](https://github.com/Effect-TS/effect/blob/effect@4.2.1/packages/effect/src/ai/LanguageModel.ts)
+- [Effect v4 fetch client](https://github.com/Effect-TS/effect/blob/effect@4.2.1/packages/effect/src/http/FetchHttpClient.ts)
+- [`@effect/ai-openai` client](https://github.com/Effect-TS/effect/blob/effect@4.2.1/packages/ai/openai/src/OpenAiClient.ts)
+- [`@effect/ai-openai` language model](https://github.com/Effect-TS/effect/blob/effect@4.2.1/packages/ai/openai/src/OpenAiLanguageModel.ts)
 - [Effect-Golem typed config](https://github.com/golemcloud/effect-golem/blob/HEAD/src/Config.ts)

@@ -64,16 +64,21 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
       return `OrderWorkflow(${JSON.stringify(executionId)})`
     })
 
+  // The runner waits on its approval promise.
+  const waitForApproval = (runner: string) =>
+    Effect.gen(function* () {
+      let oplog = ""
+      for (let attempt = 0; attempt < 15 && !/create_promise/i.test(oplog); attempt++) {
+        yield* Effect.sleep(Duration.seconds(1))
+        oplog = (yield* liftCliError(cli.oplog(runner))).stdout
+      }
+      yield* expectMatch(oplog, /create_promise/i, "the runner waits on a Golem promise")
+    })
+
   // crash: wait, crash the runner, approve, wait out the durable clock.
   const crashed = order("crash")
   const runner = yield* start(crashed, "65")
-  // Crash only once the runner waits on its approval promise.
-  let oplog = ""
-  for (let attempt = 0; attempt < 15 && !/create_promise/i.test(oplog); attempt++) {
-    yield* Effect.sleep(Duration.seconds(1))
-    oplog = (yield* liftCliError(cli.oplog(runner))).stdout
-  }
-  yield* expectMatch(oplog, /create_promise/i, "the runner waits on a Golem promise")
+  yield* waitForApproval(runner)
   yield* expectMatch(yield* invoke("poll", [crashed]), /pending/, "a waiting run has no result")
   yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", runner]))
   yield* invoke("approve", [crashed, "65", "true"])
@@ -90,7 +95,7 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   // interrupted: the interrupt stops the waiting run and runs the compensation.
   const interrupted = order("interrupted")
   const interruptedRunner = yield* start(interrupted, "0")
-  yield* Effect.sleep(Duration.seconds(2))
+  yield* waitForApproval(interruptedRunner)
   yield* invoke("interrupt", [interrupted])
   yield* pollUntil(interrupted, /interrupted/, "30 seconds").pipe(
     Effect.catchTag("TestFailure", (failure) =>

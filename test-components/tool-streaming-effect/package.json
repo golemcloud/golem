@@ -8,7 +8,7 @@
   ],
   "dependencies": {
     "@golemcloud/effect-golem": "file:../../sdks/effect",
-    "effect": "4.0.0"
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@rollup/plugin-commonjs": "^28.0.6",
