@@ -190,7 +190,7 @@ Fork in a loop for N-way fan-out: each iteration's copy takes slice `i` and retu
 ## Key Constraints
 
 - **Sequential invocation admission is not a synchronization guarantee.** Goroutines in one invocation can interleave at RPC, HTTP, stream and promise waits; protect shared mutable state as needed. Use distinct worker instances for independent invocation execution; fanning out to the *same* durable instance serializes.
-- An awaited `Call` cannot be withdrawn by abandoning its goroutine: Go cannot cancel one call in flight. To withdraw work before it starts, `Trigger` it and call the handle's `Cancel()`, which returns `false` when the invocation already finished, and records a cancel request that the invocation's code observes while it runs.
+- To cancel an awaited `Call`, cancel the `context.Context` that you passed to it, for example one from `context.WithCancel(ctx)`: this withdraws an invocation that has not started, and sends a running one a cancel request. For a triggered invocation, call the handle's `Cancel()`, which does the same and returns `false` when the invocation already finished.
 - Don't keep a `*golem.Invocation` handle across invocations — store its `ID()` and rebuild it with `Method.Invocation(id)`.
 - `Call` and `AwaitResult` return a remote failure as an error, and `Promise.Await` returns an error only for a payload that does not decode; their `Must` forms panic. Model expected outcomes as a `golem.Result` in the method output.
 - Avoid a **synchronous** cycle: two actors each blocking in `Call` / `MustCall` on the other get a `reentrant-call` RPC error for the call back. Break cycles with `Trigger` / promises.

@@ -267,7 +267,7 @@ try {
 }
 
 const scheduled = await add.schedule({ seconds: 1n, nanoseconds: 0 }, { by: 2 });
-const withdrawn = await scheduled.cancel(); // false once it finished; rejects while it runs
+const cancelled = await scheduled.cancel(); // true if withdrawn or requested; false once it finished
 ```
 
 Schema-native streams and opaque capabilities cannot be packed as JSON. Use `invokeValue`, transfer an owned input stream once, consume returned streams to EOF or call `return()` when abandoning them, and do not reuse transferred handles. For reflected functions, `startJson`/`startValue` return independent `stdout`, `stderr`, `result`, `collect()`, and `cancel()` handles. `collect()` concurrently settles both outputs and the result, reporting a result failure before output failures; always consume or cancel a started operation.

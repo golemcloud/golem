@@ -125,7 +125,7 @@ const scheduled = Effect.scoped(Effect.gen(function* () {
   const client = yield* type.client.upsert({ name: "main" })
   const add = yield* client.method("add")
   const scheduled = yield* add.schedule({ seconds: 1n, nanoseconds: 0 }, { by: 2 })
-  const withdrawn = yield* scheduled.cancel // false once it finished; fails while it runs
+  const cancelled = yield* scheduled.cancel // true if withdrawn or requested; false once it finished
 }))
 ```
 

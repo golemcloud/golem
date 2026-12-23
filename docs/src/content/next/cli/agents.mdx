@@ -146,7 +146,7 @@ Golem interrupts an actor on its own, for example to clean up an unfinished HTTP
 golem actor resume 'CounterAgent("my-counter")'
 ```
 
-A running invocation cannot be stopped from the CLI. To stop all work of an actor, delete the actor.
+The CLI cannot force a running invocation to stop. `golem invocation cancel` sends it a cancel request, and its code decides whether to stop (see [Cancelling a running invocation](/next/develop/rpc#cancelling-a-running-invocation)). To stop all work of an actor, delete the actor.
 
 ## Testing crash recovery
 

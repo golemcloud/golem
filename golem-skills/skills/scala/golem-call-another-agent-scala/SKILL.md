@@ -54,7 +54,11 @@ The call uses the asynchronous `invoke-and-await` host function under the hood â
 
 The signatures above describe durable targets with stream-free methods. Ephemeral clients, native and CLI-generated, expose only `upsert`. Their awaited calls return `Future[golem.runtime.rpc.InvocationResult[T]]`, which pairs the result with the invocation metadata of the one-shot instance that ran it.
 
-An awaited call cannot be cancelled from Scala: a `Future` has no cancel. To cancel work before it starts, trigger or schedule it and cancel its handle.
+To make an awaited call cancellable, pass a `golem.CancellationSignal` as its last argument, `signal`. When the signal aborts, the call withdraws an invocation that has not started and sends a running one a cancel request. Pass the signal of the method's own `InvocationContext` to forward its cancel request:
+
+```scala
+val result: Future[Int] = counter.flatMap(_.increment(signal = context.signal))
+```
 
 Failures arrive as a failed `Future` with `golem.runtime.rpc.AgentRpcException`, whose `error: AgentRpcError` tells the cases apart: `Denied`, `NotFound`, `Cancelled`, `RemoteInternal`, `Conflict`, and the actor-domain errors.
 
