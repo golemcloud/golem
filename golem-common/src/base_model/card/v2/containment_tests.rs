@@ -1017,6 +1017,241 @@ fn exceptions_apply_before_containment() {
     assert!(source.contains(&child(&[&except_x]), &w).is_ok());
 }
 
+fn derive(
+    w: &World,
+    source: &Card,
+    grants: &[&str],
+    except: &[&str],
+) -> Result<(), ContainmentError> {
+    source.contains(
+        &Card {
+            ancestors: vec![source.id.clone()],
+            ..w.card(2, grants, except)
+        },
+        w,
+    )
+}
+
+#[test]
+fn an_exception_with_the_wildcard_verb_removes_the_verbs_that_a_grant_must_name() {
+    let w = world();
+    let a = w.id(0);
+    let support = "agent(/acme/customer-1/-/shop/prod/Support(*)) @ * : limit :".to_string();
+    // The source grant, the source exception with the wildcard verb, and the child grant.
+    let mut cases = vec![
+        (
+            support.clone(),
+            format!("agent({a}) @ * : * : *"),
+            format!("agent({a}) @ * : limit :"),
+        ),
+        (
+            "account(/) @ * : view-installation :".to_string(),
+            "account(?account) @ * : * :".to_string(),
+            "account(/) @ * : view-installation :".to_string(),
+        ),
+        (
+            "artifact(art-1) @ * : read :".to_string(),
+            "artifact(?env) @ * : * : *".to_string(),
+            "artifact(art-1) @ * : read :".to_string(),
+        ),
+        (
+            "package(/acme) @ * : publish :".to_string(),
+            "package(pkg-1) @ * : * :".to_string(),
+            "package(/acme) @ * : publish :".to_string(),
+        ),
+    ];
+    for (class, owner, verb, resource) in [
+        ("tool", "/acme/customer-1/-/shop/prod/git", "limit", ""),
+        ("tool", "/acme/customer-1/-/shop/prod/git", "view", ""),
+        ("account", "/acme/**", "limit", ""),
+        ("network", "/acme/customer-1", "prove-identity", " *"),
+        ("secret", "?env", "view", " *"),
+        ("secret", "?env", "create", " *"),
+        ("secret", "?env", "update", " *"),
+        ("secret", "?env", "delete", " *"),
+        ("principal-secret", "?env", "update", " *"),
+    ] {
+        let grant = format!("{class}({owner}) @ * : {verb} :{resource}");
+        let wildcard = if class == "account" { "" } else { " *" };
+        cases.push((
+            grant.clone(),
+            format!("{class}({owner}) @ * : * :{wildcard}"),
+            grant,
+        ));
+    }
+    for (grant, except, child) in &cases {
+        let source = w.card(1, &[grant], &[except]);
+        assert!(
+            matches!(
+                derive(&w, &source, &[child], &[]),
+                Err(ContainmentError::ExceptNotKept { .. })
+            ),
+            "{child} without {except}"
+        );
+        assert!(
+            derive(&w, &source, &[child], &[except]).is_ok(),
+            "{child} with {except}"
+        );
+    }
+
+    // A child exception with the wildcard verb removes a piece whose verb a grant must name, so
+    // the piece needs no source grant.
+    let source = w.card(
+        1,
+        &["agent(/acme/customer-1/-/shop/prod/Support(*)) @ * : invoke : *"],
+        &[],
+    );
+    let limit = format!("agent({a}) @ * : limit :");
+    assert!(
+        derive(
+            &w,
+            &source,
+            &[&limit],
+            &[&format!("agent({a}) @ * : * : *")]
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        derive(&w, &source, &[&limit], &[]),
+        Err(ContainmentError::GrantNotContained(_))
+    ));
+}
+
+#[test]
+fn an_owner_placeholder_keeps_an_exception_only_for_the_same_principals() {
+    let w = world();
+    let any_environment = "?account/-/*/*";
+    let invoke = |owner: &str| format!("agent({owner}) @ * : invoke : *");
+    let read = |owner: &str| format!("filesystem({owner}) @ * : read : /data/secret/**");
+    let agents = invoke("/acme/**");
+    let files = "filesystem(/acme/**) @ * : read : /data/**".to_string();
+    // The source grant, the source exception, the child exception, and whether the child
+    // exception keeps the source exception.
+    let cases = [
+        (&agents, invoke("?agent"), invoke("?env"), false),
+        (&agents, invoke("?env"), invoke(any_environment), false),
+        (&agents, invoke("?agent"), invoke(any_environment), false),
+        (&files, read("{ self }"), read(any_environment), false),
+        (&files, read("{ self }"), read("?env"), false),
+        (&agents, invoke("?env"), invoke("?app/*"), true),
+        (
+            &agents,
+            invoke("?env"),
+            "agent(?env) @ * : * : *".to_string(),
+            true,
+        ),
+        (
+            &agents,
+            invoke("?agent"),
+            "agent(?agent) @ * : * : *".to_string(),
+            true,
+        ),
+        (
+            &files,
+            read("{ self }"),
+            "filesystem({ self }) @ * : * : /data/**".to_string(),
+            true,
+        ),
+    ];
+    for (grant, except, kept, accepted) in &cases {
+        let source = w.card(1, &[grant], &[except]);
+        let result = derive(&w, &source, &[grant], &[kept]);
+        if *accepted {
+            assert!(result.is_ok(), "{kept} keeps {except}: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(ContainmentError::ExceptNotKept { .. })),
+                "{kept} does not keep {except}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn network_exceptions_compare_with_the_rules_that_remove() {
+    let w = world();
+    let connect = |host: &str| format!("network(/acme) @ * : connect : {host}");
+    let check = |source_except: &str, child_grant: &str, child_except: &str| {
+        let source = w.card(
+            1,
+            &[&connect("*"), "network(/acme) @ * : prove-identity : *"],
+            &[source_except],
+        );
+        derive(&w, &source, &[child_grant], &[child_except])
+    };
+    let not_kept = |result: Result<(), ContainmentError>| {
+        matches!(result, Err(ContainmentError::ExceptNotKept { .. }))
+    };
+    let all = connect("*");
+    assert!(check(&connect("10.0.0.1"), &all, &connect("*.0.0.1")).is_ok());
+    assert!(not_kept(check(
+        &connect("10.0.0.1"),
+        &all,
+        &connect("10.0.0.2")
+    )));
+    for source_except in [connect("*"), connect("10.0.0.2")] {
+        assert!(not_kept(check(&source_except, &all, &connect("*.0.0.1"))));
+    }
+    assert!(not_kept(check(
+        &connect("10.0.0.1"),
+        &all,
+        &connect("10.0.0.1:443")
+    )));
+    // A pattern without ports also names port 0, which no port range names.
+    assert!(not_kept(check(
+        &connect("10.0.0.1"),
+        &all,
+        &connect("10.0.0.1:1-65535")
+    )));
+    assert!(check(&connect("10.0.0.1:443"), &all, &connect("10.0.0.1:1-65535")).is_ok());
+
+    let database = "network(/acme) @ * : * : db.example.com";
+    assert!(
+        check(
+            database,
+            &connect("*.example.com"),
+            &connect("db.example.com")
+        )
+        .is_ok()
+    );
+    assert!(not_kept(check(
+        database,
+        "network(/acme) @ * : prove-identity : *.example.com",
+        &connect("db.example.com")
+    )));
+}
+
+#[test]
+fn an_exception_for_the_calling_agent_keeps_the_lifetimes_that_it_names() {
+    let mut w = world();
+    let invocation = Uuid::from_u128(0x1_0000_0000_0000_4000_8000_0000_0001).to_string();
+    w.entities.push((
+        Class::Invocation,
+        invocation.clone(),
+        EntityOwner::Agent {
+            agent_id: w.agents[0].id,
+            fingerprint: w.agents[0].fingerprint,
+        },
+    ));
+    let a = w.id(0);
+    let k = w.id(1);
+    let grant = "invocation(/acme/**) @ * : cancel : *";
+    let cancel = |owner: &str| format!("invocation({owner}) @ ?agent : cancel : *");
+    let source = w.card(1, &[grant], &[&cancel(&invocation)]);
+    // The child exception records the current lifetime of agent 0, so it does not remove the
+    // calls of a later lifetime that the source exception removes.
+    assert!(matches!(
+        derive(&w, &source, &[grant], &[&cancel(&a)]),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+    assert!(derive(&w, &source, &[grant], &[&cancel(&invocation)]).is_ok());
+
+    let read = |recipient: &str| format!("filesystem(?env) @ {recipient} : read : /data/secret/**");
+    let files = "filesystem(?env) @ * : read : /data/**";
+    let source = w.card(1, &[files], &[&read(&a)]);
+    assert!(derive(&w, &source, &[files], &[&read(&format!("[{a}, {k}]"))]).is_ok());
+}
+
 #[test]
 fn lifetimes_flow_down_and_never_restart() {
     let w = world();
@@ -2015,6 +2250,716 @@ mod generated {
                 parent.grants.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 parent.except.iter().map(ToString::to_string).collect::<Vec<_>>()
             );
+        }
+    }
+}
+
+/// Exceptions against the evaluator. A child exception that keeps a source exception removes
+/// every operation that the source exception removes, and a child exception that skips a piece
+/// removes every operation that the piece allows. The oracle is the evaluator's own matching:
+/// [`Grant::may_remove`] with `resource_may_match` for an exception, [`Grant::reaches`] with
+/// `resource_allows` for a grant.
+mod exceptions_against_the_evaluator {
+    use super::super::containment::{removes_all, removes_piece};
+    use super::super::evaluation::{request_grant, resource_allows, resource_may_match};
+    use super::*;
+    use crate::base_model::authority::{SessionRef, Verb};
+    use crate::base_model::card::{
+        CanonicalToolFlag, NetworkResourcePattern, ToolInvocation, ToolInvocationValue,
+        ToolResourcePattern, ToolValuePattern,
+    };
+    use prop::sample::Index;
+    use test_r::test;
+
+    /// The fewest generated cases that each property test must compare: two different
+    /// exceptions, or a piece and another exception, with a request that the source side matches.
+    const COMPARED: usize = 200;
+
+    /// Another lifetime of agent 0: a caller, a target, and a lifetime that a grant records.
+    const OTHER: AgentFingerprint = AgentFingerprint(Uuid::from_u128(998));
+
+    /// No matching here reads an observation.
+    struct Unobserved;
+
+    fn unobserved<T>() -> Result<T, ObservationError> {
+        Err(ObservationError("not observed".into()))
+    }
+
+    impl Observations for Unobserved {
+        fn revoked(&self, _: &CardId) -> Result<bool, ObservationError> {
+            unobserved()
+        }
+        fn agent_fingerprint(
+            &self,
+            _: &AgentId,
+        ) -> Result<Option<AgentFingerprint>, ObservationError> {
+            unobserved()
+        }
+        fn invocation_ended(&self, _: &InvocationRef) -> Result<bool, ObservationError> {
+            unobserved()
+        }
+        fn session_valid(&self, _: &SessionRef) -> Result<bool, ObservationError> {
+            unobserved()
+        }
+        fn ancestors(&self, _: &CardId) -> Result<Vec<CardId>, ObservationError> {
+            unobserved()
+        }
+    }
+
+    fn invocation_of_agent_0() -> String {
+        Uuid::from_u128(0x1_0000_0000_0000_4000_8000_0000_0001).to_string()
+    }
+
+    /// The test world, with an invocation of agent 0.
+    fn world_with_invocation() -> World {
+        let mut w = world();
+        w.entities.push((
+            Class::Invocation,
+            invocation_of_agent_0(),
+            EntityOwner::Agent {
+                agent_id: w.agents[0].id,
+                fingerprint: w.agents[0].fingerprint,
+            },
+        ));
+        w
+    }
+
+    fn agent_at(w: &World, n: usize, fingerprint: AgentFingerprint) -> Pair {
+        Pair::new(
+            GOLEM,
+            GolemSubject::Agent {
+                agent_id: w.agents[n].id.as_uuid(),
+                fingerprint,
+            }
+            .to_string(),
+        )
+    }
+
+    /// Agents, agent 0 at another lifetime, tools, an account, a person, and an anonymous
+    /// caller.
+    fn callers(w: &World) -> Vec<Option<Pair>> {
+        vec![
+            Some(w.agent_pair(0)),
+            Some(agent_at(w, 0, OTHER)),
+            Some(w.agent_pair(1)),
+            Some(w.agent_pair(2)),
+            Some(w.agent_pair(4)),
+            Some(w.tool_pair(SHOP_PROD, "git")),
+            Some(w.tool_pair(SHOP_STAGING, "pdf")),
+            Some(w.account_pair(0)),
+            Some(PERSON.parse().unwrap()),
+            None,
+        ]
+    }
+
+    /// The recipient of the evaluator's request for `caller`.
+    fn recipient_of(caller: Option<&Pair>) -> Recipient {
+        match caller {
+            Some(pair) => Recipient::Set(vec![PrincipalPattern::Pair(PairPattern {
+                issuer: PairPart::Text(pair.issuer.clone()),
+                subject: PairPart::Text(pair.subject.clone()),
+            })]),
+            None => Recipient::Any,
+        }
+    }
+
+    fn place(w: &World, environment: usize) -> EnvironmentPlace {
+        w.environment(&w.environments[environment].0).unwrap()
+    }
+
+    fn agent_target(w: &World, n: usize, fingerprint: AgentFingerprint) -> PartTarget {
+        PartTarget::Agent {
+            agent_id: w.agents[n].id,
+            fingerprint: Some(fingerprint),
+            place: w.agent(&w.agents[n].id).unwrap(),
+        }
+    }
+
+    fn tool_target(w: &World, environment: usize, tool_name: &str) -> PartTarget {
+        PartTarget::Tool {
+            environment: place(w, environment),
+            tool_name: ToolName::try_from(tool_name).unwrap(),
+        }
+    }
+
+    fn socket(ip: &str, port: u16, this_host: bool, hostnames: &[&str]) -> ResourcePattern {
+        ResourcePattern::Network(NetworkResourcePattern::socket_address(
+            ip.parse().unwrap(),
+            port,
+            this_host,
+            hostnames.iter().map(|name| name.to_string()).collect(),
+        ))
+    }
+
+    /// Public, private, this host, an IPv6 address that embeds an IPv4 address, linked host
+    /// names, port 0, and lookups.
+    fn network_requests() -> Vec<ResourcePattern> {
+        let lookup = |host: &str| ResourcePattern::Network(NetworkResourcePattern::lookup(host));
+        vec![
+            socket("8.8.8.8", 443, false, &[]),
+            socket("8.8.8.8", 443, true, &[]),
+            socket("10.0.0.1", 443, false, &[]),
+            socket("10.0.0.1", 80, false, &[]),
+            socket("10.0.0.1", 0, false, &[]),
+            socket("64:ff9b::a00:1", 443, false, &[]),
+            socket("192.168.1.1", 443, false, &["db.example.com"]),
+            socket("1.1.1.1", 8443, false, &["db.example.com"]),
+            lookup("db.example.com"),
+            lookup("api.example.com"),
+            lookup("example.com"),
+        ]
+    }
+
+    const NETWORK_PATTERNS: &[&str] = &[
+        "*",
+        "*:443",
+        "*:1-65535",
+        "10.0.0.1",
+        "10.0.0.1:443",
+        "10.0.0.1:80-443",
+        "10.0.0.1:1-65535",
+        "*.0.0.1",
+        "10.*.*.*",
+        "*.*.*.*",
+        "8.8.8.8",
+        "[64:ff9b::a00:1]",
+        "db.example.com",
+        "db.example.com:443",
+        "*.example.com",
+        "*.example.com:443",
+        "192.168.1.1",
+    ];
+
+    /// The classes of the generated grants, with owners of every placeholder kind, names, IDs
+    /// and an invocation of an agent, and with verbs that the wildcard of a grant leaves out.
+    struct Kind {
+        class: Class,
+        owners: &'static [&'static str],
+        verbs: &'static [&'static str],
+        resources: &'static [&'static str],
+    }
+
+    const KINDS: &[Kind] = &[
+        Kind {
+            class: Class::Agent,
+            owners: &[
+                "?agent",
+                "?env",
+                "?app/*",
+                "?account/-/*/*",
+                "@0",
+                "@1",
+                "/acme/customer-1/-/shop/prod",
+                "/acme/customer-1/**",
+                "?env/Support(*)",
+                "/acme/customer-1/-/shop/prod/Worker(*)",
+            ],
+            verbs: &["invoke", "limit", "view"],
+            resources: &["*"],
+        },
+        Kind {
+            class: Class::Invocation,
+            owners: &[
+                "?agent",
+                "?env",
+                "?account/-/*/*",
+                "@0",
+                "<invocation>",
+                "/acme/customer-1/**",
+                "/acme/customer-1/-/shop/prod",
+                "?env/pdf",
+            ],
+            verbs: &["read", "cancel", "send"],
+            resources: &["*"],
+        },
+        Kind {
+            class: Class::PrincipalSecret,
+            owners: &[
+                "?agent",
+                "?env",
+                "?app/*",
+                "?account/-/*/*",
+                "{ self }",
+                "@0",
+                "/acme/customer-1/-/shop/prod",
+                "/acme/customer-1/**",
+                "?env/pdf",
+                "?env/Support(*)",
+            ],
+            verbs: &["hold", "reveal", "update"],
+            resources: &["*", "tokens.*", "tokens.**", "tokens.a", "other.a"],
+        },
+        Kind {
+            class: Class::Network,
+            owners: &["/acme/customer-1", "/acme/ci", "/acme/**", "?account"],
+            verbs: &["connect", "prove-identity"],
+            resources: NETWORK_PATTERNS,
+        },
+    ];
+
+    const RECIPIENTS: &[&str] = &[
+        "*",
+        "@0",
+        "@1",
+        "[@0, @1]",
+        "?agent",
+        "?env",
+        "/acme/customer-1/-/shop/prod",
+        "person",
+        "golem",
+        "[@0, person]",
+        "?env/pdf",
+    ];
+
+    /// The targets and resources of the requests of a class.
+    fn requests(w: &World, class: Class) -> Vec<(PartTarget, ResourcePattern)> {
+        let agents = || {
+            vec![
+                agent_target(w, 0, w.agents[0].fingerprint),
+                agent_target(w, 0, OTHER),
+                agent_target(w, 1, w.agents[1].fingerprint),
+                agent_target(w, 2, w.agents[2].fingerprint),
+                agent_target(w, 4, w.agents[4].fingerprint),
+            ]
+        };
+        let with = |targets: Vec<PartTarget>,
+                    resources: Vec<ResourcePattern>|
+         -> Vec<(PartTarget, ResourcePattern)> {
+            targets
+                .into_iter()
+                .flat_map(|target| {
+                    resources
+                        .iter()
+                        .map(move |resource| (target.clone(), resource.clone()))
+                })
+                .collect()
+        };
+        match class {
+            Class::Agent => with(agents(), vec![ResourcePattern::Text("answer".into())]),
+            Class::Invocation => {
+                let mut targets = agents();
+                targets.push(PartTarget::Entity(EntityIdText(invocation_of_agent_0())));
+                targets.push(tool_target(w, SHOP_PROD, "git"));
+                with(targets, vec![ResourcePattern::Empty])
+            }
+            Class::PrincipalSecret => {
+                let mut targets = agents();
+                targets.push(tool_target(w, SHOP_PROD, "pdf"));
+                targets.push(tool_target(w, SHOP_STAGING, "pdf"));
+                targets.push(PartTarget::Environment(place(w, SHOP_PROD)));
+                let secret = |key: &str| ResourcePattern::parse(class, key).unwrap();
+                with(
+                    targets,
+                    vec![secret("tokens.a"), secret("tokens.a.b"), secret("other.a")],
+                )
+            }
+            Class::Network => with(
+                vec![
+                    PartTarget::Account("/acme/customer-1".parse().unwrap()),
+                    PartTarget::Account("/acme/ci".parse().unwrap()),
+                ],
+                network_requests(),
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    fn verb_named(class: Class, name: &str) -> Verb {
+        class
+            .verbs()
+            .into_iter()
+            .find(|verb| verb.name() == name)
+            .unwrap()
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Spec {
+        owner: Index,
+        recipient: Index,
+        verb: Index,
+        resource: Index,
+        /// 0: the current lifetime of each named agent, 1: no lifetime, 2: agent 0 at `OTHER`.
+        lifetime: Index,
+    }
+
+    fn spec() -> impl Strategy<Value = Spec> {
+        any::<[Index; 5]>().prop_map(|[owner, recipient, verb, resource, lifetime]| Spec {
+            owner,
+            recipient,
+            verb,
+            resource,
+            lifetime,
+        })
+    }
+
+    /// `spec` with each part kept or replaced, so that one exception is often near the other.
+    fn near(base: Spec) -> impl Strategy<Value = Spec> {
+        ([(); 5].map(|()| prop::bool::weighted(0.75)), spec()).prop_map(move |(keep, other)| Spec {
+            owner: if keep[0] { base.owner } else { other.owner },
+            recipient: if keep[1] {
+                base.recipient
+            } else {
+                other.recipient
+            },
+            verb: if keep[2] { base.verb } else { other.verb },
+            resource: if keep[3] {
+                base.resource
+            } else {
+                other.resource
+            },
+            lifetime: if keep[4] {
+                base.lifetime
+            } else {
+                other.lifetime
+            },
+        })
+    }
+
+    /// The grant of `spec`, with a named verb only when `named` is true.
+    fn grant(w: &World, kind: &Kind, spec: &Spec, named: bool) -> Grant {
+        let verbs: Vec<&str> = kind
+            .verbs
+            .iter()
+            .copied()
+            .chain((!named).then_some("*"))
+            .collect();
+        let verb = *spec.verb.get(&verbs);
+        let resource = if verb == "*" && kind.class == Class::Agent {
+            "*"
+        } else {
+            *spec.resource.get(kind.resources)
+        };
+        let text = format!(
+            "{}({}) @ {} : {} : {}",
+            kind.class.name(),
+            spec.owner.get(kind.owners),
+            spec.recipient.get(RECIPIENTS),
+            verb,
+            resource
+        )
+        .replace("<invocation>", &invocation_of_agent_0())
+        .replace("@0", &w.id(0))
+        .replace("@1", &w.id(1))
+        .replace("person", PERSON)
+        .replace("golem", &format!("({GOLEM:?},*)"));
+        match spec.lifetime.index(3) {
+            0 => w.grant(&text),
+            1 => text.parse().unwrap_or_else(|e| panic!("{text}: {e}")),
+            _ => {
+                let mut grant = w.grant(&text);
+                if let Some(fingerprint) = grant.agent_fingerprints.get_mut(&w.agents[0].id) {
+                    *fingerprint = OTHER;
+                }
+                grant
+            }
+        }
+    }
+
+    /// Whether the evaluator lets `except` remove the request.
+    fn removes(except: &Grant, request: &Grant, part: &Part, w: &World) -> bool {
+        except.may_remove(request, w)
+            && resource_may_match(except.resource(), part, &Unobserved).unwrap()
+    }
+
+    /// Whether the evaluator lets `grant` allow the request.
+    fn allows(grant: &Grant, request: &Grant, part: &Part, w: &World) -> bool {
+        grant.reaches(request, w) && resource_allows(grant.resource(), part, &Unobserved).unwrap()
+    }
+
+    /// Each request of the class with `verb`, from each caller.
+    fn each_request(w: &World, class: Class, verb: Verb) -> Vec<(Option<Pair>, Part, Grant)> {
+        let mut all = Vec::new();
+        for caller in callers(w) {
+            for (target, resource) in requests(w, class) {
+                let part = Part {
+                    verb,
+                    target,
+                    resource,
+                };
+                let request = request_grant(&part, recipient_of(caller.as_ref())).unwrap();
+                all.push((caller.clone(), part, request));
+            }
+        }
+        all
+    }
+
+    /// Runs `check` on `cases` generated values, and returns how many of them compared two
+    /// different exceptions or a piece and another exception, with a request to compare on.
+    fn run<T: std::fmt::Debug>(
+        strategy: impl Strategy<Value = T>,
+        check: impl Fn(T) -> Result<bool, TestCaseError>,
+    ) -> usize {
+        let compared = std::cell::Cell::new(0);
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 10_000,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        runner
+            .run(&strategy, |value| {
+                if check(value)? {
+                    compared.set(compared.get() + 1);
+                }
+                Ok(())
+            })
+            .unwrap();
+        compared.get()
+    }
+
+    #[test]
+    fn a_kept_exception_removes_all_that_the_source_exception_removes() {
+        let w = world_with_invocation();
+        let pairs =
+            (0..KINDS.len(), spec(), any::<Index>()).prop_flat_map(|(kind, except, verb)| {
+                (Just(kind), Just(except), near(except), Just(verb))
+            });
+        let compared = run(pairs, |(kind, except, kept, verb)| {
+            let kind = &KINDS[kind];
+            let (except, kept) = (
+                grant(&w, kind, &except, false),
+                grant(&w, kind, &kept, false),
+            );
+            let verb = verb_named(kind.class, verb.get(kind.verbs));
+            if !removes_all(&kept, &except, verb, &w) {
+                return Ok(false);
+            }
+            let mut removed = false;
+            for (caller, part, request) in each_request(&w, kind.class, verb) {
+                if removes(&except, &request, &part, &w) {
+                    removed = true;
+                    prop_assert!(
+                        removes(&kept, &request, &part, &w),
+                        "{kept} keeps {except}, but only {except} removes {part:?} for {caller:?}"
+                    );
+                }
+            }
+            Ok(removed && kept != except)
+        });
+        assert!(compared > COMPARED, "{compared}");
+    }
+
+    #[test]
+    fn a_skipped_piece_allows_nothing_that_the_child_exception_keeps() {
+        let w = world_with_invocation();
+        let pairs = (0..KINDS.len(), spec())
+            .prop_flat_map(|(kind, piece)| (Just(kind), Just(piece), near(piece)));
+        let compared = run(pairs, |(kind, piece, except)| {
+            let kind = &KINDS[kind];
+            let (piece, except) = (
+                grant(&w, kind, &piece, true),
+                grant(&w, kind, &except, false),
+            );
+            if !removes_piece(&except, &piece, &w) {
+                return Ok(false);
+            }
+            let mut allowed = false;
+            for (caller, part, request) in each_request(&w, kind.class, piece.verb().unwrap()) {
+                if allows(&piece, &request, &part, &w) {
+                    allowed = true;
+                    prop_assert!(
+                        removes(&except, &request, &part, &w),
+                        "{except} skips {piece}, but does not remove {part:?} for {caller:?}"
+                    );
+                }
+            }
+            Ok(allowed && except != piece)
+        });
+        assert!(compared > COMPARED, "{compared}");
+    }
+
+    /// A tool request with the parsed form of `text`: a literal value stays, and a wildcard
+    /// becomes a value that admission cannot read.
+    fn tool_request(text: &str) -> ResourcePattern {
+        let ToolResourcePattern::Invocation(pattern) =
+            ToolResourcePattern::parse_with_definition(text, None).unwrap()
+        else {
+            panic!("{text}");
+        };
+        let value = |value: &ToolValuePattern| match value {
+            ToolValuePattern::Literal(literal) => ToolInvocationValue::Literal(literal.0.clone()),
+            _ => ToolInvocationValue::Opaque,
+        };
+        ResourcePattern::Tool(ToolResourcePattern::Request(ToolInvocation {
+            command_path: pattern.command_path.clone(),
+            flags: pattern
+                .flags
+                .iter()
+                .map(|flag| CanonicalToolFlag {
+                    name: flag.name.clone(),
+                    value: flag.value.as_ref().map(value),
+                })
+                .collect(),
+            positionals: pattern.positionals.iter().map(value).collect(),
+        }))
+    }
+
+    /// A class, the owner and the verb of its exceptions, the resource patterns to compare,
+    /// and the requested resources to compare them on.
+    type ResourceCase = (
+        Class,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        Vec<ResourcePattern>,
+    );
+
+    /// Every pair of resource patterns of each class with resources, against requests for
+    /// each: the resource rule of a kept or a skipping exception agrees with the evaluator.
+    #[test]
+    fn exception_resources_agree_with_the_evaluator_in_each_class() {
+        let w = world();
+        let parsed = |class: Class, texts: &[&str]| -> Vec<ResourcePattern> {
+            texts
+                .iter()
+                .map(|text| ResourcePattern::parse(class, text).unwrap())
+                .collect()
+        };
+        let cases: Vec<ResourceCase> = vec![
+            (
+                Class::Filesystem,
+                "?env",
+                "read",
+                &[
+                    "*",
+                    "/**",
+                    "/data/**",
+                    "/data/*",
+                    "/data/a",
+                    "/data/*/b",
+                    "/data/a/**",
+                    "/data/**/b",
+                    "/x",
+                ][..],
+                parsed(
+                    Class::Filesystem,
+                    &["/data/a", "/data/a/b", "/data/c/b", "/x", "/data"],
+                ),
+            ),
+            (
+                Class::Secret,
+                "?env",
+                "reveal",
+                &["*", "tokens.*", "tokens.**", "tokens.a", "other.a", "*.a"][..],
+                parsed(Class::Secret, &["tokens.a", "tokens.a.b", "other.a"]),
+            ),
+            (
+                Class::Kv,
+                "?env",
+                "read",
+                &["*", "s.*", "s.a*", "s.ab", "*.ab", "t.ab", "*.*"][..],
+                parsed(Class::Kv, &["s.ab", "s.ac", "t.ab"]),
+            ),
+            (
+                Class::Blob,
+                "?env",
+                "read",
+                &["*", "s.*", "s.a*", "s.ab", "*.ab", "t.ab", "*.*"][..],
+                parsed(Class::Blob, &["s.ab", "s.ac", "t.ab"]),
+            ),
+            (
+                Class::Rdbms,
+                "?env",
+                "query",
+                &[
+                    "*",
+                    "db.public.users",
+                    "db.*.users",
+                    "db.public.*",
+                    "*.*.*",
+                    "other.public.users",
+                ][..],
+                parsed(
+                    Class::Rdbms,
+                    &["db.public.users", "db.public.orders", "other.public.users"],
+                ),
+            ),
+            (
+                Class::Oplog,
+                "?env",
+                "read",
+                &["*", "start=1", "end=10", "start=1:end=10", "start=5:end=6"][..],
+                parsed(
+                    Class::Oplog,
+                    &["start=2:end=3", "start=20:end=30", "start=5:end=5"],
+                ),
+            ),
+            (
+                Class::Tool,
+                "/acme/customer-1/-/shop/prod/git",
+                "invoke",
+                &[
+                    "*",
+                    "push",
+                    "push --force",
+                    "push origin",
+                    "push *",
+                    "status --cwd *",
+                    "status",
+                ][..],
+                [
+                    "push --force",
+                    "push origin",
+                    "push --force origin",
+                    "push *",
+                    "status --cwd *",
+                    "status",
+                    "push other",
+                ]
+                .into_iter()
+                .map(tool_request)
+                .collect(),
+            ),
+            (
+                Class::Network,
+                "/acme",
+                "connect",
+                NETWORK_PATTERNS,
+                network_requests(),
+            ),
+        ];
+        for (class, owner, verb_name, patterns, resources) in cases {
+            let verb = verb_named(class, verb_name);
+            let grant = |resource: &str| {
+                w.grant(&format!(
+                    "{}({owner}) @ * : {verb_name} : {resource}",
+                    class.name()
+                ))
+            };
+            let mut kept_pairs = 0;
+            for kept_text in patterns {
+                for except_text in patterns {
+                    let (kept, except) = (grant(kept_text), grant(except_text));
+                    let matches = |grant: &Grant, resource: &ResourcePattern| {
+                        let part = Part {
+                            verb,
+                            target: PartTarget::Account("/acme".parse().unwrap()),
+                            resource: resource.clone(),
+                        };
+                        (
+                            resource_may_match(grant.resource(), &part, &Unobserved).unwrap(),
+                            resource_allows(grant.resource(), &part, &Unobserved).unwrap(),
+                        )
+                    };
+                    if removes_all(&kept, &except, verb, &w) {
+                        kept_pairs += 1;
+                        for resource in &resources {
+                            assert!(
+                                !matches(&except, resource).0 || matches(&kept, resource).0,
+                                "{kept} keeps {except}, but only {except} removes {resource:?}"
+                            );
+                        }
+                    }
+                    if removes_piece(&kept, &except, &w) {
+                        for resource in &resources {
+                            assert!(
+                                !matches(&except, resource).1 || matches(&kept, resource).0,
+                                "{kept} skips {except}, but does not remove {resource:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(kept_pairs > patterns.len(), "{class:?}: {kept_pairs}");
         }
     }
 }

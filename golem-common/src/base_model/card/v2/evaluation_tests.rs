@@ -977,6 +977,36 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
 }
 
 #[test]
+fn an_exception_whose_owner_placeholder_has_no_value_removes_the_whole_class() {
+    let w = world();
+    let tool = w.tool_pair(SHOP_PROD, "git");
+    let staging = [w.invoke(2)];
+    let except = |owner: &str| {
+        w.card(
+            1,
+            &["agent(/acme/**) @ * : invoke : *"],
+            &[&format!("agent({owner}) @ * : invoke : *")],
+        )
+    };
+    // A tool has no `?agent`, so this exception removes every agent for it. `?env` is the
+    // tool's environment, and the agent lives in another one.
+    assert!(!allows(
+        &w,
+        Some(&tool),
+        &[wallet(&except("?agent"))],
+        &[],
+        &staging
+    ));
+    assert!(allows(
+        &w,
+        Some(&tool),
+        &[wallet(&except("?env"))],
+        &[],
+        &staging
+    ));
+}
+
+#[test]
 fn a_limit_grant_whose_placeholder_has_no_value_allows_nothing() {
     let w = world();
     let account = w.account_pair(0);
