@@ -54,7 +54,10 @@ fn applied(delta: &MemoryDelta, base: &[u8]) -> Result<Vec<u8>, ImageMiss> {
 /// The bytes of the memory that `written` writes on top of `base`.
 fn whole(base: &[u8], written: &WrittenPages) -> Vec<u8> {
     (0..written.byte_len / PAGE)
-        .flat_map(|page| written.page(base, page).to_vec())
+        .flat_map(|page| match written.pages.get(&(page as u32)) {
+            Some(bytes) => bytes.to_vec(),
+            None => base.page(page).to_vec(),
+        })
         .collect()
 }
 
@@ -279,9 +282,9 @@ fn a_chain_of_links_restores_the_same_memories_as_a_full_image() {
     let wholes = |restored: RestoredMemories| -> Vec<((u32, u32), Vec<u8>)> {
         restored
             .into_iter()
-            .map(|(key, written)| {
+            .map(|(key, restored)| {
                 let base = fresh(key.0, key.1).unwrap();
-                (key, whole(base, &written))
+                (key, whole(base, &restored.last))
             })
             .collect()
     };
@@ -289,7 +292,10 @@ fn a_chain_of_links_restores_the_same_memories_as_a_full_image() {
     assert_eq!(
         from_chain
             .iter()
-            .map(|(key, written)| (*key, written.pages.keys().copied().collect::<Vec<_>>()))
+            .map(|(key, restored)| (
+                *key,
+                restored.last.pages.keys().copied().collect::<Vec<_>>()
+            ))
             .collect::<Vec<_>>(),
         vec![((0, 0), vec![0, 1, 2]), ((1, 0), vec![0])]
     );

@@ -417,6 +417,7 @@ async fn a_second_executor_restores_the_image_and_links_its_next_image_on_it(
             |oplog| image_records(oplog).len() == 2,
         )
         .await?;
+    let first_executor_full = image_records(&oplog)[0].0;
     let first_executor_image = image_records(&oplog)[1].0;
 
     let ImageFixture {
@@ -460,9 +461,9 @@ async fn a_second_executor_restores_the_image_and_links_its_next_image_on_it(
     assert_eq!(
         base,
         RuntimeImageBase::Link(golem_common::model::oplog::RuntimeImageLink {
-            base: first_executor_image
+            base: first_executor_full
         }),
-        "the second executor links its image on the image it restored"
+        "the second executor links its image on the full image of the chain it restored"
     );
 
     let third = second.executor.restart(Teardown::Release).await?;

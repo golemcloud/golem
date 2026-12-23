@@ -145,7 +145,7 @@ fn binding() -> ImageBinding {
 }
 
 #[test]
-async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
+async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
     let engine =
         Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
             .unwrap();
@@ -154,30 +154,35 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
     let mut live = Agent::start(&engine, &component).await;
     let mut images = live.images();
     // The agent writes the initializer's word back to zero: a full image must still carry it,
-    // because a restore starts from the initializer's bytes, not from zeros.
+    // because a restore starts from the initializer's bytes, not from zeros. The full image
+    // holds more pages than the links below, so they stay smaller than it.
     live.store_word(PAGE, 0).await;
     live.store_word(3 * PAGE, 30).await;
+    for page in 8..16 {
+        live.store_word(page * PAGE + 4 * page, 1000 + page as u32)
+            .await;
+    }
     let full = live.capture(&mut images, 10).await;
     assert_eq!(full.base, ImageBase::Full);
     let full_pages = full.memories[0].pages.clone();
-    assert_eq!(full_pages, vec![1, 3]);
+    assert_eq!(full_pages, vec![1, 3, 8, 9, 10, 11, 12, 13, 14, 15]);
 
-    // A link stores only the pages written since the full image, including a grown page.
+    // A link stores the pages that differ from the full image, including a grown page.
     live.store_word(5 * PAGE, 50).await;
     live.call0("grow").await;
     live.store_word(17 * PAGE, 170).await;
     let first_link = live.capture(&mut images, 20).await;
-    assert_eq!(
-        first_link.base,
-        ImageBase::Link {
-            base: OplogIndex::from_u64(10)
-        }
-    );
+    let on_full = ImageBase::Link {
+        base: OplogIndex::from_u64(10),
+    };
+    assert_eq!(first_link.base, on_full);
     assert_eq!(first_link.memories[0].pages, vec![5, 17]);
 
+    // The next link is on the full image too, and also holds the pages of the link before it.
     live.store_word(3 * PAGE, 31).await;
     let second_link = live.capture(&mut images, 30).await;
-    assert_eq!(second_link.memories[0].pages, vec![3]);
+    assert_eq!(second_link.base, on_full);
+    assert_eq!(second_link.memories[0].pages, vec![3, 5, 17]);
     // After two links the next image is full again.
     live.store_word(5 * PAGE, 51).await;
     let next = live.capture(&mut images, 40).await;
@@ -186,7 +191,6 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
 
     let chain = [
         (OplogIndex::from_u64(10), full),
-        (OplogIndex::from_u64(20), first_link),
         (OplogIndex::from_u64(30), second_link),
     ];
     let mut fresh = Agent::start(&engine, &component).await;
@@ -207,26 +211,22 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
     assert_eq!(fresh.load(3 * PAGE).await, 31);
     assert_eq!(fresh.load(5 * PAGE).await, 50);
     assert_eq!(fresh.load(17 * PAGE).await, 170);
+    assert_eq!(fresh.load(12 * PAGE + 48).await, 1012);
     assert_eq!(fresh.count().await, count - 1);
 
-    // The restored chain already holds two links, so the restored agent's next image is full,
-    // and the one after it is a link on that image.
+    // The restored chain holds one link, so the restored agent's next image is a second link on
+    // the same full image: it is encoded against the full image, not against the restored link.
     fresh.store_word(7 * PAGE, 70).await;
-    let full_again = fresh.capture(&mut restored, 50).await;
-    assert_eq!(full_again.base, ImageBase::Full);
+    let link = fresh.capture(&mut restored, 50).await;
+    assert_eq!(link.base, on_full);
+    assert_eq!(link.memories[0].pages, vec![3, 5, 7, 17]);
     fresh.store_word(9 * PAGE, 90).await;
-    let link = fresh.capture(&mut restored, 60).await;
-    assert_eq!(
-        link.base,
-        ImageBase::Link {
-            base: OplogIndex::from_u64(50)
-        }
-    );
-    assert_eq!(link.memories[0].pages, vec![9]);
+    let full_again = fresh.capture(&mut restored, 60).await;
+    assert_eq!(full_again.base, ImageBase::Full);
 }
 
 #[test]
-async fn a_chain_never_grows_past_what_a_restore_reads() {
+async fn a_link_as_large_as_its_full_image_makes_the_next_image_full() {
     let engine =
         Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
             .unwrap();
@@ -234,22 +234,34 @@ async fn a_chain_never_grows_past_what_a_restore_reads() {
     let mut live = Agent::start(&engine, &component).await;
     let mut images = live.images();
 
-    let mut bases = Vec::new();
-    for index in 1..=(MAX_CHAIN_LEN as u64 + 1) {
-        live.store_word(PAGE, index as u32).await;
-        bases.push(live.capture_with(&mut images, index, u32::MAX).await.base);
+    for page in 2..6 {
+        live.store_word(page * PAGE, page as u32).await;
     }
-    assert_eq!(bases[0], ImageBase::Full);
-    assert!(
-        bases[1..MAX_CHAIN_LEN]
-            .iter()
-            .all(|base| matches!(base, ImageBase::Link { .. })),
-        "the full image takes {} links",
-        MAX_CHAIN_LEN - 1
-    );
     assert_eq!(
-        bases[MAX_CHAIN_LEN],
+        live.capture_with(&mut images, 1, u32::MAX).await.base,
+        ImageBase::Full
+    );
+    let on_full = ImageBase::Link {
+        base: OplogIndex::from_u64(1),
+    };
+    // A link of one page is smaller than the full image of four pages, so the next image is a
+    // link again.
+    live.store_word(6 * PAGE, 6).await;
+    assert_eq!(
+        live.capture_with(&mut images, 2, u32::MAX).await.base,
+        on_full
+    );
+    // A link of many pages is larger than the full image.
+    for page in 7..16 {
+        live.store_word(page * PAGE + 4 * page, page as u32).await;
+    }
+    let large = live.capture_with(&mut images, 3, u32::MAX).await;
+    assert_eq!(large.base, on_full);
+    assert_eq!(large.memories[0].pages, (6..16).collect::<Vec<u32>>());
+    live.store_word(PAGE, 1).await;
+    assert_eq!(
+        live.capture_with(&mut images, 4, u32::MAX).await.base,
         ImageBase::Full,
-        "the image after the longest chain that a restore reads is full"
+        "the image after a link as large as its full image is full"
     );
 }
