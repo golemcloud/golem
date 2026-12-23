@@ -264,7 +264,7 @@ func TestRuntimeImageAgentStillSavesForManualUpdates(t *testing.T) {
 		},
 		"declared runtime image, Snapshotter": {
 			def:   &agentEntry{name: "Hooks", snapshot: SnapshotDefault.WithKind(SnapshotRuntimeImage)},
-			state: &snapCustomState{},
+			state: &snapCustomState{count: 5},
 		},
 	} {
 		if kind := inst.def.snapshotPolicy().kind; kind != SnapshotRuntimeImage {
@@ -279,11 +279,20 @@ func TestRuntimeImageAgentStillSavesForManualUpdates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if p, ok := inst.state.(*plain); ok {
+		switch want := inst.state.(type) {
+		case *plain:
 			restored := &plain{}
-			if err := loadState(restored, parts); err != nil || *restored != *p {
-				t.Fatalf("%s: restored %+v (%v), want %+v", name, *restored, err, *p)
+			if err := loadState(restored, parts); err != nil || *restored != *want {
+				t.Fatalf("%s: restored %+v (%v), want %+v", name, *restored, err, *want)
 			}
+		case *snapCustomState:
+			// The count is private, so only the Snapshotter hooks carry it.
+			restored := &snapCustomState{}
+			if err := loadState(restored, parts); err != nil || restored.count != want.count {
+				t.Fatalf("%s: restored count %d (%v), want %d", name, restored.count, err, want.count)
+			}
+		default:
+			t.Fatalf("%s: unexpected state %T", name, want)
 		}
 	}
 }
