@@ -18,7 +18,7 @@ export const cases = [
     id: "disposable",
     label: "Disposable apps",
     home: {
-      copy: "Ask AI to build a check-in app just for Saturday’s workshop.",
+      copy: "Run a workshop check-in app with access to just the ticket codes.",
       href: `${learn}/workloads#temporary-apps`,
     },
     title: "One ticket. Two arrivals.",
@@ -140,19 +140,19 @@ export const cases = [
     id: "web-apps",
     label: "Existing web apps",
     home: {
-      copy: "Finish a large export even after the user closes the tab.",
+      copy: "Reconnect to a running export and catch up on missed progress updates.",
       href: `${learn}/workloads#existing-web-apps`,
     },
-    title: "Keep the report running after the tab closes.",
+    title: "Reconnect to the same export.",
     story:
-      "A customer starts a large export on a train. The connection drops halfway through. They want the same report when they get home.",
+      "A customer starts a large export on a train. The connection drops halfway through. When they reconnect, they want to see how far it got without starting over.",
     design:
-      "Keep your frontend, sign-in and database. Start the report on Golem from your backend. Save the last event the customer saw and reconnect to the same stream at the next position.",
+      "Keep your frontend, sign-in and database. Start the export on Golem from your backend. Save the progress stream’s URL and your position as you read. Reconnect at that position to catch up on the updates you missed.",
     caption: "Export 32 · Event stream",
     events: [
       ["Event 1 · Read records", "Complete"],
-      ["Event 2 · Build report", "Disconnected"],
-      ["Event 3 · File ready", "Reconnected"],
+      ["Event 2 · Build report", "Caught up"],
+      ["Event 3 · File ready", "Received"],
     ],
     action: "Reconnect to a running report",
     href: learn + "/workloads#existing-web-apps",
