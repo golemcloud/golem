@@ -210,7 +210,15 @@ impl Session {
     /// output. Returns the status the shell exits with.
     async fn exit(&mut self, output: &mut impl SessionOutput) -> u8 {
         self.ended = true;
-        self.run_with_output("", output).await
+        // The exit runs as a line does, so a cancel stops its EXIT trap.
+        if let Some(input) = &self.input {
+            input.line_started();
+        }
+        let status = self.run_with_output("", output).await;
+        if let Some(input) = &self.input {
+            input.line_ended();
+        }
+        status
     }
 
     /// Runs one command the session read, as `bash -i` runs it: an error ends the command, not the
@@ -239,8 +247,9 @@ impl Session {
             self.run_warning_of_here_documents(command, here_document_warnings, params)
                 .await
         };
-        if result.as_ref().is_ok_and(ExecutionResult::is_exit) {
+        if let Some(exit) = result.as_ref().ok().filter(|result| result.is_exit()) {
             self.ended = true;
+            self.exit_status = exit.exit_code.into();
             return self.shell.exit_with_trap(result).await;
         }
         result

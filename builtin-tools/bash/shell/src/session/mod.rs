@@ -91,6 +91,16 @@ pub struct Session {
     input: Option<SessionInput>,
     /// Whether the last line of an interactive session ended its shell.
     ended: bool,
+    /// The status that the shell exits with once a line ended it: a cancel that stops the EXIT
+    /// trap keeps it.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(
+            dead_code,
+            reason = "only wasm32 runs the EXIT trap as a process that a cancel stops"
+        )
+    )]
+    exit_status: u8,
     /// Whether the shell's exit at the end of its input writes `exit` first, as bash -i does.
     exit_notice: bool,
     /// The streams an interactive session's descriptors 1 and 2 point at. The session points its
@@ -197,6 +207,7 @@ impl Session {
             control: None,
             input: None,
             ended: false,
+            exit_status: 0,
             exit_notice: false,
             line_output: None,
         };
@@ -807,6 +818,11 @@ impl Session {
                     self.shell.return_to_top_level();
                     use std::io::Write as _;
                     let _ = params.stderr(&self.shell).write_all(b"\n");
+                    // INT that stops the EXIT trap ends the shell with the status it exits with,
+                    // as in bash.
+                    if self.ended {
+                        return Ok(brush_core::ExecutionResult::new(self.exit_status));
+                    }
                     return result;
                 }
                 // A signal ended the script before it finished: its EXIT trap still runs, as in

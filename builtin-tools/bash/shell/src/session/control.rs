@@ -269,6 +269,41 @@ mod tests {
         assert_eq!((run.code, runs.as_str()), (129, "ran\n"));
     }
 
+    /// Ctrl+C while the EXIT trap runs after an end of input at the prompt stops the trap, as in
+    /// bash, and the shell exits with the status that it exits with.
+    #[test]
+    fn a_cancel_stops_the_exit_trap_after_an_end_of_input_and_keeps_the_exit_status() {
+        let run = session(vec![
+            Input("trap 'sleep 30; echo trap-done' EXIT\n"),
+            Input("(exit 5)\n"),
+            Wait,
+            Control(ControlItem::EndOfInput),
+            Wait,
+            Control(ControlItem::Cancel),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (5, "$ $ $ ", "exit\n\n")
+        );
+    }
+
+    /// Ctrl+C while the EXIT trap runs after `exit` stops the trap, as in bash, and the shell
+    /// exits with the status that `exit` gave, not `$?`.
+    #[test]
+    fn a_cancel_stops_the_exit_trap_after_exit_and_keeps_the_exit_status() {
+        let run = session(vec![
+            Input("trap 'sleep 30; echo trap-done' EXIT\n"),
+            Input("(exit 5)\n"),
+            Input("exit 6\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (6, "$ $ $ ", "exit\n\n")
+        );
+    }
+
     /// Ctrl+C while `cat` waits for input stops it: the prompt returns, and `$?` is 130.
     #[test]
     fn a_cancel_stops_a_command_that_waits_for_input() {

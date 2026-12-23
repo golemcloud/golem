@@ -228,6 +228,8 @@ before. An `end-of-input` that no command of the line reads is dropped when the 
 when the caller sent the next command before it, as in bash with readline: that command reads the
 input after it. At the prompt `end-of-input` ends the shell as the end of `stdin` does. An
 `end-of-input` after a partial line ends no line; the shell reads on, as bash at a terminal does.
+A `cancel` while the EXIT trap runs, after `exit` or after an `end-of-input` at the prompt, stops
+the trap, and the shell exits with the status that it exits with, as bash does.
 
 ## Implementation
 
