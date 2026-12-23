@@ -18,7 +18,9 @@
 //! secret reference and the revision that `new` selected. Replay builds the entry from the
 //! recorded request, which has the selected revision, so the record is that request. A read
 //! takes its checkpoint from the guest, so a reader keeps no offset of its own. An entry that a
-//! snapshot load made has no selection yet; the record keeps it unselected. A restore checks that
+//! snapshot load made has a resource identity without authentication and keeps no selection:
+//! each live call selects the revision. The record keeps that provenance, and the restore makes
+//! the entry as the snapshot load did. A restore checks that
 //! the recreated entry has the recorded resource identity.
 
 use super::{
@@ -39,7 +41,7 @@ enum AuthRecord {
     None,
     /// `new` selected the revision, or the selection failed.
     Selected(DurableStreamAuth),
-    /// A snapshot load made the entry, and no call selected a revision yet.
+    /// A snapshot load made the entry.
     Deferred(SecretValuePayload),
 }
 
@@ -50,6 +52,8 @@ struct StreamRecord<O> {
     auth: AuthRecord,
 }
 
+/// An entry without a selection is one that a snapshot load made, because `new` and its replay
+/// always select.
 fn record_auth(auth: &Option<StreamAuth>) -> AuthRecord {
     match auth {
         None => AuthRecord::None,
@@ -60,6 +64,7 @@ fn record_auth(auth: &Option<StreamAuth>) -> AuthRecord {
     }
 }
 
+/// The authentication that the identity of the entry holds, and the authentication of the entry.
 fn recreate_auth(auth: AuthRecord) -> (Option<DurableStreamAuth>, Option<StreamAuth>) {
     match auth {
         AuthRecord::None => (None, None),
@@ -131,9 +136,4 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
             Ok(entry)
         },
     }));
-}
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    DurableStreamReaderEntry,
-    DurableStreamWriterEntry,
 }

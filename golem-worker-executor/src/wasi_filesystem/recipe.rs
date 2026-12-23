@@ -368,8 +368,3 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
         Ok(())
     }
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    AgentDescriptor as Descriptor,
-    DirectoryEntryStream,
-}

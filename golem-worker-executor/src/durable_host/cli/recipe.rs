@@ -59,10 +59,3 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         },
     }));
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    terminal_input::TerminalInput,
-    terminal_output::TerminalOutput,
-    wasmtime_wasi::p3::cli::TerminalInput,
-    wasmtime_wasi::p3::cli::TerminalOutput,
-}

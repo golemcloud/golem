@@ -34,9 +34,7 @@ use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as WasiMonotonicC
 
 /// The deadline that a clock pollable waits on, as the parent of the pollable. No guest handle
 /// names it; the pollable recipe makes it again.
-struct TimerDeadline(std::time::Instant);
-
-impl crate::durable_host::runtime_image::resources::InternalResource for TimerDeadline {}
+pub(crate) struct TimerDeadline(std::time::Instant);
 
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]

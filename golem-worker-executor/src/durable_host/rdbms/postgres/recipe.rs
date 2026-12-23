@@ -988,8 +988,3 @@ mod tests {
         );
     }
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    LazyDbValueEntry,
-    LazyDbColumnTypeEntry,
-}

@@ -36,7 +36,19 @@ use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 use std::sync::Arc;
 
-pub trait RdbmsType: Debug + Display + Default + PartialEq + Clone + Send {
+/// The engine set is closed: [`RdbmsEngine`] is sealed, and only the resource list of the runtime
+/// image names engines, so every engine's resources have recipes.
+///
+/// [`RdbmsEngine`]: crate::durable_host::runtime_image::resources::RdbmsEngine
+pub trait RdbmsType:
+    Debug
+    + Display
+    + Default
+    + PartialEq
+    + Clone
+    + Send
+    + crate::durable_host::runtime_image::resources::RdbmsEngine
+{
     type DbColumn: Clone
         + Send
         + Sync

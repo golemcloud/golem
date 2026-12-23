@@ -87,19 +87,12 @@ fn validate_drop_response(response: HostResponse) -> Result<(), WorkerExecutorEr
 
 /// The guest dropped the transaction; the table keeps it until the drop settles. No guest
 /// handle names it.
-struct PendingTransactionDrop<T: RdbmsType + 'static> {
+pub(crate) struct PendingTransactionDrop<T: RdbmsType + 'static> {
     tx: RdbmsTransactionEntry<T>,
     protocol: Option<TransactionProtocol>,
     resolution: DropResolution,
     completion: Option<DropCompletion>,
     resource_rep: u32,
-}
-
-impl<T: RdbmsType + 'static> crate::durable_host::runtime_image::resources::InternalResource
-    for PendingTransactionDrop<T>
-where
-    PendingTransactionDrop<T>: Send,
-{
 }
 
 pub async fn cleanup_pending<Ctx, T>(ctx: &mut DurableWorkerCtx<Ctx>) -> anyhow::Result<()>

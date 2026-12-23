@@ -537,12 +537,3 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResolveAddressStreamRecipe {
         delete::<Ctx, ResolveAddressStream>(ctx, rep).map(drop)
     }
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    Network,
-    TcpSocket,
-    UdpSocket,
-    DurableIncomingDatagramStream as IncomingDatagramStream,
-    DurableOutgoingDatagramStream as OutgoingDatagramStream,
-    ResolveAddressStream,
-}
