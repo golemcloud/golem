@@ -230,6 +230,14 @@ async fn a_parent_read_writes_no_audit_record() {
     let account_id = RegistryServiceConfig::default().initial_accounts["root"].id;
     let account = format!("/v1/accounts/{account_id}");
     let tokens = format!("/v1/accounts/{account_id}/tokens");
+    let application_id = fixture
+        .services
+        .environment_service
+        .get_unchecked(fixture.environment_id)
+        .await
+        .unwrap()
+        .application_id;
+    let application = format!("/v1/apps/{application_id}");
     let environment = format!("/v1/envs/{}", fixture.environment_id);
     let secrets = format!("/v1/envs/{}/agent-secrets", fixture.environment_id);
     fixture.take_audit_operations().await;
@@ -237,6 +245,7 @@ async fn a_parent_read_writes_no_audit_record() {
     for (path, operations) in [
         (&account, vec!["view-account"]),
         (&tokens, vec!["list-api-tokens"]),
+        (&application, vec!["view-application"]),
         (&environment, vec!["view-environment"]),
         (&secrets, vec![]),
     ] {
