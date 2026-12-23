@@ -496,12 +496,17 @@ impl SecuritySchemeService {
     ) -> Result<SecurityScheme, SecuritySchemeError> {
         // Today's code checks only the security scheme here, not the environment's view.
         let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .security_scheme_repo
+            .get_for_environment_and_name(environment_id.0, &name.0)
+            .await?;
         let view = security_scheme_check(
             environment_owner(&environment),
             name,
             EnvironmentSecuritySchemeVerb::View,
         );
         self.decisions
+            .for_target(record.is_some())
             .decide(
                 auth,
                 Operation::single(
@@ -518,10 +523,7 @@ impl SecuritySchemeService {
                 })
             })?;
 
-        let result = self
-            .security_scheme_repo
-            .get_for_environment_and_name(environment_id.0, &name.0)
-            .await?
+        let result = record
             .ok_or(SecuritySchemeError::SecuritySchemeForNameNotFound(
                 name.clone(),
             ))?

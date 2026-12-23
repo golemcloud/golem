@@ -133,7 +133,8 @@ impl DeploymentService {
 
     /// Decides `operation` with `resource` on the environment `environment_id`: today's view
     /// check of the environment, whose refusal is "parent environment not found", then today's
-    /// check of `verb`, whose refusal keeps its error. Returns the environment.
+    /// check of `verb`, whose refusal keeps its error. `found` tells whether the target of the
+    /// operation exists (see [`Decisions::for_target`]). Returns the environment.
     async fn decide_in_environment(
         &self,
         environment_id: EnvironmentId,
@@ -141,9 +142,11 @@ impl DeploymentService {
         operation: CatalogOperation,
         resource: Resource,
         verb: EnvironmentVerb,
+        found: bool,
     ) -> Result<Environment, DeploymentError> {
         let environment = self.parent_environment(environment_id).await?;
         self.decisions
+            .for_target(found)
             .decide_in_environment(
                 auth,
                 operation,
@@ -162,20 +165,30 @@ impl DeploymentService {
     /// whose refusal is "parent environment not found", the deployment's view, whose refusal is
     /// "deployment not found", then `checks`, whose refusals keep their errors. Today's code
     /// looks the deployment up before `checks`, so a missing deployment is "deployment not
-    /// found" even when `checks` refuse.
+    /// found" even when `checks` refuse. `found` tells whether the target that the operation
+    /// reads in the deployment exists; it is `true` for the deployment itself and its listings.
+    /// A missing deployment or target writes no record for an allowed caller (see
+    /// [`Decisions::for_target`]).
     pub(crate) async fn decide_on_deployment(
         &self,
         environment_id: EnvironmentId,
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
+        found: bool,
         operation: impl FnOnce(&Environment) -> Result<Operation, OperationShapeError>,
         checks: impl FnOnce(&Environment) -> Vec<PermissionTarget>,
     ) -> Result<(Deployment, Environment), DeploymentError> {
         let environment = self.parent_environment(environment_id).await?;
+        let deployment: Option<Deployment> = self
+            .deployment_repo
+            .get_deployment_revision(environment_id.0, deployment_revision.into())
+            .await?
+            .map(TryInto::try_into)
+            .transpose()?;
         let view = environment_view_check(&environment);
         let view_deployment = environment_check(&environment, EnvironmentVerb::ViewDeployment);
-        let decided = self
-            .decisions
+        self.decisions
+            .for_target(found && deployment.is_some())
             .decide_checks(
                 auth,
                 operation(&environment),
@@ -184,32 +197,19 @@ impl DeploymentService {
                     .chain(checks(&environment))
                     .collect(),
             )
-            .await;
-        let later_refusal = match decided {
-            Ok(_) => None,
-            Err(error) => match refused_check(&error) {
+            .await
+            .map_err(|error| match refused_check(&error) {
                 Some(check) if *check == view => {
-                    return Err(DeploymentError::ParentEnvironmentNotFound(environment_id));
+                    DeploymentError::ParentEnvironmentNotFound(environment_id)
                 }
-                Some(check) if *check == view_deployment => {
-                    return Err(DeploymentError::DeploymentNotFound(deployment_revision));
+                Some(check) if *check == view_deployment || deployment.is_none() => {
+                    DeploymentError::DeploymentNotFound(deployment_revision)
                 }
-                Some(_) => Some(error),
-                None => return Err(error.into()),
-            },
-        };
-
-        let deployment: Deployment = self
-            .deployment_repo
-            .get_deployment_revision(environment_id.0, deployment_revision.into())
-            .await?
-            .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?
-            .try_into()?;
-
-        match later_refusal {
-            Some(error) => Err(error.into()),
-            None => Ok((deployment, environment)),
-        }
+                _ => error.into(),
+            })?;
+        let deployment =
+            deployment.ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?;
+        Ok((deployment, environment))
     }
 
     pub async fn list_environment_type_ids(
@@ -331,6 +331,7 @@ impl DeploymentService {
             CatalogOperation::ListEnvironmentDeployments,
             Resource::None,
             EnvironmentVerb::ViewDeployment,
+            true,
         )
         .await?;
 
@@ -356,6 +357,7 @@ impl DeploymentService {
                 environment_id,
                 deployment_revision,
                 auth,
+                true,
                 |environment| {
                     Operation::single(
                         CatalogOperation::ViewEnvironmentDeployment,
@@ -381,6 +383,7 @@ impl DeploymentService {
                 CatalogOperation::ViewEnvironmentDeploymentPlan,
                 Resource::None,
                 EnvironmentVerb::ViewDeploymentPlan,
+                true,
             )
             .await?;
 
@@ -403,19 +406,21 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<DeploymentSummary, DeploymentError> {
+        let summary = self
+            .deployment_repo
+            .get_deployment_identity(environment_id.0, deployment_revision.into())
+            .await?;
         self.decide_in_environment(
             environment_id,
             auth,
             CatalogOperation::ViewDeploymentSummary,
             Resource::Revision(deployment_revision.get()),
             EnvironmentVerb::ViewDeploymentPlan,
+            summary.is_some(),
         )
         .await?;
 
-        let summary: DeploymentSummary = self
-            .deployment_repo
-            .get_deployment_identity(environment_id.0, deployment_revision.into())
-            .await?
+        let summary: DeploymentSummary = summary
             .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?
             .try_into()?;
 
@@ -506,11 +511,20 @@ impl DeploymentService {
         agent_type_name: &AgentTypeName,
         auth: &AuthCtx,
     ) -> Result<DeployedRegisteredAgentType, DeploymentError> {
+        let agent_type = self
+            .deployment_repo
+            .get_deployment_agent_type(
+                environment_id.0,
+                deployment_revision.into(),
+                &agent_type_name.0,
+            )
+            .await?;
         let (_, environment) = self
             .decide_on_deployment(
                 environment_id,
                 deployment_revision,
                 auth,
+                agent_type.is_some(),
                 |environment| {
                     Operation::single(
                         CatalogOperation::ViewDeployedAgentType,
@@ -527,14 +541,7 @@ impl DeploymentService {
             )
             .await?;
 
-        let agent_types = self
-            .deployment_repo
-            .get_deployment_agent_type(
-                environment_id.0,
-                deployment_revision.into(),
-                &agent_type_name.0,
-            )
-            .await?
+        let agent_types = agent_type
             .ok_or(DeploymentError::AgentTypeNotFound(
                 agent_type_name.0.clone(),
             ))?
@@ -557,6 +564,7 @@ impl DeploymentService {
                 environment_id,
                 deployment_revision,
                 auth,
+                true,
                 |environment| {
                     Operation::single(
                         CatalogOperation::ListDeployedAgentTypes,
@@ -598,10 +606,19 @@ impl DeploymentService {
     ) -> Result<DeployedRegisteredTool, DeploymentError> {
         // A tool is named, not designated by an ID, so a caller without `ViewTools` gets a `403`,
         // and only an unknown tool is "not found" (4.1 Rule 3; 5.3 Rule 21).
+        let tool = self
+            .deployment_repo
+            .get_deployment_registered_tool(
+                environment_id.0,
+                deployment_revision.into(),
+                tool_name.as_str(),
+            )
+            .await?;
         self.decide_on_deployment(
             environment_id,
             deployment_revision,
             auth,
+            tool.is_some(),
             |environment| {
                 Operation::single(
                     CatalogOperation::ViewDeployedTool,
@@ -613,14 +630,7 @@ impl DeploymentService {
         )
         .await?;
 
-        let registered: RegisteredTool = self
-            .deployment_repo
-            .get_deployment_registered_tool(
-                environment_id.0,
-                deployment_revision.into(),
-                tool_name.as_str(),
-            )
-            .await?
+        let registered: RegisteredTool = tool
             .ok_or_else(|| DeploymentError::ToolNotFound(tool_name.clone()))?
             .try_into()?;
 
@@ -637,6 +647,7 @@ impl DeploymentService {
             environment_id,
             deployment_revision,
             auth,
+            true,
             |environment| {
                 Operation::single(
                     CatalogOperation::ListDeployedTools,
@@ -663,10 +674,15 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<Vec<RegisteredToolMiddleware>, DeploymentError> {
+        let state = self
+            .deployment_repo
+            .get_tool_deployment_state(environment_id.0, deployment_revision.into())
+            .await?;
         self.decide_on_deployment(
             environment_id,
             deployment_revision,
             auth,
+            state.is_some(),
             |environment| {
                 Operation::single(
                     CatalogOperation::ListDeployedToolMiddlewares,
@@ -677,10 +693,7 @@ impl DeploymentService {
             |environment| vec![environment_check(environment, EnvironmentVerb::ViewTools)],
         )
         .await?;
-        let state: ToolDeploymentState = self
-            .deployment_repo
-            .get_tool_deployment_state(environment_id.0, deployment_revision.into())
-            .await?
+        let state: ToolDeploymentState = state
             .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?
             .try_into()?;
         Ok(state.registered_tool_middlewares.into_values().collect())

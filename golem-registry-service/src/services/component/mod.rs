@@ -128,12 +128,14 @@ impl ComponentService {
     /// Decides reading the component `component_name` by its name in the environment
     /// `environment_id`: today's view check of the environment, whose refusal is "parent
     /// environment not found", then today's view check of the component, whose refusal is
-    /// "component not found". Returns the environment.
+    /// "component not found". `found` tells whether the component exists (see
+    /// [`Decisions::for_target`]). Returns the environment.
     async fn decide_component_by_name(
         &self,
         environment_id: EnvironmentId,
         component_name: &ComponentName,
         auth: &AuthCtx,
+        found: bool,
     ) -> Result<Environment, ComponentError> {
         let environment = self.parent_environment(environment_id).await?;
         let environment_view = environment_view_check(&environment);
@@ -144,6 +146,7 @@ impl ComponentService {
             ComponentResourcePattern::Any,
         );
         self.decisions
+            .for_target(found)
             .decide_checks(
                 auth,
                 Operation::single(
@@ -522,17 +525,16 @@ impl ComponentService {
             "Get staged component"
         );
 
-        let environment = self
-            .decide_component_by_name(environment_id, component_name, auth)
-            .await?;
-
         let record = self
             .component_repo
             .get_staged_by_name(environment_id.0, &component_name.0)
-            .await?
-            .ok_or(ComponentError::ComponentByNameNotFound(
-                component_name.clone(),
-            ))?;
+            .await?;
+        let environment = self
+            .decide_component_by_name(environment_id, component_name, auth, record.is_some())
+            .await?;
+        let record = record.ok_or(ComponentError::ComponentByNameNotFound(
+            component_name.clone(),
+        ))?;
 
         Ok(record.try_into_model(
             environment.application_id,
@@ -555,17 +557,16 @@ impl ComponentService {
             "Get deployed component"
         );
 
-        let environment = self
-            .decide_component_by_name(environment_id, component_name, auth)
-            .await?;
-
         let record = self
             .component_repo
             .get_deployed_by_name(environment_id.0, &component_name.0)
-            .await?
-            .ok_or(ComponentError::ComponentByNameNotFound(
-                component_name.clone(),
-            ))?;
+            .await?;
+        let environment = self
+            .decide_component_by_name(environment_id, component_name, auth, record.is_some())
+            .await?;
+        let record = record.ok_or(ComponentError::ComponentByNameNotFound(
+            component_name.clone(),
+        ))?;
 
         let converted = record.try_into_model(
             environment.application_id,
@@ -596,6 +597,7 @@ impl ComponentService {
                 environment_id,
                 deployment_revision,
                 auth,
+                true,
                 list_components,
                 |_| vec![],
             )
@@ -635,12 +637,21 @@ impl ComponentService {
             "Get deployed component"
         );
 
+        let record = self
+            .component_repo
+            .get_by_deployment_and_name(
+                environment_id.0,
+                deployment_revision.into(),
+                &component_name.0,
+            )
+            .await?;
         let (_, environment) = self
             .deployment_service
             .decide_on_deployment(
                 environment_id,
                 deployment_revision,
                 auth,
+                record.is_some(),
                 |environment| {
                     Operation::single(
                         CatalogOperation::ViewComponent,
@@ -667,17 +678,9 @@ impl ComponentService {
                 other => deployment_error(other),
             })?;
 
-        let record = self
-            .component_repo
-            .get_by_deployment_and_name(
-                environment_id.0,
-                deployment_revision.into(),
-                &component_name.0,
-            )
-            .await?
-            .ok_or(ComponentError::ComponentByNameNotFound(
-                component_name.clone(),
-            ))?;
+        let record = record.ok_or(ComponentError::ComponentByNameNotFound(
+            component_name.clone(),
+        ))?;
 
         Ok(record.try_into_model(
             environment.application_id,

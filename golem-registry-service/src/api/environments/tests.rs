@@ -349,6 +349,83 @@ async fn a_read_of_a_missing_name_answers_as_its_parent_and_writes_no_audit_reco
     );
 }
 
+/// A read of one target that does not exist answers "not found" to a caller that may read it,
+/// and writes no audit record, because it reads nothing. So it answers "not found" also when no
+/// audit record can be written. This holds for a missing deployment, a missing row in a
+/// deployment that exists, and a missing name in an environment or an account.
+#[test]
+#[timeout("120s")]
+async fn a_read_of_a_missing_target_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let account_id = RegistryServiceConfig::default().initial_accounts["root"].id;
+    let environment = fixture.environment_id;
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let missing = deployment + 100;
+
+    let mut paths = vec![
+        format!("/v1/envs/{environment}/components/missing"),
+        format!("/v1/envs/{environment}/http-api-deployments/missing.example.com"),
+        format!("/v1/envs/{environment}/mcp-deployments/missing.example.com"),
+        format!("/v1/envs/{environment}/retry-policies/missing"),
+        format!("/v1/envs/{environment}/security-schemes/missing"),
+        format!("/v1/envs/{environment}/resources/missing"),
+        format!("/v1/envs/{environment}/domain-registrations/missing.example.com"),
+        format!("/v1/accounts/{account_id}/permission-shares/missing"),
+        format!("/v1/envs/{environment}/deployments/{missing}/summary"),
+    ];
+    for revision in [deployment, missing] {
+        for row in [
+            "agent-types/Missing",
+            "tools/missing",
+            "components/missing",
+            "http-api-deployments/missing.example.com",
+            "mcp-deployments/missing.example.com",
+        ] {
+            paths.push(format!(
+                "/v1/envs/{environment}/deployments/{revision}/{row}"
+            ));
+        }
+    }
+    for listing in [
+        "agent-types",
+        "tools",
+        "tool-middlewares",
+        "components",
+        "http-api-deployments",
+        "mcp-deployments",
+    ] {
+        paths.push(format!(
+            "/v1/envs/{environment}/deployments/{missing}/{listing}"
+        ));
+    }
+    fixture.take_audit_operations().await;
+
+    for path in &paths {
+        let response = api
+            .get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await;
+        assert_eq!(response.0.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            fixture.take_audit_operations().await,
+            Vec::<String>::new(),
+            "{path}"
+        );
+    }
+
+    fixture.break_audit().await;
+    for path in &paths {
+        let response = api
+            .get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await;
+        assert_eq!(response.0.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 /// The worker service asks the registry over gRPC whether a caller may view an environment. The
 /// registry answers with today's check and makes no decision: the answer writes no record, and
 /// it does not change when no audit record can be written.

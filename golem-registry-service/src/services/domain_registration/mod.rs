@@ -217,12 +217,17 @@ impl DomainRegistrationService {
     ) -> Result<DomainRegistration, DomainRegistrationError> {
         // Today's code checks only the registration here, not the environment's view.
         let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .domain_registration_repo
+            .get_in_environment(environment_id.0, &domain.0)
+            .await?;
         let view = domain_registration_check(
             environment_owner(&environment),
             Some(domain),
             EnvironmentDomainRegistrationVerb::View,
         );
         self.decisions
+            .for_target(record.is_some())
             .decide(
                 auth,
                 Operation::single(
@@ -239,8 +244,11 @@ impl DomainRegistrationService {
                 })
             })?;
 
-        self.get_in_environment_unchecked(environment_id, domain)
-            .await
+        Ok(record
+            .ok_or(DomainRegistrationError::DomainRegistrationByDomainNotFound(
+                domain.clone(),
+            ))?
+            .into())
     }
 
     pub async fn list_in_environment(

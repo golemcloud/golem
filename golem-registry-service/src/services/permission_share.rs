@@ -115,6 +115,7 @@ impl PermissionShareService {
         let owner_account = self.get_account(owner_account_id).await?;
         self.decide_in_account(
             auth,
+            true,
             CatalogOperation::CreatePermissionShare,
             Resource::Name(data.name.0.clone()),
             &owner_account,
@@ -342,8 +343,13 @@ impl PermissionShareService {
         auth: &AuthCtx,
     ) -> Result<PermissionShare, PermissionShareError> {
         let owner_account = self.get_account(owner_account_id).await?;
+        let record = self
+            .permission_share_repo
+            .get_by_owner_and_name(owner_account_id.0, name)
+            .await?;
         self.decide_in_account(
             auth,
+            record.is_some(),
             CatalogOperation::ViewPermissionShare,
             Resource::Name(name.to_string()),
             &owner_account,
@@ -355,9 +361,7 @@ impl PermissionShareService {
         )
         .await?;
 
-        self.permission_share_repo
-            .get_by_owner_and_name(owner_account_id.0, name)
-            .await?
+        record
             .ok_or(PermissionShareError::PermissionShareNotFound(
                 PermissionShareId::new(),
             ))?
@@ -450,10 +454,12 @@ impl PermissionShareService {
 
     /// Decides `operation` with `resource` on the permission shares of `account`, in one
     /// decision: today's view check of the account, whose refusal is "target account not found",
-    /// then `check`, whose refusal keeps its error.
+    /// then `check`, whose refusal keeps its error. `found` tells whether the target of the
+    /// operation exists (see [`Decisions::for_target`]).
     async fn decide_in_account(
         &self,
         auth: &AuthCtx,
+        found: bool,
         operation: CatalogOperation,
         resource: Resource,
         account: &Account,
@@ -461,6 +467,7 @@ impl PermissionShareService {
     ) -> Result<(), PermissionShareError> {
         let view = account_permission_target(&account.email, AccountVerb::View);
         self.decisions
+            .for_target(found)
             .decide_checks(
                 auth,
                 Operation::single(operation, resource, account_target(account.id)),

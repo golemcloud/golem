@@ -79,6 +79,20 @@ impl Decisions {
         }
     }
 
+    /// These decisions, for an operation on one target that exists only when `found`. A
+    /// decision on a missing target records a refusal, but no allowed read: an allowed caller
+    /// learns only that the target is missing (see [`DecisionAudit::denials_only`]).
+    pub fn for_target(&self, found: bool) -> Self {
+        Self {
+            golem_issuer: self.golem_issuer.clone(),
+            audit: if found {
+                self.audit.clone()
+            } else {
+                self.audit.denials_only()
+            },
+        }
+    }
+
     /// Decides `operation` for the caller of `auth` from today's `check`. A denial is the error
     /// that today's check gives. An operation that the catalog refuses is a defect of its call
     /// site: a debug build stops on it, and a release build logs it and lets today's check answer,

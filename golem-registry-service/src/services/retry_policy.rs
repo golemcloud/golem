@@ -284,12 +284,17 @@ impl RetryPolicyService {
     ) -> Result<StoredRetryPolicy, RetryPolicyError> {
         // Today's code checks only the retry policy here, not the environment's view.
         let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .retry_policy_repo
+            .get_for_environment_and_name(environment_id.0, name)
+            .await?;
         let view = retry_policy_check(
             environment_owner(&environment),
             Some(name),
             EnvironmentRetryPolicyVerb::View,
         );
         self.decisions
+            .for_target(record.is_some())
             .decide(
                 auth,
                 Operation::single(
@@ -308,9 +313,7 @@ impl RetryPolicyService {
                     }
                 })
             })?;
-        self.retry_policy_repo
-            .get_for_environment_and_name(environment_id.0, name)
-            .await?
+        record
             .ok_or_else(|| RetryPolicyError::RetryPolicyByNameNotFound {
                 environment_id,
                 name: name.to_string(),

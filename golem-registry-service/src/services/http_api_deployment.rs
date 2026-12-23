@@ -531,6 +531,7 @@ impl HttpApiDeploymentService {
                 environment_id,
                 deployment_revision,
                 auth,
+                true,
                 list_http_api_deployments,
                 |_| vec![],
             )
@@ -611,6 +612,10 @@ impl HttpApiDeploymentService {
         auth: &AuthCtx,
     ) -> Result<HttpApiDeployment, HttpApiDeploymentError> {
         let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .http_api_deployment_repo
+            .get_staged_by_domain(environment_id.0, &domain.0)
+            .await?;
         let environment_view = environment_view_check(&environment);
         let view = http_api_deployment_check(
             environment_owner(&environment),
@@ -618,6 +623,7 @@ impl HttpApiDeploymentService {
             EnvironmentHttpApiDeploymentVerb::View,
         );
         self.decisions
+            .for_target(record.is_some())
             .decide_checks(
                 auth,
                 Operation::single(
@@ -638,10 +644,7 @@ impl HttpApiDeploymentService {
                 _ => error.into(),
             })?;
 
-        let http_api_deployment: HttpApiDeployment = self
-            .http_api_deployment_repo
-            .get_staged_by_domain(environment_id.0, &domain.0)
-            .await?
+        let http_api_deployment: HttpApiDeployment = record
             .ok_or(HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(
                 domain.clone(),
             ))?
@@ -657,11 +660,16 @@ impl HttpApiDeploymentService {
         domain: &Domain,
         auth: &AuthCtx,
     ) -> Result<HttpApiDeployment, HttpApiDeploymentError> {
+        let record = self
+            .http_api_deployment_repo
+            .get_in_deployment_by_domain(environment_id.0, deployment_revision.into(), &domain.0)
+            .await?;
         self.deployment_service
             .decide_on_deployment(
                 environment_id,
                 deployment_revision,
                 auth,
+                record.is_some(),
                 |environment| {
                     Operation::single(
                         CatalogOperation::ViewHttpApiDeployment,
@@ -687,10 +695,7 @@ impl HttpApiDeploymentService {
                 other => deployment_error(other),
             })?;
 
-        let http_api_deployment: HttpApiDeployment = self
-            .http_api_deployment_repo
-            .get_in_deployment_by_domain(environment_id.0, deployment_revision.into(), &domain.0)
-            .await?
+        let http_api_deployment: HttpApiDeployment = record
             .ok_or(HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(
                 domain.clone(),
             ))?

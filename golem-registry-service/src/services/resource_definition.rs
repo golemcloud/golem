@@ -356,6 +356,10 @@ impl ResourceDefinitionService {
         auth: &AuthCtx,
     ) -> Result<ResourceDefinition, ResourceDefinitionError> {
         let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .resource_definition_repo
+            .get_by_environment_and_name(environment_id.0, &resource_name.0)
+            .await?;
         let environment_view = environment_view_check(&environment);
         let view = resource_definition_check(
             environment_owner(&environment),
@@ -363,6 +367,7 @@ impl ResourceDefinitionService {
             EnvironmentResourceDefinitionVerb::View,
         );
         self.decisions
+            .for_target(record.is_some())
             .decide_checks(
                 auth,
                 Operation::single(
@@ -383,10 +388,7 @@ impl ResourceDefinitionService {
                 _ => error.into(),
             })?;
 
-        let resource_definition: ResourceDefinition = self
-            .resource_definition_repo
-            .get_by_environment_and_name(environment_id.0, &resource_name.0)
-            .await?
+        let resource_definition: ResourceDefinition = record
             .ok_or_else(|| {
                 ResourceDefinitionError::ResourceDefinitionByNameNotFound(resource_name.clone())
             })?

@@ -503,6 +503,10 @@ impl McpDeploymentService {
         auth: &AuthCtx,
     ) -> Result<McpDeployment, McpDeploymentError> {
         let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .mcp_deployment_repo
+            .get_staged_by_domain(environment_id.0, &domain.0)
+            .await?;
         let environment_view = environment_view_check(&environment);
         let view = mcp_deployment_check(
             environment_owner(&environment),
@@ -510,6 +514,7 @@ impl McpDeploymentService {
             EnvironmentMcpDeploymentVerb::View,
         );
         self.decisions
+            .for_target(record.is_some())
             .decide_checks(
                 auth,
                 Operation::single(
@@ -530,10 +535,7 @@ impl McpDeploymentService {
                 _ => error.into(),
             })?;
 
-        let mcp_deployment: McpDeployment = self
-            .mcp_deployment_repo
-            .get_staged_by_domain(environment_id.0, &domain.0)
-            .await?
+        let mcp_deployment: McpDeployment = record
             .ok_or(McpDeploymentError::McpDeploymentByDomainNotFound(
                 domain.clone(),
             ))?
@@ -575,11 +577,16 @@ impl McpDeploymentService {
         domain: &Domain,
         auth: &AuthCtx,
     ) -> Result<McpDeployment, McpDeploymentError> {
+        let record = self
+            .mcp_deployment_repo
+            .get_in_deployment_by_domain(environment_id.0, deployment_revision.into(), &domain.0)
+            .await?;
         self.deployment_service
             .decide_on_deployment(
                 environment_id,
                 deployment_revision,
                 auth,
+                record.is_some(),
                 |environment| {
                     Operation::single(
                         CatalogOperation::ViewMcpDeployment,
@@ -605,10 +612,7 @@ impl McpDeploymentService {
                 other => deployment_error(other),
             })?;
 
-        let mcp_deployment: McpDeployment = self
-            .mcp_deployment_repo
-            .get_in_deployment_by_domain(environment_id.0, deployment_revision.into(), &domain.0)
-            .await?
+        let mcp_deployment: McpDeployment = record
             .ok_or(McpDeploymentError::McpDeploymentByDomainNotFound(
                 domain.clone(),
             ))?
@@ -629,6 +633,7 @@ impl McpDeploymentService {
                 environment_id,
                 deployment_revision,
                 auth,
+                true,
                 list_mcp_deployments,
                 |_| vec![],
             )
