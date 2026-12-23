@@ -2129,6 +2129,58 @@ async fn start_write_zeroes_validation_server(fail_count: usize) -> (u16, Arc<At
 }
 
 #[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn http_resuming_response_body_after_content_length_upload(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.retry = RetryConfig {
+                max_attempts: 5,
+                min_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(5),
+                multiplier: 1.0,
+                max_jitter_factor: None,
+            };
+            config.max_in_function_retry_delay = Duration::from_secs(1);
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let (port, connections, ranges) =
+        start_partial_response_http_server(1, 4, 8, 200, 200, true).await;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let agent_id = agent_id!("HttpClient4");
+    executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+
+    // The transport stops reading at the declared length, before the body ends.
+    let result = executor
+        .invoke_and_await_agent(&component, &agent_id, "p3_terminal_post", data_value!())
+        .await?
+        .into_typed::<String>()?;
+
+    assert_eq!(result, "200 \0\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(ranges.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
 #[tracing::instrument]
 async fn http_resuming_response_body_inline_retry_on_body_read_failure(
     last_unique_id: &LastUniqueId,

@@ -311,6 +311,15 @@ impl DurableRequestBody {
             && (self.recording_enabled || state.pulled_frames == 0)
     }
 
+    /// Whether a resend can send its whole body without the guest writer: the
+    /// body ended, or every byte that the transport sends was already pulled.
+    /// `None` means that the transport reads until the body ends.
+    pub(super) fn covers_transport_body(&self, length: Option<u64>) -> bool {
+        let state = self.lock_state();
+        matches!(state.terminal, Some(RequestBodyTerminal::End))
+            || length == Some(state.next_offset)
+    }
+
     /// Whether any data or trailers frames were already pulled from the live
     /// guest body — i.e. a failed attempt had started writing the request
     /// body to the network. Terminal frames alone (a bodiless send) do not
@@ -515,22 +524,23 @@ impl DurableRequestBody {
         tokio::task::spawn(async move {
             let _recording = recording;
             let result = record_frame_entry(oplog, parent_start_index, frame).await;
-            {
-                let mut producer = recovery.producer.lock().unwrap();
-                producer.pending -= 1;
-                if let Err(error) = &result
-                    && (producer.error.is_none() || matches!(error, OplogError::Fenced(_)))
-                {
-                    producer.error = Some(error.clone());
-                }
-                for waker in producer.wakers.drain(..) {
-                    waker.wake();
-                }
-            }
+            // Hold the state lock while the recovery is updated, so neither a settled
+            // recording nor its failure is visible in only one of them.
             let mut state = shared
                 .lock()
                 .expect("p3 durable request body mutex poisoned");
             state.pending_recordings -= 1;
+            let mut producer = recovery.producer.lock().unwrap();
+            producer.pending -= 1;
+            if let Err(error) = &result
+                && (producer.error.is_none() || matches!(error, OplogError::Fenced(_)))
+            {
+                producer.error = Some(error.clone());
+            }
+            for waker in producer.wakers.drain(..) {
+                waker.wake();
+            }
+            drop(producer);
             match result {
                 Ok(index) => {
                     if let Some(slot) = slot {
@@ -1801,6 +1811,73 @@ mod tests {
             Some(WorkerExecutorError::RecoveryRequired { .. })
         ));
         assert!(!durable.can_replay_after_send_failure());
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn open_body_covers_only_an_already_pulled_transport_length() {
+        use futures::StreamExt as _;
+        let open_body = |frames: Vec<Result<Frame<Bytes>, ErrorCode>>| {
+            DurableRequestBody::new(
+                http_body_util::StreamBody::new(
+                    futures::stream::iter(frames).chain(futures::stream::pending()),
+                )
+                .boxed_unsync(),
+                FrameTestOplog::new(),
+                OplogIndex::INITIAL,
+                true,
+                Default::default(),
+            )
+        };
+
+        let empty = open_body(Vec::new());
+        assert!(futures::poll!(empty.replayer().frame()).is_pending());
+        assert!(empty.covers_transport_body(Some(0)));
+        assert!(!empty.covers_transport_body(None));
+
+        let prefix = open_body(vec![Ok(Frame::data(Bytes::from_static(b"hello")))]);
+        assert!(prefix.replayer().frame().await.unwrap().is_ok());
+        assert!(prefix.covers_transport_body(Some(5)));
+        assert!(!prefix.covers_transport_body(Some(6)));
+        assert!(!prefix.covers_transport_body(None));
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn recordings_settle_only_after_the_body_state_is_updated() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let oplog = FrameTestOplog::gated();
+        let durable = DurableRequestBody::new(
+            frame_body(vec![Frame::data(Bytes::from_static(b"upload"))], None),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        assert!(durable.replayer().frame().await.unwrap().is_ok());
+
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let holder = std::thread::spawn({
+            let durable = durable.clone();
+            let released = released.clone();
+            move || {
+                let _state = durable.lock_state();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                released.store(true, Ordering::SeqCst);
+            }
+        });
+        locked_rx.await.unwrap();
+        oplog.release_uploads(1);
+        durable.recovery.settle_recordings().await;
+
+        assert!(
+            released.load(Ordering::SeqCst),
+            "settlement must not finish while the body state update is delayed"
+        );
+        assert!(!durable.has_pending_recordings());
+        holder.join().unwrap();
     }
 
     #[test]

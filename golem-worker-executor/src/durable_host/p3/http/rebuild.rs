@@ -44,7 +44,7 @@ pub(crate) struct P3HttpSendRebuild {
     pub(super) recorded_request_body: OplogIndex,
     /// The live send's in-memory request-body recorder, present only in the
     /// session that performed the send (a replayed response carries `None`).
-    /// Response recovery in the same session requires a fresh or completely recorded body;
+    /// Response recovery in the same session must not need the guest writer;
     /// after a restart the body is reconstructed from the recorded frames instead.
     pub(super) durable_body: Option<DurableRequestBody>,
     /// Completion of replay's request-body drain when the recorded frame stream was incomplete at
@@ -330,15 +330,10 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
     let body = if let Some(durable_body) = &rebuild.durable_body {
         // Response recovery cannot wait for a writer that needs the response
         // before closing, or move its transmission result to another attempt.
-        // Only resend a fresh or completely recorded body in the same session.
+        // Only resend a body that the transport can send without that writer.
         let replayable = durable_body.prepare_for_retry().await;
         if let Some(error) = recovery.error() {
             return ResendOutcome::RecoveryRequired(error);
-        }
-        if !durable_body.can_replay_after_send_failure() {
-            return ResendOutcome::Refused(
-                "the request body is still open or incomplete".to_string(),
-            );
         }
         if !replayable {
             return ResendOutcome::Refused(
@@ -346,6 +341,9 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
                      frame-recording failure)"
                     .to_string(),
             );
+        }
+        if !durable_body.covers_transport_body(transport_body_length(&rebuild.request)) {
+            return ResendOutcome::Refused("the request body is still open".to_string());
         }
         durable_body.abandon_active_live_view();
         durable_body.replayer().boxed_unsync()
@@ -450,6 +448,26 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
             }
         }
         Err(code) => ResendOutcome::Failed(code),
+    }
+}
+
+/// The number of request-body bytes that the HTTP/1 transport sends, or `None` if it
+/// reads until the body ends. It sends no body for GET, HEAD and CONNECT without a
+/// declared length.
+fn transport_body_length(request: &SerializableP3HttpClientSend) -> Option<u64> {
+    match request
+        .headers
+        .get("content-length")
+        .and_then(|values| values.first())
+    {
+        Some(length) => std::str::from_utf8(length).ok()?.trim().parse().ok(),
+        None => matches!(
+            request.method,
+            SerializableHttpMethod::Get
+                | SerializableHttpMethod::Head
+                | SerializableHttpMethod::Connect
+        )
+        .then_some(0),
     }
 }
 
