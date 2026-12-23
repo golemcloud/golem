@@ -51,7 +51,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 Snapshot: golem.SnapshotPeriodic(30 * time.Second).WithKind(golem.SnapshotRuntimeImage),
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. A `runtime-image` agent type saves for them only when its state implements `golem.Snapshotter` or `golem.MultipartSnapshotter`; without one, the save returns an error that says the agent type has no snapshot hooks, instead of the JSON default, so a manual snapshot-based update of the agent fails.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update uses the save and load that the agent has, generated or custom, whatever its kind, because an image restores only into the component revision that took it. The kind does not change how a save encodes the state: also for `runtime-image`, a save uses `golem.Snapshotter`, `golem.MultipartSnapshotter` or the JSON of the exported fields. To take images and keep a snapshotter for updates, add `WithKind(golem.SnapshotRuntimeImage)` to the policy of a state that implements it.
 
 ```go
 Snapshot: golem.SnapshotEveryN(1)                     // every invocation
@@ -60,7 +60,7 @@ Snapshot: golem.SnapshotPeriodic(30 * time.Second)    // at most once per 30s
 
 ## Step 2a: automatic (default) snapshotting
 
-If you set a policy with `WithKind(golem.SnapshotApplication)` and implement no snapshotter, the SDK JSON-encodes the state's **exported** fields. Without the `application` kind, such an agent takes runtime images, and its save declines, so a manual snapshot-based update fails. Because of the default JSON recovery limitation above, use the custom path below for recovery.
+If you set a policy with `WithKind(golem.SnapshotApplication)` and implement no snapshotter, the SDK JSON-encodes the state's **exported** fields. Without the `application` kind, such an agent takes runtime images, and a save for a manual snapshot-based update still uses this JSON. Because of the default JSON recovery limitation above, use the custom path below for recovery.
 
 ```go
 Snapshot: golem.SnapshotEveryN(1).WithKind(golem.SnapshotApplication),

@@ -2323,17 +2323,6 @@ mod tests {
         let loaded = <AgentSnapshottingRuntimeImageImpl as AgentSnapshottingRuntimeImage>::__golem_auto_load_snapshot(b"{}");
         assert_eq!(loaded.err().as_deref(), Some(expected));
 
-        // Serde state without hooks and without a declared kind also takes runtime images.
-        let undeclared = AgentSnapshottingPeriodicImpl {
-            _id: "image".to_string(),
-        };
-        assert_eq!(
-            undeclared.save_snapshot_base().await.err().as_deref(),
-            Some(
-                "agent type 'AgentSnapshottingPeriodic' has no snapshot hooks, so it can only have runtime image snapshots"
-            )
-        );
-
         // The save export declines with the error instead of trapping.
         install_agent_exports();
         register_initialized_agent(ResolvedAgent::new(Box::new(
@@ -2344,6 +2333,80 @@ mod tests {
         let saved = Component::save().await;
         *golem_rust::agentic::get_state().agent_instance.borrow_mut() = Default::default();
         assert_eq!(saved.err().as_deref(), Some(expected));
+    }
+
+    /// The kind chooses only what periodic snapshots hold: a runtime image agent type still saves
+    /// and loads for a manual snapshot-based update, with its serde JSON codec or its hooks.
+    #[test]
+    async fn runtime_image_agent_saves_and_loads_with_serde_or_hooks() {
+        use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};
+
+        let restore = async |type_name: &str, snapshot: SnapshotData| {
+            let agent_type = AgentTypeName(type_name.to_string());
+            let context = SnapshotRestoreContext {
+                agent_type: agent_type.0.clone(),
+                parameters: wire_input(vec![SchemaValue::String("created".to_string())]),
+                agent_id: golem_rust::AgentId::new(golem_rust::Uuid::nil()),
+            };
+            with_agent_initiator(
+                |initiator| async move { initiator.restore(snapshot, context).await },
+                &agent_type,
+            )
+            .await
+        };
+
+        // Serde state without hooks resolves to runtime images and keeps its JSON codec.
+        AgentSnapshottingPeriodicImpl::__register_agent_type();
+        let serde_agent = AgentSnapshottingPeriodicImpl {
+            _id: "serde".to_string(),
+        };
+        let SnapshotData::Json(saved) = serde_agent.save_snapshot_base().await.unwrap() else {
+            panic!("expected a JSON snapshot");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["_id"],
+            "serde"
+        );
+        let restored = restore("AgentSnapshottingPeriodic", SnapshotData::Json(saved))
+            .await
+            .unwrap();
+        let SnapshotData::Json(resaved) = restored.agent.save_snapshot_base().await.unwrap() else {
+            panic!("expected a JSON snapshot");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&resaved).unwrap()["_id"],
+            "serde",
+            "the JSON load restores the saved state"
+        );
+
+        // A declared runtime image kind with byte hooks saves and loads through the hooks.
+        AgentSnapshottingHooksRuntimeImageImpl::__register_agent_type();
+        let hooks_agent = AgentSnapshottingHooksRuntimeImageImpl {
+            id: "hooks".to_string(),
+        };
+        let saved = hooks_agent.save_snapshot_base().await.unwrap();
+        assert!(matches!(&saved, SnapshotData::Bytes(bytes) if bytes == b"hooks"));
+        let restored = restore("AgentSnapshottingHooksRuntimeImage", saved)
+            .await
+            .unwrap();
+        assert!(matches!(
+            restored.agent.save_snapshot_base().await.unwrap(),
+            SnapshotData::Bytes(bytes) if bytes == b"hooks"
+        ));
+
+        // A runtime image agent without hooks and without serde has nothing to restore from.
+        AgentSnapshottingRuntimeImageImpl::__register_agent_type();
+        let declined = restore(
+            "AgentSnapshottingRuntimeImage",
+            SnapshotData::Json(b"{}".to_vec()),
+        )
+        .await;
+        assert_eq!(
+            declined.err().as_deref(),
+            Some(
+                "agent type 'AgentSnapshottingRuntimeImage' has no snapshot hooks, so it can only have runtime image snapshots"
+            )
+        );
     }
 
     #[test]
