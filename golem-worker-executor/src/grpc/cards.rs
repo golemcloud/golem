@@ -122,6 +122,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     self,
                     &owned_agent_id,
                     request.principal(),
+                    None,
                 )
                 .await?
             } else {

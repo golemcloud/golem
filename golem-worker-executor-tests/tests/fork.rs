@@ -233,6 +233,7 @@ impl Rpc for StreamingRemoteRpc {
         agent: &OwnedAgentId,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
@@ -245,7 +246,18 @@ impl Rpc for StreamingRemoteRpc {
     ) -> Result<SchemaValue, RpcError> {
         self.inner
             .invoke_and_await(
-                agent, key, freshness, method, input, created_by, caller, env, stack, config, auth,
+                agent,
+                key,
+                freshness,
+                expected_callee_fingerprint,
+                method,
+                input,
+                created_by,
+                caller,
+                env,
+                stack,
+                config,
+                auth,
                 card,
             )
             .await
@@ -315,6 +327,7 @@ impl Rpc for StreamingRemoteRpc {
         agent: &OwnedAgentId,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
@@ -326,7 +339,18 @@ impl Rpc for StreamingRemoteRpc {
     ) -> Result<(), RpcError> {
         self.inner
             .invoke(
-                agent, key, freshness, method, input, created_by, caller, env, stack, config, auth,
+                agent,
+                key,
+                freshness,
+                expected_callee_fingerprint,
+                method,
+                input,
+                created_by,
+                caller,
+                env,
+                stack,
+                config,
+                auth,
             )
             .await
     }
@@ -437,6 +461,7 @@ impl WorkerProxy for LocalResumeProxy {
         schedule_at: Option<DateTime<Utc>>,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller: AgentId,
         env: HashMap<String, String>,
         stack: InvocationContextStack,
@@ -455,6 +480,7 @@ impl WorkerProxy for LocalResumeProxy {
                 schedule_at,
                 key,
                 freshness,
+                expected_callee_fingerprint,
                 caller,
                 env,
                 stack,

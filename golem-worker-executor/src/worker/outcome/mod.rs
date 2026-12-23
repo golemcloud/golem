@@ -14,6 +14,9 @@
 
 use crate::model::TrapType;
 use crate::services::golem_config::GolemConfig;
+use crate::services::oplog::{
+    OplogPayloadDownloadError, OplogReadError, OplogReadSource, unless_retired,
+};
 use crate::services::resource_limits::{MonthlyResourceCapacityError, MonthlyResourceExhaustion};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::OplogIndex;
@@ -282,7 +285,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             tokio::time::Instant::now() + INVOCATION_OWNERSHIP_RECHECK_INTERVAL;
 
         loop {
-            match self.lookup_invocation_result(key).await {
+            let lookup = match self.try_lookup_invocation_result(key).await {
+                Ok(lookup) => lookup,
+                Err(error) => break Ok(LookupResult::Complete(Err(error))),
+            };
+            match lookup {
                 LookupResult::Interrupted => break Ok(LookupResult::Interrupted),
                 LookupResult::New | LookupResult::Pending => {
                     let waiting = subscription.wait_for(|event| match event {
@@ -337,12 +344,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 // that. `store_invocation_success` fills `invocation_results`
                                 // before it publishes, so the result is already readable
                                 // here, and a real result always beats a reroute.
-                                match self.lookup_invocation_result(key).await {
-                                    LookupResult::New | LookupResult::Pending => {
+                                match self.try_lookup_invocation_result(key).await {
+                                    Ok(LookupResult::New | LookupResult::Pending) => {
                                         debug!("Agent is no longer owned by this executor, ending the wait for its invocation result");
                                         break Ok(LookupResult::Complete(Err(error)));
                                     }
-                                    settled => break Ok(settled),
+                                    Ok(settled) => break Ok(settled),
+                                    // The shard has moved, so the reroute error is the answer.
+                                    Err(_) => break Ok(LookupResult::Complete(Err(error))),
                                 }
                             }
                             continue;
@@ -363,11 +372,38 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     pub async fn lookup_invocation_result(&self, key: &IdempotencyKey) -> LookupResult {
-        // Kept as an `Arc` rather than cloned out of. The ordered actor read ensures a preceding
-        // completion fold is published first. The record owns
-        // `invocation_results`, which gains an entry per invocation, so deep-copying it to read
-        // one key made each lookup cost more than the last.
         let status = self.state_actor.status().await;
+        self.lookup_invocation_result_in(status, key)
+            .await
+            .unwrap_or_else(|error| LookupResult::Complete(Err(error.into())))
+    }
+    /// [`Self::lookup_invocation_result`] for a caller that may hold a generation whose state
+    /// actor or oplog a deletion has stopped: the status read and the read of a result that is
+    /// not in memory fail instead of panicking, with the routing miss when the shard was lost.
+    /// Callers may hold the instance lock, so it does not ask whether a deletion retired the
+    /// generation; a caller that wants the deletion's refusal maps the error itself.
+    pub(crate) async fn try_lookup_invocation_result(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<LookupResult, WorkerExecutorError> {
+        let status = match self.state_actor.try_status().await {
+            Err(_) if self.retired_for_lost_shard() => return Err(self.retirement_error()),
+            status => status?,
+        };
+        match self.lookup_invocation_result_in(status, key).await {
+            Err(_) if self.retired_for_lost_shard() => Err(self.retirement_error()),
+            result => result.map_err(WorkerExecutorError::from),
+        }
+    }
+    async fn lookup_invocation_result_in(
+        &self,
+        // Kept as an `Arc` rather than cloned out of. The ordered actor read ensures a preceding
+        // completion fold is published first. The record owns `invocation_results`, which gains
+        // an entry per invocation, so deep-copying it to read one key made each lookup cost more
+        // than the last.
+        status: Arc<AgentStatusRecord>,
+        key: &IdempotencyKey,
+    ) -> Result<LookupResult, UnreadableOplog> {
         let cached = self
             .hydrated_invocation_results
             .read()
@@ -393,11 +429,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None
         } else {
             // An oplog that does not read is not a miss: the key may well have a result there.
-            match self.resolve_old_invocation_result_index(&status, key).await {
-                Ok(oplog_idx) => oplog_idx
-                    .map(|oplog_idx| (Arc::new(InvocationResult::Lazy { oplog_idx }), oplog_idx)),
-                Err(error) => return LookupResult::Complete(Err(error.into())),
-            }
+            // The failure is returned like a failed read of the result entry, so a pinned caller
+            // maps it the same way.
+            self.resolve_old_invocation_result_index(&status, key)
+                .await?
+                .map(|oplog_idx| (Arc::new(InvocationResult::Lazy { oplog_idx }), oplog_idx))
         };
         if let Some((mut result, result_oplog_idx)) = maybe_result {
             if matches!(result.as_ref(), InvocationResult::Lazy { .. })
@@ -410,7 +446,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )
                     .await
             {
-                return LookupResult::Complete(Err(error.into()));
+                return Err(error);
             }
             self.hydrated_invocation_results.write().await.insert(
                 key.clone(),
@@ -418,7 +454,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 status.invocation_results.revert_generation(),
                 result_oplog_idx,
             );
-            lookup_result_from_cached_result(&status, key, Arc::unwrap_or_clone(result))
+            Ok(lookup_result_from_cached_result(
+                &status,
+                key,
+                Arc::unwrap_or_clone(result),
+            ))
         } else {
             let is_pending = status
                 .pending_invocations
@@ -426,9 +466,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .any(|entry| entry.has_idempotency_key(key));
             let is_current = status.current_idempotency_key.as_ref() == Some(key);
             if is_pending || is_current {
-                LookupResult::Pending
+                Ok(LookupResult::Pending)
             } else {
-                LookupResult::New
+                Ok(LookupResult::New)
             }
         }
     }
@@ -460,37 +500,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        if worker_service
-            .catch_up_invocation_result_index(
-                &self.owned_agent_id,
-                self.agent_mode(),
-                self.initial_worker_metadata.fingerprint,
-                status,
-            )
-            .await
-            .is_ok()
-        {
-            match worker_service
-                .lookup_invocation_result_index(
-                    &self.owned_agent_id,
-                    self.initial_worker_metadata.fingerprint,
-                    status,
-                    key,
-                )
-                .await
-            {
-                Ok(InvocationResultIndexLookup::Found(index)) => {
-                    crate::metrics::workers::record_invocation_result_resolution("physical_hit");
-                    return Ok(Some(index));
-                }
-                Ok(InvocationResultIndexLookup::DefinitiveMiss) => {
-                    crate::metrics::workers::record_invocation_result_resolution("physical_miss");
-                    return Ok(None);
-                }
-                Ok(InvocationResultIndexLookup::Incomplete) | Err(_) => {}
-            }
-        }
-
+        // The fallback does not catch up the index. The catch-up reads the oplog under the agent
+        // ID and writes the index of this generation's fingerprint, and a deletion can stop this
+        // generation and remove that index while the catch-up runs. It would then write the index
+        // of a deleted incarnation again. The status writes catch up the index instead.
         crate::metrics::workers::record_invocation_result_resolution("oplog_fallback");
         let mut current_idempotency_key = None;
         let mut cancelled_idempotency_key = None;
@@ -504,11 +517,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .max(1);
         while first <= status.oplog_idx {
             let count = (status.oplog_idx.as_u64() - first.as_u64() + 1).min(chunk_size);
-            let entries = self
-                .deps
-                .oplog_service()
-                .read_exact(&self.owned_agent_id, self.agent_mode(), first, count)
-                .await?;
+            // This generation's own oplog: the oplog under its agent ID may belong to another
+            // incarnation after a deletion, while this one fails once the deletion stops it.
+            let entries = self.oplog.read_exact(first, count).await?;
             if entries.is_empty() {
                 break;
             }
@@ -821,9 +832,23 @@ impl InvocationResult {
                 } => {
                     let invocation_result: AgentInvocationResult = services
                         .oplog()
-                        .download_payload(result)
+                        .download_payload_classified(result)
                         .await
-                        .expect("failed to deserialize function response payload");
+                        .map_err(|error| {
+                            let detail = format!(
+                                "failed to load the result payload at oplog index {oplog_idx}: {error:#}"
+                            );
+                            let source = OplogReadSource::Other("oplog payload store");
+                            let error = match error {
+                                OplogPayloadDownloadError::Backend(_) => {
+                                    OplogReadError::source_unavailable(source, detail)
+                                }
+                                OplogPayloadDownloadError::Corrupt(_) => {
+                                    OplogReadError::corruption(source, detail)
+                                }
+                            };
+                            UnreadableOplog::new(&owned_agent_id.agent_id, error)
+                        })?;
                     Ok(AgentInvocationOutput {
                         result: invocation_result,
                         consumed_fuel: Some(consumed_fuel as u64),
@@ -844,8 +869,14 @@ impl InvocationResult {
                 OplogEntry::Error {
                     error, retry_from, ..
                 } => {
-                    let stderr =
-                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await;
+                    // The stderr is read by agent ID, which a new incarnation reuses after a
+                    // deletion.
+                    let stderr = unless_retired(
+                        &*services.oplog(),
+                        owned_agent_id,
+                        OplogReadSource::Other("stderr history"),
+                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await,
+                    )?;
                     Err(FailedInvocationResult {
                         trap_type: TrapType::Error {
                             error,
@@ -863,9 +894,17 @@ impl InvocationResult {
                     trap_type: TrapType::Exit,
                     stderr: "".to_string(),
                 }),
-                _ => panic!(
-                    "Unexpected oplog entry pointed by invocation result at index {oplog_idx} for {owned_agent_id:?}"
-                ),
+                _ => {
+                    return Err(UnreadableOplog::new(
+                        &owned_agent_id.agent_id,
+                        OplogReadError::corruption(
+                            OplogReadSource::Other("invocation result index"),
+                            format!(
+                                "the entry at oplog index {oplog_idx} is not the terminal entry that the invocation result index names"
+                            ),
+                        ),
+                    ));
+                }
             };
 
             *self = Self::Cached { result }
