@@ -696,21 +696,49 @@ fn predicate_text(
 fn LocalPredicate::matches(
   self : LocalPredicate,
   properties : Array[(String, PredicateValue)],
-) -> Bool raise LocalRetryError {
+) -> Bool? raise LocalRetryError {
+  let property = match self {
+    Eq(name, _)
+    | Neq(name, _)
+    | Gt(name, _)
+    | Gte(name, _)
+    | Lt(name, _)
+    | Lte(name, _)
+    | In(name, _)
+    | Matches(name, _)
+    | StartsWith(name, _)
+    | Contains(name, _) => Some(name)
+    _ => None
+  }
+  if property is Some(name) && find_property(properties, name) is None {
+    return None
+  }
   match self {
     Eq(name, expected) =>
-      compare_values(required_property(properties, name), expected, name) == 0
+      Some(
+        compare_values(required_property(properties, name), expected, name) == 0,
+      )
     Neq(name, expected) =>
-      compare_values(required_property(properties, name), expected, name) != 0
+      Some(
+        compare_values(required_property(properties, name), expected, name) != 0,
+      )
     Gt(name, expected) =>
-      compare_values(required_property(properties, name), expected, name) > 0
+      Some(
+        compare_values(required_property(properties, name), expected, name) > 0,
+      )
     Gte(name, expected) =>
-      compare_values(required_property(properties, name), expected, name) >= 0
+      Some(
+        compare_values(required_property(properties, name), expected, name) >= 0,
+      )
     Lt(name, expected) =>
-      compare_values(required_property(properties, name), expected, name) < 0
+      Some(
+        compare_values(required_property(properties, name), expected, name) < 0,
+      )
     Lte(name, expected) =>
-      compare_values(required_property(properties, name), expected, name) <= 0
-    Exists(name) => find_property(properties, name) is Some(_)
+      Some(
+        compare_values(required_property(properties, name), expected, name) <= 0,
+      )
+    Exists(name) => Some(find_property(properties, name) is Some(_))
     In(name, expected) => {
       let actual = required_property(properties, name)
       let mut first_error : LocalRetryError? = None
@@ -726,32 +754,66 @@ fn LocalPredicate::matches(
           value => Some(value)
         }
         if comparison == Some(0) {
-          return true
+          return Some(true)
         }
       }
       match first_error {
         Some(error) => raise error
-        None => false
+        None => Some(false)
       }
     }
     Matches(name, pattern) =>
-      glob_matches(
-        pattern,
-        predicate_text(required_property(properties, name), name),
+      Some(
+        glob_matches(
+          pattern,
+          predicate_text(required_property(properties, name), name),
+        ),
       )
     StartsWith(name, prefix) =>
-      predicate_text(required_property(properties, name), name).has_prefix(
-        prefix,
+      Some(
+        predicate_text(required_property(properties, name), name).has_prefix(
+          prefix,
+        ),
       )
     Contains(name, substring) =>
-      predicate_text(required_property(properties, name), name).contains(
-        substring,
+      Some(
+        predicate_text(required_property(properties, name), name).contains(
+          substring,
+        ),
       )
-    And(left, right) => left.matches(properties) && right.matches(properties)
-    Or(left, right) => left.matches(properties) || right.matches(properties)
-    Not(inner) => !inner.matches(properties)
-    True => true
-    False => false
+    And(left, right) => {
+      let left_match = left.matches(properties)
+      if left_match == Some(false) {
+        Some(false)
+      } else {
+        let right_match = right.matches(properties)
+        if right_match == Some(false) {
+          Some(false)
+        } else if left_match is None {
+          None
+        } else {
+          right_match
+        }
+      }
+    }
+    Or(left, right) => {
+      let left_match = left.matches(properties)
+      if left_match == Some(true) {
+        Some(true)
+      } else {
+        let right_match = right.matches(properties)
+        if right_match == Some(true) {
+          Some(true)
+        } else if left_match is None {
+          None
+        } else {
+          right_match
+        }
+      }
+    }
+    Not(inner) => inner.matches(properties).map(value => !value)
+    True => Some(true)
+    False => Some(false)
   }
 }
 
@@ -1185,7 +1247,7 @@ fn LocalPolicy::step(
       (Wrapper(next), jittered)
     }
     (Filtered(predicate, inner), Wrapper(inner_state)) =>
-      if predicate.matches(properties) {
+      if predicate.matches(properties) == Some(true) {
         let (next, verdict) = inner.step(
           inner_state, elapsed, properties, random,
         )

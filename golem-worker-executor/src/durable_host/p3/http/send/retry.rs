@@ -13,6 +13,72 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::RetryPolicyState;
+
+pub(super) fn send_retry_policy_state(
+    policy_states: &HashMap<String, RetryPolicyState>,
+    policy_name: &str,
+    inherited_state: Option<RetryPolicyState>,
+) -> Option<RetryPolicyState> {
+    // The first policy retains the single persisted state after reconstruction. During
+    // this send, each policy resumes its own continuation instead of a sibling's state.
+    if policy_states.is_empty() {
+        inherited_state
+    } else {
+        policy_states.get(policy_name).cloned()
+    }
+}
+
+pub(in crate::durable_host::p3::http) async fn decide_send_retry<Ctx: WorkerCtx>(
+    retry_state: &mut InFunctionRetryState,
+    retry_ctx: &mut TaskRetryContext<Ctx>,
+    policy_states: &mut HashMap<String, RetryPolicyState>,
+    function_label: &str,
+    properties: &RetryProperties,
+    selected_policy: Option<NamedRetryPolicy>,
+) -> AsyncRetryDecision {
+    let policy = match selected_policy {
+        Some(policy) => policy,
+        None => match retry_state
+            .resolve_named_policy(retry_ctx, function_label, properties)
+            .await
+        {
+            Some(policy) => policy,
+            None => return AsyncRetryDecision::Exhausted,
+        },
+    };
+
+    retry_ctx.current_retry_policy_state = send_retry_policy_state(
+        policy_states,
+        &policy.name,
+        retry_ctx.current_retry_policy_state.take(),
+    );
+    retry_ctx.retry_properties = properties.clone();
+    let decision = retry_state
+        .decide_retry_for_named_policy(retry_ctx, function_label, properties, &policy)
+        .await;
+    if let Some(state) = &retry_ctx.current_retry_policy_state {
+        policy_states.insert(policy.name, state.clone());
+    }
+    decision
+}
+
+pub(in crate::durable_host::p3::http) async fn wait_retry_backoff<Ctx, U>(
+    store: &Accessor<U, DurableP3<Ctx>>,
+    delay: std::time::Duration,
+) -> Result<(), InterruptKind>
+where
+    Ctx: WorkerCtx,
+    U: Send + 'static,
+{
+    let interrupt = store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut()).create_interrupt_signal()
+    });
+    match select(Box::pin(tokio::time::sleep(delay)), interrupt).await {
+        Either::Left(_) => Ok(()),
+        Either::Right((kind, _)) => Err(kind),
+    }
+}
 
 pub(in crate::durable_host::p3::http) async fn make_p3_http_retry_task_context<Ctx, U>(
     store: &Accessor<U, DurableP3<Ctx>>,
@@ -69,7 +135,7 @@ where
 }
 
 pub(in crate::durable_host::p3::http) fn http_retry_properties<Ctx, U>(
-    _store: &Accessor<U, DurableP3<Ctx>>,
+    store: &Accessor<U, DurableP3<Ctx>>,
     method: &str,
     uri: &str,
     status_code: Option<u16>,
@@ -80,7 +146,13 @@ where
     Ctx: WorkerCtx,
     U: Send + 'static,
 {
-    RetryContext::http_with_response(method, uri, status_code, error_type)
+    let mut properties = RetryContext::http_with_response(method, uri, status_code, error_type);
+    store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .state
+            .enrich_retry_properties(&mut properties)
+    });
+    properties
 }
 
 pub(in crate::durable_host::p3::http) fn inline_retry_eligible_for_method<Ctx, U>(
@@ -126,10 +198,7 @@ where
                 || policy.policy.references_property("status-code")
         })
         .collect();
-    match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-        &status_policies,
-        &properties,
-    ) {
+    match NamedRetryPolicy::resolve(&status_policies, &properties) {
         Ok(policy) => policy.cloned(),
         Err(error) => {
             tracing::warn!(?error, "Failed resolving p3 HTTP status retry policy");

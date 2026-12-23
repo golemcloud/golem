@@ -31,6 +31,61 @@ async function withFakeTime<T>(run: () => Promise<T>): Promise<T> {
 }
 
 describe('user-space retry execution', () => {
+  it('missing predicates give up their branch but coercion errors propagate', async () => {
+    const filtered = Policy.immediate().onlyWhen(Predicate.eq('status', 503));
+    for (const policy of [
+      filtered.andThen(Policy.immediate()),
+      filtered.union(Policy.immediate()),
+      Policy.immediate().union(filtered),
+    ]) {
+      await expect(
+        retry(policy.maxRetries(1), (attempt) => {
+          if (attempt === 1) return 'retried';
+          throw new Error('first');
+        }),
+      ).resolves.toBe('retried');
+      await expect(
+        retry(
+          policy.maxRetries(1),
+          () => {
+            throw new Error('first');
+          },
+          {
+            properties: () => ({ status: false }),
+          },
+        ),
+      ).rejects.toBeInstanceOf(RetryPolicyError);
+    }
+    let attempts = 0;
+    await expect(
+      retry(filtered.intersect(Policy.immediate()), () => {
+        attempts += 1;
+        throw new Error('first');
+      }),
+    ).rejects.toThrow('first');
+    expect(attempts).toBe(1);
+  });
+
+  it('compound predicates preserve missing properties', async () => {
+    const missing = Predicate.eq('status', 503);
+    for (const [predicate, expected] of [
+      [missing.or(Predicate.always()), true],
+      [Predicate.always().or(missing), true],
+      [missing.and(Predicate.never()), false],
+      [Predicate.never().and(missing), false],
+      [missing.not(), false],
+    ] as const) {
+      let attempts = 0;
+      await expect(
+        retry(Policy.immediate().onlyWhen(predicate).maxRetries(1), () => {
+          attempts += 1;
+          throw new Error('first');
+        }),
+      ).rejects.toThrow('first');
+      expect(attempts).toBe(expected ? 2 : 1);
+    }
+  });
+
   it('retries synchronous throws until eventual success and reports physical attempt numbers', async () => {
     const attempts: number[] = [];
 

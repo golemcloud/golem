@@ -170,9 +170,9 @@ private[host] object LocalRetry {
         }
       case (Retry.Policy.FilteredOn(predicate, inner), current @ Wrapper(innerState)) =>
         evaluate(predicate, properties) match {
-          case Left(_)      => current -> EvaluationError
-          case Right(false) => current -> GiveUp
-          case Right(true)  =>
+          case Left(_)                   => current -> EvaluationError
+          case Right(None | Some(false)) => current -> GiveUp
+          case Right(Some(true))         =>
             val (nextInner, verdict) = step(inner, innerState, elapsed, properties, runtime)
             Wrapper(nextInner) -> verdict
         }
@@ -202,37 +202,60 @@ private[host] object LocalRetry {
   private def evaluate(
     predicate: Retry.Predicate,
     properties: Map[String, Retry.PredicateValue]
-  ): Either[Unit, Boolean] =
+  ): Either[Unit, Option[Boolean]] =
     try {
-      Right(matchesStrict(predicate, properties))
+      Right(matches(predicate, properties))
     } catch {
       case EvaluationFailure => Left(())
     }
 
-  private def matchesStrict(predicate: Retry.Predicate, properties: Map[String, Retry.PredicateValue]): Boolean =
-    predicate match {
-      case Retry.Predicate.Eq(property, value)            => compare(required(properties, property), value) == 0
-      case Retry.Predicate.Neq(property, value)           => compare(required(properties, property), value) != 0
-      case Retry.Predicate.Gt(property, value)            => compare(required(properties, property), value) > 0
-      case Retry.Predicate.Gte(property, value)           => compare(required(properties, property), value) >= 0
-      case Retry.Predicate.Lt(property, value)            => compare(required(properties, property), value) < 0
-      case Retry.Predicate.Lte(property, value)           => compare(required(properties, property), value) <= 0
-      case Retry.Predicate.Exists(property)               => properties.contains(property)
-      case Retry.Predicate.OneOf(property, values)        => oneOf(required(properties, property), values)
-      case Retry.Predicate.MatchesGlob(property, pattern) => glob(pattern, asText(required(properties, property)))
-      case Retry.Predicate.StartsWith(property, prefix)   => asText(required(properties, property)).startsWith(prefix)
-      case Retry.Predicate.Contains(property, substring)  => asText(required(properties, property)).contains(substring)
-      case Retry.Predicate.And(left, right)               => matchesStrict(left, properties) && matchesStrict(right, properties)
-      case Retry.Predicate.Or(left, right)                => matchesStrict(left, properties) || matchesStrict(right, properties)
-      case Retry.Predicate.Not(inner)                     => !matchesStrict(inner, properties)
-      case Retry.Predicate.Always                         => true
-      case Retry.Predicate.Never                          => false
+  private def matches(
+    predicate: Retry.Predicate,
+    properties: Map[String, Retry.PredicateValue]
+  ): Option[Boolean] =
+    try {
+      predicate match {
+        case Retry.Predicate.Eq(property, value)            => Some(compare(required(properties, property), value) == 0)
+        case Retry.Predicate.Neq(property, value)           => Some(compare(required(properties, property), value) != 0)
+        case Retry.Predicate.Gt(property, value)            => Some(compare(required(properties, property), value) > 0)
+        case Retry.Predicate.Gte(property, value)           => Some(compare(required(properties, property), value) >= 0)
+        case Retry.Predicate.Lt(property, value)            => Some(compare(required(properties, property), value) < 0)
+        case Retry.Predicate.Lte(property, value)           => Some(compare(required(properties, property), value) <= 0)
+        case Retry.Predicate.Exists(property)               => Some(properties.contains(property))
+        case Retry.Predicate.OneOf(property, values)        => Some(oneOf(required(properties, property), values))
+        case Retry.Predicate.MatchesGlob(property, pattern) =>
+          Some(glob(pattern, asText(required(properties, property))))
+        case Retry.Predicate.StartsWith(property, prefix) =>
+          Some(asText(required(properties, property)).startsWith(prefix))
+        case Retry.Predicate.Contains(property, substring) =>
+          Some(asText(required(properties, property)).contains(substring))
+        case Retry.Predicate.And(left, right) =>
+          val leftMatch = matches(left, properties)
+          if (leftMatch.contains(false)) Some(false)
+          else {
+            val rightMatch = matches(right, properties)
+            if (rightMatch.contains(false)) Some(false) else leftMatch.flatMap(_ => rightMatch)
+          }
+        case Retry.Predicate.Or(left, right) =>
+          val leftMatch = matches(left, properties)
+          if (leftMatch.contains(true)) Some(true)
+          else {
+            val rightMatch = matches(right, properties)
+            if (rightMatch.contains(true)) Some(true) else leftMatch.flatMap(_ => rightMatch)
+          }
+        case Retry.Predicate.Not(inner) => matches(inner, properties).map(!_)
+        case Retry.Predicate.Always     => Some(true)
+        case Retry.Predicate.Never      => Some(false)
+      }
+    } catch {
+      case MissingProperty => None
     }
 
   private case object EvaluationFailure extends Throwable with scala.util.control.NoStackTrace
+  private case object MissingProperty   extends Throwable with scala.util.control.NoStackTrace
 
   private def required(properties: Map[String, Retry.PredicateValue], name: String): Retry.PredicateValue =
-    properties.getOrElse(name, throw EvaluationFailure)
+    properties.getOrElse(name, throw MissingProperty)
 
   private def compare(actual: Retry.PredicateValue, expected: Retry.PredicateValue): Int =
     (actual, expected) match {

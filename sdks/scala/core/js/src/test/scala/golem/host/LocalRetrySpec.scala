@@ -296,7 +296,7 @@ object LocalRetrySpec extends ZIOSpecDefault {
         }
         .map(results => assertTrue(results.forall(identity)))
     },
-    test("predicate evaluation errors propagate through composition without advancing branches") {
+    test("missing predicates give up their branch but coercion errors propagate") {
       val missing    = Retry.Policy.immediate.onlyWhen(Retry.Props.statusCode.eq(500))
       val oneOfError = Retry.Policy.immediate.onlyWhen(
         Retry.Predicate
@@ -324,6 +324,7 @@ object LocalRetrySpec extends ZIOSpecDefault {
       for {
         union       <- attempts(missing.union(Retry.Policy.immediate.maxRetries(1)), Nil)
         andThen     <- attempts(missing.andThen(Retry.Policy.immediate.maxRetries(1)), Nil)
+        intersect   <- attempts(missing.intersect(Retry.Policy.immediate.maxRetries(1)), Nil)
         memberError <-
           attempts(oneOfError.union(Retry.Policy.immediate.maxRetries(1)), List(Retry.Props.statusCode -> 500))
         emptyMember <- attempts(emptyOneOf, List(Retry.Props.statusCode -> 500))
@@ -336,13 +337,34 @@ object LocalRetrySpec extends ZIOSpecDefault {
                           List(Retry.Props.statusCode -> "١")
                         )
       } yield assertTrue(
-        union == 1,
-        andThen == 1,
+        union == 2,
+        andThen == 2,
+        intersect == 1,
         memberError == 1,
         emptyMember == 2,
         outOfRange == 1,
         unicodeDigit == 1
       )
+    },
+    test("compound predicates preserve missing properties") {
+      val missing = Retry.Props.statusCode.eq(503)
+      ZIO
+        .foreach(
+          List(
+            missing.or(Retry.Predicate.Always) -> true,
+            Retry.Predicate.Always.or(missing) -> true,
+            missing.and(Retry.Predicate.Never) -> false,
+            Retry.Predicate.Never.and(missing) -> false,
+            missing.not                        -> false
+          )
+        ) { case (predicate, expected) =>
+          run(
+            Retry.Policy.immediate.onlyWhen(predicate).union(Retry.Policy.periodic(9.seconds)).maxRetries(1),
+            List(AttemptError(1, 0)),
+            properties = _ => Nil
+          ).map { case (_, delays) => delays == List(if (expected) Duration.Zero else 9.seconds) }
+        }
+        .map(results => assertTrue(results.forall(identity)))
     },
     test("raw policies execute and malformed or cyclic raw ASTs fail before the operation") {
       val valid = JsRetryPolicyTree(
