@@ -79,6 +79,98 @@ fn open_upload_retry_overrides() -> TestExecutorOverrides {
 
 #[test]
 #[timeout("60s")]
+async fn p3_response_retry_refuses_open_upload(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    response_retry_refuses_open_upload(last_unique_id, deps, http_tests, false).await
+}
+
+#[test]
+#[timeout("60s")]
+async fn p3_response_retry_refuses_open_upload_with_late_body_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    response_retry_refuses_open_upload(last_unique_id, deps, http_tests, true).await
+}
+
+async fn response_retry_refuses_open_upload(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    late_upload_error: bool,
+) -> anyhow::Result<()> {
+    let server = OpenUploadRetryServer::start_with_truncated_response(
+        vec![Some(503), Some(200), Some(200)],
+        Some(2),
+    )
+    .await?;
+    let context = TestContext::new(last_unique_id);
+    let mut overrides = open_upload_retry_overrides();
+    overrides.configure = Some(Arc::new(|config| {
+        InlineRetry {
+            max_attempts: 2,
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            max_in_function_delay: Duration::from_secs(1),
+        }
+        .configure(config);
+        config.oplog.max_operations_before_commit = 0;
+    }));
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.server.env(), Vec::new())
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "put_with_p3_response_failure",
+        data_value!(late_upload_error),
+    );
+    tokio::pin!(invocation);
+    let result = within(
+        Duration::from_secs(10),
+        "response resend while the guest writer awaits the response",
+        &mut invocation,
+    )
+    .await;
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        2,
+        "both the status retry and the response-read retry must be selected"
+    );
+    let result = result??.into_typed::<String>()?;
+    assert!(
+        result.starts_with("response-read=Err(ErrorCode::HttpResponseIncomplete)"),
+        "{result}"
+    );
+    assert!(result.contains("transmit=Err("), "{result}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "an open upload must not be resent for response recovery"
+    );
+    let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
+    assert!(requests.iter().all(|request| {
+        request.idempotency_key.as_ref() == Some(key) && request.body == b"hello"
+    }));
+    Ok(())
+}
+
+#[test]
+#[timeout("60s")]
 async fn p3_status_retry_completes_with_request_writer_open_until_response(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -99,7 +191,7 @@ async fn p3_status_retry_completes_with_request_writer_open_until_response(
     let invocation = executor.invoke_and_await_agent(
         &component,
         &name,
-        "put_with_p3_body_open_until_response_read",
+        "put_with_p3_body_continued_after_response_head",
         data_value!(),
     );
     tokio::pin!(invocation);
@@ -119,7 +211,7 @@ async fn p3_status_retry_completes_with_request_writer_open_until_response(
         1
     );
     let result = result??.into_typed::<String>()?;
-    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    assert_eq!(result, "200 retry-ok transmit=Ok(())");
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
@@ -127,8 +219,9 @@ async fn p3_status_retry_completes_with_request_writer_open_until_response(
     for request in requests.iter() {
         assert_eq!(request.idempotency_key.as_ref(), Some(key));
         assert_eq!(request.request_line, "PUT /early-response HTTP/1.1");
-        assert_eq!(request.body, b"hello");
     }
+    assert_eq!(requests[0].body, b"hello");
+    assert_eq!(requests[1].body, b"hello-continued");
     Ok(())
 }
 
@@ -152,19 +245,23 @@ async fn p3_status_retry_keeps_ephemeral_request_writer_open(
         .invoke_and_await_agent(
             &component,
             &name,
-            "put_with_p3_body_open_until_response_read",
+            "put_with_p3_body_continued_after_response_head",
             data_value!(server.server.port()),
         )
         .await?
         .into_typed::<String>()?;
-    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    assert_eq!(result, "200 retry-ok transmit=Ok(())");
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
     assert!(!key.is_empty());
-    assert!(requests.iter().all(|request| {
-        request.idempotency_key.as_ref() == Some(key) && request.body == b"hello"
-    }));
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.idempotency_key.as_ref() == Some(key))
+    );
+    assert_eq!(requests[0].body, b"hello");
+    assert_eq!(requests[1].body, b"hello-continued");
     Ok(())
 }
 

@@ -101,6 +101,8 @@ Transport retries, opt-in `status-code` retries, request-body reconstruction and
 resumption remain host responsibilities. Status retries require a predicate that explicitly
 references `status-code`; a catch-all policy does not retry HTTP responses.
 
+Response-read recovery in the same session requires a complete request-body recording. If the upload is still open, return `HttpResponseIncomplete` without waiting for EOF or resending. The transmission future still belongs to the original send; response recovery must not report success for a different upload. Restart reconstruction continues to use recorded frames.
+
 An incomplete eligible send repairs its own recorded `Start` with the same derived idempotency
 key. Body resumption preserves bytes already observed by the guest. A Range response must start
 at the delivered offset, or a full response must match the delivered prefix before any new bytes

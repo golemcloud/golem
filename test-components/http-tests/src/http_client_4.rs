@@ -31,6 +31,12 @@ pub trait HttpClient4 {
     /// response-body read completes.
     async fn put_with_p3_body_open_until_response_read(&self) -> String;
 
+    /// Continues the request upload after receiving the response head.
+    async fn put_with_p3_body_continued_after_response_head(&self) -> String;
+
+    /// Reports a failed response read before finishing the upload, optionally with an error.
+    async fn put_with_p3_response_failure(&self, late_upload_error: bool) -> String;
+
     /// Sends a raw wasip3 PUT request with a declared small content-length but keeps the
     /// body stream open while awaiting response headers.
     async fn put_with_p3_declared_small_body_open_until_response(&self) -> String;
@@ -233,6 +239,9 @@ pub trait EphemeralHttpClient4 {
 
     /// Keeps the request writer open until the response body is read.
     async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String;
+
+    /// Continues the request upload after receiving the response head.
+    async fn put_with_p3_body_continued_after_response_head(&self, port: u16) -> String;
 }
 
 struct EphemeralHttpClient4Impl;
@@ -248,7 +257,11 @@ impl EphemeralHttpClient4 for EphemeralHttpClient4Impl {
     }
 
     async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String {
-        do_put_with_p3_body_open_until_response_read(&port.to_string()).await
+        do_put_with_p3_body_open_until_response_read(&port.to_string(), false, false).await
+    }
+
+    async fn put_with_p3_body_continued_after_response_head(&self, port: u16) -> String {
+        do_put_with_p3_body_open_until_response_read(&port.to_string(), true, false).await
     }
 }
 
@@ -553,7 +566,17 @@ impl HttpClient4 for HttpClient4Impl {
 
     async fn put_with_p3_body_open_until_response_read(&self) -> String {
         let port = std::env::var("PORT").unwrap_or("9999".to_string());
-        do_put_with_p3_body_open_until_response_read(&port).await
+        do_put_with_p3_body_open_until_response_read(&port, false, false).await
+    }
+
+    async fn put_with_p3_body_continued_after_response_head(&self) -> String {
+        let port = std::env::var("PORT").unwrap_or("9999".to_string());
+        do_put_with_p3_body_open_until_response_read(&port, true, false).await
+    }
+
+    async fn put_with_p3_response_failure(&self, late_upload_error: bool) -> String {
+        let port = std::env::var("PORT").unwrap_or("9999".to_string());
+        do_put_with_p3_body_open_until_response_read(&port, false, late_upload_error).await
     }
 
     async fn put_with_p3_declared_small_body_open_until_response(&self) -> String {
@@ -1958,15 +1981,25 @@ async fn do_put_with_p3_small_body_open_until_response() -> String {
     (send, hold_body_open).race().await
 }
 
-async fn do_put_with_p3_body_open_until_response_read(port: &str) -> String {
+async fn do_put_with_p3_body_open_until_response_read(
+    port: &str,
+    continue_upload: bool,
+    late_upload_error: bool,
+) -> String {
     use futures_concurrency::prelude::*;
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::wit_bindgen::StreamResult;
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let headers =
-        types::Fields::from_list(&[("x-test".to_string(), b"open-until-response-read".to_vec())])
-            .unwrap();
+    let headers = types::Fields::from_list(&[(
+        "x-test".to_string(),
+        if continue_upload {
+            b"continue-after-response".to_vec()
+        } else {
+            b"open-until-response-read".to_vec()
+        },
+    )])
+    .unwrap();
     let (mut body_tx, body_rx) = wit_stream::new();
     let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
     let (request, transmit) = types::Request::new(headers, Some(body_rx), trailers_rx, None);
@@ -1988,6 +2021,10 @@ async fn do_put_with_p3_body_open_until_response_read(port: &str) -> String {
 
     let response = send_result.expect("Request failed");
     let status = response.get_status_code();
+    if continue_upload {
+        let remaining = body_tx.write_all(b"-continued".to_vec()).await;
+        assert!(remaining.is_empty(), "retry lost the live request writer");
+    }
     let (response_done_tx, response_done_rx) = wit_future::new(|| Ok(()));
     let (mut body, response_trailers) = types::Response::consume_body(response, response_done_rx);
     let (read_result, buffer) = body.read(Vec::with_capacity(1024)).await;
@@ -1998,18 +2035,29 @@ async fn do_put_with_p3_body_open_until_response_read(port: &str) -> String {
     };
 
     drop(body_tx);
-    trailers_tx
-        .write(Ok(None))
-        .await
-        .expect("failed to finish request trailers");
+    let trailers_result = trailers_tx
+        .write(if late_upload_error {
+            Err(types::ErrorCode::InternalError(Some(
+                "late retry upload error".to_string(),
+            )))
+        } else {
+            Ok(None)
+        })
+        .await;
     let transmit_result = transmit.await;
     drop(body);
-    response_trailers.await.expect("response trailers failed");
+    let response_result = response_trailers.await;
     response_done_tx
         .write(Ok(()))
         .await
         .expect("failed to acknowledge response body");
 
+    if let Err(error) = response_result {
+        return format!("response-read=Err({error:?}) transmit={transmit_result:?}");
+    }
+    if !late_upload_error {
+        trailers_result.expect("failed to finish request trailers");
+    }
     format!(
         "{status} {} transmit={transmit_result:?}",
         String::from_utf8_lossy(&response_bytes)
