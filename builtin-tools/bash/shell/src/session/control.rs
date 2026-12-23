@@ -60,8 +60,10 @@ mod tests {
         Wait,
         /// The caller's stdin fails (see [`SessionInput::hang_up`]).
         InputFails,
+        /// The caller takes the write that it holds (see [`session_holding_stderr`]).
+        ReleaseOutput,
     }
-    use Step::{Control, Input, InputFails, Wait};
+    use Step::{Control, Input, InputFails, ReleaseOutput, Wait};
 
     /// How long a step waits: long enough for the shell to take its turns.
     const TURN: Duration = Duration::from_millis(100);
@@ -73,6 +75,8 @@ mod tests {
     struct Collected {
         stdout: Vec<Vec<u8>>,
         stderr: Vec<u8>,
+        /// The text of a stderr write that the caller holds, and the release of that write.
+        hold: Option<(&'static str, futures::channel::oneshot::Receiver<()>)>,
     }
 
     impl SessionOutput for Collected {
@@ -81,6 +85,14 @@ mod tests {
             Ok(())
         }
         async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            let held = self.hold.as_ref().is_some_and(|(text, _)| {
+                bytes
+                    .windows(text.len())
+                    .any(|window| window == text.as_bytes())
+            });
+            if let Some((_, release)) = self.hold.take_if(|_| held) {
+                let _ = release.await;
+            }
             self.stderr.extend(bytes);
             Ok(())
         }
@@ -96,6 +108,24 @@ mod tests {
     /// Runs a session that gets `steps` in order and `PS1='$ '` first. Its input never ends,
     /// so only the shell ends the session. `setup` runs on the session before it starts.
     fn session_with(steps: Vec<Step>, setup: impl FnOnce(&mut Session)) -> Outcome {
+        run_session(steps, setup, None)
+    }
+
+    fn session(steps: Vec<Step>) -> Outcome {
+        session_with(steps, |_| {})
+    }
+
+    /// Runs a session as [`session`] does, but the caller holds the first stderr write that
+    /// holds `text` until the step [`ReleaseOutput`], as a slow caller does.
+    fn session_holding_stderr(text: &'static str, steps: Vec<Step>) -> Outcome {
+        run_session(steps, |_| {}, Some(text))
+    }
+
+    fn run_session(
+        steps: Vec<Step>,
+        setup: impl FnOnce(&mut Session),
+        hold: Option<&'static str>,
+    ) -> Outcome {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -109,8 +139,10 @@ mod tests {
             setup(&mut session);
             let input = SessionInput::default();
             input.push(b"PS1='$ '\n");
+            let (release, held) = futures::channel::oneshot::channel();
             let caller = {
                 let input = input.clone();
+                let mut release = Some(release);
                 async move {
                     for step in steps {
                         match step {
@@ -118,13 +150,21 @@ mod tests {
                             Control(item) => input.control(item),
                             Wait => tokio::time::sleep(TURN).await,
                             InputFails => input.hang_up(),
+                            ReleaseOutput => {
+                                if let Some(release) = release.take() {
+                                    let _ = release.send(());
+                                }
+                            }
                         }
                     }
                     std::future::pending::<()>().await;
                 }
             };
             let identity = AgentIdentity::from_env(|_| None);
-            let mut output = Collected::default();
+            let mut output = Collected {
+                hold: hold.map(|text| (text, held)),
+                ..Collected::default()
+            };
             let code = {
                 let shell = std::pin::pin!(session.interact(input, &identity, &mut output));
                 let caller = std::pin::pin!(caller);
@@ -140,10 +180,6 @@ mod tests {
                 stderr: String::from_utf8(output.stderr).unwrap(),
             }
         }))
-    }
-
-    fn session(steps: Vec<Step>) -> Outcome {
-        session_with(steps, |_| {})
     }
 
     /// Ctrl+C during a loop of builtins stops the loop only: the prompt returns, the shell keeps
@@ -344,6 +380,32 @@ mod tests {
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (37, "$ $ $ after=130\n$ ", "\nexit\n")
+        );
+    }
+
+    /// Ctrl+C after the shell has expanded `PS1`, while the caller has not yet taken what the
+    /// expansion wrote, finds the idle `$` prompt and changes nothing: the input queued before
+    /// it runs, and `$?` stays.
+    #[test]
+    fn a_cancel_after_the_expansion_of_ps1_keeps_the_queued_input() {
+        let run = session_holding_stderr(
+            "prompt-output",
+            vec![
+                Input("PS1='$(echo prompt-output >&2)$ '\n"),
+                Wait,
+                Input("echo queued $?\n"),
+                Control(ControlItem::Cancel),
+                Input("exit 37\n"),
+                ReleaseOutput,
+            ],
+        );
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (
+                37,
+                "$ $ queued 0\n$ ",
+                "prompt-output\nprompt-output\nexit\n"
+            )
         );
     }
 

@@ -314,7 +314,8 @@ impl SessionInput {
         });
     }
 
-    /// Marks that the prompt's expansion ended.
+    /// Marks that the run that expands the prompt ended, also while its output still waits for
+    /// the caller: a cancel from now on acts as at the prompt.
     pub(crate) fn prompt_ended(&self) {
         self.with(|shared| {
             shared.prompt_runs = false;

@@ -502,22 +502,14 @@ impl Session {
         prompt: &mut String,
         output: &mut impl SessionOutput,
     ) -> u8 {
-        if let Some(input) = &self.input {
-            input.prompt_started();
-        }
-        let status = self
-            .execute_program(
-                Work::Prompt {
-                    continuation,
-                    prompt,
-                },
-                output,
-            )
-            .await;
-        if let Some(input) = &self.input {
-            input.prompt_ended();
-        }
-        status
+        self.execute_program(
+            Work::Prompt {
+                continuation,
+                prompt,
+            },
+            output,
+        )
+        .await
     }
 
     /// Does what one run of the shell does.
@@ -675,6 +667,12 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
         use std::io::{Read, Seek, SeekFrom};
+        let prompt = matches!(work, Work::Prompt { .. })
+            .then(|| self.input.clone())
+            .flatten();
+        if let Some(input) = &prompt {
+            input.prompt_started();
+        }
         let captured = async {
             let (mut stdout, mut stderr) = match &self.line_output {
                 Some((stdout, stderr)) => (stdout.try_clone()?, stderr.try_clone()?),
@@ -711,6 +709,11 @@ impl Session {
             Ok::<_, std::io::Error>((result, out, err))
         }
         .await;
+        // The prompt's run has ended: a cancel from now on finds the prompt, though its output
+        // still waits for the caller.
+        if let Some(input) = &prompt {
+            input.prompt_ended();
+        }
         let (result, out, mut err) = match captured {
             Ok(captured) => captured,
             Err(error) => (Err(error.into()), Vec::new(), Vec::new()),
@@ -729,7 +732,21 @@ impl Session {
     #[cfg(target_arch = "wasm32")]
     async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
         let (stdout, stderr) = self.line_streams();
-        let run = self.execute_live(work, &stdout, &stderr);
+        let prompt = matches!(work, Work::Prompt { .. })
+            .then(|| self.input.clone())
+            .flatten();
+        if let Some(input) = &prompt {
+            input.prompt_started();
+        }
+        let run = async {
+            let exit_code = self.execute_live(work, &stdout, &stderr).await;
+            // The prompt's run has ended: a cancel from now on finds the prompt, though its
+            // output still waits for the caller.
+            if let Some(input) = &prompt {
+                input.prompt_ended();
+            }
+            exit_code
+        };
         let (exit_code, ()) = futures::join!(run, forward(&stdout, &stderr, output));
         exit_code
     }
