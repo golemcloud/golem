@@ -1017,3 +1017,78 @@ fn a_read_of_a_deployed_resource_needs_the_view_of_its_class() {
         ]
     ));
 }
+
+/// The checks of a listing's row, or of an agent type, allow a part only as a decision of that
+/// part does: view checks alone do not allow a change, and a read of a deployed resource needs the
+/// view of its class.
+#[test]
+fn checks_allow_a_part_only_as_its_decision_does() {
+    let component = || {
+        Target::Component(v2::ComponentTarget {
+            environment: prod(),
+            component_name: crate::base_model::component::ComponentName("shop".to_string()),
+        })
+    };
+    let component_view = "component(acme/shop/prod/shop) @ acme : view : *";
+    let retry_policy = || Resource::Name("fast".to_string());
+    let retry_policy_view = "environment.retry-policy(acme/shop/prod) @ acme : view : *";
+    for (name, resource, target, checks, expected) in [
+        (
+            CatalogOperation::UpdateComponent,
+            Resource::None,
+            component(),
+            vec![ENVIRONMENT_VIEW, component_view],
+            false,
+        ),
+        (
+            CatalogOperation::UpdateComponent,
+            Resource::None,
+            component(),
+            vec![
+                ENVIRONMENT_VIEW,
+                component_view,
+                "component(acme/shop/prod/shop) @ acme : update : *",
+            ],
+            true,
+        ),
+        (
+            CatalogOperation::ViewComponent,
+            Resource::None,
+            component(),
+            vec![ENVIRONMENT_VIEW, component_view],
+            true,
+        ),
+        (
+            CatalogOperation::ViewRetryPolicy,
+            retry_policy(),
+            Target::Environment(prod()),
+            vec![ENVIRONMENT_VIEW],
+            false,
+        ),
+        (
+            CatalogOperation::ViewRetryPolicy,
+            retry_policy(),
+            Target::Environment(prod()),
+            vec![retry_policy_view],
+            true,
+        ),
+    ] {
+        let targets = checks
+            .iter()
+            .map(|text| grant(text).to_target())
+            .collect::<Vec<_>>();
+        let verb = name.parts()[0].verb;
+        assert_eq!(
+            checks_allow(&every_management_verb(), name, verb, &targets),
+            expected,
+            "{} with {checks:?}",
+            name.name()
+        );
+        assert_eq!(
+            allows(name, resource, target, &checks),
+            expected,
+            "the decision of {} with {checks:?}",
+            name.name()
+        );
+    }
+}

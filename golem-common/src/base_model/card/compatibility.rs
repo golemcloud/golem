@@ -591,7 +591,7 @@ pub fn checks_allow(
     checks: &[PermissionTarget],
 ) -> bool {
     matches!(
-        allowing_cards(surface, operation, verb, checks),
+        allowing_part_cards(surface, operation, verb, checks),
         Ok(Some(_))
     )
 }
