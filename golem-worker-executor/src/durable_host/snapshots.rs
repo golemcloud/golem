@@ -663,11 +663,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     ) -> SnapshotRecoveryResult {
         let started = std::time::Instant::now();
         match runtime_image::recovery::restore(store, instance, snapshot_index).await {
-            Ok(()) => {
+            Ok(times) => {
                 crate::metrics::workers::record_runtime_image_restore("restored");
                 info!(
                     %snapshot_index,
                     elapsed_ms = started.elapsed().as_millis() as u64,
+                    images = times.images,
+                    read_us = times.read.as_micros() as u64,
+                    recipes_us = times.recipes.as_micros() as u64,
+                    decode_us = times.decode.as_micros() as u64,
+                    write_us = times.write.as_micros() as u64,
+                    state_us = times.state.as_micros() as u64,
                     "Restored the runtime image"
                 );
                 let ctx = store.as_context();

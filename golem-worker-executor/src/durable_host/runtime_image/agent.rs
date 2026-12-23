@@ -28,9 +28,9 @@ use super::codec::{
 };
 use super::memory::{MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
-use golem_common::base_model::diff::Hash;
 use golem_common::model::oplog::OplogIndex;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use wasmtime::component::Instance;
 use wasmtime::snapshot::HandleInfo;
 use wasmtime::{Memory, StoreContextMut};
@@ -57,23 +57,36 @@ pub struct PendingImage {
     links: u32,
 }
 
+/// A restore that succeeded: the host handles the instance held before, which the caller
+/// deletes, and how long each part of the restore took.
+pub struct Restored {
+    pub dropped: Vec<HandleInfo>,
+    /// Applying the chain to the pages it stores, with their decompression.
+    pub decode: Duration,
+    /// Writing those pages into the memories.
+    pub write: Duration,
+    /// Restoring the globals, tables, segments, GC heap and handle tables.
+    pub state: Duration,
+}
+
 /// A restore that wrote into the instance and then failed. The instance is broken.
 #[derive(Debug)]
 pub struct BrokenRestore(pub String);
 
 impl AgentImages {
     /// Keeps the memories of `instance`, whose core initializer has just run, as the base of full
-    /// images. `wasm_hash` names the component's code, whose data images the agents of the
-    /// component share.
+    /// images.
     pub fn after_initializer<T: Send + 'static>(
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
-        wasm_hash: Hash,
     ) -> AgentImages {
         let initial = memories(store, instance)
             .into_iter()
             .map(|(position, index, memory)| {
-                let base = MemoryBase::initial((wasm_hash, position, index), memory.data(&*store));
+                let image = memory
+                    .snapshot_data_image(&*store)
+                    .map_err(|error| error.to_string());
+                let base = MemoryBase::initial(memory.data(&*store), image);
                 ((position, index), base)
             })
             .collect();
@@ -177,8 +190,7 @@ impl AgentImages {
     /// Restores `chain`, a full image and the links on top of it with the oplog index of each,
     /// into `instance`, whose core initializer has just run and whose memories are the bases
     /// `self` was made from. `host_reps` gives the representation of each recreated host
-    /// resource; `max_bytes` bounds the total length of the restored memories. Returns the host
-    /// handles the instance held before, which the caller deletes.
+    /// resource; `max_bytes` bounds the total length of the restored memories.
     ///
     /// A miss is found before the first write. Any other failure leaves the instance broken.
     pub async fn restore<T: Send + 'static>(
@@ -188,7 +200,8 @@ impl AgentImages {
         chain: &[(OplogIndex, RuntimeImage)],
         host_reps: &HashMap<(u32, u32), u32>,
         max_bytes: u64,
-    ) -> Result<Result<Vec<HandleInfo>, BrokenRestore>, ImageMiss> {
+    ) -> Result<Result<Restored, BrokenRestore>, ImageMiss> {
+        let started = Instant::now();
         let (last_index, last) = chain
             .last()
             .ok_or_else(|| ImageMiss::Shape("the image chain is empty".to_string()))?;
@@ -198,6 +211,7 @@ impl AgentImages {
             max_bytes,
         )?;
         let live = memories(store, instance);
+        let decode = started.elapsed();
         if live.len() != restored.len() {
             return Err(ImageMiss::Shape(format!(
                 "the image holds {} memories, the instance {}",
@@ -209,6 +223,7 @@ impl AgentImages {
         self.last = None;
         let mut bases = self.initial.clone();
         let result = async {
+            let started = Instant::now();
             for (position, index, memory) in &live {
                 let (_, written) = restored
                     .iter()
@@ -227,7 +242,9 @@ impl AgentImages {
                     base.update(memory.data(&*store), &pages);
                 }
             }
-            state::restore(
+            let write = started.elapsed();
+            let started = Instant::now();
+            let dropped = state::restore(
                 store,
                 instance,
                 &StateImage {
@@ -239,17 +256,23 @@ impl AgentImages {
                 },
                 host_reps,
             )
-            .await
+            .await?;
+            Ok::<_, String>((dropped, write, started.elapsed()))
         }
         .await;
         Ok(match result {
-            Ok(dropped) => {
+            Ok((dropped, write, state)) => {
                 self.last = Some(LastImage {
                     index: *last_index,
                     bases,
                     links: (chain.len() - 1) as u32,
                 });
-                Ok(dropped)
+                Ok(Restored {
+                    dropped,
+                    decode,
+                    write,
+                    state,
+                })
             }
             Err(error) => Err(BrokenRestore(error)),
         })

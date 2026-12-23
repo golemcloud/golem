@@ -3918,12 +3918,13 @@ snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_s
 after the core initializer as the base of full images (`recovery::keep_initial_bases`, right after
 `finish_bootstrap_phase` in `worker/runtime.rs`), before any load, so an agent that starts on a
 snapshot-based update captures images too.
-A base (`memory::MemoryBase`) is a copy of the memory's data image, shared by the agents of one
-component in the process (keyed by the Wasm hash), and the pages in which the base differs from
-it; the pages that the first instance's guest had written when the copy was taken are never read
-from the copy. Wasmtime maps the data image copy-on-write and the executor never maps a live
-memory again, so a page that pagemap does not show written since instance creation holds the same
-bytes in the live memory and in every base of the agent. Where pagemap cannot be read, a base is a
+A base (`memory::MemoryBase`) is the memory's data image, which the module keeps and the fork's
+`Memory::snapshot_data_image` gives without a copy, and the pages in which the base differs from
+it. Keeping the initial bases copies only the pages that pagemap shows written, so a cold start
+pays nothing for the image's size. Wasmtime maps the data image copy-on-write and the executor
+never maps a live memory again, so a page that pagemap does not show written since instance
+creation holds the image's bytes (zeros outside the image) in the live memory and in every base of
+the agent; a memory that Wasmtime initialized by writes instead lists those pages as written. Where pagemap cannot be read, a base is a
 copy of the whole memory and a capture compares every page.
 `take_guest_snapshot` captures the idle instance in place of the save hook: XORed page deltas of
 each memory against the initial bases (full) or the previous image (a link, at most
