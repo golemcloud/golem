@@ -14,10 +14,10 @@ const labels = {
   workflow: ["Running", "Approval", "Resume"],
   http: ["Requests", "Router", "Functions"],
   sandbox: ["Read file", "Function", "Blocked"],
-  files: ["Write", "Actor files", "Reopen"],
+  files: ["git clone", "Actor sleeps", "git status"],
   cache: ["Read", "Cache hit", "Still idle"],
 }[id];
-const center = ["database", "files", "sandbox"].includes(id);
+const center = ["database", "sandbox"].includes(id);
 const arrow = `url(#arrow-${id})`;
 const cube = `#cube-${id}`;
 ---
@@ -67,15 +67,6 @@ const cube = `#cube-${id}`;
             <path d="M404 70h42v40h-42zM404 83h42M404 96h42M418 70v40" />
           </>
         )}
-        {id === "files" &&
-          [55, 425].map((x) => (
-            <g transform={`translate(${x} 90)`}>
-              <path
-                d="M-17-23H5L17-11V23H-17ZM5-23V-11H17M-9-3H9M-9 6H9M-9 14H3"
-                fill="var(--paper)"
-              />
-            </g>
-          ))}
         {id === "sandbox" && (
           <>
             <path d="M38 68H60L72 80V112H38ZM60 68V80H72M44 94l7 7 14-15" />
@@ -83,6 +74,31 @@ const cube = `#cube-${id}`;
             <path d="M416 80l20 20m0-20-20 20" stroke-width="3.5" />
           </>
         )}
+      </>
+    )
+  }
+  {
+    id === "files" && (
+      <>
+        {[55, 425].map((x) => (
+          <g transform={`translate(${x} 90)`}>
+            <rect x="-28" y="-22" width="56" height="44" rx="5" fill="var(--paper)" />
+            <path d="M-28-11H28M-17-3l8 8-8 8M-3 13H10" />
+          </g>
+        ))}
+        <path d="M96 90H178" marker-end={arrow} />
+        <path d="M302 90H382" marker-end={arrow} />
+        <path
+          d="M181 57 240 26 299 57V121L240 153 181 121ZM181 57 240 89 299 57M240 89V153"
+          stroke-dasharray="5 6"
+          opacity=".6"
+        />
+        <path
+          d={icon}
+          transform="translate(206 55) scale(2.84)"
+          stroke-width="1"
+          fill="var(--orange)"
+        />
       </>
     )
   }
