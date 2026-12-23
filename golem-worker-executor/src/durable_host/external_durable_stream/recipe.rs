@@ -18,13 +18,17 @@
 //! secret reference and the revision that `new` selected. Replay builds the entry from the
 //! recorded request, which has the selected revision, so the record is that request. A read
 //! takes its checkpoint from the guest, so a reader keeps no offset of its own. An entry that a
-//! snapshot load made has no selection yet; the record keeps it unselected. A restore checks that
+//! snapshot load made has a resource identity without authentication, and its first live call
+//! selects the revision. A replay of a recorded call does not select, so after a replay the entry
+//! has no selection, even when the live run had one. The record keeps that provenance without
+//! the selection, and the restore makes the entry as the snapshot load did. A restore checks that
 //! the recreated entry has the recorded resource identity.
 
 use super::{
     DurableStreamReaderEntry, DurableStreamWriterEntry, HostRequestDurableStreamReaderOpen,
     HostRequestDurableStreamWriterOpen, StreamAuth, StreamDescriptor,
 };
+use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
@@ -39,7 +43,7 @@ enum AuthRecord {
     None,
     /// `new` selected the revision, or the selection failed.
     Selected(DurableStreamAuth),
-    /// A snapshot load made the entry, and no call selected a revision yet.
+    /// A snapshot load made the entry.
     Deferred(SecretValuePayload),
 }
 
@@ -50,16 +54,17 @@ struct StreamRecord<O> {
     auth: AuthRecord,
 }
 
-fn record_auth(auth: &Option<StreamAuth>) -> AuthRecord {
+fn record_auth(auth: &Option<StreamAuth>) -> Result<AuthRecord, Decline> {
     match auth {
-        None => AuthRecord::None,
-        Some(auth) => match auth.selected() {
-            Some(selected) => AuthRecord::Selected(selected),
-            None => AuthRecord::Deferred(auth.secret.clone()),
-        },
+        None => Ok(AuthRecord::None),
+        Some(auth) if auth.deferred => Ok(AuthRecord::Deferred(auth.secret.clone())),
+        Some(auth) => auth.selected().map(AuthRecord::Selected).ok_or_else(|| {
+            Decline("the authentication that `new` selected is missing".to_string())
+        }),
     }
 }
 
+/// The authentication that the identity of the entry holds, and the authentication of the entry.
 fn recreate_auth(auth: AuthRecord) -> (Option<DurableStreamAuth>, Option<StreamAuth>) {
     match auth {
         AuthRecord::None => (None, None),
@@ -89,7 +94,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
             Ok(StreamRecord {
                 resource_id: entry.resource_id.clone(),
                 options: entry.options.clone(),
-                auth: record_auth(&entry.auth),
+                auth: record_auth(&entry.auth)?,
             })
         },
         recreate: |_, record| {
@@ -115,7 +120,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
             Ok(StreamRecord {
                 resource_id: entry.resource_id.clone(),
                 options: entry.options.clone(),
-                auth: record_auth(&entry.auth),
+                auth: record_auth(&entry.auth)?,
             })
         },
         recreate: |_, record| {
@@ -131,9 +136,4 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
             Ok(entry)
         },
     }));
-}
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    DurableStreamReaderEntry,
-    DurableStreamWriterEntry,
 }

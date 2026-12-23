@@ -499,10 +499,3 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ErrorRecipe {
         delete::<Ctx, Error>(ctx, rep).map(drop)
     }
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    InputStream,
-    OutputStream,
-    Pollable,
-    Error,
-}

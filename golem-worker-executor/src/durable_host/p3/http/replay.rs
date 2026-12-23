@@ -68,6 +68,10 @@ pub(super) struct ReplayedRequestBodyDrainProgress {
     waiting_for_guest_body: AtomicBool,
     changed: Notify,
     recording: std::sync::Mutex<Option<Result<(), WorkerExecutorError>>>,
+    /// Whether the recorded frames passed the length and trailer proof against the guest's body.
+    /// `recording` is the repair readiness, which is `Ok` for a recording that failed the proof
+    /// too, because the HTTP owner then completes the guest body with typed loss.
+    proved: AtomicBool,
     recording_finished: Notify,
     handoff_requested: AtomicBool,
     handoff_changed: Notify,
@@ -94,9 +98,11 @@ impl ReplayedRequestBodyDrainProgress {
         }
     }
 
-    /// Whether the drain recorded the whole body without an error and keeps no live continuation.
+    /// Whether the drain proved the recording against the guest's body, ended without an error,
+    /// and keeps no live continuation.
     pub(super) fn ended_cleanly(&self) -> bool {
-        matches!(*self.recording.lock().unwrap(), Some(Ok(())))
+        self.proved.load(Ordering::Acquire)
+            && matches!(*self.recording.lock().unwrap(), Some(Ok(())))
             && self.continuation.lock().unwrap().is_none()
     }
 
@@ -448,6 +454,9 @@ where
                 scan.validate_reproduction(Some(proof), has_live_continuation)?;
                 Ok(proof)
             }));
+            if matches!(recording_result, Some(Ok(_))) {
+                progress.proved.store(true, Ordering::Release);
+            }
         }
         if matches!(
             &recording_result,

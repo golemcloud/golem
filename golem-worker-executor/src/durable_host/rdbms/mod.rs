@@ -51,7 +51,7 @@ use wasmtime::component::{Resource, ResourceTable};
 use wasmtime_wasi::IoView;
 
 mod access;
-mod drop;
+pub(crate) mod drop;
 pub mod ignite;
 pub mod mysql;
 mod ops;

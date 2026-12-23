@@ -192,30 +192,7 @@ fn a_record_with_more_dependencies_than_its_recipe_expects_is_a_miss() {
 
 #[test]
 fn every_host_resource_type_has_exactly_one_recipe() {
-    use crate::durable_host::*;
-    let declared = [
-        blobstore::recipe::host_resource_types(),
-        cli::recipe::host_resource_types(),
-        durability::recipe::host_resource_types(),
-        external_durable_stream::recipe::host_resource_types(),
-        golem::recipe::host_resource_types(),
-        io::recipe::host_resource_types(),
-        keyvalue::recipe::host_resource_types(),
-        p3::http::recipe::host_resource_types(),
-        p3::sockets::recipe::host_resource_types(),
-        permissions::recipe::host_resource_types(),
-        quota::recipe::host_resource_types(),
-        rdbms::recipe::host_resource_types(),
-        rdbms::postgres::recipe::host_resource_types(),
-        rpc::recipe::host_resource_types(),
-        schema_value_stream::host_resource_types(),
-        secrets::recipe::host_resource_types(),
-        sockets::recipe::host_resource_types(),
-        tool::recipe::host_resource_types(),
-        websocket::recipe::host_resource_types(),
-        crate::wasi_filesystem::recipe::host_resource_types(),
-    ]
-    .concat();
+    let declared = crate::durable_host::runtime_image::resources::host_resource_types();
     let recipes = super::recipes::<crate::workerctx::default::Context>();
 
     let mut problems = Vec::new();
@@ -234,7 +211,7 @@ fn every_host_resource_type_has_exactly_one_recipe() {
     for recipe in &recipes {
         if !declared.iter().any(|(ty, _)| *ty == recipe.resource_type()) {
             problems.push(format!(
-                "the recipe {} is for a type that no module declares",
+                "the recipe {} is for a type that the resource list does not name",
                 recipe.name()
             ));
         }

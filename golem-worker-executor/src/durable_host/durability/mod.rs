@@ -26,7 +26,7 @@ use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerEx
 use std::future::Future;
 use std::pin::Pin;
 
-mod custom;
+pub(crate) mod custom;
 pub use custom::custom_completion_delivery;
 pub(crate) use custom::recipe;
 mod errors;

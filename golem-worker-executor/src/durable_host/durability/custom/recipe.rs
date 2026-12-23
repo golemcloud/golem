@@ -36,8 +36,3 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         _type: PhantomData,
     }));
 }
-
-crate::durable_host::runtime_image::resources::host_resources! {
-    LiveCustomDurableInvocation,
-    CustomInvocationContextSnapshot,
-}
