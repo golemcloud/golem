@@ -20,6 +20,7 @@ use crate::preview2::golem::agent::invocation_context::{
     CurrentInvocationId, Host, HostWithStore, InvocationCaller,
 };
 use crate::services::HasWorker;
+use crate::worker::suspension::{RuntimeStore, SuspensionWait};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::host_functions::GolemAgentIsCancelRequested;
 use golem_common::model::oplog::{HostRequestNoInput, HostResponseGolemAgentCancelRequested};
@@ -96,7 +97,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                 let delivered: DeliveredFuture = Box::pin(delivery.delivered());
                 (delivery.clone(), delivered)
             });
-        let producer = Attributed::new(ctx.attribution.clone(), CancelRequestedProducer(delivered));
+        let producer = Attributed::new(
+            ctx.attribution.clone(),
+            CancelRequestedProducer {
+                delivered,
+                runtime: ctx.runtime_suspension.clone(),
+                wait: None,
+            },
+        );
         Ok(FutureReader::new(&mut host, producer)?)
     }
 }
@@ -117,7 +125,12 @@ type DeliveredFuture = Pin<Box<dyn Future<Output = Result<(), WorkerExecutorErro
 /// Resolves when the invocation's cancel request reached the guest code, and drives that delivery
 /// while the Store polls it. Without a delivery, outside an invocation, it never resolves. A
 /// dropped or cancelled read records nothing.
-struct CancelRequestedProducer(Option<(Arc<CancelDelivery>, DeliveredFuture)>);
+struct CancelRequestedProducer {
+    delivered: Option<(Arc<CancelDelivery>, DeliveredFuture)>,
+    runtime: Option<Arc<RuntimeStore>>,
+    /// Lets the agent suspend while the read is pending: a cancel request resumes it.
+    wait: Option<SuspensionWait>,
+}
 
 impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
     type Item = ();
@@ -125,22 +138,32 @@ impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
     fn poll_produce(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _store: StoreContextMut<D>,
+        store: StoreContextMut<D>,
         finish: bool,
     ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
         if finish {
+            self.wait = None;
             // A cancelled read may keep the reader for a later read. It releases what the
             // driving future holds, so another future of the invocation can take over.
-            if let Some((delivery, delivered)) = self.0.as_mut() {
+            if let Some((delivery, delivered)) = self.delivered.as_mut() {
                 *delivered = Box::pin(delivery.delivered());
             }
             return Poll::Ready(Ok(None));
         }
-        let Some((_, delivered)) = self.0.as_mut() else {
+        if self.wait.is_none()
+            && let Some(activity) = store.runtime_activity()
+        {
+            self.wait = self
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.promise(activity));
+        }
+        let Some((_, delivered)) = self.delivered.as_mut() else {
             return Poll::Pending;
         };
         let result = std::task::ready!(delivered.as_mut().poll(cx));
-        self.0 = None;
+        self.wait = None;
+        self.delivered = None;
         Poll::Ready(result.map(Some).map_err(wasmtime::Error::from))
     }
 }
