@@ -21,7 +21,9 @@
 //! Wasmtime maps the data image of a memory copy-on-write when it creates the instance, and the
 //! module keeps the image's bytes. A page that the guest has not written since then still holds
 //! the image's bytes, or zeros outside the image, and [`super::pagemap::written_pages`] lists the
-//! pages that were written. Every page in which a base differs from the data image was written in
+//! pages that were written. Where Wasmtime maps no image, it writes the data segments into the
+//! memory, so the pagemap lists those pages and the base copies them over a memory of zeros.
+//! Every page in which a base differs from the data image was written in
 //! the live memory before the base was taken, and a written page stays written, because the live
 //! memory is never mapped again. So a page that the pagemap does not list holds the same bytes in
 //! the live memory and in every base of the agent, and only the listed pages need a comparison or
