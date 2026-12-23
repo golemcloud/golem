@@ -231,7 +231,7 @@ impl Default for OplogConfig {
             entry_count_limit: 1024,
             archive_interval: Duration::from_secs(60 * 60 * 24), // 24 hours
             default_snapshotting: SnapshotPolicy::default(),
-            default_snapshot_kind: SnapshotKind::Application,
+            default_snapshot_kind: SnapshotKind::RuntimeImage,
             runtime_image_links_per_full: 16,
             oplog_processor_snapshotting: SnapshotPolicy::EveryNInvocation { count: 10 },
             plugin_max_commit_count: 3,

@@ -112,8 +112,10 @@ const policyToWit = (
 
 /**
  * What a periodic snapshot of the agent holds, mirroring the WIT
- * `golem:agent/common.snapshot-kind` enum. Without a kind, the server default
- * applies.
+ * `golem:agent/common.snapshot-kind` enum. Without a declared kind,
+ * {@link custom} and {@link multipart} take `"application"`, because their
+ * save and restore strategies are custom code, and {@link define} takes
+ * `"runtime-image"`, because its schema derives the snapshot.
  *
  * - `"application"`: the state that the agent's snapshot strategy saves.
  * - `"runtime-image"`: an image of the agent's Wasm state. Periodic snapshots
@@ -130,7 +132,7 @@ void ({ application: true, "runtime-image": true } satisfies Record<AgentCommon.
 
 /**
  * Produce the WIT-side `enabled-snapshotting` of a snapshot definition: its
- * trigger and its declared kind.
+ * trigger and its kind, declared or resolved from the definition.
  *
  * @since 1.6.0
  * @category metadata
@@ -147,10 +149,15 @@ export const snapshottingToWit = (
       ),
     )
   }
-  return Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) =>
-    // Without a kind, the server default decides what a periodic snapshot holds.
-    def.kind === undefined ? { trigger } : { trigger, kind: def.kind },
-  )
+  const resolved: SnapshotKind =
+    def.kind ??
+    (def._tag === "CustomSnapshotDef" || def._tag === "MultipartSnapshotDef"
+      ? "application"
+      : "runtime-image")
+  return Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) => ({
+    trigger,
+    kind: resolved,
+  }))
 }
 
 // ---------------------------------------------------------------------------

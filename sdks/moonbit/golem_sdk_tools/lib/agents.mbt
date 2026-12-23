@@ -156,8 +156,9 @@ pub(all) enum AgentSnapshotting {
 
 ///|
 /// What a periodic snapshot of an agent holds, parsed from the `snapshot_kind`
-/// prop of `#derive.agent`. An agent without the prop leaves the kind to the
-/// server default.
+/// prop of `#derive.agent`. Without the prop, an agent with enabled snapshotting
+/// takes `Application` when it implements `Snapshottable` or
+/// `MultipartSnapshottable`, and `RuntimeImage` otherwise.
 #derive(Debug, Eq)
 pub(all) enum AgentSnapshotKind {
   Application
@@ -1959,7 +1960,14 @@ pub fn parse_agents(
       )
     }
     let has_json_derives = agent_json_derives.get(name).unwrap_or(false)
-    let snapshot_kind = agent_snapshot_kinds.get(name)
+    // Without a declared kind, Snapshottable and multipart hooks are custom code and
+    // select application snapshots; derived ToJson/FromJson state takes runtime images.
+    let snapshot_kind = match agent_snapshot_kinds.get(name) {
+      Some(kind) => Some(kind)
+      None if snapshotting is Disabled => None
+      None if has_snapshot_saver || has_multipart => Some(Application)
+      None => Some(RuntimeImage)
+    }
     // Runtime image snapshots call no snapshot hook, so they need none.
     if !(snapshotting is Disabled) &&
       !(snapshot_kind is Some(RuntimeImage)) &&

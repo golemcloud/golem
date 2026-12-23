@@ -166,7 +166,7 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapDefault')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { trigger: { tag: 'default' } },
+      val: { trigger: { tag: 'default' }, kind: 'runtime-image' },
     });
 
     defineAgent({
@@ -177,7 +177,7 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapPeriodic')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { trigger: { tag: 'periodic', val: 30_000_000_000n } },
+      val: { trigger: { tag: 'periodic', val: 30_000_000_000n }, kind: 'runtime-image' },
     });
 
     defineAgent({
@@ -188,7 +188,7 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapEveryN')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { trigger: { tag: 'every-n-invocation', val: 5 } },
+      val: { trigger: { tag: 'every-n-invocation', val: 5 }, kind: 'runtime-image' },
     });
 
     defineAgent({
@@ -232,7 +232,7 @@ describe('agent metadata (Phase 3)', () => {
     },
   );
 
-  it('passes a declared snapshot kind and leaves an undeclared one unset', () => {
+  it('passes a declared snapshot kind and resolves an undeclared one', () => {
     defineAgent({
       name: 'KindRuntimeImage',
       snapshotting: { policy: { periodicSeconds: 2 }, kind: 'runtime-image' },
@@ -280,12 +280,55 @@ describe('agent metadata (Phase 3)', () => {
       tag: 'enabled',
       val: { trigger: { tag: 'every-n-invocation', val: 7 }, kind: 'runtime-image' },
     });
-    const unset = get('KindUnsetState')!.snapshotting;
-    expect(unset).toEqual({
+    // A state schema is derived serialization, not a custom hook.
+    expect(get('KindUnsetState')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { trigger: { tag: 'every-n-invocation', val: 7 } },
+      val: { trigger: { tag: 'every-n-invocation', val: 7 }, kind: 'runtime-image' },
     });
-    expect('kind' in (unset as { val: object }).val).toBe(false);
+  });
+
+  it('resolves an undeclared snapshot kind from the custom snapshot hooks', () => {
+    const hooks = { save: () => new Uint8Array(), load: () => ({}) };
+    defineAgent({
+      name: 'ResolvedNoHooks',
+      snapshotting: { everyNInvocations: 3 },
+      id: {},
+      methods: {},
+    }).implement({ init: () => ({}), methods: {} });
+    defineAgent({
+      name: 'ResolvedHooks',
+      snapshotting: { everyNInvocations: 3 },
+      id: {},
+      methods: {},
+    }).implement({ init: () => ({}), methods: {}, snapshot: hooks });
+    defineAgent({
+      name: 'ResolvedStateLoadHook',
+      snapshotting: { state: z.object({ n: z.number() }) },
+      id: {},
+      methods: {},
+    }).implement({ init: () => ({ n: 0 }), methods: {}, snapshot: { load: () => ({ n: 1 }) } });
+    defineAgent({
+      name: 'ResolvedMultipart',
+      snapshotting: { multipart: { state: z.null() } },
+      id: {},
+      methods: {},
+    });
+    defineAgent({
+      name: 'DeclaredImageWithHooks',
+      snapshotting: { policy: { everyNInvocations: 3 }, kind: 'runtime-image' },
+      id: {},
+      methods: {},
+    }).implement({ init: () => ({}), methods: {}, snapshot: hooks });
+    const kindOf = (name: string) => {
+      expect(AgentTypeRegistry.getRegistrationError(name)).toBeUndefined();
+      const snapshotting = get(name)!.snapshotting;
+      return snapshotting.tag === 'enabled' ? snapshotting.val.kind : undefined;
+    };
+    expect(kindOf('ResolvedNoHooks')).toBe('runtime-image');
+    expect(kindOf('ResolvedHooks')).toBe('application');
+    expect(kindOf('ResolvedStateLoadHook')).toBe('application');
+    expect(kindOf('ResolvedMultipart')).toBe('application');
+    expect(kindOf('DeclaredImageWithHooks')).toBe('runtime-image');
   });
 
   it('rejects a snapshot kind with a disabled policy', () => {
@@ -371,7 +414,7 @@ describe('agent metadata (Phase 3)', () => {
     ]);
   });
 
-  it('requires a custom save/load pair when enabled snapshotting has no state schema', () => {
+  it('accepts enabled snapshotting without a state schema or hooks as runtime images', () => {
     defineAgent({
       name: 'SnapshotMissingLoader',
       snapshotting: 'default',
@@ -382,9 +425,11 @@ describe('agent metadata (Phase 3)', () => {
       methods: {},
     });
 
-    expect(AgentTypeRegistry.getRegistrationError('SnapshotMissingLoader')).toEqual([
-      'Implementation failed: snapshotting without a state schema requires snapshot.save and snapshot.load',
-    ]);
+    expect(AgentTypeRegistry.getRegistrationError('SnapshotMissingLoader')).toBeUndefined();
+    expect(get('SnapshotMissingLoader')!.snapshotting).toEqual({
+      tag: 'enabled',
+      val: { trigger: { tag: 'default' }, kind: 'runtime-image' },
+    });
   });
 
   it('rejects partial custom snapshot implementations at registration', () => {

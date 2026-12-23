@@ -142,16 +142,18 @@ func TestSnapshotPolicyMapsToWit(t *testing.T) {
 		enabled bool
 		cfgTag  uint8
 		amount  uint64
-		// kind is the declared snapshot kind; nil means none.
+		// kind is the snapshot kind in the agent type; the state has no hooks, so an
+		// undeclared kind is a runtime image.
 		kind *common.SnapshotKind
 	}{
 		{"disabled", SnapshotDisabled, false, 0, 0, nil},
-		{"default", SnapshotDefault, true, common.SnapshottingConfigDefault, 0, nil},
-		{"periodic", SnapshotPeriodic(2 * time.Second), true, common.SnapshottingConfigPeriodic, uint64(2 * time.Second), nil},
-		{"everyN", SnapshotEveryN(5), true, common.SnapshottingConfigEveryNInvocation, 5, nil},
+		{"default", SnapshotDefault, true, common.SnapshottingConfigDefault, 0, ptr(common.SnapshotKindRuntimeImage)},
+		{"periodic", SnapshotPeriodic(2 * time.Second), true, common.SnapshottingConfigPeriodic, uint64(2 * time.Second), ptr(common.SnapshotKindRuntimeImage)},
+		{"everyN", SnapshotEveryN(5), true, common.SnapshottingConfigEveryNInvocation, 5, ptr(common.SnapshotKindRuntimeImage)},
 		{"periodic runtime image", SnapshotPeriodic(3 * time.Second).WithKind(SnapshotRuntimeImage), true, common.SnapshottingConfigPeriodic, uint64(3 * time.Second), ptr(common.SnapshotKindRuntimeImage)},
 		{"everyN application", SnapshotEveryN(7).WithKind(SnapshotApplication), true, common.SnapshottingConfigEveryNInvocation, 7, ptr(common.SnapshotKindApplication)},
-		{"default kind reset", SnapshotDefault.WithKind(SnapshotRuntimeImage).WithKind(SnapshotServerDefault), true, common.SnapshottingConfigDefault, 0, nil},
+		{"everyN application without hooks", SnapshotEveryN(4).WithKind(SnapshotApplication), true, common.SnapshottingConfigEveryNInvocation, 4, ptr(common.SnapshotKindApplication)},
+		{"default kind reset", SnapshotDefault.WithKind(SnapshotApplication).WithKind(SnapshotKindFromState), true, common.SnapshottingConfigDefault, 0, ptr(common.SnapshotKindRuntimeImage)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -203,6 +205,42 @@ func TestSnapshotPolicyMapsToWit(t *testing.T) {
 	}
 }
 
+// TestUndeclaredSnapshotKindFollowsTheStateHooks — without a declared kind, a
+// state with snapshot hooks takes application snapshots; a declared kind wins.
+func TestUndeclaredSnapshotKindFollowsTheStateHooks(t *testing.T) {
+	type Id struct{ Name string }
+	kindOf := func(t *testing.T, policy SnapshotPolicy, define func(*definitions, *AgentDefinition[Id, NoConfig])) common.SnapshotKind {
+		var kind common.SnapshotKind
+		withDefs(t, func(d *definitions) {
+			def := defineAgentInto[Id, NoConfig](d, Spec{Name: "A", Snapshot: policy})
+			define(d, def)
+			types, errs := d.discover()
+			if len(errs) != 0 {
+				t.Fatalf("errs: %v", errs)
+			}
+			kind = types[0].Snapshotting.Enabled().Kind.Some()
+		})
+		return kind
+	}
+	snapshotter := func(d *definitions, def *AgentDefinition[Id, NoConfig]) {
+		impl := implementInto[Id, snapCustomState, NoConfig](d, def, simpleNewState[Id, snapCustomState](func(Id) *snapCustomState { return &snapCustomState{} }), false)
+		impl.Handle(def.Method[Unit, Unit]("m"), func(*Context[snapCustomState], Unit) Unit { return Unit{} })
+	}
+	multipart := func(d *definitions, def *AgentDefinition[Id, NoConfig]) {
+		impl := implementInto[Id, multipartIndex, NoConfig](d, def, simpleNewState[Id, multipartIndex](func(Id) *multipartIndex { return &multipartIndex{} }), false)
+		impl.Handle(def.Method[Unit, Unit]("m"), func(*Context[multipartIndex], Unit) Unit { return Unit{} })
+	}
+	if got := kindOf(t, SnapshotEveryN(2), snapshotter); got != common.SnapshotKindApplication {
+		t.Errorf("Snapshotter state: kind = %v, want application", got)
+	}
+	if got := kindOf(t, SnapshotDefault, multipart); got != common.SnapshotKindApplication {
+		t.Errorf("MultipartSnapshotter state: kind = %v, want application", got)
+	}
+	if got := kindOf(t, SnapshotEveryN(2).WithKind(SnapshotRuntimeImage), snapshotter); got != common.SnapshotKindRuntimeImage {
+		t.Errorf("declared runtime image with a Snapshotter state: kind = %v, want runtime image", got)
+	}
+}
+
 // TestLoadWithoutReadableAgentTypeNamesTheCardGrant — a snapshot load on an
 // instance that cannot read GOLEM_AGENT_TYPE fails with an error that names the
 // card grant the agent needs.
@@ -212,17 +250,21 @@ func TestRuntimeImageWithoutHooksDeclinesSave(t *testing.T) {
 	type plain struct{ Count int }
 	image := &agentEntry{name: "Image", snapshot: SnapshotDefault.WithKind(SnapshotRuntimeImage)}
 	application := &agentEntry{name: "App", snapshot: SnapshotDefault.WithKind(SnapshotApplication)}
-	serverDefault := &agentEntry{name: "Server", snapshot: SnapshotDefault}
+	fromState := &agentEntry{name: "FromState", snapshot: SnapshotDefault}
 
 	want := `golem: agent type "Image" has no snapshot hooks, so it can only have runtime image snapshots`
 	if got := noSnapshotHooks(&instance{def: image, state: &plain{}}); got != want {
 		t.Fatalf("hookless runtime image: got %q, want %q", got, want)
 	}
+	// An undeclared kind of a state without hooks is a runtime image too.
+	wantFromState := `golem: agent type "FromState" has no snapshot hooks, so it can only have runtime image snapshots`
+	if got := noSnapshotHooks(&instance{def: fromState, state: &plain{}}); got != wantFromState {
+		t.Fatalf("hookless undeclared kind: got %q, want %q", got, wantFromState)
+	}
 	for name, inst := range map[string]*instance{
 		"runtime image with Snapshotter":          {def: image, state: &snapCustomState{}},
 		"runtime image with MultipartSnapshotter": {def: image, state: &multipartIndex{}},
 		"application without hooks":               {def: application, state: &plain{}},
-		"server default kind without hooks":       {def: serverDefault, state: &plain{}},
 	} {
 		if got := noSnapshotHooks(inst); got != "" {
 			t.Errorf("%s: got %q, want no decline", name, got)

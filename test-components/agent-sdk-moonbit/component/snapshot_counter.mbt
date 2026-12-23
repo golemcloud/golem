@@ -1,7 +1,7 @@
 ///|
 /// A counter whose state is restored from a snapshot taken after every invocation.
 #derive(ToJson, @json.FromJson)
-#derive.agent(snapshotting="every_n(1)")
+#derive.agent(snapshotting="every_n(1)", snapshot_kind="application")
 struct SnapshotCounter {
   name : String
   mut value : UInt64
