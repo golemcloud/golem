@@ -91,7 +91,7 @@ impl EffectGuestBridgeGenerator {
         }
         writer.write_line(format!(
             r#"
-/** A client for the same agent whose awaited calls borrow `scopeCard` by default; `undefined` sends none. Triggers and schedules never send a scope card. A scope card is valid only during the invocation that derived it. Triggers and schedules succeed with a scoped invocation handle once the target has durably accepted the invocation; its ID only locates the invocation and is not authority, closing its scope or interrupting its await only detaches, and cancelling a running invocation fails with `RpcCannotCancelRunning`. */
+/** A client for the same agent whose awaited calls borrow `scopeCard` by default; `undefined` sends none. Triggers and schedules never send a scope card. A scope card is valid only during the invocation that derived it. Triggers and schedules succeed with a scoped invocation handle once the target has durably accepted the invocation; its ID only locates the invocation and is not authority, closing its scope or interrupting its await only detaches, and cancelling a running invocation records a cancel request, which the invocation's code observes. */
 withScopeCard(scopeCard: base.ScopeCard | undefined): {class} {{ return new {class}(this.resolved, scopeCard); }}
 "#
         ));

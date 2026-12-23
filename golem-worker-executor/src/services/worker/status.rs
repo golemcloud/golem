@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::oplog::{AwaitedRpcReservation, AwaitedRpcState};
 use golem_common::model::{EntityReplayBoundary, EntityReplayProgress, OpenEntityReplayScope};
 
 // Presence marker only. All continuation maps use per-key fields, including their inverse
@@ -65,6 +66,8 @@ pub(super) const STATUS_WEBHOOK_PREFIX: &str = "wh:";
 pub(super) const STATUS_PROMISE_PREFIX: &str = "pr:";
 /// Prefix for the fields of the queued webhook deliveries (`wd:{invocation_id}` -> delivery).
 pub(super) const STATUS_WEBHOOK_DELIVERY_PREFIX: &str = "wd:";
+/// Prefix for the fields of the awaited RPC reservations (`ar:{invocation_id}` -> reservation).
+const STATUS_AWAITED_RPC_RESERVATION_PREFIX: &str = "ar:";
 /// Hash field holding the recent finished webhooks and promises. Written only when they change.
 pub(super) const STATUS_FINISHED_TARGETS_FIELD: &str = "finished-targets";
 /// Moves the separately persisted fields out of `status`, leaving the small `core` that is
@@ -89,6 +92,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
         promises: std::mem::take(&mut status.promises),
         webhook_deliveries: std::mem::take(&mut status.webhook_deliveries),
         finished_targets: std::mem::take(&mut status.finished_targets),
+        awaited_rpc_reservations: std::mem::take(&mut status.awaited_rpc.reservations),
     }
 }
 
@@ -115,12 +119,18 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         resolved_names: Default::default(),
         secret_stand_ins: status.secret_stand_ins.clone(),
         durable_stream_sessions: status.durable_stream_sessions.clone(),
+        awaited_rpc: AwaitedRpcState {
+            reservations: Default::default(),
+            bindings: status.awaited_rpc.bindings.clone(),
+            pending_cancellations: status.awaited_rpc.pending_cancellations.clone(),
+        },
         pending_durable_stream_cancellations: status.pending_durable_stream_cancellations.clone(),
         has_durable_stream_history: status.has_durable_stream_history,
         ephemeral_execution_begun: status.ephemeral_execution_begun,
         never_live: status.never_live,
         running: status.running.clone(),
         rpc_waiters: status.rpc_waiters.clone(),
+        cancel_requests: status.cancel_requests.clone(),
         withdrawn_again: status.withdrawn_again,
         component_revision: status.component_revision,
         component_size: status.component_size,
@@ -181,7 +191,7 @@ pub(super) fn compute_status_field_writes(
             serialize(&true)?,
         ));
     }
-    write_entity_replay_fields(
+    write_persistent_map_fields(
         previous_progress.map(|p| &p.completed),
         &progress.completed,
         existing_split_fields,
@@ -190,7 +200,7 @@ pub(super) fn compute_status_field_writes(
         &mut sets,
         &mut dels,
     )?;
-    write_entity_replay_fields(
+    write_persistent_map_fields(
         previous_progress.map(|p| &p.open),
         &progress.open,
         existing_split_fields,
@@ -199,7 +209,7 @@ pub(super) fn compute_status_field_writes(
         &mut sets,
         &mut dels,
     )?;
-    write_entity_replay_fields(
+    write_persistent_map_fields(
         previous_progress.map(|p| &p.routes),
         &progress.routes,
         existing_split_fields,
@@ -220,7 +230,7 @@ pub(super) fn compute_status_field_writes(
             previous_progress.map(|p| &p.entity_children),
         ),
     ] {
-        write_entity_replay_fields(
+        write_persistent_map_fields(
             previous,
             current,
             existing_split_fields,
@@ -230,6 +240,16 @@ pub(super) fn compute_status_field_writes(
             &mut dels,
         )?;
     }
+
+    write_persistent_map_fields(
+        previous.map(|previous| &previous.awaited_rpc.reservations),
+        &parts.awaited_rpc_reservations,
+        existing_split_fields,
+        STATUS_AWAITED_RPC_RESERVATION_PREFIX,
+        InvocationId::to_string,
+        &mut sets,
+        &mut dels,
+    )?;
 
     let membership_changed = match previous {
         Some(previous) => previous.invocation_results != parts.invocation_results,
@@ -353,8 +373,8 @@ pub(super) fn compute_status_field_writes(
     Ok((sets, dels))
 }
 
-/// Publishes only changed persistent-map entries; no open scope rewrites unrelated routes.
-fn write_entity_replay_fields<K: Ord + Clone, V: Clone + PartialEq + BinarySerializer>(
+/// Publishes only the changed entries of a persistent map; no change rewrites unrelated entries.
+fn write_persistent_map_fields<K: Ord + Clone, V: Clone + PartialEq + BinarySerializer>(
     previous: Option<&im::OrdMap<K, V>>,
     current: &im::OrdMap<K, V>,
     existing: &[String],
@@ -490,6 +510,7 @@ pub(super) fn reassemble_cached_status(
     let mut promises = BTreeMap::new();
     let mut webhook_deliveries = BTreeMap::new();
     let mut finished_targets: Option<FinishedTargets> = None;
+    let mut awaited_rpc_reservations = im::OrdMap::new();
 
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
@@ -554,6 +575,12 @@ pub(super) fn reassemble_cached_status(
                 invocation_id.parse::<InvocationId>().ok()?,
                 decode::<QueuedWebhookDelivery>(&bytes).ok()?,
             );
+        } else if let Some(invocation_id) = name.strip_prefix(STATUS_AWAITED_RPC_RESERVATION_PREFIX)
+        {
+            awaited_rpc_reservations.insert(
+                invocation_id.parse::<InvocationId>().ok()?,
+                decode::<AwaitedRpcReservation>(&bytes).ok()?,
+            );
         } else if name == STATUS_FINISHED_TARGETS_FIELD {
             finished_targets = Some(decode::<FinishedTargets>(&bytes).ok()?);
         } else if let Some(transfer_id) = name.strip_prefix(STATUS_RECEIVED_CARD_TRANSFER_PREFIX) {
@@ -593,12 +620,14 @@ pub(super) fn reassemble_cached_status(
     status.promises = promises;
     status.webhook_deliveries = webhook_deliveries;
     status.finished_targets = finished_targets?;
+    status.awaited_rpc.reservations = awaited_rpc_reservations;
     Some(status)
 }
 
 impl DefaultWorkerService {
     /// Namespace holding the agent's split cached status (one per-agent hash whose fields are
-    /// `core`, `membership`, `regions`, `updates`, per-transfer `tr:`/`ts:` fields, and the
+    /// `core`, `membership`, `regions`, `updates`, per-transfer `tr:`/`ts:` fields, one `ar:` field
+    /// per awaited RPC reservation, and the
     /// `entity-replay` marker with per-entry `er:`/`eo:`/`ep:`/`em:`/`ec:` replay indexes).
     pub(super) fn status_namespace(
         owned_agent_id: &OwnedAgentId,
@@ -813,6 +842,7 @@ impl DefaultWorkerService {
         reassembled.promises = parts.promises;
         reassembled.webhook_deliveries = parts.webhook_deliveries;
         reassembled.finished_targets = parts.finished_targets;
+        reassembled.awaited_rpc.reservations = parts.awaited_rpc_reservations;
         Ok(reassembled)
     }
 

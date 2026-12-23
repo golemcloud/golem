@@ -126,9 +126,14 @@ impl Executor {
     }
 
     async fn stored_retention(&self) -> Option<OplogRetention> {
-        read_stored_oplog_retention(self.kv.as_ref(), self.owner(), AgentMode::Durable)
-            .await
-            .unwrap()
+        read_stored_oplog_retention(
+            self.kv.as_ref(),
+            self.owner(),
+            AgentMode::Durable,
+            self.fixture.fingerprint,
+        )
+        .await
+        .unwrap()
     }
 
     async fn store_retention(&self, retention: OplogRetention) {
@@ -137,6 +142,7 @@ impl Executor {
                 self.kv.as_ref(),
                 self.owner(),
                 AgentMode::Durable,
+                self.fixture.fingerprint,
                 retention
             )
             .await

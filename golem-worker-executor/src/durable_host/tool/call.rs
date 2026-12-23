@@ -28,9 +28,9 @@ use super::{
     ToolStdinEntry, TypedSchemaValue, UnderlyingToolEntry, WorkerCtx, WorkerExecutorError,
     admit_tool_response_secret_holds, anyhow, authorize_live_permissions_at_serialized_access,
     classify_tool_discovery_error, cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal,
-    decode_typed_tool_value, durability, join_or_park_at_runtime_shutdown, mcp,
-    observe_tool_invoke_plans, oneshot, operation, record_tool_rejection_access, reject_output,
-    resolve_tool_command, run_guest_call_settled, tool_target, validate_stream_attachments,
+    decode_typed_tool_value, durability, join_or_park_at_runtime_shutdown, mcp, oneshot, operation,
+    record_tool_rejection_access, reject_output, resolve_tool_command, run_guest_call_settled,
+    tool_target, validate_stream_attachments,
 };
 use crate::durable_host::attribution::with_import_access;
 use golem_common::model::caller::Caller;
@@ -924,45 +924,6 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
     }
 }
 
-pub(super) async fn dispatch_tool_call<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    target: ToolCallTarget,
-    command_path: Vec<String>,
-    input: TypedSchemaValue,
-    stdin: Option<Resource<ToolStdinEntry>>,
-    has_stdout: bool,
-    has_stderr: bool,
-    call_mode: EntityCallMode,
-) -> anyhow::Result<ToolCallDispatch>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    // A tool that the code of this Store calls sees it as the immediate caller. A middleware's
-    // call of its next layer keeps the middleware's own caller: no middleware changes the roles.
-    let caller = accessor.with(|mut access| {
-        let ctx = access.get();
-        match &target {
-            ToolCallTarget::Ambient(_) => ctx.outgoing_caller(),
-            ToolCallTarget::Underlying(_) => ctx.invocation_caller(),
-        }
-    })?;
-    let attempt = read_tool_attempt(accessor, target, input).await?;
-    dispatch_tool_attempt(
-        accessor,
-        attempt,
-        command_path,
-        stdin.map(ToolCallStdin::Attachment),
-        has_stdout,
-        has_stderr,
-        call_mode,
-        None,
-        caller,
-        None,
-    )
-    .await
-}
-
 /// Counts a guest tool admission as tail work without depending on the guest scheduler to keep
 /// its task alive. Supported SDK runtimes retain or cancel pending imports before normal task
 /// exit; this guard also defends admission ordering for raw-ABI or custom-scheduler guests.
@@ -1087,6 +1048,59 @@ pub fn register_tool_admission<Ctx: WorkerCtx>(
     Ok(())
 }
 
+/// The outcome of the admission of a synchronous tool call.
+enum SynchronousToolAdmission {
+    Rejected(ToolInvokeResponse),
+    Accepted {
+        execution: Arc<super::ToolExecution>,
+        cancellation: super::execution::SynchronousToolExecution,
+        observer: Option<Box<super::execution::ToolResultObserver>>,
+    },
+}
+
+/// The import's wait for the admission of its synchronous tool call. An admission that arrived
+/// while the guest dropped the import still holds an opened observer, which the drop abandons
+/// as the guest's drop of its wait does.
+struct SynchronousToolAdmissionWait<'a, U: Send + 'static, Ctx: WorkerCtx> {
+    receiver: Option<oneshot::Receiver<anyhow::Result<SynchronousToolAdmission>>>,
+    accessor: &'a Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> SynchronousToolAdmissionWait<'_, U, Ctx> {
+    async fn admission(&mut self) -> anyhow::Result<SynchronousToolAdmission> {
+        let admission = self
+            .receiver
+            .as_mut()
+            .expect("the admission is awaited once")
+            .await;
+        self.receiver = None;
+        admission.map_err(|_| anyhow!("tool admission task ended without a result"))?
+    }
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> Drop for SynchronousToolAdmissionWait<'_, U, Ctx> {
+    fn drop(&mut self) {
+        if let Some(mut receiver) = self.receiver.take()
+            && let Ok(Ok(SynchronousToolAdmission::Accepted {
+                observer: Some(observer),
+                ..
+            })) = receiver.try_recv()
+        {
+            (*observer).abandon(self.accessor);
+        }
+    }
+}
+
+/// Calls a tool and waits for its result.
+///
+/// A Store task admits the call, so the guest's drop of the import cannot stop an admission
+/// that has begun. A replayed guest can drop the import before the replayed admission reaches
+/// the point where the live run dropped it; the body must still be dispatched and reconstructed,
+/// as it was in the live run. The task also opens the observer of the accepted body before it
+/// hands the call to the import, so the observer's `Start` exists whenever the body was accepted,
+/// whether or not the guest dropped the import before. An accepted call whose import is gone
+/// abandons its observer and gets a cancellation request when the task drops its
+/// [`super::execution::SynchronousToolExecution`].
 pub(super) async fn invoke_tool_terminal<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     rpc: ToolRpcEntry,
@@ -1108,59 +1122,137 @@ where
     let admission_activity = tool_admission_activity(accessor);
     let endpoints =
         super::endpoints::ToolAdmissionEndpoints::new(accessor, stdin_rep, stdout_rep, stderr_rep)?;
-    let dispatch = dispatch_tool_call(
-        accessor,
-        ToolCallTarget::Ambient(rpc),
-        command_path,
-        input,
-        stdin,
-        stdout_requested,
-        stderr_requested,
-        EntityCallMode::Synchronous,
-    )
+    // The task is not a guest import, so the import reserves its invocation id for it.
+    let prepared = async {
+        let caller = accessor.with(|mut access| access.get().outgoing_caller())?;
+        let mut attempt = read_tool_attempt(accessor, ToolCallTarget::Ambient(rpc), input).await?;
+        attempt.invocation_id =
+            crate::durable_host::concurrent::access_invocation_id(accessor, accessor.getter())?;
+        anyhow::Ok((caller, attempt))
+    }
     .await;
-    endpoints.disarm();
-    let response = match dispatch {
+    let (caller, attempt) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
+            endpoints.disarm();
             return Err(cleanup_failed_tool_dispatch(
                 accessor, stdin_rep, stdout_rep, stderr_rep, error,
             ));
         }
-        Ok(dispatch) => match dispatch {
-            ToolCallDispatch::Rejected { response, stdin } => {
-                close_stdin(accessor, stdin)?;
-                reject_output(accessor, stdout)?;
-                reject_output(accessor, stderr)?;
-                *response
-            }
-            ToolCallDispatch::Accepted(accepted) => {
-                let (execution, cancellation) = super::execution::spawn_synchronous_tool_execution(
-                    accessor, *accepted, stdout, stderr,
-                )
-                .await?;
-                drop(admission_activity);
-                let response = observe_tool_invoke_plans(
+    };
+    let invocation_id = attempt.invocation_id;
+    let (admitted, admission) = oneshot::channel();
+    // Captured outside the Store access, where the guest task context of the import is readable.
+    let captured = accessor
+        .with(|mut access| access.get().attribution.clone())
+        .capture();
+    accessor.spawn(async move |accessor| {
+        let attribution = captured.clone();
+        captured
+            .run(async move {
+                let dispatch = dispatch_tool_attempt(
                     accessor,
-                    vec![execution.get_plan()],
-                    async |mut results, owner| {
-                        let response = results.pop().expect("one tool invocation has one result");
-                        let start = owner.map(|(call, _)| call.start_index());
-                        let response = super::endpoints::admit_tool_response_secret_holds_owned(
-                            accessor,
-                            response,
-                            crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                            None,
-                            owner,
-                        )
-                        .await?;
-                        Ok((response, start))
-                    },
+                    attempt,
+                    command_path,
+                    stdin.map(ToolCallStdin::Attachment),
+                    stdout_requested,
+                    stderr_requested,
+                    EntityCallMode::Synchronous,
+                    None,
+                    caller,
+                    None,
                 )
-                .await?;
-                cancellation.disarm();
-                return Ok(response);
-            }
-        },
+                .await;
+                endpoints.disarm();
+                let admission = async {
+                    match dispatch {
+                        Err(error) => Err(cleanup_failed_tool_dispatch(
+                            accessor, stdin_rep, stdout_rep, stderr_rep, error,
+                        )),
+                        Ok(ToolCallDispatch::Rejected { response, stdin }) => {
+                            close_stdin(accessor, stdin)?;
+                            reject_output(accessor, stdout)?;
+                            reject_output(accessor, stderr)?;
+                            Ok(SynchronousToolAdmission::Rejected(*response))
+                        }
+                        Ok(ToolCallDispatch::Accepted(accepted)) => {
+                            let (execution, cancellation) =
+                                super::execution::spawn_synchronous_tool_execution(
+                                    accessor, *accepted, stdout, stderr,
+                                )
+                                .await?;
+                            let observer = super::execution::open_tool_result_observer(
+                                accessor,
+                                &[execution.get_plan()],
+                                invocation_id,
+                                Some(attribution),
+                            )
+                            .await?
+                            .map(Box::new);
+                            Ok(SynchronousToolAdmission::Accepted {
+                                execution,
+                                cancellation,
+                                observer,
+                            })
+                        }
+                    }
+                }
+                .await;
+                drop(admission_activity);
+                match admitted.send(admission) {
+                    Ok(()) | Err(Ok(SynchronousToolAdmission::Rejected(_))) => Ok(()),
+                    Err(Ok(SynchronousToolAdmission::Accepted {
+                        cancellation,
+                        observer,
+                        ..
+                    })) => {
+                        if let Some(observer) = observer {
+                            (*observer).abandon(accessor);
+                        }
+                        drop(cancellation);
+                        Ok(())
+                    }
+                    // Without a waiting import, the failure of the admission fails the Store.
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            })
+            .await
+    })?;
+    let admission = SynchronousToolAdmissionWait {
+        receiver: Some(admission),
+        accessor,
+    }
+    .admission()
+    .await?;
+    let response = match admission {
+        SynchronousToolAdmission::Rejected(response) => response,
+        SynchronousToolAdmission::Accepted {
+            execution,
+            cancellation,
+            observer,
+        } => {
+            let response = super::execution::observe_opened_tool_invoke_plans(
+                accessor,
+                vec![execution.get_plan()],
+                observer.map(|observer| *observer),
+                async |mut results, owner| {
+                    let response = results.pop().expect("one tool invocation has one result");
+                    let start = owner.map(|(call, _)| call.start_index());
+                    let response = super::endpoints::admit_tool_response_secret_holds_owned(
+                        accessor,
+                        response,
+                        crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                        None,
+                        owner,
+                    )
+                    .await?;
+                    Ok((response, start))
+                },
+            )
+            .await?;
+            cancellation.disarm();
+            return Ok(response);
+        }
     };
     admit_tool_response_secret_holds(
         accessor,

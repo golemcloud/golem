@@ -385,7 +385,11 @@ export type ToolInvocationContext<
   Stdout extends StreamPresence = StreamPresence,
   Stderr extends StreamPresence = StreamPresence,
 > = Simplify<
-  { readonly caller: Caller } & StreamContextField<'stdin', Stdin, ReadableStream<Uint8Array>> &
+  { readonly caller: Caller; readonly signal: AbortSignal } & StreamContextField<
+    'stdin',
+    Stdin,
+    ReadableStream<Uint8Array>
+  > &
     StreamContextField<'stdout', Stdout, WritableStream<Uint8Array>> &
     StreamContextField<'stderr', Stderr, WritableStream<Uint8Array>>
 >;
@@ -713,6 +717,8 @@ export type ToolMiddlewareInvocationContext<
 > = Simplify<
   {
     readonly caller: Caller;
+    /** Aborts when a cancel request of the middleware call reaches the guest code. */
+    readonly signal: AbortSignal;
     readonly underlying: ToolUnderlying<UnderlyingDefinition>;
     readonly parameters: Parameters;
   } & StreamContextField<'stdin', Stdin, AsyncIterable<number>>
@@ -913,6 +919,8 @@ export interface UniversalToolMiddlewareInvocation {
   readonly stdout?: ToolOutputWriter;
   readonly stderr?: ToolOutputWriter;
   readonly caller: Caller;
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal;
 }
 
 /** SDK-produced callback metadata, including forwarding function aliases. */
@@ -2631,7 +2639,6 @@ function formatToolInvokeError(cause: ToolInvokeErrorCause<unknown>): string {
       return `internal error: ${cause.val}`;
     case 'not-found':
     case 'conflict':
-    case 'cannot-cancel-running':
     case 'reentrant-call':
       return `${cause.tag}: ${cause.val}`;
     case 'remote-agent-error':

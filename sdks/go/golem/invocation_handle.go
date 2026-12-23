@@ -38,8 +38,9 @@ import (
 // Dropping the handle, or a goroutine that waits in [Invocation.AwaitResult],
 // only detaches the caller: the invocation keeps running. A trigger or a
 // schedule never lends a scope card, and refuses a method that takes or
-// returns a stream. A running invocation cannot be cancelled: [Invocation.Cancel]
-// fails with [RemoteCannotCancelRunning].
+// returns a stream. [Invocation.Cancel] withdraws an invocation that has not
+// started, and asks a running one to stop: its code observes the request and
+// decides when to return.
 //
 // A handle is a handle, not data, so it cannot be sent: send its [Invocation.ID].
 type Invocation[Out any] struct {
@@ -99,15 +100,15 @@ func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 // AwaitResult waits for the invocation to finish and returns its result,
 // without starting, resuming or resubmitting it. A remote failure, or a result
 // that does not decode as Out, is returned as a [RemoteCallError]; an
-// invocation that was cancelled before it started fails with one of kind
-// [RemoteCancelled]. Every call asks the host again, so several goroutines may
+// invocation that was withdrawn before it started, or that ended early because
+// a cancel request reached it, fails with one of kind [RemoteCancelled]. Every call asks the host again, so several goroutines may
 // await the same handle.
 //
 // A tool handle decodes the shared RPC error as the tool package's CallError,
 // including its declared error payload.
 //
-// A goroutine that stops waiting only detaches: Go cannot withdraw one awaited
-// call, and the invocation keeps running in either case.
+// AwaitResult has no cancellation context. Use Cancel to request cancellation
+// of the invocation, or MethodDef.Call for a context-bound awaited call.
 func (i *Invocation[Out]) AwaitResult() (Out, error) {
 	res := i.ops.Await()
 	if res.IsErr() {
@@ -140,10 +141,12 @@ func (i *Invocation[Out]) AwaitResult() (Out, error) {
 }
 
 // Cancel withdraws the invocation if it has not started yet, and returns true.
-// It returns false when the invocation already finished or was already
-// cancelled, and fails with a [RemoteCallError] of kind
-// [RemoteCannotCancelRunning] when it is running: a running invocation cannot
-// be cancelled. A tool handle returns the tool package's CallError instead.
+// When it has started, Cancel records a cancel request, which the invocation's
+// code observes, and returns true, also when a request was already recorded;
+// the invocation keeps running until its code returns. Cancel returns false
+// when the invocation already finished and its background work ended, or was
+// already withdrawn. A failure is a [RemoteCallError]; a tool handle returns
+// the tool package's CallError instead.
 func (i *Invocation[Out]) Cancel() (bool, error) {
 	res := i.ops.Cancel()
 	if res.IsErr() {

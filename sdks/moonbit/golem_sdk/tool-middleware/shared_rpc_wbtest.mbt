@@ -7,7 +7,6 @@ test "middleware shared RPC dispatch preserves transport messages and remote too
     (@types.RemoteInternalError("internal"), "internal"),
     (@types.Conflict("conflict"), "conflict"),
     (@types.Cancelled("cancelled"), "cancelled"),
-    (@types.CannotCancelRunning("running"), "running"),
     (@types.ReentrantCall("self"), "self"),
     (@types.ResourceExhausted("quota"), "quota"),
   ]
@@ -22,7 +21,6 @@ test "middleware shared RPC dispatch preserves transport messages and remote too
       | InternalError(message)
       | Conflict(message)
       | Cancelled(message)
-      | CannotCancelRunning(message)
       | ReentrantCall(message)
       | ResourceExhausted(message) => message
       _ => "wrong route"

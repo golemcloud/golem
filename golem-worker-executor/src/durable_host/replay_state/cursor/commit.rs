@@ -6,7 +6,9 @@ pub(in crate::durable_host::replay_state) fn is_auto_skippable_hint(entry: &Oplo
     entry.is_hint()
         && !matches!(
             entry,
-            OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+            OplogEntry::CompletionDelivered { .. }
+                | OplogEntry::FilesystemOrderingPoint { .. }
+                | OplogEntry::InvocationCancelDelivered { .. }
         )
 }
 
@@ -259,7 +261,9 @@ impl CursorTx<'_> {
         self.move_replay_idx(read_idx).await?;
         if matches!(
             entry,
-            OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+            OplogEntry::CompletionDelivered { .. }
+                | OplogEntry::FilesystemOrderingPoint { .. }
+                | OplogEntry::InvocationCancelDelivered { .. }
         ) || self.is_stream_observation(read_idx)
         {
             self.st.skip_hints_after_delivery = true;

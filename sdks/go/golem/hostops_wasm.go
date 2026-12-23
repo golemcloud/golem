@@ -17,6 +17,8 @@
 package golem
 
 import (
+	"context"
+
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	invocationContext "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_invocation_context"
 	apiHost "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
@@ -43,6 +45,28 @@ var selfEnv = func(name string) string {
 
 // currentCaller reads the caller of the running invocation from the host.
 var currentCaller = func() common.Caller { return invocationContext.Caller() }
+
+// cancellationContext returns a context that ends when the host delivers a
+// cancel request to the running invocation.
+func cancellationContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	requested := invocationContext.CancelRequested()
+	requested.ObserveWeak(func(witTypes.Unit) { cancel() })
+	return hostCancellation{ctx, requested.KeepAlive}
+}
+
+// hostCancellation keeps the export alive for the cancel request only once
+// something can wait for it. A handler whose goroutines all block, and that never
+// asked for Done, fails instead of waiting for a request that nobody handles.
+type hostCancellation struct {
+	context.Context
+	keepAlive func()
+}
+
+func (c hostCancellation) Done() <-chan struct{} {
+	c.keepAlive()
+	return c.Context.Done()
+}
 
 type witHost struct{}
 

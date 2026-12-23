@@ -876,7 +876,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let expiry_deadline_millis = admission.expiry_deadline_millis;
         let (committed, _) = tokio::sync::oneshot::channel();
         let (_, replayed) = self
-            .accept_queued_method(invocation, acceptance, attempt_id, committed)
+            .accept_queued_method(invocation, acceptance, attempt_id, committed, None)
             .await?;
         let component_revision = self
             .prepared_stream_session(&invocation_key)
@@ -1704,13 +1704,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await?;
             // The method may count as started before its session is prepared, as on an ephemeral
-            // target whose execution began; its streams then stay open for it.
+            // target whose execution began. It has no session streams yet, so the control records
+            // the method's cancel request instead of cancelling streams.
             if self
                 .cancel_invocation(session_key, Some(&request.requester))
                 .await?
-                == super::CancelInvocationOutcome::Running
+                == super::CancelInvocationOutcome::Requested
             {
-                return Err(WorkerExecutorError::CannotCancelRunningInvocation);
+                return Ok(ExportStreamControlResult::Applied);
             }
             streams
                 .cancel_session_streams()

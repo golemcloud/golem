@@ -73,3 +73,13 @@ func (c *Cancellation) complete() {
 	c.finished = true
 	c.cancel = nil
 }
+
+// CallCancelled reports cancellation of a native call. InputsConsumed is false
+// only when the call never started and its lowered inputs remain caller-owned.
+type CallCancelled struct {
+	Cause          error
+	InputsConsumed bool
+}
+
+func (e *CallCancelled) Error() string { return e.Cause.Error() }
+func (e *CallCancelled) Unwrap() error { return e.Cause }

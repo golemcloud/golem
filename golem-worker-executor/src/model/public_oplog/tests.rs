@@ -3137,6 +3137,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             cancelled_start_index,
             Some(partial_payload),
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6743,7 +6744,9 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     let updated_revision = ComponentRevision::new(5).unwrap();
     futures::stream::iter(1..=10)
         .then(|index| {
-            oplog.add(if index == 6 {
+            oplog.add(if index == 1 {
+                create_entry_with_revision(&owned_agent_id, ComponentRevision::INITIAL, None)
+            } else if index == 6 {
                 OplogEntry::SuccessfulUpdate {
                     timestamp: Timestamp::now_utc(),
                     target_revision: updated_revision,
@@ -6851,7 +6854,11 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
 
     let entry = |index: u64| {
         get_public_oplog_entry(
-            Arc::new(PanicComponentService),
+            if index == 1 {
+                metadata_component_service(&owned_agent_id)
+            } else {
+                Arc::new(PanicComponentService)
+            },
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
@@ -7340,7 +7347,15 @@ impl RetainedAttribution {
 async fn an_entry_whose_start_is_below_the_retained_start_has_the_agent_attribution() {
     let retained = RetainedAttribution::new().await;
     // Index 1 stays readable alone below the start, so the entity `Start` is at index 2.
-    retained.oplog.add(log_entry(1)).await.unwrap();
+    retained
+        .oplog
+        .add(create_entry_with_revision(
+            &retained.owned_agent_id,
+            ComponentRevision::INITIAL,
+            None,
+        ))
+        .await
+        .unwrap();
     let entity_start = retained.add_entity_start(None).await;
     assert_eq!(entity_start, OplogIndex::from_u64(2));
     let owned_log = retained
@@ -7622,7 +7637,15 @@ async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_onl
 #[test]
 async fn an_entity_whose_ancestor_is_below_the_retained_start_keeps_its_attribution_without_it() {
     let retained = RetainedAttribution::new().await;
-    retained.oplog.add(log_entry(1)).await.unwrap();
+    retained
+        .oplog
+        .add(create_entry_with_revision(
+            &retained.owned_agent_id,
+            ComponentRevision::INITIAL,
+            None,
+        ))
+        .await
+        .unwrap();
     let ancestor = retained.add_entity_start(None).await;
     let child = retained.add_entity_start(Some(ancestor)).await;
     let owned_log = retained
@@ -8012,8 +8035,8 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
     assert!(skipped.entries.is_empty());
     assert_eq!(skipped.next_oplog_index, start);
     assert_eq!(skipped.current_component_revision, revision);
-    // Only the two tail lookups reach indexed storage, not a candidate batch.
-    assert_eq!(retained.indexed_storage.reads(), 2);
+    // Incarnation existence and Create, then the two tail lookups; no candidate batch.
+    assert_eq!(retained.indexed_storage.reads(), 4);
 }
 
 /// A guest search whose end is before its start reads no entry, also when the entry at the start

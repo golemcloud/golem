@@ -26,7 +26,7 @@ use bytes::Bytes;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::SafeDisplay;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::{AgentFingerprint, OwnedAgentId};
+use golem_common::model::{AgentFingerprint, OwnedAgentId, ShardId};
 use golem_common::serialization::{DecodeError, decode, serialize};
 use golem_service_base::repo::{RepoError, is_transient_sqlx_error};
 use std::fmt::{Debug, Display, Formatter};
@@ -1056,6 +1056,10 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub enum KeyValueStorageNamespace {
     RunningWorkers,
+    /// Persistent recovery membership and its monotonic owner epoch, stored in one shard hash.
+    ShardRecovery {
+        shard_id: ShardId,
+    },
     Worker {
         owned_agent_id: OwnedAgentId,
     },
@@ -1121,6 +1125,7 @@ impl KeyValueStorageNamespace {
     fn sql_name(&self) -> String {
         match self {
             Self::RunningWorkers => "running-workers".to_string(),
+            Self::ShardRecovery { shard_id } => format!("shard-recovery:{shard_id}"),
             Self::Worker { .. } => "worker".to_string(),
             // agent_id embedded so each agent's split status fields are an isolated key space
             // (per-agent `keys`/`del_many` select only that agent's rows).

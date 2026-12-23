@@ -11,7 +11,7 @@ import {
   InvocationContextLive,
 } from "../../host/InvocationContextClient.js"
 import { withCustomScopes } from "../customScope.js"
-import { returnsStream } from "../invocationContext.js"
+import { interruptOnCancellation, returnsStream } from "../invocationContext.js"
 import { nonEnumerableAliases } from "../nonEnumerableAliases.js"
 import { schemaShapesMatch } from "../schema-model/model.js"
 import { schemaGraphFromWit } from "../schema-model/wit.js"
@@ -118,6 +118,8 @@ export type TypedUnderlying<D extends ToolDefinition<any, any>> = TypedUnderlyin
 export interface TypedHandlerContext<D extends ToolDefinition<any, any>, Parameters> {
   /** Who caused the running invocation. The host is asked on first use. */
   readonly caller: Caller
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal
   readonly parameters: Parameters
   readonly stdin?: Stream.Stream<Uint8Array, MiddlewareError>
   readonly stdout?: <R2>(
@@ -174,6 +176,8 @@ export interface MiddlewareInvocation<Parameters> {
   readonly stderr?: StreamsWit.ToolOutputWriter
   /** Who caused the running invocation. The host is asked on first use. */
   readonly caller: Caller
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal
   readonly parameters: Parameters
 }
 
@@ -443,6 +447,7 @@ const typedHandler =
         get caller() {
           return invocation.caller
         },
+        signal: invocation.signal,
         parameters: invocation.parameters,
         stdin: invocation.stdin,
         stdout: body.model.stdout ? captureOutput("stdout") : undefined,
@@ -864,6 +869,7 @@ export const toolMiddlewareGuest = {
             get caller() {
               return invocationContext.caller
             },
+            signal: invocationContext.signal,
             parameters: decodedParameters,
           },
           "functionName",
@@ -902,7 +908,14 @@ export const toolMiddlewareGuest = {
       if (entry.layer)
         context = await runInScopes(Layer.buildWithScope(entry.layer, invocationScope))
       const result = await runInScopes(
-        Effect.provide(effect as Effect.Effect<Common.InvocationResult, MiddlewareError>, context),
+        Effect.provide(
+          interruptOnCancellation(
+            effect as Effect.Effect<Common.InvocationResult, MiddlewareError>,
+            invocationContext.signal,
+            { tag: "cancelled" } satisfies Common.ToolError,
+          ),
+          context,
+        ),
       )
       active = false
       const stdoutOutput = result.stdout ? ownership.own(result.stdout) : undefined
@@ -963,7 +976,6 @@ const underlyingError = (cause: unknown): MiddlewareError => {
     case "remote-agent-error":
     case "not-found":
     case "conflict":
-    case "cannot-cancel-running":
     case "reentrant-call":
     case "cancelled":
     case "resource-exhausted":
@@ -986,7 +998,6 @@ const exportMiddlewareError = (cause: MiddlewareErrorCause): Common.ToolError =>
     case "remote-internal-error":
     case "not-found":
     case "conflict":
-    case "cannot-cancel-running":
     case "reentrant-call":
       return { tag: "invalid-result", val: `${cause.tag}: ${cause.val}` }
     case "remote-agent-error":
@@ -994,7 +1005,7 @@ const exportMiddlewareError = (cause: MiddlewareErrorCause): Common.ToolError =>
     case "denied":
       return { tag: "constraint-violation", val: cause.val }
     case "cancelled":
-      return { tag: "constraint-violation", val: "underlying invocation was cancelled" }
+      return { tag: "cancelled" }
     case "resource-exhausted":
       return { tag: "constraint-violation", val: cause.val }
     default:

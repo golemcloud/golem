@@ -24,6 +24,7 @@ use super::{
     validate_value,
 };
 use crate::durable_host::schema_value_stream::StoreValueResolver;
+use crate::services::HasWorker;
 use golem_common::model::OplogIndex;
 
 pub(super) fn decode_typed_tool_value<Ctx: WorkerCtx>(
@@ -168,11 +169,104 @@ pub(super) fn decode_tool_result(
     }
 }
 
+fn unrequested_tool_cancellation() -> SerializableToolRpcError {
+    SerializableToolRpcError::RemoteInternalError(
+        "tool returned cancelled without its own committed cancel request".to_string(),
+    )
+}
+
+/// What a tool body that returned cancelled reports.
+pub enum ToolCancelledResult {
+    Decided(SerializableToolRpcError),
+    /// A completed replay reports what the terminal of the entity `Start` at `start_index`
+    /// records: the cancel request registry drops the requests of settled invocations, so it
+    /// cannot tell again whether the request was committed.
+    Recorded {
+        replay: crate::durable_host::replay_state::ReplayState,
+        oplog: Arc<dyn crate::services::oplog::Oplog>,
+        start_index: golem_common::model::OplogIndex,
+    },
+}
+
+impl ToolCancelledResult {
+    pub async fn resolve(self) -> Result<SerializableToolRpcError, WorkerExecutorError> {
+        let (replay, oplog, start_index) = match self {
+            Self::Decided(result) => return Ok(result),
+            Self::Recorded {
+                replay,
+                oplog,
+                start_index,
+            } => (replay, oplog, start_index),
+        };
+        use crate::services::oplog::OplogOps;
+        let rejection = unrequested_tool_cancellation();
+        let recorded = match replay.visible_terminal_entry(start_index).await? {
+            Some(golem_common::model::oplog::OplogEntry::End {
+                response: Some(response),
+                ..
+            }) => {
+                let response = oplog.download_payload(response).await.map_err(|error| {
+                    WorkerExecutorError::runtime(format!(
+                        "recorded tool terminal cannot be downloaded: {error}"
+                    ))
+                })?;
+                let response: HostResponseEntityInvocation =
+                    response.try_into().map_err(|actual| {
+                        WorkerExecutorError::unexpected_oplog_entry(
+                            start_index,
+                            "tool invocation terminal response",
+                            actual,
+                        )
+                    })?;
+                decode_tool_terminal(response)?
+            }
+            _ => return Ok(SerializableToolRpcError::Cancelled),
+        };
+        // Any other recorded result diverges at the exact terminal validation of the replay.
+        Ok(match recorded {
+            Err(recorded) if recorded == rejection => rejection,
+            _ => SerializableToolRpcError::Cancelled,
+        })
+    }
+}
+
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// Live, a tool body that returned cancelled reports `Cancelled` only when its own cancel
+    /// request is committed, and otherwise a rejection.
+    pub fn tool_cancelled_result(&self) -> ToolCancelledResult {
+        if self.state.store_replay_state.initial_entity_mode()
+            == Some(golem_common::model::entity::InvocationExecutionMode::ReplayingCompleted)
+            && let Some(start_index) = self.entity_parent_start_index()
+        {
+            return ToolCancelledResult::Recorded {
+                replay: self.state.replay_state.clone(),
+                oplog: self.state.oplog.clone(),
+                start_index,
+            };
+        }
+        ToolCancelledResult::Decided(
+            if self.cancel_scope().is_some_and(|scope| {
+                self.public_state
+                    .worker()
+                    .cancel_requests()
+                    .is_requested(&scope)
+            }) {
+                SerializableToolRpcError::Cancelled
+            } else {
+                unrequested_tool_cancellation()
+            },
+        )
+    }
+}
+
+/// Decodes a tool body's error, or `None` for [`ToolError::Cancelled`], whose report the caller
+/// resolves with [`DurableWorkerCtx::tool_cancelled_result`].
 pub(super) fn decode_guest_tool_error<Ctx: WorkerCtx>(
     error: ToolError,
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> SerializableToolRpcError {
+) -> Option<SerializableToolRpcError> {
     let error = match error {
+        ToolError::Cancelled => return None,
         ToolError::InvalidToolName(value) => SerializableToolError::InvalidToolName(value),
         ToolError::InvalidCommandPath(value) => SerializableToolError::InvalidCommandPath(value),
         ToolError::InvalidInput(value) => SerializableToolError::InvalidInput(value),
@@ -186,13 +280,13 @@ pub(super) fn decode_guest_tool_error<Ctx: WorkerCtx>(
                 }))
             }
             Err(_) => {
-                return SerializableToolRpcError::ProtocolError(
+                return Some(SerializableToolRpcError::ProtocolError(
                     "tool guest returned an invalid custom-error payload".to_string(),
-                );
+                ));
             }
         },
     };
-    SerializableToolRpcError::RemoteToolError(Box::new(error))
+    Some(SerializableToolRpcError::RemoteToolError(Box::new(error)))
 }
 
 pub(super) fn validate_declared_tool_error(

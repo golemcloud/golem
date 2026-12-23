@@ -68,15 +68,15 @@ func init() {
 	e.Handle(b.EphemeralOplog, func(_ *golem.Context[state], in b.OplogIn) uint32 { return oplogHeavy(in) })
 	r := b.RPC.Implement(func(id b.RPCID) *state { return &state{name: id.Name} })
 	r.Handle(b.RPCEcho, func(ctx *golem.Context[state], in b.EchoIn) string {
-		return b.Echo.MustCall(b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
+		return b.Echo.MustCall(ctx, b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
 	})
 	r.Handle(b.RPCLarge, func(ctx *golem.Context[state], in b.LargeInputIn) uint32 {
-		return b.Large.MustCall(b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
+		return b.Large.MustCall(ctx, b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
 	})
 	r.Handle(b.RPCCPU, func(ctx *golem.Context[state], in b.CPUIn) uint32 {
-		return b.CPU.MustCall(b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
+		return b.CPU.MustCall(ctx, b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
 	})
 	r.Handle(b.RPCOplog, func(ctx *golem.Context[state], in b.OplogIn) uint32 {
-		return b.Oplog.MustCall(b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
+		return b.Oplog.MustCall(ctx, b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
 	})
 }

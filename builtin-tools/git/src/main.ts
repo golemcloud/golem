@@ -134,7 +134,10 @@ async function credentials(
   }
 }
 
-const noReceivePackResend = NamedPolicy.named("git-push-no-resend", Policy.never())
+const noReceivePackResend = NamedPolicy.named(
+  "git-push-no-resend",
+  Policy.never(),
+)
   .priority(0xffffffff)
   .appliesWhen(Predicate.eq(Props.verb, "POST"));
 
@@ -1039,19 +1042,22 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
           };
         return mergeCommand(repo, ref, { ff, ffOnly, noFf, message });
       }),
-    pull: async ({
-      cwd,
-      workingDirectory,
-      remote,
-      refspecs,
-      ff,
-      ffOnly,
-      noFf,
-      rebase,
-      noRebase,
-      authentication: handle,
-    }) =>
-      withAuthentication(handle, async (auth) => {
+    pull: async (
+      {
+        cwd,
+        workingDirectory,
+        remote,
+        refspecs,
+        ff,
+        ffOnly,
+        noFf,
+        rebase,
+        noRebase,
+        authentication: handle,
+      },
+      context,
+    ) =>
+      withAuthentication(handle, context.signal, async (auth) => {
         if (rebase && noRebase)
           throw new Error("--rebase and --no-rebase are mutually exclusive");
         return pullCommand(
@@ -1064,29 +1070,32 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
             noFf,
             rebase: rebase ? true : noRebase ? false : undefined,
           },
-          wasiHttp,
+          wasiHttp(context.signal),
           auth,
         );
       }),
-    push: async ({
-      cwd,
-      workingDirectory,
-      remote,
-      refspecs,
-      setUpstream,
-      delete: deleting,
-      tags,
-      all,
-      force,
-      forceWithLease,
-      lease,
-      atomic,
-      authentication: handle,
-    }) =>
+    push: async (
+      {
+        cwd,
+        workingDirectory,
+        remote,
+        refspecs,
+        setUpstream,
+        delete: deleting,
+        tags,
+        all,
+        force,
+        forceWithLease,
+        lease,
+        atomic,
+        authentication: handle,
+      },
+      context,
+    ) =>
       // A lost receive-pack response may follow a successful remote update, and Git servers
       // do not deduplicate by idempotency key, so the host must not resend the POST.
       withRetryPolicy(noReceivePackResend, () =>
-        withAuthentication(handle, async (auth) =>
+        withAuthentication(handle, context.signal, async (auth) =>
           pushCommand(
             await repository(workingDirectory ?? [], cwd),
             remote,
@@ -1101,27 +1110,30 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
               lease,
               atomic,
             },
-            wasiHttp,
+            wasiHttp(context.signal),
             auth,
           ),
         ),
       ),
-    clone: async ({
-      cwd,
-      workingDirectory,
-      repository: url,
-      directory,
-      origin,
-      branch,
-      noCheckout,
-      singleBranch,
-      noSingleBranch,
-      depth,
-      tags,
-      noTags,
-      authentication: handle,
-    }) =>
-      withAuthentication(handle, async (auth) => {
+    clone: async (
+      {
+        cwd,
+        workingDirectory,
+        repository: url,
+        directory,
+        origin,
+        branch,
+        noCheckout,
+        singleBranch,
+        noSingleBranch,
+        depth,
+        tags,
+        noTags,
+        authentication: handle,
+      },
+      context,
+    ) =>
+      withAuthentication(handle, context.signal, async (auth) => {
         if (tags && noTags)
           throw new Error("--tags and --no-tags are mutually exclusive");
         if (singleBranch && noSingleBranch)
@@ -1142,29 +1154,32 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
             depth,
             tags: tags ? true : noTags ? false : undefined,
           },
-          wasiHttp,
+          wasiHttp(context.signal),
           auth,
         );
       }),
-    fetch: async ({
-      cwd,
-      workingDirectory,
-      remote,
-      refspecs,
-      all,
-      prune,
-      noPrune,
-      tags,
-      noTags,
-      force,
-      depth,
-      deepen,
-      unshallow,
-      append,
-      noWriteFetchHead,
-      authentication: handle,
-    }) =>
-      withAuthentication(handle, async (auth) => {
+    fetch: async (
+      {
+        cwd,
+        workingDirectory,
+        remote,
+        refspecs,
+        all,
+        prune,
+        noPrune,
+        tags,
+        noTags,
+        force,
+        depth,
+        deepen,
+        unshallow,
+        append,
+        noWriteFetchHead,
+        authentication: handle,
+      },
+      context,
+    ) =>
+      withAuthentication(handle, context.signal, async (auth) => {
         if (tags && noTags)
           throw new Error("--tags and --no-tags are mutually exclusive");
         if (prune && noPrune)
@@ -1184,7 +1199,7 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
             append,
             writeFetchHead: !noWriteFetchHead,
           },
-          wasiHttp,
+          wasiHttp(context.signal),
           auth,
         );
       }),
@@ -1256,15 +1271,18 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
           }),
       },
     ),
-    "ls-remote": async ({
-      cwd,
-      workingDirectory,
-      repository: remote,
-      heads,
-      tags,
-      symref,
-      authentication: handle,
-    }) => {
+    "ls-remote": async (
+      {
+        cwd,
+        workingDirectory,
+        repository: remote,
+        heads,
+        tags,
+        symref,
+        authentication: handle,
+      },
+      context,
+    ) => {
       let auth: Credentials | undefined;
       try {
         auth = await credentials(handle);
@@ -1274,17 +1292,29 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
           "authentication secret could not be decoded or revealed",
         );
       }
-      return guard(async () => {
-        const directory = await validatedCwd(workingDirectory ?? [], cwd);
-        let repo;
-        try {
-          repo = await repository([directory], cwd);
-        } catch (error) {
-          if ((error as { code?: string }).code !== "NotFoundError")
-            throw error;
-        }
-        return lsRemote(repo, remote, heads, tags, symref, wasiHttp, auth);
-      }, auth);
+      return guard(
+        async () => {
+          const directory = await validatedCwd(workingDirectory ?? [], cwd);
+          let repo;
+          try {
+            repo = await repository([directory], cwd);
+          } catch (error) {
+            if ((error as { code?: string }).code !== "NotFoundError")
+              throw error;
+          }
+          return lsRemote(
+            repo,
+            remote,
+            heads,
+            tags,
+            symref,
+            wasiHttp(context.signal),
+            auth,
+          );
+        },
+        auth,
+        context.signal,
+      );
     },
     init: async ({ cwd, workingDirectory, directory, initialBranch }) =>
       guard(async () => {
@@ -1467,6 +1497,7 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
 
 async function withAuthentication<T>(
   handle: Secret | undefined,
+  signal: AbortSignal,
   operation: (auth: Credentials | undefined) => Promise<T>,
 ) {
   let auth: Credentials | undefined;
@@ -1478,13 +1509,18 @@ async function withAuthentication<T>(
       "authentication secret could not be decoded or revealed",
     );
   }
-  return guard(() => operation(auth), auth);
+  return guard(() => operation(auth), auth, signal);
 }
 
-async function guard<T>(operation: () => Promise<T>, auth?: Credentials) {
+async function guard<T>(
+  operation: () => Promise<T>,
+  auth?: Credentials,
+  signal?: AbortSignal,
+) {
   try {
     return ok(await operation());
   } catch (error) {
+    signal?.throwIfAborted();
     return err(
       "git-error",
       redact(error instanceof Error ? error.message : String(error), auth),

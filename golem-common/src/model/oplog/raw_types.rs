@@ -862,6 +862,8 @@ pub enum AgentError {
     // The invocation was ended before it started, because it would wait for an invocation of
     // its agent that it descends from.
     ReentrantCall(String),
+    // The agent method ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl AgentError {
@@ -886,6 +888,7 @@ impl AgentError {
             Self::ReadOnlyViolation(_) => "Read-only agent method attempted a side effect",
             Self::PermissionDenied(message) => message,
             Self::ReentrantCall(message) => message,
+            Self::Cancelled => "Cancelled on request",
         }
     }
 

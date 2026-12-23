@@ -16,6 +16,7 @@
 
 package golem.runtime.guest
 
+import golem.concurrent.{CancellationController, InvocationCancellation}
 import golem.host.js.schema.JsTypedSchemaValue
 import golem.host.js.tool._
 import golem.host.{SchemaWireInterop, ToolWireInterop}
@@ -35,6 +36,7 @@ import golem.FutureInterop
 import scala.concurrent.Future
 import scala.scalajs.js
 import scala.scalajs.js.JSConverters._
+import scala.util.control.NonFatal
 import zio.blocks.async.*
 
 object ToolMiddlewareGuest {
@@ -93,7 +95,8 @@ object ToolMiddlewareGuest {
         ) match {
           case Left(error)    => rejectToolError(error)
           case Right(decoded) =>
-            val invocation = invoker match {
+            val signal     = decoded.context.signal
+            def invocation = invoker match {
               case ToolMiddlewareRegistry.ToolMiddlewareInvoker.Monomorphic(presented, _, handle) =>
                 ToolMiddlewareInvokerRuntime.invoke(
                   presented,
@@ -125,20 +128,30 @@ object ToolMiddlewareGuest {
             // the call returns. The outputs are forwarded first, while this call still holds the
             // host's caller.
             FutureInterop.toPromise(
-              invocation.flatMap {
-                case Right(result) => forwardOutputs(result, outputTargets)
-                case Left(error)   =>
-                  settleTargets(outputTargets).flatMap(_ =>
-                    Future.failed(
-                      js.JavaScriptException(
-                        ToolWireInterop.toolErrorToJs(ToolInvokeError.toWire(error))
+              InvocationCancellation
+                .run(signal) {
+                  try invocation
+                  catch { case NonFatal(error) => Future.failed(error) }
+                }
+                .recover {
+                  case error if CancellationController.isCancellation(signal, error) =>
+                    Left(ToolInvokeError.Cancelled)
+                }
+                .flatMap {
+                  case Right(result) => forwardOutputs(result, outputTargets)
+                  case Left(error)   =>
+                    settleTargets(outputTargets).flatMap(_ =>
+                      Future.failed(
+                        js.JavaScriptException(
+                          ToolWireInterop.toolErrorToJs(ToolInvokeError.toWire(error))
+                        )
                       )
                     )
-                  )
-              }.transform { result =>
-                decoded.context.end(result.toOption.exists(Guest.invocationResultHoldsStream))
-                result
-              }
+                }
+                .transform { result =>
+                  decoded.context.end(result.toOption.exists(Guest.invocationResultHoldsStream))
+                  result
+                }
             )
         }
     }
@@ -287,8 +300,7 @@ object ToolMiddlewareGuest {
                         case None           =>
                           val rpc = golem.runtime.rpc.host.WasmRpcApi.decodeRpcError(value)
                           rpc.kind match {
-                            case "not-found" | "conflict" | "cannot-cancel-running" | "reentrant-call" |
-                                "remote-agent-error" =>
+                            case "not-found" | "conflict" | "reentrant-call" | "remote-agent-error" =>
                               Future.failed(
                                 golem.runtime.rpc.AgentRpcException(golem.runtime.rpc.AgentRpcError.fromRpcError(rpc))
                               )
@@ -438,7 +450,7 @@ object ToolMiddlewareGuest {
       if (
         tag == "invalid-tool-name" || tag == "invalid-command-path" ||
         tag == "invalid-input" || tag == "constraint-violation" ||
-        tag == "invalid-result" || tag == "custom-error"
+        tag == "invalid-result" || tag == "cancelled" || tag == "custom-error"
       )
         Some(
           ToolInvokeError.fromWire(

@@ -36,7 +36,6 @@ const RPC_TAGS: ReadonlySet<string> = new Set(
     "resource-exhausted": true,
     conflict: true,
     cancelled: true,
-    "cannot-cancel-running": true,
     "reentrant-call": true,
   } satisfies Record<AgentHost.RpcError["tag"], true>),
 )
@@ -59,8 +58,6 @@ export const wrapHostThrow = (error: unknown): RemoteCallError => {
   switch (cause.tag) {
     case "cancelled":
       return { _tag: "RpcCancelled", reason: cause.val }
-    case "cannot-cancel-running":
-      return { _tag: "RpcCannotCancelRunning", reason: cause.val }
     case "reentrant-call":
       return { _tag: "RpcReentrantCall", reason: cause.val }
     default:
@@ -104,7 +101,8 @@ const borrowScopeCard = (
  *
  * Once `invokeAndAwait` is called, nothing is restored, even when it fails: the host may already
  * own the input. Interrupting the call aborts the signal of the host call, which drops it: the
- * host withdraws the invocation on a best-effort basis while it has not started.
+ * host withdraws the invocation on a best-effort basis while it has not started, and sends it a
+ * cancel request while it runs.
  */
 export const awaitInvocation = <R>(
   rpc: RpcConnection,

@@ -27,6 +27,5 @@ pub enum RpcCallOutcome {
     ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
-    CannotCancelRunning { details: String },
     ReentrantCall { details: String },
 }

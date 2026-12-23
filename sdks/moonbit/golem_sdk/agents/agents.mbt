@@ -123,6 +123,8 @@ pub(all) struct ConstructedAgent {
 ///|
 pub using @caller {
   type Caller,
+  type Cancelled,
+  type CancelSignal,
   type InvocationContext,
   type Principal,
   type PrincipalKind,

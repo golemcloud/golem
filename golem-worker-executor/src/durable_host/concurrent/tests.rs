@@ -212,6 +212,7 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
                 close_start_span: false,
                 function_type: DurableFunctionType::ReadRemote,
                 request_upload: PendingUpload::already_durable(),
+                cancellation_recorder: None,
                 span_finished: None,
                 span_observer: None,
                 trap_context: DurableCallTrapContext { retry_from: idx(4) },
@@ -818,6 +819,7 @@ async fn terminal_guard_torn_during_teardown_keeps_cleanup_but_no_marker() {
                 close_start_span: false,
                 function_type: DurableFunctionType::ReadLocal,
                 request_upload: PendingUpload::already_durable(),
+                cancellation_recorder: None,
                 span_finished: None,
                 span_observer: None,
                 trap_context: DurableCallTrapContext { retry_from: idx(1) },
@@ -1509,6 +1511,19 @@ impl InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, crate::services::oplog::OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(crate::services::oplog::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     async fn add(
         &self,
         entry: OplogEntry,
@@ -1889,6 +1904,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             close_start_span: false,
             function_type: DurableFunctionType::ReadRemote,
             request_upload: PendingUpload::already_durable(),
+            cancellation_recorder: None,
             span_finished: None,
             span_observer: Some(span_observer.clone()),
             trap_context: DurableCallTrapContext {
@@ -2504,6 +2520,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         close_start_span: false,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
+        cancellation_recorder: None,
         span_finished: None,
         span_observer: None,
         trap_context: DurableCallTrapContext { retry_from: idx(4) },
@@ -2515,6 +2532,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         close_start_span: false,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
+        cancellation_recorder: None,
         span_finished: None,
         span_observer: None,
         trap_context: DurableCallTrapContext { retry_from: idx(8) },

@@ -1,7 +1,12 @@
 import { expectTypeOf } from 'vitest';
-import { GetOplog } from '../src/host/oplog';
+import type { AwaitedRpcParameters as RawAwaitedRpcParameters } from 'golem:api/oplog@1.5.0';
+import { GetOplog, type PublicOplogEntry } from '../src/host/oplog';
 
 declare const oplog: GetOplog;
+
+expectTypeOf<
+  Extract<PublicOplogEntry, { tag: 'awaited-rpc' }>['val']
+>().toEqualTypeOf<RawAwaitedRpcParameters>();
 
 export async function checkSettlementFields(): Promise<void> {
   for (const { entry } of (await oplog.getNext()) ?? []) {

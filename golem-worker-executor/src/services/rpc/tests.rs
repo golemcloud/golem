@@ -258,7 +258,7 @@ fn typed_worker_failure_preserves_rpc_error_category() {
 #[test]
 fn cancelled_callee_is_the_same_permanent_error_before_and_after_acceptance() {
     let expected = RpcError::Cancelled {
-        details: "Invocation was cancelled before execution".to_string(),
+        details: "Invocation was cancelled".to_string(),
     };
     let finished = rpc_error_from_failure(InvocationFailure {
         kind: InvocationFailureKind::Execution as i32,
@@ -331,6 +331,12 @@ fn reentrant_call_and_a_full_pending_bound_keep_their_meaning_across_the_wire() 
             SerializableRpcError::RemoteInternalError { .. }
         ),
         "a guest and a recorded result see a full pending bound as a remote internal error"
+    );
+
+    let lost = reject(&WorkerExecutorError::AwaitedRpcReservationLost { agent_id });
+    assert!(
+        matches!(&lost, RpcError::ReservationLost { .. }),
+        "a lost reservation must stay distinct from an ambiguous internal error: {lost:?}"
     );
 }
 

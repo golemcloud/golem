@@ -1122,7 +1122,7 @@ describe('RPC client', () => {
       tag: 'agent',
       val: { valueNodes: [{ tag: 'f64-value', val: 3 }], root: 0 },
     });
-    triggered.cancel.mockRejectedValue({ tag: 'cannot-cancel-running', val: 'running' });
+    triggered.cancel.mockResolvedValue(true);
     const scheduled = fakeHostInvocation();
     scheduled.cancel.mockResolvedValue(true);
     rpc.trigger.mockResolvedValue(triggered);
@@ -1135,10 +1135,7 @@ describe('RPC client', () => {
     expect(added.id).toEqual(sdkInvocationMetadata().invocationId);
     await expect(added.status()).resolves.toBe('running');
     await expect(added.awaitResult()).resolves.toBe(3);
-    await expect(added.cancel()).rejects.toMatchObject({
-      name: 'RemoteCallError',
-      cause: { tag: 'cannot-cancel-running', details: 'running' },
-    });
+    await expect(added.cancel()).resolves.toBe(true);
 
     const pinged = await client.ping.schedule(at);
     expect(rpc.schedule).toHaveBeenCalledWith(at, 'ping', expect.anything());

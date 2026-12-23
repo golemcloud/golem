@@ -88,7 +88,7 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   const handles = yield* liftCliError(cli.invoke(handlesCallerRef, "invocationHandles"))
   yield* expectMatch(
     handles.stdout,
-    /completed:false:1:1:scheduled:true:cancelled:RpcCancelled:(running|waiting):RpcCannotCancelRunning:1/,
+    /completed:false:1:1:scheduled:true:cancelled:RpcCancelled:(running|waiting):true:1/,
     "Caller.invocationHandles: status, await, cancel, InvocationId.get and typed cancel failures",
   )
 })

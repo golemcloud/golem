@@ -123,6 +123,22 @@ describe('oplog checkpoint enrichment', async () => {
     expect(attributed.entry.tag).toBe('suspend');
   });
 
+  it('keeps the invocation and record kind of an awaited RPC entry', async () => {
+    const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
+    const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
+    const val = {
+      timestamp: { seconds: 1700000000n, nanoseconds: 0 },
+      invocationId: { highBits: 3n, lowBits: 4n },
+      recordKind: 'bound',
+    };
+    vi.mocked(rawEnrichOplogEntries).mockReturnValue([
+      { attribution: { tag: 'agent' }, entry: { tag: 'awaited-rpc', val } },
+    ]);
+
+    const [attributed] = await enrichOplogEntries(environmentId, agentId, [], 99n);
+    expect(attributed?.entry).toEqual({ tag: 'awaited-rpc', val });
+  });
+
   it('keeps both roles of the requester on the entries of control effects', async () => {
     const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
     const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');

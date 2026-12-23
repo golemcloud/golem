@@ -300,9 +300,6 @@ pub fn error_to_status(error: AgentError) -> Status {
                 worker_execution_error::Error::InvocationCancelled(_) => {
                     "Invocation Cancelled".to_string()
                 }
-                worker_execution_error::Error::CannotCancelRunningInvocation(_) => {
-                    "Cannot Cancel Running Invocation".to_string()
-                }
                 worker_execution_error::Error::FileSystemError(_) => {
                     "Failed accessing worker filesystem".to_string()
                 }
@@ -325,6 +322,10 @@ pub fn error_to_status(error: AgentError) -> Status {
                 worker_execution_error::Error::PendingBoundFull(err) => format!(
                     "Pending Bound Full: Agent ID = {:?}, Retry After = {}s",
                     err.agent_id, err.retry_after_seconds
+                ),
+                worker_execution_error::Error::AwaitedRpcReservationLost(err) => format!(
+                    "Awaited RPC Reservation Lost: Agent ID = {:?}",
+                    err.agent_id
                 ),
                 worker_execution_error::Error::ReentrantCall(err) => {
                     format!("Reentrant Call: {}", err.details)

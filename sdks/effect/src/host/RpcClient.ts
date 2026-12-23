@@ -31,7 +31,8 @@ export interface RpcConnection {
   readonly agentId: () => Promise<CoreTypes.AgentId>
   /**
    * Mirrors `wasm-rpc.invoke-and-await`. Aborting `signal` after the call started drops the
-   * call, which withdraws the invocation on a best-effort basis while it has not started.
+   * call, which withdraws the invocation on a best-effort basis while it has not started, and
+   * sends it a cancel request while it runs.
    */
   readonly invokeAndAwait: (
     methodName: string,

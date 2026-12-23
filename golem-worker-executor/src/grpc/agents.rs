@@ -362,6 +362,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await
     }
 
+    pub async fn relay_awaited_rpc_internal(
+        &self,
+        request: golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<golem::worker::awaited_rpc_relay_response::Result, WorkerExecutorError> {
+        crate::services::rpc::awaited_rpc::relay(&self.services, request).await
+    }
+
     pub(super) async fn cancel_invocation_internal(
         &self,
         request: CancelInvocationRequest,
@@ -443,6 +450,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         {
             return Ok(decided);
         }
+        // The generation that replaced a retired one took the decision, so it answers the lookup.
+        let current = worker.clone().unretired_generation().await;
+        let worker = Self::not_found_if_deleting(&worker, current).await?;
         // A deletion, even one that failed later and left the generation cached, can have
         // stopped its state actor. The lookup then fails, and the deletion answers instead.
         let lookup = match worker.try_lookup_invocation_result(&idempotency_key).await {
@@ -469,8 +479,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
-    /// Asks the worker to cancel under its instance lock: `true` when withdrawn, a typed error
-    /// when it is running, and `None` when it is neither pending nor running.
+    /// Asks the worker to cancel under its instance lock: `true` when withdrawn or when the
+    /// request of a running invocation is recorded, and `None` when it is neither pending nor
+    /// running.
     async fn cancel_decided(
         worker: &Arc<Worker<Ctx>>,
         idempotency_key: golem_common::model::InvocationId,
@@ -478,14 +489,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     ) -> Result<Option<bool>, WorkerExecutorError> {
         match Self::not_found_if_deleting(
             worker,
-            worker.cancel_invocation(idempotency_key, requester).await,
+            worker
+                .cancel_invocation_in_current_generation(idempotency_key, requester)
+                .await,
         )
         .await?
         {
             CancelInvocationOutcome::Withdrawn => Ok(Some(true)),
-            CancelInvocationOutcome::Running => {
-                Err(WorkerExecutorError::CannotCancelRunningInvocation)
-            }
+            CancelInvocationOutcome::Requested => Ok(Some(true)),
             CancelInvocationOutcome::NotPending => Ok(None),
         }
     }
