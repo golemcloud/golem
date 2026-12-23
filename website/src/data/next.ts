@@ -94,7 +94,7 @@ export const model = {
   policy: "Golem enforces the permissions you set for both.",
   permissions: `${learn}/concepts/permissions`,
   wait: {
-    title: "Wait weeks for approval. Continue on the next line.",
+    title: "Wait weeks for approval. Continue on the next line of code.",
     copy: "Your coding agent can write the whole workflow in one actor method. Golem can unload the actor while it waits, then resume the method with its local variables intact. When the agent adds a step, there’s no separate checkpoint code to keep in sync.",
   },
   blocks: [
