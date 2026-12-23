@@ -974,7 +974,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
         snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.periodic("5 seconds") })
         ```
 
-        Without `kind`, `Snapshot.custom(...)` and `Snapshot.multipart(...)` take `application`, because their save and restore strategies are custom code. `Snapshot.define(...)` takes `runtime-image`, because its schema derives the snapshot.
+        Without `kind`, `Snapshot.custom(...)` and `Snapshot.multipart(...)` take `application`, because their save and restore strategies are custom code. `Snapshot.define(...)` takes `application` when the implementation's `snapshot` strategy has a handwritten `save` or `restore`. `Snapshot.define(...)` with schema-shaped state or `Snapshot.ref()` takes `runtime-image`, because its schema derives the snapshot.
 
         An agent defined with `Snapshot.runtimeImage(...)` implements no `snapshot` strategy, so it cannot take a manual snapshot-based update. To support those updates as well, use `Snapshot.define({ schema, policy, kind: "runtime-image" })` or another definition with a strategy.
     </Tabs.Tab>
