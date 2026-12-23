@@ -680,7 +680,7 @@ the revision, and the revision stays the pin.
 
 | Dependency | Repository | Tag | Revision |
 |---|---|---|---|
-| Brush | `golemcloud/brush` | `golem-v4.2` | `138b05164399e55814f71e40ebd45a231a3dcff6` |
+| Brush | `golemcloud/brush` | `golem-v4.3` | `d750f220cea2a8e1f0ddba62df080b92922cdca0` |
 | Coreutils | `golemcloud/coreutils` | `golem-v2` | `a90e83807f50171501d5d8f7da29469543b42e83` |
 | sed | `golemcloud/sed` | `golem-v1` | `794cb2bc9b00ba17432fda74f1bc74d0965e46dc` |
 | jaq-json, jaq-core, jaq-std | `golemcloud/jaq` | `golem-v1` | `c26f142e19128acda39f0c6668b38a581193b388` |

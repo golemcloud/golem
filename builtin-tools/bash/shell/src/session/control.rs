@@ -253,6 +253,62 @@ mod tests {
         );
     }
 
+    /// Ctrl+C while `read` waits for input runs the INT trap at once, as in bash. A trap that
+    /// exits ends the shell with its status, though no more input comes.
+    #[test]
+    fn a_cancel_runs_the_int_trap_while_read_waits_and_the_trap_can_exit() {
+        let run = session(vec![
+            Input("trap 'echo caught; exit 43' INT\n"),
+            Input("read x\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+        ]);
+        assert_eq!((run.code, run.stdout.as_str()), (43, "$ $ caught\n"));
+    }
+
+    /// Ctrl+C while `read` waits for input runs the INT trap at once, as in bash. A trap that
+    /// returns lets `read` go on: `read` then sets `x` to the line sent after the cancel, over
+    /// the trap's value, and its status is 0.
+    #[test]
+    fn a_cancel_runs_the_int_trap_while_read_waits_and_read_goes_on() {
+        let run = session(vec![
+            Input("trap 'echo caught; x=from-trap' INT\n"),
+            Input("read x; echo \"after-read=$? x=$x\"\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("hello\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ caught\nafter-read=0 x=hello\n$ ", "exit\n")
+        );
+    }
+
+    /// A `read -t` deadline that passes while the INT trap runs ends `read` when the trap
+    /// returns, as in bash, though input waits: `read` keeps the part of the line that it read,
+    /// its status is 142, and the shell runs the waiting input as the next command.
+    #[test]
+    fn a_read_deadline_that_passes_while_the_int_trap_runs_ends_read() {
+        let mut steps = vec![
+            Input("trap 'sleep 3' INT; read -t 1 x; echo \"after-read=$? x=$x\"\n"),
+            Wait,
+            Input("hel"),
+            Wait,
+            Control(ControlItem::Cancel),
+        ];
+        steps.extend((0..13).map(|_| Wait));
+        steps.push(Input("echo next\n"));
+        steps.extend((0..25).map(|_| Wait));
+        steps.push(Input("exit\n"));
+        let run = session(steps);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ after-read=142 x=hel\n$ next\n$ ", "exit\n")
+        );
+    }
+
     /// A bound tool whose call never ends; it records when the shell drops the call.
     struct Waiting(Arc<AtomicBool>);
 

@@ -386,7 +386,7 @@ dependencies = [
 [[package]]
 name = "brush-builtins"
 version = "0.2.0"
-source = "git+https://github.com/golemcloud/brush?rev=138b05164399e55814f71e40ebd45a231a3dcff6#138b05164399e55814f71e40ebd45a231a3dcff6"
+source = "git+https://github.com/golemcloud/brush?rev=d750f220cea2a8e1f0ddba62df080b92922cdca0#d750f220cea2a8e1f0ddba62df080b92922cdca0"
 dependencies = [
  "brush-core",
  "brush-parser",
@@ -410,7 +410,7 @@ dependencies = [
 [[package]]
 name = "brush-core"
 version = "0.5.0"
-source = "git+https://github.com/golemcloud/brush?rev=138b05164399e55814f71e40ebd45a231a3dcff6#138b05164399e55814f71e40ebd45a231a3dcff6"
+source = "git+https://github.com/golemcloud/brush?rev=d750f220cea2a8e1f0ddba62df080b92922cdca0#d750f220cea2a8e1f0ddba62df080b92922cdca0"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -448,7 +448,7 @@ dependencies = [
 [[package]]
 name = "brush-parser"
 version = "0.4.0"
-source = "git+https://github.com/golemcloud/brush?rev=138b05164399e55814f71e40ebd45a231a3dcff6#138b05164399e55814f71e40ebd45a231a3dcff6"
+source = "git+https://github.com/golemcloud/brush?rev=d750f220cea2a8e1f0ddba62df080b92922cdca0#d750f220cea2a8e1f0ddba62df080b92922cdca0"
 dependencies = [
  "bon",
  "cached",
