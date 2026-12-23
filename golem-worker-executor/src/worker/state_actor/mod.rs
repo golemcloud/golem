@@ -1973,19 +1973,21 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
+    /// Fails when a deletion has stopped the actor: a pinned caller can still hold the worker.
     pub async fn begin_invocation_admission(
         &self,
         invocation: &AgentInvocation,
         evidence: Option<VerifiedAwaitedRpc>,
     ) -> Result<Arc<InvocationAdmission>, WorkerExecutorError> {
         self.commit
-            .run_status_job(|done| StatusJob::BeginInvocationAdmission {
+            .try_run_status_job(|done| StatusJob::BeginInvocationAdmission {
                 invocation: Box::new(invocation.clone()),
                 evidence,
                 release: self.commit.status_jobs.clone(),
                 done,
             })
             .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Worker state actor stopped"))?
     }
 
     pub async fn reserve_awaited_rpc(
@@ -2017,12 +2019,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         output: AgentInvocationOutput,
     ) -> Result<InvocationObservation, WorkerExecutorError> {
         self.commit
-            .run_status_job(|done| StatusJob::ObserveInvocation {
+            .try_run_status_job(|done| StatusJob::ObserveInvocation {
                 admission,
                 output: Box::new(output),
                 done,
             })
             .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Worker state actor stopped"))?
     }
 
     pub async fn cancel_awaited_rpc(

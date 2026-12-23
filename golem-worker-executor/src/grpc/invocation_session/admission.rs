@@ -305,6 +305,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         awaited_rpc_proof.as_ref(),
                         rpc_origin.as_ref(),
                     )
+                    .await;
+                let invocation_admission = worker
+                    .deleted_incarnation_as_not_found(expected_fingerprint, invocation_admission)
                     .await?;
                 let retained_origin = if request.allow_streams
                     && request.origin_invocation.is_some()

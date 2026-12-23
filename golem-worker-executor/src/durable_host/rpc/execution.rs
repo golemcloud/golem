@@ -37,6 +37,9 @@ use crate::worker::target::ResolvedTarget;
 use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
+use golem_api_grpc::proto::golem::worker::{
+    AwaitedRpcRelayRequest, awaited_rpc_relay_request, awaited_rpc_relay_response,
+};
 use golem_common::base_model::InvocationAncestors;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::AgentId;
@@ -56,6 +59,7 @@ use golem_common::model::durable_stream::StreamRegistrationInvocation;
 use golem_common::model::durable_stream::StreamSessionKey;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::invocation_context::SpanId;
+use golem_common::model::oplog::AwaitedRpcProof;
 use golem_common::model::oplog::HostPayloadPair;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitResult;
 use golem_common::schema::schema_value::SchemaValue;
@@ -257,6 +261,30 @@ pub fn known_fresh_dispatch_allowed(is_live: bool, is_ephemeral: bool) -> bool {
     is_live && is_ephemeral
 }
 
+/// Reserves the call at its target before a dispatch with `proof`. The reservation is idempotent,
+/// so each attempt repeats it, and its failure is the failure of the attempt.
+async fn reserve_awaited_rpc(
+    rpc: &dyn Rpc,
+    target: &OwnedAgentId,
+    proof: &AwaitedRpcProof,
+) -> Result<(), InternalRpcError> {
+    let reserved = rpc
+        .relay_awaited_rpc(AwaitedRpcRelayRequest {
+            agent_id: Some(target.agent_id.into()),
+            environment_id: Some(target.environment_id.into()),
+            operation: Some(awaited_rpc_relay_request::Operation::Reserve(
+                proof.clone().into(),
+            )),
+        })
+        .await?;
+    match reserved {
+        awaited_rpc_relay_response::Result::Reserved(_) => Ok(()),
+        _ => Err(InternalRpcError::ProtocolError {
+            details: "awaited RPC reservation returned no durable receipt".to_string(),
+        }),
+    }
+}
+
 pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
     activity: Option<crate::worker::suspension::RpcActivity>,
     rpc: Arc<dyn Rpc>,
@@ -277,7 +305,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
     expected_callee_fingerprint: Option<AgentFingerprint>,
     initial_freshness_disposition: InvocationFreshnessDisposition,
     scope_card: Option<ScopeCard>,
-    awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
+    awaited_rpc_proof: Option<AwaitedRpcProof>,
 ) -> RpcTask {
     let first_dispatch = Arc::new(std::sync::atomic::AtomicBool::new(
         initial_freshness_disposition == InvocationFreshnessDisposition::KnownFresh,
@@ -348,6 +376,12 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                 } else {
                     (None, expected_callee_fingerprint)
                 };
+
+            if let Some(proof) = &awaited_rpc_proof {
+                reserve_awaited_rpc(rpc.as_ref(), &remote_target.owned_agent_id, proof)
+                    .await
+                    .map_err(RpcTaskError::Rpc)?;
+            }
 
             let invocation = rpc.invoke_and_await(
                 remote_target,
@@ -470,7 +504,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
     ancestors: InvocationAncestors,
-    awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
+    awaited_rpc_proof: Option<AwaitedRpcProof>,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -595,7 +629,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
     ancestors: InvocationAncestors,
-    awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
+    awaited_rpc_proof: Option<AwaitedRpcProof>,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
@@ -639,6 +673,13 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                 } else {
                     None
                 };
+                if let Some(proof) = &awaited_rpc_proof
+                    && let Err(error) =
+                        reserve_awaited_rpc(rpc.as_ref(), &remote_target.owned_agent_id, proof)
+                            .await
+                {
+                    return Ok(Err(error));
+                }
                 let (accepted_inputs, acceptance) = tokio::sync::oneshot::channel();
                 let result = await_streaming_rpc_acceptance(
                     &params.streams,

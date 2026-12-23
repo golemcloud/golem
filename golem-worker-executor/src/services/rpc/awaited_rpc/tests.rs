@@ -280,9 +280,11 @@ async fn dispatch_proof_requires_committed_binding_and_bracketed_live_epoch() {
         ] {
             epochs.0.lock().unwrap().extend(observations);
             assert!(
-                validate_dispatch(&services, &proof, origin.as_ref())
-                    .await
-                    .is_err()
+                matches!(
+                    validate_dispatch(&services, &proof, origin.as_ref()).await,
+                    Err(WorkerExecutorError::ShardingNotReady)
+                ),
+                "a moving source shard is retryable, unlike a proof mismatch"
             );
             assert!(epochs.0.lock().unwrap().is_empty());
         }
@@ -500,7 +502,7 @@ async fn cancellation_proof_requires_its_own_committed_terminal_intent() {
             epochs.0.lock().unwrap().extend(observations);
             assert!(matches!(
                 validate_cancellation(&services, &cancellation).await,
-                Err(WorkerExecutorError::InvalidRequest { .. })
+                Err(WorkerExecutorError::ShardingNotReady)
             ));
             assert!(epochs.0.lock().unwrap().is_empty());
         }

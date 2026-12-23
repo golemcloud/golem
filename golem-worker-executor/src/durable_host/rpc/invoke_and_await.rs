@@ -40,9 +40,6 @@ use crate::services::rpc::RpcError as InternalRpcError;
 use crate::services::rpc::awaited_rpc::read_binding;
 use crate::services::{HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
-use golem_api_grpc::proto::golem::worker::{
-    AwaitedRpcRelayRequest, awaited_rpc_relay_request, awaited_rpc_relay_response,
-};
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -346,7 +343,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     .await?;
 
     let prepared = call.prepared();
-    let (worker, rpc, source, caller, shard_service, source_mode) =
+    let (worker, source, caller, shard_service, source_mode) =
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
             let worker = ctx.public_state.worker();
@@ -357,7 +354,6 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
             };
             (
                 worker,
-                ctx.rpc(),
                 source,
                 ctx.outgoing_caller(),
                 ctx.state.shard_service.clone(),
@@ -421,6 +417,9 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                 "awaited RPC dispatch differs from its committed binding"
             )));
         }
+        // From here a drop goes through the state actor, which orders it after a queued binding.
+        // The recorder reads the binding from the history, because the index is not known yet.
+        handle.set_cancellation_recorder(worker.rpc_cancellation_recorder(None));
         let binding_index = worker
             .bind_awaited_rpc(binding)
             .await
@@ -436,27 +435,11 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
             .shard_epochs
             .get(&shard)
             .ok_or_else(|| handle.trap(anyhow::anyhow!("awaited RPC source lost its shard")))?;
-        let proof = AwaitedRpcProof {
+        Some(AwaitedRpcProof {
             source,
             binding_index,
             source_epoch,
-        };
-        let reserved = rpc
-            .relay_awaited_rpc(AwaitedRpcRelayRequest {
-                agent_id: Some(call.remote_agent_id().agent_id.into()),
-                environment_id: Some(call.remote_agent_id().environment_id.into()),
-                operation: Some(awaited_rpc_relay_request::Operation::Reserve(
-                    proof.clone().into(),
-                )),
-            })
-            .await
-            .map_err(|error| handle.trap(anyhow::anyhow!(error)))?;
-        if !matches!(reserved, awaited_rpc_relay_response::Result::Reserved(_)) {
-            return Err(handle.trap(anyhow::anyhow!(
-                "awaited RPC reservation returned no durable receipt"
-            )));
-        }
-        Some(proof)
+        })
     } else {
         None
     };

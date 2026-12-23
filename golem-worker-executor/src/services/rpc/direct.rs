@@ -845,6 +845,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
             let admission = worker
                 .begin_invocation_admission(&invocation, awaited_rpc_proof.as_ref(), None)
+                .await;
+            let admission = worker
+                .deleted_incarnation_as_not_found(expected_callee_fingerprint, admission)
                 .await?;
             let output = worker
                 .invoke_and_await_pinned(invocation, expected_callee_fingerprint, admission, || {
@@ -1030,6 +1033,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         let origin = crate::grpc::capture_rpc_origin(&start)?;
         let admission = worker
             .begin_invocation_admission(&invocation, awaited_rpc_proof.as_ref(), origin.as_ref())
+            .await;
+        let admission = worker
+            .deleted_incarnation_as_not_found(Some(expected_callee_fingerprint), admission)
             .await?;
         let (acceptance_committed, accepted) = tokio::sync::oneshot::channel();
         let descriptor = crate::grpc::capture_session_acceptance(

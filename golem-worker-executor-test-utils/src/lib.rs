@@ -11693,6 +11693,8 @@ pub struct HeldCancelRpc {
     lost_replies: Arc<AtomicUsize>,
     delay_dispatch: Arc<AtomicBool>,
     delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
+    hold_reservation: Arc<AtomicBool>,
+    reservation_held: Arc<AtomicBool>,
 }
 
 type DelayedAwaitedDispatch =
@@ -11706,6 +11708,8 @@ pub struct HeldCancels {
     lost_replies: Arc<AtomicUsize>,
     delay_dispatch: Arc<AtomicBool>,
     delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
+    hold_reservation: Arc<AtomicBool>,
+    reservation_held: Arc<AtomicBool>,
 }
 
 impl HeldCancels {
@@ -11718,6 +11722,8 @@ impl HeldCancels {
             lost_replies: self.lost_replies.clone(),
             delay_dispatch: self.delay_dispatch.clone(),
             delayed_dispatch: self.delayed_dispatch.clone(),
+            hold_reservation: self.hold_reservation.clone(),
+            reservation_held: self.reservation_held.clone(),
         })
     }
 
@@ -11739,6 +11745,15 @@ impl HeldCancels {
     /// Retains the next proof-bearing scalar dispatch even if its caller drops the await.
     pub fn delay_next_dispatch(&self) {
         self.delay_dispatch.store(true, Ordering::SeqCst);
+    }
+
+    /// Never sends the next reservation: it stays pending until its caller drops the call.
+    pub fn hold_next_reservation(&self) {
+        self.hold_reservation.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_held_reservation(&self) -> bool {
+        self.reservation_held.load(Ordering::SeqCst)
     }
 
     pub fn has_delayed_dispatch(&self) -> bool {
@@ -11768,6 +11783,18 @@ impl Rpc for HeldCancelRpc {
         golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
         WorkerExecutorError,
     > {
+        let reservation = matches!(
+            request.operation,
+            Some(
+                golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Reserve(
+                    _
+                )
+            )
+        );
+        if reservation && self.hold_reservation.swap(false, Ordering::SeqCst) {
+            self.reservation_held.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         let cancellation = matches!(
             request.operation,
             Some(

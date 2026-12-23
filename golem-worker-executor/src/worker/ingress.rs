@@ -86,11 +86,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         binding: Box<golem_common::model::oplog::AwaitedRpcBinding>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
         let guard = self.lock_non_stopping_worker_owned().await;
-        guard.ensure_not_deleting().map_err(|_| {
-            WorkerExecutorError::invalid_request(
-                "Cannot reserve an invocation on a deleting worker",
-            )
-        })?;
+        guard
+            .ensure_not_deleting()
+            .map_err(|_| WorkerExecutorError::invalid_request("Worker is being deleted"))?;
         self.state_actor.reserve_awaited_rpc(binding, guard).await
     }
 
@@ -120,7 +118,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    /// `None` resolves a previously dispatched incomplete call from retained history.
+    /// `None` resolves the binding, if the call has one, from retained history.
     pub fn rpc_cancellation_recorder(
         self: &Arc<Self>,
         expected_binding: Option<OplogIndex>,

@@ -126,13 +126,6 @@ pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
         .map_err(|_| WorkerExecutorError::ShardingNotReady)?;
     deps.shard_service()
         .check_admission(&binding.target.agent_id)?;
-    if let Some(worker) = deps.active_agents().try_get(&binding.target).await
-        && worker.answers_as_deleted().await
-    {
-        return Err(WorkerExecutorError::worker_not_found(
-            binding.target.agent_id,
-        ));
-    }
     let acquired = crate::worker::Worker::get_exact_existing_suspended_for_response(
         deps,
         &binding.target,
@@ -160,7 +153,11 @@ pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
                 as i32,
         ))
     } else {
-        worker.reserve_awaited_rpc(binding).await?;
+        let fingerprint = binding.target_fingerprint;
+        let reserved = worker.reserve_awaited_rpc(binding).await;
+        worker
+            .deleted_incarnation_as_not_found(Some(fingerprint), reserved)
+            .await?;
         Ok(RelayResult::Reserved(
             golem_schema::proto::golem::common::Empty {},
         ))
@@ -169,6 +166,7 @@ pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
 
 /// Evidence captured from committed storage between two authoritative epoch reads.
 /// Construction stays here; target admission must still check its current reservation.
+/// An epoch mismatch is retryable: the source's shard may be moving.
 pub struct VerifiedAwaitedRpc {
     pub binding: Box<AwaitedRpcBinding>,
 }
@@ -208,7 +206,7 @@ async fn validate_reservation(
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     if before != Some(proof.source_epoch) {
-        return Err(invalid_proof());
+        return Err(WorkerExecutorError::ShardingNotReady);
     }
     let entries = read_retained_oplog_evidence(
         deps,
@@ -225,7 +223,7 @@ async fn validate_reservation(
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     if after != before {
-        return Err(invalid_proof());
+        return Err(WorkerExecutorError::ShardingNotReady);
     }
     Ok(VerifiedAwaitedRpc { binding })
 }
@@ -242,7 +240,7 @@ async fn validate_cancellation(
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     if before != Some(proof.source_epoch) {
-        return Err(invalid_proof());
+        return Err(WorkerExecutorError::ShardingNotReady);
     }
     let pointer = read_retained_oplog_evidence(
         deps,
@@ -293,7 +291,7 @@ async fn validate_cancellation(
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     if after != before {
-        return Err(invalid_proof());
+        return Err(WorkerExecutorError::ShardingNotReady);
     }
     Ok(VerifiedDroppedRpc { binding })
 }

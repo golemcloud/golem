@@ -1788,6 +1788,79 @@ async fn the_caller_settles_after_the_drop_intent_commits_without_the_target_ans
     Ok(())
 }
 
+/// The caller drops an awaited call that is bound but not yet reserved at its target. The drop
+/// still carries the binding, and its acknowledgement leaves nothing of the call in the status.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_call_dropped_during_its_reservation_cancels_through_its_binding(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    held.release();
+    held.hold_next_reservation();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let callee_name = "idiom-reserving-callee";
+    let callee_key = agent_key!("RpcBlockingCounter", callee_name);
+    executor
+        .start_agent(&component.id, callee_key.clone())
+        .await?;
+    let caller_key = agent_key!("CancelTester", "idiom-reserving-caller");
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let promise = create_promise(&executor, &component, &callee_key).await?;
+    let drop_after = create_promise(&executor, &component, &caller_key).await?;
+
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &caller_key,
+            &IdempotencyKey::fresh(),
+            "drop_cooperative_call_when_released",
+            crate::raw_params(vec![
+                callee_name.to_string().to_value(),
+                promise,
+                4u64.to_value(),
+                drop_after.clone(),
+            ]),
+        )
+        .await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while !held.has_held_reservation() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    executor
+        .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+        .await?;
+
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while cancel_ack_count(&executor, &caller).await.unwrap() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the drop recorded no cancellation intent for its binding"))?;
+    let status = executor.attached_agent_status(&caller.agent_id).await?;
+    assert!(status.awaited_rpc.bindings.is_empty());
+    assert!(status.awaited_rpc.pending_cancellations.is_empty());
+    assert_eq!(
+        get_value(&executor, &component, &callee_key).await?,
+        0,
+        "the call was never dispatched"
+    );
+    Ok(())
+}
+
 /// The caller drops an awaited call, and its shard moves while the drop's `Cancelled` waits to be
 /// appended. With no buffered entries allowed, the append itself commits and meets the fence, and
 /// the caller leaves this executor instead of staying resident as a stale writer.
