@@ -54,7 +54,7 @@ enum Phase {
 
 /// The delivery of one invocation's cancel request, shared by the futures of `cancel-requested`
 /// that the invocation's guest code takes.
-pub(super) struct CancelDelivery {
+pub struct CancelDelivery {
     scope: InvocationCancelScope,
     requests: Arc<CancelRequests>,
     replay_state: ReplayState,
@@ -85,7 +85,7 @@ enum BarrierSlot {
 }
 
 impl CancelDelivery {
-    pub(super) fn new<Ctx: crate::workerctx::WorkerCtx>(
+    pub fn new<Ctx: crate::workerctx::WorkerCtx>(
         scope: InvocationCancelScope,
         ctx: &super::DurableWorkerCtx<Ctx>,
     ) -> Option<Self> {
@@ -142,7 +142,7 @@ impl CancelDelivery {
     }
 
     /// Closes the delivery: a request that has not reached the guest code no longer does.
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         self.phase.send_if_modified(|phase| {
             let open = *phase == Phase::Open;
             if open {
@@ -158,7 +158,7 @@ impl CancelDelivery {
     /// Completes once the request reached the guest code, and delivers it while the Store polls
     /// it. It completes in its first poll when the request already reached the guest code, and
     /// never completes after the delivery closed.
-    pub(super) fn delivered(
+    pub fn delivered(
         self: &Arc<Self>,
     ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static {
         let delivery = self.clone();

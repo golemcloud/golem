@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OwnedMutexGuard;
 
 const EPOCH: &str = "epoch";
@@ -23,8 +23,8 @@ const CLAIM_ATTEMPTS: usize = 8;
 pub struct RecoveryIndex {
     storage: Arc<dyn KeyValueStorage + Send + Sync>,
     locks: StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>,
-    pub(super) supervisor_started: AtomicBool,
-    pub(super) changed: tokio::sync::Notify,
+    supervisor_started: AtomicBool,
+    changed: tokio::sync::Notify,
 }
 
 /// Serializes one agent's membership changes, including storage retries, across worker shells.
@@ -78,8 +78,26 @@ impl RecoveryIndex {
         })
     }
 
-    pub(crate) fn notify(&self) {
+    pub fn notify(&self) {
         self.changed.notify_one();
+    }
+
+    /// Completes at the next [`Self::notify`], at once when one arrived since the last wait.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    /// Runs `spawn` unless a supervisor already runs. `spawn` returns whether it started one;
+    /// after a failed start a later call tries again. Returns whether a supervisor runs.
+    pub fn ensure_supervisor(&self, spawn: impl FnOnce() -> bool) -> bool {
+        if self.supervisor_started.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        let started = spawn();
+        if !started {
+            self.supervisor_started.store(false, Ordering::Release);
+        }
+        started
     }
 
     /// The caller must capture this epoch from its live owned assignment, not from storage.

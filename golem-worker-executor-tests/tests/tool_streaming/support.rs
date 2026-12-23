@@ -1121,7 +1121,7 @@ pub(super) const ENTITY_INVOKE_FN: &str = "golem::entity::invoke";
 
 /// The host function that writes one chunk of a tool's output stream.
 pub(super) const TOOL_OUTPUT_WRITE_FN: &str = "golem::tool::streams::tool-output-writer::write";
-pub(super) const TOOL_OUTPUT_FAIL_FN: &str = "golem::tool::streams::tool-output-writer::fail";
+pub const TOOL_OUTPUT_FAIL_FN: &str = "golem::tool::streams::tool-output-writer::fail";
 
 /// The host function that generates a durable idempotency key.
 pub(super) const IDEMPOTENCY_KEY_FN: &str = "golem::api::generate_idempotency-key";
@@ -1466,7 +1466,7 @@ pub(super) fn nearest_entity_body(
 
 /// Checks that the entity body at `body` received a cooperative cancellation and returned: it has
 /// one terminal, an `End` whose tool terminal reports cancellation. Returns the index of the `End`.
-pub(super) fn assert_cooperatively_cancelled_tool_body(
+pub fn assert_cooperatively_cancelled_tool_body(
     oplog: &[PublicOplogEntryWithIndex],
     body: OplogIndex,
 ) -> OplogIndex {
@@ -1490,7 +1490,7 @@ pub(super) fn assert_cooperatively_cancelled_tool_body(
 /// remain incomplete, and every invocation finishes once. HTTP upload cleanup may complete
 /// successfully after the guest drops its request-body writer, when `allow_completed_upload`
 /// is set. Returns the index of the body's `End`.
-pub(super) fn assert_cancelled_open_call_history(
+pub fn assert_cancelled_open_call_history(
     oplog: &[PublicOplogEntryWithIndex],
     body: OplogIndex,
     open_call: OplogIndex,

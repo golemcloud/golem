@@ -652,7 +652,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 
     /// Classifies an unfinished sibling only after disposing Store-owned futures and locks.
     /// Its execution entry stays in flight so overlapping failure bookkeeping includes it.
-    pub(super) async fn stop_busy_invocation_without_driving(
+    pub async fn stop_busy_invocation_without_driving(
         &mut self,
         invocation: BusyInvocation<Ctx>,
     ) -> CommandOutcome {

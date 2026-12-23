@@ -445,7 +445,7 @@ impl OwnerToolOperations {
         }
     }
 
-    pub(crate) fn has_children(&self, parent: &OwnerInvocationId) -> bool {
+    pub fn has_children(&self, parent: &OwnerInvocationId) -> bool {
         self.state
             .lock()
             .unwrap()

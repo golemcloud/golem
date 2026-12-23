@@ -420,7 +420,7 @@ fn kind(kind: InvocationKindArg) -> InvocationKind {
 
 /// The invocation after a cancel. The API answers `202` when it recorded a cancel request for a
 /// started invocation, which the generated client reports as an error case.
-pub(crate) fn cancel_answer(
+pub fn cancel_answer(
     answer: Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>>,
 ) -> Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>> {
     match answer {
@@ -432,7 +432,7 @@ pub(crate) fn cancel_answer(
 }
 
 /// Whether the invocation has ended: no later state follows.
-pub(crate) fn is_terminal(state: &InvocationState) -> bool {
+pub fn is_terminal(state: &InvocationState) -> bool {
     matches!(
         state,
         InvocationState::Completed

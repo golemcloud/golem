@@ -159,7 +159,7 @@ impl InvocationListEntry {
 /// Whether the agent exited or failed for good: it runs no more code, so its running invocation
 /// has failed and a cancel request of it would reach nothing. A failure during recovery is not
 /// final.
-pub(crate) fn runs_no_more(status: &AgentStatusRecord) -> bool {
+pub fn runs_no_more(status: &AgentStatusRecord) -> bool {
     match status.status {
         AgentStatus::Failed => status.last_error_kind != Some(OplogErrorKind::Recovery),
         AgentStatus::Exited => true,

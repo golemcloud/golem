@@ -180,7 +180,7 @@ pub(crate) fn fresh_fork_target(source: &OwnedAgentId) -> OwnedAgentId {
 
 /// An executor whose durable streaming RPC goes through the worker service, and the evidence of
 /// the sessions that the worker service forwarded.
-pub(crate) struct RemoteStreamingRpc {
+pub struct RemoteStreamingRpc {
     pub executor: TestWorkerExecutor,
     pub evidence: Arc<RemoteRpcEvidence>,
 }
@@ -195,7 +195,7 @@ pub(crate) async fn start_with_remote_streaming_rpc(
 
 /// As [`start_with_remote_streaming_rpc`], with `overrides`. Their `wrap_rpc` wraps the RPC
 /// service that sends durable streaming invocations through the worker service.
-pub(crate) async fn start_with_remote_streaming_rpc_overrides(
+pub async fn start_with_remote_streaming_rpc_overrides(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     overrides: TestExecutorOverrides,

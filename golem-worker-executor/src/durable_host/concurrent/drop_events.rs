@@ -20,10 +20,10 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::model::entity::OwnerRuntime;
 
-pub(crate) type CancellationReceipt = Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>;
+pub type CancellationReceipt = Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>;
 
 /// One terminal operation and receipt, retained even when its drain is dropped.
-pub(crate) struct CancellationRecorder {
+pub struct CancellationRecorder {
     submit: Box<dyn Fn(OplogEntry) -> CancellationReceipt + Send + Sync>,
     receipt: std::sync::OnceLock<CancellationReceipt>,
 }
@@ -37,7 +37,7 @@ impl std::fmt::Debug for CancellationRecorder {
 }
 
 impl CancellationRecorder {
-    pub(crate) fn new(
+    pub fn new(
         submit: impl Fn(OplogEntry) -> CancellationReceipt + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -46,7 +46,7 @@ impl CancellationRecorder {
         })
     }
 
-    pub(crate) fn record(&self, entry: OplogEntry) -> CancellationReceipt {
+    pub fn record(&self, entry: OplogEntry) -> CancellationReceipt {
         self.receipt.get_or_init(|| (self.submit)(entry)).clone()
     }
 }
@@ -152,7 +152,7 @@ pub struct DroppedCall {
     pub(super) start_idx: OplogIndex,
     pub(super) function_type: DurableFunctionType,
     pub(super) request_upload: PendingUpload,
-    pub(super) cancellation_recorder: Option<Arc<CancellationRecorder>>,
+    pub cancellation_recorder: Option<Arc<CancellationRecorder>>,
     pub(super) entity_admission: bool,
     /// The guest dropped the call before its host function registered the span it closes on
     /// cancellation, and no span observer owns the span that its `Start` opened. The
@@ -366,13 +366,13 @@ impl AccessDropEventDrainGuard {
         }
     }
 
-    pub(super) fn start_next(&mut self) -> bool {
+    pub fn start_next(&mut self) -> bool {
         debug_assert!(self.current.is_none());
         self.current = self.pending.pop_front();
         self.current.is_some()
     }
 
-    pub(super) async fn record_cancellation(
+    pub async fn record_cancellation(
         &mut self,
         oplog: Arc<dyn Oplog>,
     ) -> Result<DurableFunctionType, TerminalCallError> {

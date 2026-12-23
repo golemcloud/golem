@@ -56,7 +56,7 @@ use residency::{
 use runtime::cleanup_typed_agent_filesystem;
 
 pub mod agent_config;
-pub(crate) mod cancel_requests;
+pub mod cancel_requests;
 pub mod cut_point;
 mod durable_stream_producer;
 mod external_reads;
@@ -104,7 +104,7 @@ pub use invocation_loop::RecoveredInvocation;
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
-pub(crate) use state_actor::PendingRpcCancellation;
+pub use state_actor::PendingRpcCancellation;
 
 use self::agent_config::{
     effective_agent_config, ensure_required_agent_secrets_are_configured,
@@ -1131,7 +1131,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// The committed cancel requests of the worker's invocations.
-    pub(crate) fn cancel_requests(&self) -> &Arc<cancel_requests::CancelRequests> {
+    pub fn cancel_requests(&self) -> &Arc<cancel_requests::CancelRequests> {
         &self.cancel_requests
     }
 

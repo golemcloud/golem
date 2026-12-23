@@ -87,17 +87,13 @@ impl<Ctx: WorkerCtx> EntityInvocationBody<Ctx, HostResponseEntityInvocation> for
                 self.cancellation,
             )
             .await;
-            if let Some(delivery) = store
+            store
                 .data_mut()
                 .durable_ctx_mut()
                 .state
                 .invocations
                 .loop_entry_mut()
-                .cancel_delivery
-                .take()
-            {
-                delivery.close();
-            }
+                .close_cancel_delivery();
             store.data().durable_ctx().entity_body_finalization.begin();
             if result.is_err() {
                 durability::abort_producer_disposals(store.data_mut().durable_ctx_mut()).await;

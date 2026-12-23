@@ -16,12 +16,12 @@ use super::*;
 use crate::durable_host::tail_work::TailActivity;
 
 /// Prepared before initiation; construction installs the original replay claim before handoff.
-pub(crate) struct ReplayDropRegistration {
+pub struct ReplayDropRegistration {
     claim: oneshot::Sender<(oneshot::Receiver<DroppedCall>, RetainedReplayResolution)>,
 }
 
 impl ReplayDropRegistration {
-    pub(super) async fn wait_for_incomplete_drop(
+    pub async fn wait_for_incomplete_drop(
         claimed: oneshot::Receiver<(oneshot::Receiver<DroppedCall>, RetainedReplayResolution)>,
         activity: &TailActivity,
         teardown: &TeardownProbe,
@@ -45,7 +45,7 @@ impl ReplayDropRegistration {
         )
     }
 
-    pub(super) fn attach<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx>(
+    pub fn attach<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx>(
         self,
         ctx: &mut DurableWorkerCtx<Ctx>,
         session: &mut DurableCallSession<Pair, P>,
@@ -130,7 +130,7 @@ impl DropPolicy for NotCancellable {
 }
 
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
-    pub(crate) fn set_cancellation_recorder(&mut self, recorder: Arc<CancellationRecorder>) {
+    pub fn set_cancellation_recorder(&mut self, recorder: Arc<CancellationRecorder>) {
         self.cancellation_recorder = Some(recorder);
         if self.is_live() {
             self.state.release_replay_drop();
@@ -138,7 +138,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     }
 
     /// Prepares Store-owned cleanup before an owned Start can outlive its opening future.
-    pub(crate) fn prepare_replay_drop<T, D, Ctx>(
+    pub fn prepare_replay_drop<T, D, Ctx>(
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<ReplayDropRegistration, WorkerExecutorError>

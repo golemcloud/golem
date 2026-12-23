@@ -27,7 +27,7 @@ use golem_common::model::oplog::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 
-pub(crate) fn relay_target(
+pub fn relay_target(
     request: &golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
 ) -> Result<golem_common::model::OwnedAgentId, WorkerExecutorError> {
     let agent = request
@@ -43,7 +43,7 @@ pub(crate) fn relay_target(
     Ok(golem_common::model::OwnedAgentId::new(environment, &agent))
 }
 
-pub(crate) async fn relay<Ctx: crate::workerctx::WorkerCtx>(
+pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
     deps: &(impl crate::services::HasAll<Ctx> + Send + 'static),
     request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
 ) -> Result<
@@ -127,12 +127,12 @@ pub(crate) async fn relay<Ctx: crate::workerctx::WorkerCtx>(
 
 /// Evidence captured from committed storage between two authoritative epoch reads.
 /// Construction stays here; target admission must still check its current reservation.
-pub(crate) struct VerifiedAwaitedRpc {
+pub struct VerifiedAwaitedRpc {
     pub binding: Box<AwaitedRpcBinding>,
 }
 
 /// A retained source cancellation authorizes protection of only this exact dispatch.
-pub(crate) struct VerifiedDroppedRpc {
+pub struct VerifiedDroppedRpc {
     pub binding: Box<AwaitedRpcBinding>,
 }
 
@@ -142,7 +142,7 @@ fn invalid_proof() -> WorkerExecutorError {
     )
 }
 
-pub(crate) async fn validate_dispatch(
+pub async fn validate_dispatch(
     deps: &(impl HasOplogService + HasShardManagerService + HasShardService + Sync),
     proof: &AwaitedRpcProof,
     origin: Option<&StreamInvocationId>,
@@ -154,7 +154,7 @@ pub(crate) async fn validate_dispatch(
     Ok(verified)
 }
 
-pub(crate) async fn validate_reservation(
+async fn validate_reservation(
     deps: &(impl HasOplogService + HasShardManagerService + HasShardService + Sync),
     proof: &AwaitedRpcProof,
 ) -> Result<VerifiedAwaitedRpc, WorkerExecutorError> {
@@ -188,7 +188,7 @@ pub(crate) async fn validate_reservation(
     Ok(VerifiedAwaitedRpc { binding })
 }
 
-pub(crate) async fn validate_cancellation(
+async fn validate_cancellation(
     deps: &(impl HasOplogService + HasShardManagerService + HasShardService + Sync),
     proof: &DroppedRpcCancelProof,
 ) -> Result<VerifiedDroppedRpc, WorkerExecutorError> {
@@ -256,7 +256,7 @@ pub(crate) async fn validate_cancellation(
     Ok(VerifiedDroppedRpc { binding })
 }
 
-pub(crate) async fn validate_retained_binding(
+pub async fn validate_retained_binding(
     deps: &(impl HasOplogService + Sync),
     source: &AwaitedRpcSource,
     binding_index: OplogIndex,

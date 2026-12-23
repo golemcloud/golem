@@ -37,7 +37,7 @@ use std::future::Future;
 
 /// Checks only the child's retained prefix. Source activity beyond the captured horizon must
 /// not let the child repair an awaited call under the source's dispatch identity.
-pub(crate) fn validate_forked_awaited_calls(
+pub fn validate_forked_awaited_calls(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     deleted: &DeletedRegions,
 ) -> Result<(), String> {
@@ -65,7 +65,7 @@ pub(crate) fn validate_forked_awaited_calls(
 }
 
 /// Hydrated target protocol facts remain authoritative across source reverts and delayed sends.
-pub(crate) fn validate_reverted_awaited_rpc(
+pub fn validate_reverted_awaited_rpc(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     cut: OplogIndex,
     deleted: &DeletedRegions,

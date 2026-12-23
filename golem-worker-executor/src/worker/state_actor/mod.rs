@@ -98,11 +98,11 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 mod dropped_rpc;
-pub(crate) use dropped_rpc::PendingRpcCancellation;
+pub use dropped_rpc::PendingRpcCancellation;
 
 /// The last owner releases actor accounting, including when a detached admission task ends.
 /// Its sender addresses only the actor generation that issued the grant.
-pub(crate) struct InvocationAdmission {
+pub struct InvocationAdmission {
     token: Uuid,
     invocation_id: InvocationId,
     release: mpsc::UnboundedSender<StatusJob>,
@@ -123,7 +123,7 @@ struct ActiveInvocationAdmission {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum InvocationObservation {
+pub enum InvocationObservation {
     Observed(Box<AgentInvocationOutput>),
     UseOwnInvocation,
 }
@@ -253,7 +253,7 @@ impl CommitReceipt {
 }
 
 /// What the commit of an appended entry stored.
-pub(super) enum StoredAppend {
+pub enum StoredAppend {
     /// The commit stored the entry at this index, and the status after the commit was read.
     Reported(OplogIndex),
     /// The commit stored the entry, but the status after the commit did not read.
@@ -1962,7 +1962,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn begin_invocation_admission(
+    pub async fn begin_invocation_admission(
         &self,
         invocation: &AgentInvocation,
         evidence: Option<VerifiedAwaitedRpc>,
@@ -1977,7 +1977,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn reserve_awaited_rpc(
+    pub async fn reserve_awaited_rpc(
         &self,
         binding: Box<AwaitedRpcBinding>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
@@ -1991,7 +1991,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn validate_invocation_admission(
+    pub async fn validate_invocation_admission(
         &self,
         admission: Arc<InvocationAdmission>,
     ) -> Result<(), WorkerExecutorError> {
@@ -2000,7 +2000,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn observe_invocation(
+    pub async fn observe_invocation(
         &self,
         admission: Arc<InvocationAdmission>,
         output: AgentInvocationOutput,
@@ -2014,7 +2014,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn cancel_awaited_rpc(
+    pub async fn cancel_awaited_rpc(
         &self,
         evidence: VerifiedDroppedRpc,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
@@ -2028,7 +2028,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn bind_awaited_rpc(
+    pub async fn bind_awaited_rpc(
         &self,
         binding: Box<AwaitedRpcBinding>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
@@ -2037,7 +2037,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn reconcile_dropped_rpcs(
+    pub async fn reconcile_dropped_rpcs(
         &self,
         epoch: golem_common::model::ShardEpoch,
     ) -> Result<Vec<PendingRpcCancellation>, WorkerExecutorError> {
@@ -2047,7 +2047,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .ok_or_else(|| WorkerExecutorError::runtime("Source cancellation actor stopped"))?
     }
 
-    pub(super) async fn acknowledge_dropped_rpc(
+    pub async fn acknowledge_dropped_rpc(
         &self,
         pending: PendingRpcCancellation,
         disposition: DroppedRpcCancelDisposition,
@@ -2062,7 +2062,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .ok_or_else(|| WorkerExecutorError::runtime("Source cancellation actor stopped"))?
     }
 
-    pub(super) fn enqueue_dropped_rpc(
+    pub fn enqueue_dropped_rpc(
         &self,
         entry: OplogEntry,
         expected_binding: Option<OplogIndex>,
@@ -2099,7 +2099,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
-    pub(super) async fn revert(
+    pub async fn revert(
         &self,
         expected_tail: OplogIndex,
         entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
@@ -2319,7 +2319,7 @@ impl OwnerCommitController {
 
     /// The caller derives both parts of `scope` from the same accepted entity invocation.
     /// The actor serializes the open-body check, deduplication and durable publication.
-    pub(crate) async fn request_entity_cancel(
+    pub async fn request_entity_cancel(
         &self,
         scope: golem_common::model::InvocationCancelScope,
         requests: Arc<super::cancel_requests::CancelRequests>,

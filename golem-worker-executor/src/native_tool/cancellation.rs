@@ -18,7 +18,7 @@ use std::sync::{Mutex, Weak};
 use std::task::{Poll, Waker};
 
 /// The native body owns the context. Escaped observation handles become inert at its end.
-pub(super) struct NativeCancellationScope<Ctx: WorkerCtx> {
+pub struct NativeCancellationScope<Ctx: WorkerCtx> {
     observer: Arc<NativeCancellationObserver<Ctx>>,
 }
 
@@ -38,10 +38,7 @@ struct Observation {
 }
 
 impl<Ctx: WorkerCtx> NativeCancellationScope<Ctx> {
-    pub(super) fn new(
-        context: SharedDurableContext<Ctx>,
-        tasks: NativeReconstructionSpawner,
-    ) -> Self {
+    pub fn new(context: SharedDurableContext<Ctx>, tasks: NativeReconstructionSpawner) -> Self {
         Self {
             observer: Arc::new(NativeCancellationObserver {
                 state: Mutex::new(ObservationState {
@@ -53,11 +50,11 @@ impl<Ctx: WorkerCtx> NativeCancellationScope<Ctx> {
         }
     }
 
-    pub(super) fn handle(&self) -> golem_native_tool::NativeToolCancellation {
+    pub fn handle(&self) -> golem_native_tool::NativeToolCancellation {
         golem_native_tool::NativeToolCancellation::from_observer(self.observer.clone())
     }
 
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         let operations = {
             let mut state = self.observer.state.lock().unwrap();
             state.context.take();

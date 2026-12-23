@@ -250,7 +250,7 @@ impl ReplayState {
 
     /// The recorded `InvocationCancelDelivered` marker of `invocation_id` in the Store that `body`
     /// names (`None` for the primary Store), when the visible oplog holds one.
-    pub(in crate::durable_host) fn cancel_delivery_marker(
+    pub fn cancel_delivery_marker(
         &self,
         invocation_id: golem_common::model::InvocationId,
         body: Option<OplogIndex>,
@@ -266,7 +266,7 @@ impl ReplayState {
     /// Waits until the recorded cancel delivery marker at `marker_index` reaches the cursor head,
     /// consumes it, and holds every later entry until the returned barrier is acknowledged at the
     /// guest block that delivers the request.
-    pub(in crate::durable_host) async fn await_cancel_delivery(
+    pub async fn await_cancel_delivery(
         &self,
         invocation_id: golem_common::model::InvocationId,
         body: Option<OplogIndex>,
@@ -286,7 +286,7 @@ impl ReplayState {
 
     /// Records a cancel delivery marker that this Store appended live, in the map the recovery
     /// scan fills, so a later growth of the replay target finds it at the same index.
-    pub(in crate::durable_host) fn record_cancel_delivery(
+    pub fn record_cancel_delivery(
         &self,
         invocation_id: golem_common::model::InvocationId,
         body: Option<OplogIndex>,
@@ -300,7 +300,7 @@ impl ReplayState {
     }
 
     /// Waits until the primary Store published live admission.
-    pub(in crate::durable_host) async fn await_live_published(&self) {
+    pub async fn await_live_published(&self) {
         loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);

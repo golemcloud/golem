@@ -860,7 +860,7 @@ impl ReadCountingIndexedStorage {
         Self::default()
     }
 
-    pub(crate) fn pause_read_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub fn pause_read_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, reached) = oneshot::channel();
         let (release, proceed) = oneshot::channel();
         *self.read_barrier.lock().unwrap() = Some(ReadBarrier {
@@ -1907,7 +1907,7 @@ impl<B> ReadCountingBlobStorage<B> {
     }
 
     /// Pauses the next read in `namespace` of the object at `path`; `None` matches any.
-    pub(crate) fn pause_next_read_of(
+    pub fn pause_next_read_of(
         &self,
         namespace: Option<BlobStorageNamespace>,
         path: Option<std::path::PathBuf>,

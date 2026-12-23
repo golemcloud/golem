@@ -304,7 +304,7 @@ pub struct ReplayCallHandle {
     resolution: ReplayCallResolution,
 }
 
-pub(crate) type RetainedReplayResolution = futures::future::Shared<
+pub type RetainedReplayResolution = futures::future::Shared<
     futures::future::BoxFuture<'static, Result<ResolutionOutcome, WorkerExecutorError>>,
 >;
 
@@ -373,7 +373,7 @@ impl ReplayCallHandle {
         }
     }
 
-    pub(crate) fn retain(
+    pub fn retain(
         self,
         replay: ReplayState,
         activity: crate::durable_host::tail_work::TailActivity,

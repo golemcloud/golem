@@ -330,7 +330,7 @@ impl<P: DropPolicy> SessionState<P> {
         }))
     }
 
-    pub(super) fn retain_replay_resolution(
+    pub fn retain_replay_resolution(
         &mut self,
         replay: ReplayState,
         activity: crate::durable_host::tail_work::TailActivity,
@@ -390,7 +390,7 @@ impl<P: DropPolicy> SessionState<P> {
         matches!(self.0, Phase::Released(_))
     }
 
-    pub(super) fn release_replay_drop(&mut self) {
+    pub fn release_replay_drop(&mut self) {
         if let Some(guard) = self.guard_mut() {
             guard.replay_drop.take();
         }

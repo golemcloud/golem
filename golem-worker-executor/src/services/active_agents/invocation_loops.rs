@@ -96,7 +96,7 @@ impl InvocationLoops {
         Some(self.tracker.spawn(transaction))
     }
 
-    pub(crate) fn spawn_background(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+    pub fn spawn_background(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         let admission = self.transaction_admission.lock().unwrap();
         if !*admission || self.shutdown_token.is_cancelled() {
             return false;

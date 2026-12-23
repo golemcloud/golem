@@ -57,7 +57,7 @@ fn scheduled_invocation_deadline(
     Ok(deadline)
 }
 
-pub(super) enum EnqueueInvocationOutcome {
+pub enum EnqueueInvocationOutcome {
     /// An invocation with the same key was already admitted.
     Existing,
     Appended {
@@ -81,7 +81,7 @@ pub enum OwnerSend {
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    pub(crate) async fn reserve_awaited_rpc(
+    pub async fn reserve_awaited_rpc(
         &self,
         binding: Box<golem_common::model::oplog::AwaitedRpcBinding>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
@@ -94,7 +94,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.state_actor.reserve_awaited_rpc(binding, guard).await
     }
 
-    pub(crate) async fn bind_awaited_rpc(
+    pub async fn bind_awaited_rpc(
         &self,
         binding: Box<golem_common::model::oplog::AwaitedRpcBinding>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
@@ -102,7 +102,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(agent_id = %self.owned_agent_id.agent_id, epoch = ?epoch))]
-    pub(crate) async fn reconcile_dropped_rpcs(
+    pub async fn reconcile_dropped_rpcs(
         &self,
         epoch: ShardEpoch,
     ) -> Result<Vec<state_actor::PendingRpcCancellation>, WorkerExecutorError> {
@@ -110,7 +110,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(agent_id = %self.owned_agent_id.agent_id, cancelled_index = %pending.proof.cancelled_index, disposition = ?disposition))]
-    pub(crate) async fn acknowledge_dropped_rpc(
+    pub async fn acknowledge_dropped_rpc(
         &self,
         pending: state_actor::PendingRpcCancellation,
         disposition: golem_common::model::oplog::DroppedRpcCancelDisposition,
@@ -121,7 +121,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// `None` resolves a previously dispatched incomplete call from retained history.
-    pub(crate) fn rpc_cancellation_recorder(
+    pub fn rpc_cancellation_recorder(
         self: &Arc<Self>,
         expected_binding: Option<OplogIndex>,
     ) -> Arc<crate::durable_host::concurrent::CancellationRecorder> {
@@ -142,14 +142,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         })
     }
 
-    pub(crate) fn spawn_rpc_cleanup(
+    pub fn spawn_rpc_cleanup(
         &self,
         cleanup: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         self.tasks.spawn(cleanup);
     }
 
-    pub(crate) async fn begin_invocation_admission(
+    pub async fn begin_invocation_admission(
         &self,
         invocation: &AgentInvocation,
         proof: Option<&golem_common::model::oplog::AwaitedRpcProof>,
@@ -167,7 +167,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    pub(crate) async fn publish_queued_origin_observer(
+    pub async fn publish_queued_origin_observer(
         &self,
         admission: Arc<InvocationAdmission>,
         publish: impl FnOnce() -> Result<(), WorkerExecutorError>,
@@ -698,7 +698,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    pub(crate) async fn invoke_and_await_admitted(
+    pub async fn invoke_and_await_admitted(
         self: Arc<Self>,
         invocation: AgentInvocation,
         mut admission: Option<tokio::sync::oneshot::Sender<read_only_cache::AdmissionSignal>>,
@@ -1753,7 +1753,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
     }
 
-    pub(in crate::worker) async fn enqueue_worker_invocation_admitted(
+    pub async fn enqueue_worker_invocation_admitted(
         &self,
         invocation: AgentInvocation,
         read_only_cache_effect: read_only_cache::InvocationEffect,

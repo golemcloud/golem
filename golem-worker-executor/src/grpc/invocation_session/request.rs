@@ -103,7 +103,7 @@ pub(super) fn validate_trigger_input(request: &InvocationStart) -> Result<(), Wo
     Ok(())
 }
 
-pub(crate) fn capture_rpc_origin(
+pub fn capture_rpc_origin(
     request: &InvocationStart,
 ) -> Result<Option<StreamInvocationId>, WorkerExecutorError> {
     request

@@ -538,7 +538,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// A finished session closed every input, including nested mappings. An unfinished session
     /// still needs ordinary protocol finalization, which may require driving the Store.
-    pub(crate) async fn stream_inputs_ended(
+    pub async fn stream_inputs_ended(
         &self,
         invocation: &InvocationId,
     ) -> Result<bool, WorkerExecutorError> {

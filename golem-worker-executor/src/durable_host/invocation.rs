@@ -630,7 +630,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.focus_invocation(invocation)
     }
 
-    pub(crate) fn restore_invocation_focus(&mut self, invocation: attribution::InvocationKey) {
+    pub fn restore_invocation_focus(&mut self, invocation: attribution::InvocationKey) {
         self.state.invocations.restore_focus(invocation);
     }
 
@@ -732,7 +732,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         })
     }
 
-    pub(crate) fn stopped_settlement_failure(&self) -> Option<tool::operation::OwnerFailureWinner> {
+    pub fn stopped_settlement_failure(&self) -> Option<tool::operation::OwnerFailureWinner> {
         self.selected_tool_owner_failure().filter(|failure| {
             !matches!(
                 failure,
@@ -747,7 +747,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Whether settlement needs no dropped-call, replay or producer-disposal work. In a stopped
     /// Store these obligations must be left to reconstruction, never driven to establish proof.
-    pub(crate) fn stopped_settlement_ready(&self) -> bool {
+    pub fn stopped_settlement_ready(&self) -> bool {
         self.state.is_live()
             && matches!(self.state.store_replay_state, StoreReplayState::Primary)
             && !self.has_open_custom_durability_state(self.invocation_key())
@@ -761,7 +761,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             && self.state.invocation_state().streams().outputs_idle()
     }
 
-    pub(crate) async fn stopped_invocation_calls_ended(&self) -> Result<bool, WorkerExecutorError> {
+    pub async fn stopped_invocation_calls_ended(&self) -> Result<bool, WorkerExecutorError> {
         let Some(anchor) = self.invocation_anchor() else {
             return Ok(false);
         };
@@ -847,15 +847,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             }
         }
         // A marker reserved before this point precedes the settlement; none follows it.
-        if let Some(delivery) = self
-            .state
+        self.state
             .invocations
             .loop_entry_mut()
-            .cancel_delivery
-            .take()
-        {
-            delivery.close();
-        }
+            .close_cancel_delivery();
         let worker = self.public_state.worker();
         worker
             .oplog()
@@ -1398,11 +1393,14 @@ impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
             .state
             .invocations
             .loop_entry_mut()
-            .cancel_delivery
+            .cancel_delivery()
             .is_none()
         {
             let delivery = cancel_delivery::CancelDelivery::new(key.into(), self);
-            self.state.invocations.loop_entry_mut().cancel_delivery = delivery.map(Arc::new);
+            self.state
+                .invocations
+                .loop_entry_mut()
+                .set_cancel_delivery(delivery);
         }
     }
 
@@ -1548,7 +1546,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// The failure to record for `error`, which the guest returned from the current invocation:
     /// a `cancelled` without a recorded cancel request is [`unrequested_cancel_failure`].
-    pub(crate) fn returned_failure(&self, error: AgentError) -> AgentError {
+    pub fn returned_failure(&self, error: AgentError) -> AgentError {
         let requested = self.state.get_current_idempotency_key().is_some_and(|key| {
             self.public_state
                 .worker()
@@ -2203,7 +2201,7 @@ impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
 
 /// The failure the host records for an agent method or constructor that returned `cancelled`
 /// while no cancel request for its invocation was recorded.
-pub(crate) fn unrequested_cancel_failure() -> AgentError {
+pub fn unrequested_cancel_failure() -> AgentError {
     AgentError::InternalError(
         "The agent returned `cancelled`, but no cancel request was recorded for the invocation"
             .to_string(),
@@ -2211,7 +2209,7 @@ pub(crate) fn unrequested_cancel_failure() -> AgentError {
 }
 
 /// Whether `recorded` is the failure the host records when the guest returns `returned`.
-pub(crate) fn records_returned_failure(recorded: &AgentError, returned: &AgentError) -> bool {
+pub fn records_returned_failure(recorded: &AgentError, returned: &AgentError) -> bool {
     recorded == returned
         || (*returned == AgentError::Cancelled && *recorded == unrequested_cancel_failure())
 }

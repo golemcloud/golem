@@ -29,7 +29,6 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -41,17 +40,16 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Recovery belongs to the executor, not to a source Store or a disposable cached worker shell.
-pub(crate) fn start<Ctx: WorkerCtx>(
+pub fn start<Ctx: WorkerCtx>(
     deps: &(impl HasAll<Ctx> + Send + 'static),
 ) -> Result<(), WorkerExecutorError> {
     let index = deps.worker_service().cancellation_recovery_index();
     index.notify();
-    if index.supervisor_started.swap(true, Ordering::AcqRel) {
-        return Ok(());
-    }
-    let loops = deps.active_agents().invocation_loops();
-    if !loops.spawn_background(run(All::from_other(deps), index.clone())) {
-        index.supervisor_started.store(false, Ordering::Release);
+    let started = index.ensure_supervisor(|| {
+        let loops = deps.active_agents().invocation_loops();
+        loops.spawn_background(run(All::from_other(deps), index.clone()))
+    });
+    if !started {
         return Err(WorkerExecutorError::runtime(
             "Cancellation recovery executor is stopping",
         ));
@@ -72,7 +70,7 @@ async fn run<Ctx: WorkerCtx>(deps: All<Ctx>, index: Arc<RecoveryIndex>) {
     let mut scan_failed = false;
     loop {
         let discover = tokio::select! {
-            _ = index.changed.notified() => true,
+            _ = index.changed() => true,
             _ = interval.tick() => Instant::now() >= next_scan,
             Some((key, result)) = attempts.next(), if !attempts.is_empty() => {
                 let key: (OwnedAgentId, AgentFingerprint) = key;

@@ -19,7 +19,7 @@ use golem_common::model::oplog::DroppedRpcCancelProof;
 use golem_common::model::{ShardEpoch, ShardId};
 
 #[derive(Clone)]
-pub(crate) struct PendingRpcCancellation {
+pub struct PendingRpcCancellation {
     pub proof: DroppedRpcCancelProof,
     pub binding_index: OplogIndex,
     pub binding: Box<AwaitedRpcBinding>,
@@ -28,7 +28,7 @@ pub(crate) struct PendingRpcCancellation {
 impl<Ctx: WorkerCtx> StatusState<Ctx> {
     /// Owner writers have drained before preflight. The status queue also excludes cancellation
     /// acknowledgements while the cut and its recovery membership become durable.
-    pub(super) async fn revert(
+    pub async fn revert(
         &self,
         expected_tail: OplogIndex,
         entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
@@ -106,7 +106,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         Ok((shard, epoch))
     }
 
-    pub(super) async fn record_dropped_rpc(
+    pub async fn record_dropped_rpc(
         &self,
         mut entry: OplogEntry,
         expected_binding: Option<OplogIndex>,
@@ -187,7 +187,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         Ok(())
     }
 
-    pub(super) async fn reconcile_dropped_rpcs(
+    pub async fn reconcile_dropped_rpcs(
         &self,
         expected_epoch: ShardEpoch,
     ) -> Result<Vec<PendingRpcCancellation>, WorkerExecutorError> {
@@ -242,7 +242,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         Ok(pending)
     }
 
-    pub(super) async fn acknowledge_dropped_rpc(
+    pub async fn acknowledge_dropped_rpc(
         &self,
         pending: PendingRpcCancellation,
         disposition: DroppedRpcCancelDisposition,

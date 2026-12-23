@@ -214,7 +214,7 @@ pub struct InvocationStreams {
 }
 
 impl InvocationStreams {
-    pub(crate) fn outputs_idle(&self) -> bool {
+    pub fn outputs_idle(&self) -> bool {
         self.outputs.upgrade().is_none_or(|tasks| tasks.is_idle())
     }
 

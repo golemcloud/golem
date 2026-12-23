@@ -100,7 +100,7 @@ mod retained_admission {
     use std::sync::Arc;
     use test_r::test;
 
-    pub(super) struct RetainedStartBootstrap(pub(super) Component);
+    struct RetainedStartBootstrap(Component);
 
     impl Bootstrap<Context> for RetainedStartBootstrap {
         fn create_additional_deps(&self, _: Arc<dyn RegistryService>) -> NoAdditionalDeps {

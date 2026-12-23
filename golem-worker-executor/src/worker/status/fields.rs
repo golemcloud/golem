@@ -806,12 +806,12 @@ pub struct InvocationRequests {
     pub cancel_requests: HashMap<InvocationCancelScope, OplogIndex>,
     /// The open entity Starts at this fold position, seeded from the status baseline.
     open_entities: HashSet<OplogIndex>,
-    pub(super) skipped_regions: DeletedRegions,
+    skipped_regions: DeletedRegions,
 }
 
 impl InvocationRequests {
     /// The requests at `status`, whose pending invocations still hold their request entries.
-    pub fn of_status(status: &AgentStatusRecord) -> Self {
+    pub fn of_status(status: &AgentStatusRecord, skipped_regions: DeletedRegions) -> Self {
         Self {
             running: status.running.clone(),
             pending: status
@@ -834,7 +834,7 @@ impl InvocationRequests {
             withdrawn_again: status.withdrawn_again,
             cancel_requests: status.cancel_requests.clone(),
             open_entities: status.entity_replay_progress.open.keys().copied().collect(),
-            skipped_regions: status.skipped_regions.clone(),
+            skipped_regions,
         }
     }
 

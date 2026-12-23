@@ -176,7 +176,7 @@ fn unrequested_tool_cancellation() -> SerializableToolRpcError {
 }
 
 /// What a tool body that returned cancelled reports.
-pub(crate) enum ToolCancelledResult {
+pub enum ToolCancelledResult {
     Decided(SerializableToolRpcError),
     /// A completed replay reports what the terminal of the entity `Start` at `start_index`
     /// records: the cancel request registry drops the requests of settled invocations, so it
@@ -189,7 +189,7 @@ pub(crate) enum ToolCancelledResult {
 }
 
 impl ToolCancelledResult {
-    pub(crate) async fn resolve(self) -> Result<SerializableToolRpcError, WorkerExecutorError> {
+    pub async fn resolve(self) -> Result<SerializableToolRpcError, WorkerExecutorError> {
         let (replay, oplog, start_index) = match self {
             Self::Decided(result) => return Ok(result),
             Self::Recorded {
@@ -233,7 +233,7 @@ impl ToolCancelledResult {
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Live, a tool body that returned cancelled reports `Cancelled` only when its own cancel
     /// request is committed, and otherwise a rejection.
-    pub(crate) fn tool_cancelled_result(&self) -> ToolCancelledResult {
+    pub fn tool_cancelled_result(&self) -> ToolCancelledResult {
         if self.state.store_replay_state.initial_entity_mode()
             == Some(golem_common::model::entity::InvocationExecutionMode::ReplayingCompleted)
             && let Some(start_index) = self.entity_parent_start_index()

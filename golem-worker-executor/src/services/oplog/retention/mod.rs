@@ -347,7 +347,7 @@ pub async fn read_oplog_retention(
 /// Pins the cold-rebuild dependencies before an awaited RPC can dispatch or accept work.
 /// The floor and boundary share a CAS value: either expiry wins and participation fails, or
 /// participation wins and expiry cannot remove its history. A failed append may leave a pin.
-pub(crate) async fn protect_awaited_rpc_history(
+pub async fn protect_awaited_rpc_history(
     storage: &(dyn KeyValueStorage + Send + Sync),
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
@@ -387,7 +387,7 @@ pub(crate) async fn protect_awaited_rpc_history(
 }
 
 /// Resolves the incarnation through the underlying oplog, without recursing into retention.
-pub(crate) async fn oplog_fingerprint(
+async fn oplog_fingerprint(
     oplog: &dyn OplogService,
     owner: &OwnedAgentId,
     mode: AgentMode,

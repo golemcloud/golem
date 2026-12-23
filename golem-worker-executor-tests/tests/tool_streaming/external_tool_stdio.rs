@@ -50,10 +50,10 @@ pub(super) const RUN_MARKER: &[u8] = b"marker:";
 const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An agent of its own executor that has the `streaming` tool.
-pub(super) struct StreamingToolAgent {
-    pub(super) context: TestContext,
-    pub(super) executor: TestWorkerExecutor,
-    pub(super) worker_id: OwnedAgentId,
+pub struct StreamingToolAgent {
+    pub context: TestContext,
+    pub executor: TestWorkerExecutor,
+    pub worker_id: OwnedAgentId,
 }
 
 /// The client side of an accepted external tool call session: the sender of its requests, its
@@ -66,17 +66,17 @@ pub(super) struct ExternalToolSession {
 
 /// An external tool call whose body runs: its marker arrived on stdout, and the client holds
 /// its stdin open.
-pub(super) struct RunningExternalToolCall {
-    pub(super) agent: StreamingToolAgent,
-    pub(super) session: ExternalToolSession,
-    pub(super) stdout: Vec<u8>,
+pub struct RunningExternalToolCall {
+    pub agent: StreamingToolAgent,
+    pub session: ExternalToolSession,
+    pub stdout: Vec<u8>,
 }
 
 /// An external tool call that ended with a success, with what a test needs to go on with its
 /// agent.
-pub(super) struct EndedExternalToolCall {
-    pub(super) stdout_after_marker: String,
-    pub(super) agent: StreamingToolAgent,
+pub struct EndedExternalToolCall {
+    pub stdout_after_marker: String,
+    pub agent: StreamingToolAgent,
 }
 
 /// The accepted stream of `role`. Panics when the acceptance has no such stream.
@@ -104,7 +104,7 @@ async fn stream_terminals_of(
 }
 
 /// Starts `streaming run` in `mode` from outside the agent, with stdin and stdout attached.
-pub(super) async fn start_external_streaming_run(
+pub async fn start_external_streaming_run(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     worker_id: &AgentId,
@@ -349,7 +349,7 @@ async fn stdout_of_a_successful_run_with_terminal(
 }
 
 /// Starts an executor and a new agent that has the `streaming` tool.
-pub(super) async fn start_an_agent_with_the_streaming_tool(
+pub async fn start_an_agent_with_the_streaming_tool(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
@@ -376,7 +376,7 @@ pub(super) async fn start_an_agent_with_the_streaming_tool(
 
 /// Starts `streaming run` in `mode` from outside a new agent and waits for the marker on
 /// stdout: the tool body runs, and the client holds its stdin open.
-pub(super) async fn start_an_external_tool_call(
+pub async fn start_an_external_tool_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
@@ -1042,7 +1042,7 @@ async fn read_stdout_of_an_external_tool_call_until(
 /// executor has no agent in memory: the call loads the agent, and the load replays the ended
 /// call from the journals. The replay must neither fail the agent nor leave the new call
 /// without an answer.
-pub(super) async fn the_agent_answers_after_a_restart(
+pub async fn the_agent_answers_after_a_restart(
     ended: EndedExternalToolCall,
     tool: &str,
 ) -> anyhow::Result<()> {
@@ -1190,7 +1190,7 @@ fn stdin_item_request(
 }
 
 /// [`stdin_close_request`] for a stdin that the client sent `bytes_sent` bytes to.
-pub(super) fn stdin_close_request_after(
+pub fn stdin_close_request_after(
     accepted: &InvocationAccepted,
     close: StdinClose,
     bytes_sent: u64,
@@ -1208,7 +1208,7 @@ pub(super) fn stdin_close_request_after(
 impl RunningExternalToolCall {
     /// Reads the call's stdout until it is `expected`. The body has then written all of it and
     /// still runs.
-    pub(super) async fn read_stdout_until_it_is(&mut self, expected: &str) -> anyhow::Result<()> {
+    pub async fn read_stdout_until_it_is(&mut self, expected: &str) -> anyhow::Result<()> {
         within(
             SESSION_READ_TIMEOUT,
             format!("{expected:?} on stdout"),
@@ -1352,7 +1352,7 @@ async fn start_an_executor_with_the_native_streaming_tool(
 
 /// Starts `native-streaming run` in `mode` from outside a new agent. The body is a native one:
 /// a host task reads the stdin of the call for it. The client holds that stdin open.
-pub(super) async fn start_an_external_native_run(
+pub async fn start_an_external_native_run(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     caller: &PrecompiledComponent,

@@ -93,7 +93,7 @@ impl ToolExecution {
         }
     }
 
-    pub(super) async fn request_cancel<Ctx: WorkerCtx>(
+    pub async fn request_cancel<Ctx: WorkerCtx>(
         &self,
         ctx: &mut DurableWorkerCtx<Ctx>,
     ) -> anyhow::Result<()> {
@@ -250,7 +250,7 @@ where
 /// The guest-facing durable call that observes accepted tool results, opened but not yet
 /// awaited. Whoever holds it must either pass it to [`observe_opened_tool_invoke_plans`] or
 /// [`Self::abandon`] it, as a guest import that drops its wait does.
-pub(super) struct ToolResultObserver {
+pub struct ToolResultObserver {
     call: ToolResultCall,
     expected: golem_common::model::oplog::HostRequest,
     attribution: crate::durable_host::attribution::CapturedAttribution,
@@ -279,7 +279,7 @@ impl ToolResultObserver {
 
     /// Drops the observer as the guest's drop of its wait does: live, it ends the call;
     /// in replay, it resolves the call from its recorded terminal.
-    pub(super) fn abandon<U: Send + 'static, Ctx: WorkerCtx>(
+    pub fn abandon<U: Send + 'static, Ctx: WorkerCtx>(
         self,
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     ) {
@@ -292,7 +292,7 @@ impl ToolResultObserver {
 ///
 /// A task that opens it for a guest import passes the import's reserved `invocation_id` and the
 /// `attribution` it captured from the import; the import itself passes neither.
-pub(super) async fn open_tool_result_observer<U, Ctx>(
+pub async fn open_tool_result_observer<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     plans: &[FutureToolInvokeGet],
     invocation_id: crate::durable_host::concurrent::InvocationIdSource,
@@ -354,7 +354,7 @@ where
 }
 
 /// Awaits `plans` with an observer that [`open_tool_result_observer`] opened for them.
-pub(super) async fn observe_opened_tool_invoke_plans<U, Ctx, R>(
+pub async fn observe_opened_tool_invoke_plans<U, Ctx, R>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     plans: Vec<FutureToolInvokeGet>,
     observer: Option<ToolResultObserver>,

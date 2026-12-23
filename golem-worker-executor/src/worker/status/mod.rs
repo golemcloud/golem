@@ -67,7 +67,7 @@ use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
 pub(crate) use reconstruction::latest_agent_status;
-pub(crate) use reconstruction::read_awaited_rpc_state;
+pub use reconstruction::read_awaited_rpc_state;
 pub use reconstruction::read_retained_oplog_evidence;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;
@@ -302,8 +302,7 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let mut requests = InvocationRequests::of_status(&last_known);
-    requests.skipped_regions = skipped.clone();
+    let requests = InvocationRequests::of_status(&last_known, skipped.clone());
     let webhooks_and_promises = fields::WebhookAndPromiseFields {
         webhooks: last_known.webhooks,
         promises: last_known.promises,

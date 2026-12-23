@@ -586,7 +586,7 @@ impl ShardManagement {
         self.shard_state.read().await.clone()
     }
 
-    pub(crate) async fn live_shard_epoch(
+    pub async fn live_shard_epoch(
         &self,
         shard: ShardId,
     ) -> Result<Option<ShardEpoch>, ShardManagerError> {

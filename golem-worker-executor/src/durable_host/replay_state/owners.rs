@@ -40,7 +40,7 @@ use super::cursor::{boundary_divergence, is_custom_invocation_start, is_entity_i
 impl super::ReplayState {
     /// Checks the visible prefix, including buffered appends, without driving the Store. The
     /// caller must keep admission of the invocation's work closed throughout this check.
-    pub(crate) async fn has_open_calls_of(
+    pub async fn has_open_calls_of(
         &self,
         anchor: OplogIndex,
         invocation: InvocationId,

@@ -362,7 +362,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await
     }
 
-    pub(super) async fn relay_awaited_rpc_internal(
+    pub async fn relay_awaited_rpc_internal(
         &self,
         request: golem::worker::AwaitedRpcRelayRequest,
     ) -> Result<golem::worker::awaited_rpc_relay_response::Result, WorkerExecutorError> {

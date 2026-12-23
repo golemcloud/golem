@@ -822,7 +822,7 @@ pub struct DirectWorkerInvocationRpc<Ctx: WorkerCtx> {
     leak_sentinel: Arc<()>,
 }
 
-pub(crate) mod awaited_rpc;
+pub mod awaited_rpc;
 pub mod denials;
 mod dependencies;
 mod direct;

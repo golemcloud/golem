@@ -85,11 +85,11 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         }
     }
 
-    pub(crate) fn cancellation(&self) -> golem_native_tool::NativeToolCancellation {
+    pub fn cancellation(&self) -> golem_native_tool::NativeToolCancellation {
         self.cancellation.handle()
     }
 
-    pub(crate) fn close_cancellation(&self) {
+    pub fn close_cancellation(&self) {
         self.cancellation.close();
     }
 

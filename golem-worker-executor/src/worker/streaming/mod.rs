@@ -526,7 +526,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    pub(crate) async fn accept_durable_streaming_invocation_admitted(
+    pub async fn accept_durable_streaming_invocation_admitted(
         self: &Arc<Self>,
         request: DurableStreamingInvocationRequest,
         invocation_admission: Option<Arc<InvocationAdmission>>,

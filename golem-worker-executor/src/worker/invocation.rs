@@ -2394,9 +2394,7 @@ async fn settle_tool_children_before_result<Ctx: WorkerCtx>(
     }
 }
 
-pub(super) fn is_fenced_or_recovery_failure(
-    result: &Result<InvokeResult, WorkerExecutorError>,
-) -> bool {
+pub fn is_fenced_or_recovery_failure(result: &Result<InvokeResult, WorkerExecutorError>) -> bool {
     matches!(
         result,
         Ok(InvokeResult::Interrupted {

@@ -91,7 +91,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         DurabilityHost::observe_function_call(ctx, "golem_agent", "cancel_requested");
         let delivered = ctx
             .cancel_scope()
-            .and(ctx.state.invocation_state().cancel_delivery.as_ref())
+            .and(ctx.state.invocation_state().cancel_delivery())
             .map(|delivery| {
                 let delivered: DeliveredFuture = Box::pin(delivery.delivered());
                 (delivery.clone(), delivered)
@@ -103,7 +103,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Entity bodies keep the enclosing invocation ID but observe only their own request.
-    pub(crate) fn cancel_scope(&self) -> Option<golem_common::model::InvocationCancelScope> {
+    pub fn cancel_scope(&self) -> Option<golem_common::model::InvocationCancelScope> {
         self.current_invocation_id()
             .map(|id| golem_common::model::InvocationCancelScope {
                 invocation_id: id.id(),

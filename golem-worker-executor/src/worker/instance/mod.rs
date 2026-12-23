@@ -996,7 +996,7 @@ impl OwnerExecution {
         self.commit.commit_and_update_state(level).await
     }
 
-    pub(crate) async fn request_entity_cancel(
+    pub async fn request_entity_cancel(
         &self,
         scope: golem_common::model::InvocationCancelScope,
         requests: Arc<super::cancel_requests::CancelRequests>,

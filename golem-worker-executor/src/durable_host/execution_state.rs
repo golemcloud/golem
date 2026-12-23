@@ -26,6 +26,7 @@
 //! most one invocation entry is open next to the agent-level entry.
 
 use super::attribution::InvocationKey;
+use super::cancel_delivery::CancelDelivery;
 use super::durability::{ImportOrdinals, RetryPolicyScope};
 use super::stream_outcome::InvocationStreams;
 use super::tail_work::TailWorkTracker;
@@ -568,10 +569,26 @@ pub struct InvocationExecutionState {
     in_flight: bool,
     /// The delivery of the invocation's cancel request to its guest code. Closing the entry
     /// closes it.
-    pub(super) cancel_delivery: Option<Arc<super::cancel_delivery::CancelDelivery>>,
+    cancel_delivery: Option<Arc<CancelDelivery>>,
 }
 
 impl InvocationExecutionState {
+    /// The delivery of the invocation's cancel request, while it is open.
+    pub fn cancel_delivery(&self) -> Option<&Arc<CancelDelivery>> {
+        self.cancel_delivery.as_ref()
+    }
+
+    pub fn set_cancel_delivery(&mut self, delivery: Option<CancelDelivery>) {
+        self.cancel_delivery = delivery.map(Arc::new);
+    }
+
+    /// Closes the delivery of the invocation's cancel request. No marker follows.
+    pub fn close_cancel_delivery(&mut self) {
+        if let Some(delivery) = self.cancel_delivery.take() {
+            delivery.close();
+        }
+    }
+
     /// Whether the operator authorizes the host calls of the invocation.
     pub fn operator_authorized(&self) -> bool {
         self.operator_authorized
@@ -748,9 +765,7 @@ impl Invocations {
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
-            if let Some(delivery) = entry.cancel_delivery.take() {
-                delivery.close();
-            }
+            entry.close_cancel_delivery();
         }
         self.entries.insert(key, entry);
     }
@@ -772,9 +787,7 @@ impl Invocations {
                 self.closed_numbering
                     .insert(key, (anchor, entry.import_ordinals.clone()));
             }
-            if let Some(delivery) = entry.cancel_delivery.take() {
-                delivery.close();
-            }
+            entry.close_cancel_delivery();
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -803,7 +816,7 @@ impl Invocations {
 
     /// Restores the loop's saved focus after inspecting another entry. The saved invocation
     /// may already be closed; restoring it must keep its folded agent-level fallback.
-    pub(super) fn restore_focus(&mut self, key: InvocationKey) {
+    pub fn restore_focus(&mut self, key: InvocationKey) {
         self.loop_key = key;
     }
 

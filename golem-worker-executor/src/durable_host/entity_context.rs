@@ -150,7 +150,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
         if let Some(scope) = self.cancel_scope() {
             let delivery = cancel_delivery::CancelDelivery::new(scope, self);
-            self.state.invocations.loop_entry_mut().cancel_delivery = delivery.map(Arc::new);
+            self.state
+                .invocations
+                .loop_entry_mut()
+                .set_cancel_delivery(delivery);
         }
         Ok(())
     }

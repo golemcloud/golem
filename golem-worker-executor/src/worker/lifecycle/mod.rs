@@ -1472,7 +1472,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             });
         }
     }
-    pub(crate) async fn cancel_awaited_rpc(
+    pub async fn cancel_awaited_rpc(
         self: &Arc<Self>,
         evidence: crate::services::rpc::awaited_rpc::VerifiedDroppedRpc,
     ) -> Result<golem_common::model::oplog::DroppedRpcCancelDisposition, WorkerExecutorError> {

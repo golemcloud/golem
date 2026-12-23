@@ -854,7 +854,7 @@ pub(crate) async fn skipped_regions_at(
 }
 
 /// Fresh protocol state from committed history, without a Store or a derived status cache.
-pub(crate) async fn read_awaited_rpc_state(
+pub async fn read_awaited_rpc_state(
     this: &(impl HasOplogService + Sync),
     owner: &OwnedAgentId,
     fingerprint: AgentFingerprint,

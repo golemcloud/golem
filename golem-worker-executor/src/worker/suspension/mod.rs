@@ -1628,7 +1628,7 @@ impl RuntimeStore {
     /// guest block of this Store, and polls the run again, so a guest that is already blocked
     /// blocks afresh and the request can reach it. A block that an import holds does not hold
     /// suspension back.
-    pub(crate) fn hold_cancel_delivery(self: &Arc<Self>) -> CancelDeliveryHold {
+    pub fn hold_cancel_delivery(self: &Arc<Self>) -> CancelDeliveryHold {
         let (after, waker) = {
             let mut state = self.owner.state.lock().unwrap();
             OwnerSuspension::invalidate(&mut state);
@@ -1901,7 +1901,7 @@ impl Drop for RootOutsideWait {
 }
 
 /// See [`RuntimeStore::hold_cancel_delivery`].
-pub(crate) struct CancelDeliveryHold {
+pub struct CancelDeliveryHold {
     store: Arc<RuntimeStore>,
     /// The last blocked poll before the hold woke the run.
     after: u64,
@@ -1915,7 +1915,7 @@ impl CancelDeliveryHold {
     /// When another input took the newest free block, the guest may not run again on its own:
     /// a cancel delivery gives it nothing to run. The hold then polls the run again, so the guest
     /// blocks afresh.
-    pub(crate) async fn guest_block(&mut self) {
+    pub async fn guest_block(&mut self) {
         loop {
             let notified = self.store.guest_blocked.notified();
             tokio::pin!(notified);

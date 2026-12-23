@@ -14,7 +14,7 @@ use super::*;
 /// re-observation can refer to an observation that such a region removed. When the skipped
 /// regions do not cover the whole replaced prefix, the history before the snapshot is still
 /// replayed, and the scan starts at `INITIAL`.
-pub(in crate::durable_host::replay_state) fn recovery_metadata_floor(
+pub fn recovery_metadata_floor(
     skipped_regions: &DeletedRegions,
     snapshot_end: Option<OplogIndex>,
 ) -> OplogIndex {
