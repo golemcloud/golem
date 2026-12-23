@@ -207,7 +207,9 @@ impl InvocationCommandHandler {
         .map_service_error()?;
         if wait {
             let mut delay = Duration::from_millis(100);
-            while !is_terminal(&summary.state) {
+            // A recorded result can still turn into `background-failed` until the invocation's
+            // background work ends, which is also when its cancel request ends.
+            while summary.cancel_requested || !is_terminal(&summary.state) {
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(2));
                 summary = clients
