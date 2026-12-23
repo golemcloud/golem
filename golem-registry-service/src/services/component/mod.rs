@@ -202,8 +202,9 @@ impl ComponentService {
     ) -> Result<Component, ComponentError> {
         info!(component_id = %component_id, "Get deployed component");
 
-        // Note: This is in the hot path of worker-service and worker-executor, so it might make sense to offer
-        // them a specialized version that bypasses auth / fetching the environment
+        // The worker service and the worker executor read deployed components over gRPC, which
+        // passes `AuthCtx::System`: the read makes no decision and writes no audit record. Any
+        // other caller gets one `view-component` decision.
 
         let record = self
             .component_repo
