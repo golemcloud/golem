@@ -396,6 +396,17 @@
   justify-self: center;
   margin-top: 14px;
 }
+.next .continuity {
+  margin: clamp(30px, 4vw, 52px) auto 0;
+  max-width: 72ch;
+  text-wrap: balance;
+}
+.next .continuity h3 {
+  color: var(--accent);
+}
+.next .continuity p {
+  margin-top: 12px;
+}
 .next .payoff {
   margin: 32px auto 0;
   font-size: 18px;
@@ -433,6 +444,9 @@
 }
 .next .use-intro {
   align-content: space-between;
+}
+.next .use-intro .lead {
+  text-wrap: balance;
 }
 .next .use-intro .more {
   justify-self: start;
@@ -474,6 +488,13 @@
   margin: 22px auto 0;
   max-width: 52ch;
   text-wrap: balance;
+}
+.next .operations-links {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px 32px;
+  margin-top: 20px;
 }
 .next .operations-guides {
   display: grid;
@@ -537,6 +558,10 @@
     margin: 18px 0 0;
     text-wrap: pretty;
   }
+  .next .operations-links {
+    flex-direction: column;
+    align-items: flex-start;
+  }
   .next .operations-guides {
     grid-template-columns: 1fr;
     margin-top: 24px;
@@ -595,17 +620,28 @@
   border-radius: 9px;
   padding: clamp(22px, 3vw, 42px);
 }
+.next .prompt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.next .prompt-top h3 {
+  flex: 1 1 205px;
+}
 .next .prompt-hint {
   margin-top: 12px;
 }
 .next #instruction {
   overflow-wrap: anywhere;
-  margin: 16px 0 20px;
+  margin: 16px 0 0;
   border-top: 1px solid var(--rule);
   padding-top: 16px;
 }
-.next #status {
-  margin-left: 10px;
+.next #status:not(:empty) {
+  display: block;
+  margin-top: 8px;
 }
 .next .langs {
   margin-top: 28px;
@@ -665,6 +701,13 @@
   }
   .next .legend {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .next .window {
+    display: flex;
+    flex-direction: column;
+  }
+  .next .account {
+    order: 1;
   }
   .next .explanation {
     min-height: 0;

@@ -4,7 +4,7 @@ import { ExecutionPath } from "@/components/execution-path"
 
 Golem is an application cloud. You write methods and functions in a supported language, compile them into WebAssembly components and deploy them together. Golem runs your code in isolation, keeps durable state and checks access to resources. One binary includes the [Golem CLI and local server](/v1.6/quickstart#before-you-start). You build your app with the toolchain for your language.
 
-Build your app from two kinds of code. Golem isolates both in WebAssembly sandboxes and enforces the [permissions you set](/v1.6/concepts/permissions).
+The [programming model](/v1.6/concepts) has two building blocks. Golem isolates both in WebAssembly sandboxes and enforces the [permissions you set](/v1.6/concepts/permissions).
 
 - A **[stateful actor](/v1.6/concepts/agents)** has methods, private memory and a filesystem. It keeps state between calls and can resume interrupted work. You can give it tools, including a [shell](/v1.6/cli/ssh).
 - A **[stateless function](/v1.6/concepts/tools)** handles one job. Each call starts with fresh memory. A function can invoke an actor’s methods when it needs state that lasts.
@@ -34,11 +34,15 @@ The sample lets the actor read a file and blocks outbound HTTP. [Try a blocked u
 | Filtering and joins within one actor | [Embedded SQLite](/v1.6/develop/embedded-databases) in TypeScript, Effect or Rust. |
 | Queries across actors or data owned by another service | A [shared database](/v1.6/develop/rdbms). |
 
-Many apps need no separate database. When the last function finishes and all idle actors unload, the app can [scale to zero compute](/v1.6/concepts/agent-lifecycle#active-and-suspended). Golem retains actor state and restores it on demand. Storage and any infrastructure you operate still consume resources.
+Start with [who owns the data](/v1.6/concepts/state-and-storage). If one actor can answer the queries, even SQL can run without a separate database server. When the last function finishes and all idle actors unload, the app can [scale to zero compute](/v1.6/concepts/agent-lifecycle#active-and-suspended). Golem retains actor state and restores it on demand. Storage and any infrastructure you operate still consume resources.
+
+## Where background work runs
+
+A request can [start a background job](/v1.6/concepts/communication#run-a-background-job) on another actor and return before the job finishes. Calls to a busy actor [wait their turn](/v1.6/concepts/communication#when-you-need-a-queue). You can also [schedule a call](/v1.6/concepts/communication#schedule-a-call) for later or [wait for approval](/v1.6/concepts/communication#waiting-for-people-and-external-events) inside a durable method.
 
 ## What you deploy
 
-The **application** is the unit you ship. Its [manifest](/v1.6/app-manifest) describes components, how they connect, permissions and HTTP deployments. An **environment** selects a server and configuration. A **deployment** records a revision of the app in that environment. New actors start on the deployed code. Updating an existing actor is a [separate choice](/v1.6/usage).
+An [application](/v1.6/concepts/applications-environments-deployments) is the unit you ship. Its [manifest](/v1.6/app-manifest) describes components, how they connect, permissions and HTTP deployments. An **environment** selects a server and configuration. A **deployment** records a revision of the app in that environment. New actors start on the deployed code. Updating an existing actor is a [separate choice](/v1.6/usage).
 
 You can also build a [harness](/v1.6/concepts/harnesses) that runs a model loop inside an actor. A coding agent that builds and deploys your app is a separate client. Control what that client can deploy, what deployed code can access and which records each signed-in user may read.
 

@@ -5,12 +5,10 @@ import StackDiagram from "./StackDiagram.astro";
 ---
 
 <section id="stack" class="frame pad" aria-labelledby="stack-title">
-  <p class="kicker">The cloud stack</p>
-  <h2 id="stack-title">More in your app. Less to manage.</h2>
-  <p class="lead" id="stack-intro">
-    Choose a service to see what you can do with actors and functions alone.
-  </p>
-  <div class="explorer" role="radiogroup" aria-labelledby="stack-intro">
+  <p class="kicker">Infrastructure</p>
+  <h2 id="stack-title">Add features without adding services.</h2>
+  <p class="lead">Much of what used to be infrastructure can now be ordinary application code.</p>
+  <div class="explorer" role="radiogroup" aria-label="Explore infrastructure by service">
     {
       services.map((item, i) => (
         <>
@@ -58,7 +56,7 @@ import StackDiagram from "./StackDiagram.astro";
     }
   </div>
   <p class="payoff">
-    <strong>Actors and functions scale to zero.</strong>
+    <strong>Keep the app without keeping it running.</strong>
     Once all function calls finish and all actors unload, the app uses zero CPU and RAM. Your data stays
     in storage, including your actors’ SQLite files.
   </p>

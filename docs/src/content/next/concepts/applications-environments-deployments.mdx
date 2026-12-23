@@ -1,4 +1,15 @@
-# Applications, environments and deployments
+# Applications and deployments
+
+**Deploying changes what new actors run. Updating changes what an existing actor runs.** You can try a release on one actor while the rest keep serving requests on their current code.
+
+| Term | What it identifies |
+| --- | --- |
+| Application | The components, permissions and routes you ship together |
+| Component | A unit of WebAssembly code and its configuration |
+| Environment | A place to deploy the application, with its own actors, secrets and deployment history |
+| Deployment | A particular selection of component revisions and routes in that environment |
+
+## Environments and installations
 
 An installation is a Golem cluster or single node. An environment is a record in that installation. It belongs to an application, and the application belongs to an account. One installation can hold many environments. An environment called `prod` can live on a staging installation. Environments with the same name on different installations are unrelated.
 
@@ -32,11 +43,11 @@ The `auth` field names an environment secret. Use an array of path segments in R
 
 A deployment revision records the component revisions and routes that the environment deploys. A deploy with no change creates no deployment revision. A component revision changes when its code, configuration or provisioning changes.
 
-[Type placements](https://linear.app/golem-cloud/issue/GOL-1620) add the resolved volume entry to the deployed record. A catalog update alone does not retarget an existing placement. A later deployment can record a different entry revision while retaining the same path inside the actor. A *pin* refers to an object version, not to a catalog revision.
+Type placements add the resolved volume entry to the deployed record. A catalog update alone does not retarget an existing placement. A later deployment can record a different entry revision while retaining the same path inside the actor. A *pin* refers to an object version, not to a catalog revision.
 
 An actor stays on its component revision until you update it. Choose `--update-actors` during deploy, `golem component update-actors` for a component, or `golem actor update` for one actor. An actor update creates no deployment revision.
 
-A rollback with `golem deploy --revision` or `golem deploy --version` selects the earlier deployment if its content hash differs from the current one. If the hashes match, the CLI sends no rollback request and leaves the current deployment selected. Actor actions can come from command flags or the environment's CLI settings, such as `cli.reset` or `cli.redeployAgents`. Without those actions, rollback leaves actors on their current component revisions. It does not rewind the volume catalog. [GOL-2130](https://linear.app/golem-cloud/issue/GOL-2130) covers volume name resolution during rollback.
+A rollback with `golem deploy --revision` or `golem deploy --version` selects the earlier deployment if its content hash differs from the current one. If the hashes match, the CLI sends no rollback request and leaves the current deployment selected. Actor actions can come from command flags or the environment's CLI settings, such as `cli.reset` or `cli.redeployAgents`. Without those actions, rollback leaves actors on their current component revisions. It does not rewind the volume catalog. Check the resolved volume entries before rolling back. A rollback does not undo data changes or external requests.
 
 ## Follow a deployment timeline
 
@@ -65,3 +76,8 @@ golem actor update -L 'CounterAgent("second")' automatic 1 --await
 ```
 
 Use `golem actor get -L 'CounterAgent("first")'` and the equivalent command for `second` to check the actor revisions. The first update leaves `second` on revision 0. After each update, check the `local` row with `golem environment list -L`. The deployment revision stays at 2. After the rollback both actors stay on revision 1.
+
+
+## Next
+
+[AI harnesses](/next/concepts/harnesses) shows how an actor can run a model loop and control access to tools.
