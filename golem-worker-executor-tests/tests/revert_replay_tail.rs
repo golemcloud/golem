@@ -412,59 +412,26 @@ async fn replay_tail_revert_authorizes_the_resolved_index(
 
 #[test]
 #[timeout("120s")]
-async fn count_revert_admits_only_a_grant_for_the_resolved_index(
+async fn count_revert_denies_a_grant_for_the_next_index(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let registry = EmulatedRegistryService::start().await?;
-    let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides::default()
-            .with_registry(&registry)
-            .with_worker_service(&worker_service),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    registry.add_card(initial_card(&component, "GolemHostApi")?);
-    let target = RevertTarget::start(&executor, &component, "revert-index-target", 2).await?;
-    // Reverting the last invocation keeps everything before its start.
-    let retained = target
-        .oplog_before
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .expect("target invocation")
-        .oplog_index
-        .previous();
-    let missing = executor
-        .start_agent(
-            &component.id,
-            agent_key!("GolemHostApi", "revert-index-missing"),
-        )
-        .await?;
-    executor.delete_worker(&missing).await?;
-
+    let fixture = IndexGrantFixture::start(last_unique_id, deps, host_api_tests).await?;
     // A grant for the next index does not cover the resolved cut.
     let adjacent = IndexGrantCaller::start(
-        &executor,
-        &registry,
-        &context,
+        &fixture,
         host_api_tests,
         "adjacent-index",
-        retained.next(),
+        fixture.retained.next(),
     )
     .await?;
+
     let denied = adjacent
-        .revert_last_invocation(&executor, &target.agent_id)
+        .revert_last_invocation(&fixture.executor, &fixture.target.agent_id)
         .await?;
+
     assert_eq!(
         denied.result,
         Err("AgentOperationError::PermissionDenied".to_string())
@@ -479,37 +446,43 @@ async fn count_revert_admits_only_a_grant_for_the_resolved_index(
         Some("agent operation permission denied")
     );
     assert_eq!(
-        settled_oplog(&executor, &target.agent_id).await?,
-        target.oplog_before,
+        settled_oplog(&fixture.executor, &fixture.target.agent_id).await?,
+        fixture.target.oplog_before,
         "a denial must not revert"
     );
     OplogShape::of(&denied.oplog).assert_settled();
     assert_eq!(
         adjacent
-            .revert_last_invocation(&executor, &missing)
+            .revert_last_invocation(&fixture.executor, &fixture.missing)
             .await?
             .result,
         Err("AgentOperationError::PermissionDenied".to_string()),
         "a grant for one oplog index must not reveal a resolution error"
     );
+    Ok(())
+}
 
+#[test]
+#[timeout("120s")]
+async fn count_revert_admits_a_grant_for_the_resolved_index(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = IndexGrantFixture::start(last_unique_id, deps, host_api_tests).await?;
     // A grant for exactly the resolved index admits the call.
-    let exact = IndexGrantCaller::start(
-        &executor,
-        &registry,
-        &context,
-        host_api_tests,
-        "exact-index",
-        retained,
-    )
-    .await?;
+    let exact =
+        IndexGrantCaller::start(&fixture, host_api_tests, "exact-index", fixture.retained).await?;
+
     let admitted = exact
-        .revert_last_invocation(&executor, &target.agent_id)
+        .revert_last_invocation(&fixture.executor, &fixture.target.agent_id)
         .await?;
+
     assert_eq!(admitted.revert_starts, 1);
     assert_eq!(
         admitted.resolved_cut,
-        Some(retained),
+        Some(fixture.retained),
         "only an admitted request records the resolved cut"
     );
     assert_eq!(
@@ -517,13 +490,14 @@ async fn count_revert_admits_only_a_grant_for_the_resolved_index(
         "an exact-index grant must admit the call"
     );
     assert_eq!(admitted.result, Ok(()), "the admitted revert must succeed");
-    let target_after = settled_oplog(&executor, &target.agent_id).await?;
+    let target_before = &fixture.target.oplog_before;
+    let target_after = settled_oplog(&fixture.executor, &fixture.target.agent_id).await?;
     assert_eq!(
-        target_after[..target.oplog_before.len()],
-        target.oplog_before[..],
+        target_after[..target_before.len()],
+        target_before[..],
         "a revert keeps the earlier history"
     );
-    let dropped = target_after[target.oplog_before.len()..]
+    let dropped = target_after[target_before.len()..]
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.start),
@@ -532,19 +506,84 @@ async fn count_revert_admits_only_a_grant_for_the_resolved_index(
         .collect::<Vec<_>>();
     assert_eq!(
         dropped,
-        vec![retained.next()],
+        vec![fixture.retained.next()],
         "the target must drop everything after the authorized index"
     );
     OplogShape::of(&admitted.oplog).assert_settled();
     assert_eq!(
         exact
-            .revert_last_invocation(&executor, &missing)
+            .revert_last_invocation(&fixture.executor, &fixture.missing)
             .await?
             .result,
         Err("AgentOperationError::PermissionDenied".to_string()),
         "a grant for one oplog index must not reveal a resolution error"
     );
     Ok(())
+}
+
+/// An executor whose emulated worker service runs an admitted revert, a target with two
+/// invocations, and a missing agent.
+struct IndexGrantFixture {
+    executor: TestWorkerExecutor,
+    target: RevertTarget,
+    /// The last entry that a revert of the target's last invocation keeps.
+    retained: OplogIndex,
+    missing: OwnedAgentId,
+    registry: EmulatedRegistryService,
+    /// Kept so that the worker service serves the executor for the fixture's lifetime.
+    _worker_service: EmulatedWorkerService,
+    context: TestContext,
+}
+
+impl IndexGrantFixture {
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let registry = EmulatedRegistryService::start().await?;
+        let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::default()
+                .with_registry(&registry)
+                .with_worker_service(&worker_service),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        registry.add_card(initial_card(&component, "GolemHostApi")?);
+        let target = RevertTarget::start(&executor, &component, "revert-index-target", 2).await?;
+        // Reverting the last invocation keeps everything before its start.
+        let retained = target
+            .oplog_before
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            .expect("target invocation")
+            .oplog_index
+            .previous();
+        let missing = executor
+            .start_agent(
+                &component.id,
+                agent_key!("GolemHostApi", "revert-index-missing"),
+            )
+            .await?;
+        executor.delete_worker(&missing).await?;
+        Ok(Self {
+            executor,
+            target,
+            retained,
+            missing,
+            registry,
+            _worker_service: worker_service,
+            context,
+        })
+    }
 }
 
 /// A caller whose card grants `revert` on every agent at one oplog index only.
@@ -569,13 +608,17 @@ struct IndexGrantRevert {
 
 impl IndexGrantCaller {
     async fn start(
-        executor: &TestWorkerExecutor,
-        registry: &EmulatedRegistryService,
-        context: &TestContext,
+        fixture: &IndexGrantFixture,
         host_api_tests: &PrecompiledComponent,
         name: &'static str,
         index: OplogIndex,
     ) -> anyhow::Result<Self> {
+        let IndexGrantFixture {
+            executor,
+            registry,
+            context,
+            ..
+        } = fixture;
         let component = executor
             .component_dep(&context.default_environment_id, host_api_tests)
             .name(name)
