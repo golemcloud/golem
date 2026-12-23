@@ -97,6 +97,37 @@ impl<T> RequiresNotificationSignalExt<T> for RequiresNotificationSignal<T> {
     }
 }
 
+/// Completes a committed write that changes authority. An addition only signals the notifier.
+/// A removal signals it and then waits one lease period plus the clock-rate margin. A
+/// subscriber renews only after it applied every committed event, so when the wait ends, every
+/// subscriber has either applied the removal or lost its lease. The wait does not depend on any
+/// subscriber. A removal that found the authority already removed waits too: it observed a
+/// committed removal, and its wait covers that removal.
+#[derive(Clone)]
+pub struct RegistryChangeFence {
+    notifier: Arc<dyn RegistryChangeNotifier>,
+    removal_wait: std::time::Duration,
+}
+
+impl RegistryChangeFence {
+    pub fn new(notifier: Arc<dyn RegistryChangeNotifier>, lease: &RegistryLeaseConfig) -> Self {
+        Self {
+            notifier,
+            removal_wait: lease.removal_wait(),
+        }
+    }
+
+    pub fn complete_addition<T>(&self, committed: RequiresNotificationSignal<T>) -> T {
+        committed.signal_new_events_available(self.notifier.as_ref())
+    }
+
+    pub async fn complete_removal<T>(&self, committed: RequiresNotificationSignal<T>) -> T {
+        let value = committed.signal_new_events_available(self.notifier.as_ref());
+        tokio::time::sleep(self.removal_wait).await;
+        value
+    }
+}
+
 /// Local in-process notifier for single-node SQLite deployments (e.g.: golem server run)
 /// Signal calls enqueue local processing and a background worker fetches and broadcasts
 /// concrete registry change events.
@@ -1210,6 +1241,65 @@ mod tests {
         fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent> {
             self.0.subscribe()
         }
+    }
+
+    #[derive(Default)]
+    struct CountingNotifier(std::sync::atomic::AtomicUsize);
+
+    impl CountingNotifier {
+        fn signals(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl RegistryChangeNotifier for CountingNotifier {
+        fn signal_new_events_available(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent> {
+            broadcast::channel(1).1
+        }
+    }
+
+    #[test]
+    fn a_removal_signals_at_once_and_returns_after_the_lease_and_the_margin() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let notifier = Arc::new(CountingNotifier::default());
+                let fence = RegistryChangeFence::new(
+                    notifier.clone(),
+                    &RegistryLeaseConfig {
+                        lease_duration: std::time::Duration::from_secs(5),
+                        clock_rate_margin: std::time::Duration::from_millis(100),
+                        ..RegistryLeaseConfig::default()
+                    },
+                );
+                let removal = tokio::spawn({
+                    let fence = fence.clone();
+                    async move {
+                        fence
+                            .complete_removal(RequiresNotificationSignal::new(true))
+                            .await
+                    }
+                });
+
+                tokio::time::sleep(std::time::Duration::from_millis(5099)).await;
+                assert_eq!(notifier.signals(), 1);
+                assert!(!removal.is_finished());
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                assert!(removal.await.unwrap());
+
+                assert_eq!(
+                    fence.complete_addition(RequiresNotificationSignal::new(7)),
+                    7
+                );
+                assert_eq!(notifier.signals(), 2);
+            });
     }
 
     struct Server {

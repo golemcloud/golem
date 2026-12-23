@@ -92,7 +92,8 @@ use crate::services::permission_share::PermissionShareService;
 use crate::services::plan::PlanService;
 use crate::services::plugin_registration::PluginRegistrationService;
 use crate::services::registry_change_notifier::{
-    PostgresRegistryChangeNotifier, RegistryChangeNotifier, SqliteRegistryChangeNotifier,
+    PostgresRegistryChangeNotifier, RegistryChangeFence, RegistryChangeNotifier,
+    SqliteRegistryChangeNotifier,
 };
 use crate::services::reports::ReportsService;
 use crate::services::resource_definition::ResourceDefinitionService;
@@ -429,6 +430,10 @@ impl Services {
         let card_store_service = Arc::new(CardStoreService::new(
             repos.card_store_repo.clone(),
             golem_issuer.clone(),
+            RegistryChangeFence::new(
+                registry_change_notifier.clone(),
+                &config.registry_change_lease,
+            ),
         ));
         let limit_service = Arc::new(LimitService::new(
             repos.limit_repo.clone(),

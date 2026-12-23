@@ -189,7 +189,7 @@ use golem_registry_service::services::component_object_store::ComponentObjectSto
 use golem_registry_service::services::limit::{LimitService, LimitServiceError};
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
-    RegistryChangeNotifier, SqliteRegistryChangeNotifier,
+    RegistryChangeFence, RegistryChangeNotifier, SqliteRegistryChangeNotifier,
 };
 use golem_registry_service::services::{
     account::AccountService,
@@ -1740,13 +1740,29 @@ pub async fn test_card_dag_revoke_transaction_rolls_back_atomically(deps: &Deps)
     }
 }
 
+/// A card store whose removals return without a fence wait.
 fn card_store_v2(deps: &Deps) -> (CardStoreService, GolemIssuer) {
+    card_store_v2_with_lease(
+        deps,
+        &golem_registry_service::config::RegistryLeaseConfig {
+            lease_duration: std::time::Duration::ZERO,
+            clock_rate_margin: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+    )
+}
+
+fn card_store_v2_with_lease(
+    deps: &Deps,
+    lease: &golem_registry_service::config::RegistryLeaseConfig,
+) -> (CardStoreService, GolemIssuer) {
     let issuer = GolemIssuer::generate();
     let repo: Arc<dyn CardStoreRepo> = match &deps.test_db {
         TestDb::Postgres(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
         TestDb::Sqlite(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
     };
-    (CardStoreService::new(repo, issuer.clone()), issuer)
+    let fence = RegistryChangeFence::new(deps.test_registry_change_notifier(), lease);
+    (CardStoreService::new(repo, issuer.clone(), fence), issuer)
 }
 
 struct LimitFacts {
@@ -18980,6 +18996,213 @@ pub async fn test_registry_change_card_events_round_trip(deps: &Deps) {
             .unwrap()
             .pending_fence,
         ids[8]
+    );
+}
+
+async fn execute_test_statement(deps: &Deps, statement: &str) {
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            pool.with_rw("test", "card_store_event_trigger")
+                .execute(sqlx::query(statement))
+                .await
+                .unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            pool.with_rw("test", "card_store_event_trigger")
+                .execute(sqlx::query(statement))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// The card-store events after `since` that name one of `card_ids`, in journal order.
+async fn card_store_events(
+    deps: &Deps,
+    since: ChangeEventId,
+    card_ids: &[&v2::CardId],
+) -> Vec<String> {
+    deps.registry_change_repo
+        .get_events_since(since)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            RegistryChangeEvent::WalletCardInstalled {
+                holder, card_id, ..
+            } if card_ids.contains(&&card_id) => Some(format!("installed {card_id} for {holder}")),
+            RegistryChangeEvent::WalletCardUninstalled {
+                holder, card_id, ..
+            } if card_ids.contains(&&card_id) => {
+                Some(format!("uninstalled {card_id} for {holder}"))
+            }
+            RegistryChangeEvent::CardTombstoned { card_id, .. } if card_ids.contains(&&card_id) => {
+                Some(format!("tombstoned {card_id}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub async fn test_registry_change_lease_card_store_writes_its_events(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let bob = person_pair();
+    let card = stored_card_v2(Vec::new());
+    let (agent_id, fingerprint) = agent_v2();
+    let initial = v2::CardId::Initial {
+        holder: tool_pair(&issuer),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(3),
+    };
+    let start = deps
+        .registry_change_repo
+        .get_watermark()
+        .await
+        .unwrap()
+        .committed;
+
+    store.store(card.clone()).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    assert!(store.uninstall(&bob, &card.id).await.unwrap());
+    assert!(!store.uninstall(&bob, &card.id).await.unwrap());
+    assert!(store.revoke(&card.id).await.unwrap());
+    assert!(!store.revoke(&card.id).await.unwrap());
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.revoke(&narrowing).await.unwrap());
+
+    assert_eq!(
+        card_store_events(deps, start, &[&card.id, &initial, &narrowing]).await,
+        vec![
+            format!("installed {} for {bob}", card.id),
+            format!("uninstalled {} for {bob}", card.id),
+            format!("tombstoned {}", card.id),
+            format!("tombstoned {initial}"),
+            format!("tombstoned {narrowing}"),
+        ]
+    );
+}
+
+pub async fn test_registry_change_lease_card_store_keeps_no_change_without_its_event(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let bob = person_pair();
+    let alice = person_pair();
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    let start = deps
+        .registry_change_repo
+        .get_watermark()
+        .await
+        .unwrap()
+        .committed;
+
+    // A trigger refuses every journal row of this card, so each mutation of it fails at its event.
+    let name = format!("refuse_card_event_{}", Uuid::new_v4().simple());
+    let card_text = card.id.to_string();
+    let (create, remove): (Vec<String>, Vec<String>) = match &deps.test_db {
+        TestDb::Postgres(_) => (
+            vec![
+                format!(
+                    "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.card_id = '{card_text}' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$"
+                ),
+                format!(
+                    "CREATE TRIGGER {name} BEFORE INSERT ON registry_change_events FOR EACH ROW EXECUTE FUNCTION {name}()"
+                ),
+            ],
+            vec![
+                format!("DROP TRIGGER {name} ON registry_change_events"),
+                format!("DROP FUNCTION {name}()"),
+            ],
+        ),
+        TestDb::Sqlite(_) => (
+            vec![format!(
+                "CREATE TRIGGER {name} BEFORE INSERT ON registry_change_events WHEN NEW.card_id = '{card_text}' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            )],
+            vec![format!("DROP TRIGGER {name}")],
+        ),
+    };
+    for statement in &create {
+        execute_test_statement(deps, statement).await;
+    }
+
+    let refused = (
+        store.install(&alice, &card.id).await.is_err(),
+        store.uninstall(&bob, &card.id).await.is_err(),
+        store.revoke(&card.id).await.is_err(),
+    );
+
+    for statement in &remove {
+        execute_test_statement(deps, statement).await;
+    }
+    assert_eq!(refused, (true, true, true));
+    assert_eq!(store.wallet(&alice).await.unwrap(), Vec::new());
+    assert_eq!(store.wallet(&bob).await.unwrap(), vec![card.clone()]);
+    assert!(!store.is_revoked(&card).await.unwrap());
+    assert_eq!(
+        card_store_events(deps, start, &[&card.id]).await,
+        Vec::<String>::new()
+    );
+}
+
+pub async fn test_registry_change_lease_card_store_removals_wait_for_the_fence(deps: &Deps) {
+    let lease = golem_registry_service::config::RegistryLeaseConfig {
+        lease_duration: std::time::Duration::from_millis(1900),
+        clock_rate_margin: std::time::Duration::from_millis(100),
+        ..Default::default()
+    };
+    let wait = lease.removal_wait();
+    let (store, _) = card_store_v2_with_lease(deps, &lease);
+    let store = Arc::new(store);
+    let bob = person_pair();
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+
+    let started = std::time::Instant::now();
+    store.install(&bob, &card.id).await.unwrap();
+    assert!(
+        started.elapsed() < wait,
+        "the installation waited for the fence"
+    );
+
+    let first = tokio::spawn({
+        let store = store.clone();
+        let card_id = card.id.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let live = store.revoke(&card_id).await.unwrap();
+            (live, started.elapsed())
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let retry = store.revoke(&card.id).await.unwrap();
+    let retry_elapsed = started.elapsed();
+    let (first_live, first_elapsed) = first.await.unwrap();
+    assert_eq!((first_live, retry), (true, false));
+    assert!(
+        first_elapsed >= wait,
+        "the revoke returned after {first_elapsed:?}"
+    );
+    assert!(
+        retry_elapsed >= wait,
+        "the retry returned after {retry_elapsed:?}"
+    );
+
+    let other = person_pair();
+    let started = std::time::Instant::now();
+    assert!(!store.uninstall(&other, &card.id).await.unwrap());
+    assert!(
+        started.elapsed() >= wait,
+        "the uninstall of an absent card skipped the fence"
     );
 }
 

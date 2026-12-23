@@ -928,6 +928,25 @@ async fn test_registry_change_card_events_round_trip(deps: &Deps) {
 }
 
 #[test]
+async fn test_registry_change_lease_card_store_writes_its_events(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_card_store_writes_its_events(deps).await;
+}
+
+#[test]
+async fn test_registry_change_lease_card_store_keeps_no_change_without_its_event(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_card_store_keeps_no_change_without_its_event(
+        deps,
+    )
+    .await;
+}
+
+#[test]
+async fn test_registry_change_lease_card_store_removals_wait_for_the_fence(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_card_store_removals_wait_for_the_fence(deps)
+        .await;
+}
+
+#[test]
 async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     crate::repo::common::test_registry_change_replay_and_broadcast(deps).await;
 }
