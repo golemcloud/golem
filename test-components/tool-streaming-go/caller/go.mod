@@ -29,7 +29,7 @@ replace github.com/golemcloud/golem/sdks/go/golem => /home/user/workspace/repo/s
 replace github.com/golemcloud/golem/sdks/go/core => /home/user/workspace/repo/sdks/go/core
 
 // Golem's fork of the bindings' async runtime, as in every Go component.
-replace go.bytecodealliance.org/pkg => github.com/golemcloud/go-pkg v0.2.4-0.20261204082418-26c914430a72
+replace go.bytecodealliance.org/pkg => github.com/golemcloud/go-pkg v0.2.4-0.20261223152726-6bb1781006cf
 
 require (
 	github.com/golemcloud/golem/sdks/go/golem v0.0.0

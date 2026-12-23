@@ -182,7 +182,7 @@ func callback(event0, event1, event2 uint32) uint32 {
 
 		if state.yielding != nil {
 			contextSet(unsafe.Pointer(state))
-			if state.pending == 0 {
+			if state.pending == 0 && !state.hasWeak() {
 				return CALLBACK_CODE_YIELD
 			} else {
 				if state.waitableSet == 0 {
