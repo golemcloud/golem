@@ -30,13 +30,12 @@ use super::codec::{
 };
 use super::recipes;
 use crate::durable_host::DurableWorkerCtx;
-use crate::services::oplog::{Oplog, OplogOps, OplogPayloadDownloadError};
+use crate::services::oplog::{OplogOps, OplogPayloadDownloadError};
 use crate::services::{HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::AsContextMut;
 use wasmtime::component::Instance;
@@ -45,27 +44,12 @@ use wasmtime::component::Instance;
 pub(crate) fn takes_runtime_images<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> bool {
     ctx.component_metadata().is_some_and(|component| {
         crate::worker::acquisition::takes_runtime_images(
+            &ctx.state.config.oplog.default_snapshotting,
             ctx.state.config.oplog.default_snapshot_kind,
             ctx.owner_context(),
             &component.metadata,
         )
     })
-}
-
-/// Whether the snapshot record at `index`, which a start loads, is a runtime image: an agent type
-/// whose snapshotting is now disabled, or whose kind is now application, still restores the image
-/// that it took.
-async fn is_runtime_image(oplog: Arc<dyn Oplog>, index: Option<OplogIndex>) -> bool {
-    let Some(index) = index else {
-        return false;
-    };
-    matches!(
-        oplog.read(index).await,
-        Ok(OplogEntry::Snapshot {
-            state: SnapshotState::RuntimeImage { .. },
-            ..
-        })
-    )
 }
 
 /// What the images of the agent of `ctx` are bound to, inside the image.
@@ -97,21 +81,13 @@ pub(crate) fn recorded_binding<Ctx: WorkerCtx>(
 }
 
 /// Keeps the memories of `instance`, whose core initializer has just run, as the base of the
-/// full images of an agent that takes runtime images or whose start restores one. Other agents
-/// keep no bases, so their starts copy no memory.
-pub(crate) async fn keep_initial_bases<Ctx: WorkerCtx>(
+/// full images of an agent that takes runtime images. Other agents keep no bases, so their starts
+/// copy no memory.
+pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
 ) {
-    let (takes_images, oplog, start_record) = {
-        let ctx = store.as_context().data().durable_ctx();
-        (
-            takes_runtime_images(ctx),
-            ctx.public_state.oplog(),
-            ctx.state.last_snapshot_index,
-        )
-    };
-    let takes_images = takes_images || is_runtime_image(oplog, start_record).await;
+    let takes_images = takes_runtime_images(store.as_context().data().durable_ctx());
     let kept = takes_images.then(|| {
         let started = Instant::now();
         let images = AgentImages::after_initializer(&mut store.as_context_mut(), instance);
@@ -180,21 +156,23 @@ impl std::fmt::Display for RestoreFailure {
 }
 
 /// Restores the image record at `index` into `instance`, whose core initializer has just run.
+/// An agent that takes no runtime images, such as one whose agent type has disabled snapshotting
+/// or the application kind since it took the image, keeps no bases: the restore then takes the
+/// bases from the instance, which nothing changed since the initializer, and drops them after it.
 pub(crate) async fn restore<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
     index: OplogIndex,
 ) -> Result<RestoreTimes, RestoreFailure> {
-    let Some(mut images) = store
+    let kept = store
         .as_context_mut()
         .data_mut()
         .durable_ctx_mut()
         .runtime_images
-        .take()
-    else {
-        return Err(RestoreFailure::Miss(ImageMiss::Shape(
-            "the agent keeps no bases of runtime images".to_string(),
-        )));
+        .take();
+    let Some(mut images) = kept else {
+        let mut images = AgentImages::after_initializer(&mut store.as_context_mut(), instance);
+        return restore_with(store, instance, index, &mut images).await;
     };
     let result = restore_with(store, instance, index, &mut images).await;
     store

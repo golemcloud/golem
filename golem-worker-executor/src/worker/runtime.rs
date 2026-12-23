@@ -1273,8 +1273,7 @@ impl RunningWorker {
                         if let instance::PrimaryRuntime::Wasm { store, instance } = &mut *store {
                             crate::durable_host::runtime_image::recovery::keep_initial_bases(
                                 store, instance,
-                            )
-                            .await;
+                            );
                         }
                         Ok(store)
                     }
