@@ -36,7 +36,9 @@ const methods = {
 
 function recoveryAgent(
   name: string,
-  snapshotting: 'disabled' | { everyNInvocations: number },
+  snapshotting:
+    | 'disabled'
+    | { policy: { everyNInvocations: number }; kind: 'application' | 'runtime-image' },
   fileBacked: boolean,
 ) {
   defineAgent({ name, id: { name: z.string() }, methods, snapshotting }).implement({
@@ -94,5 +96,9 @@ function recoveryAgent(
 }
 
 recoveryAgent('TsReplayAgent', 'disabled', false);
-recoveryAgent('TsSnapshotAgent', { everyNInvocations: 10 }, false);
-recoveryAgent('TsFilesystemSnapshotAgent', { everyNInvocations: 10 }, true);
+// GOL-2350 benchmark branch: the snapshot kind is declared, because custom hooks select
+// `application` when it is not.
+const every10 = { everyNInvocations: 10 };
+recoveryAgent('TsSnapshotAgent', { policy: every10, kind: 'application' }, false);
+recoveryAgent('TsImageSnapshotAgent', { policy: every10, kind: 'runtime-image' }, false);
+recoveryAgent('TsFilesystemSnapshotAgent', { policy: every10, kind: 'application' }, true);

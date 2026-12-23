@@ -67,12 +67,16 @@ const implementation = (fileBacked: boolean) => ({
 
 defineAgent({ name: 'EffectReplayAgent', id, methods }).implement(implementation(false));
 
-function snapshotAgent(name: string, fileBacked: boolean) {
+function snapshotAgent(
+  name: string,
+  fileBacked: boolean,
+  kind: 'application' | 'runtime-image',
+) {
   defineAgent({
     name,
     id,
     methods,
-    snapshotting: Snapshot.custom({ policy: Snapshot.policy.everyN(10) }),
+    snapshotting: Snapshot.custom({ policy: Snapshot.policy.everyN(10), kind }),
   }).implement<State>({
     ...implementation(fileBacked),
     snapshot: {
@@ -101,5 +105,8 @@ function snapshotAgent(name: string, fileBacked: boolean) {
   });
 }
 
-snapshotAgent('EffectSnapshotAgent', false);
-snapshotAgent('EffectFilesystemSnapshotAgent', true);
+// GOL-2350 benchmark branch: the snapshot kind is declared, because custom hooks select
+// `application` when it is not.
+snapshotAgent('EffectSnapshotAgent', false, 'application');
+snapshotAgent('EffectImageSnapshotAgent', false, 'runtime-image');
+snapshotAgent('EffectFilesystemSnapshotAgent', true, 'application');

@@ -740,6 +740,9 @@ impl LifecycleRun {
             Sdk::Go => "Go",
         };
         let kind = match self.kind.recovery_source() {
+            // GOL-2350 benchmark branch: image mode uses the agent type that declares
+            // `runtime-image`; the other declares `application`.
+            Some(RecoverySource::App) if image_mode() => "ImageSnapshot",
             Some(RecoverySource::App) => "Snapshot",
             Some(RecoverySource::Filesystem) => "FilesystemSnapshot",
             _ => "Replay",
