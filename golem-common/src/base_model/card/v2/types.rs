@@ -261,7 +261,8 @@ pub struct CreationRecord {
     pub entity: EntityRef,
     pub issuance: u32,
     pub creator: Option<Pair>,
-    /// The invocation that holds the creation card, when a tool invocation created the entity.
+    /// The invocation that holds the creation card: a tool invocation that created the entity,
+    /// or an agent invocation to which the card is confined.
     pub creating_instance: Option<InvocationRef>,
     pub grants: Vec<Grant>,
     pub except: Vec<Grant>,

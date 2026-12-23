@@ -2616,8 +2616,7 @@ pub async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
     assert_eq!(store.wallet(&person_pair()).await.unwrap(), Vec::new());
     assert_eq!(store.get(&bob_card.id).await.unwrap(), Some(bob_card));
 
-    let tables =
-        "('stored_cards', 'wallet_entries', 'initial_card_revocations', 'narrowing_revocations')";
+    let tables = "('stored_cards', 'wallet_entries', 'initial_card_revocations', 'narrowing_revocations', 'invocation_creation_revocations')";
     let indexes: Vec<(String, bool)> = match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_ro("test", "card_store_indexes")
@@ -2634,7 +2633,7 @@ pub async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
             .await
             .unwrap(),
     };
-    assert!(indexes.len() >= 4, "{indexes:?}");
+    assert!(indexes.len() >= 5, "{indexes:?}");
     for (name, primary) in indexes {
         assert!(primary, "index {name} serves a read that is not by its key");
     }
@@ -2816,14 +2815,41 @@ pub async fn test_card_store_keeps_invocation_creation_tombstones(deps: &Deps) {
         }),
         0,
     );
+    let agent_invocation = creation(
+        v2::EntityRef::Invocation(v2::InvocationRef::Agent {
+            agent_id,
+            fingerprint,
+            invocation_id: InvocationId(Uuid::new_v4()),
+        }),
+        0,
+    );
 
     assert!(store.revoke(&acceptance).await.unwrap());
     assert!(!store.revoke(&acceptance).await.unwrap());
     assert!(store.revoke(&standalone).await.unwrap());
+    assert!(store.revoke(&agent_invocation).await.unwrap());
+
+    let query = "SELECT COUNT(*) FROM invocation_creation_revocations WHERE card_id = $1";
+    for card_id in [&acceptance, &standalone, &agent_invocation] {
+        let (rows,): (i64,) = match &deps.test_db {
+            TestDb::Postgres(pool) => pool
+                .with_ro("test", "invocation_creation_revocations")
+                .fetch_one_as(sqlx::query_as(query).bind(card_id.to_string()))
+                .await
+                .unwrap(),
+            TestDb::Sqlite(pool) => pool
+                .with_ro("test", "invocation_creation_revocations")
+                .fetch_one_as(sqlx::query_as(query).bind(card_id.to_string()))
+                .await
+                .unwrap(),
+        };
+        assert_eq!(rows, 1, "{card_id}");
+    }
 
     for (ancestor, revoked) in [
         (&acceptance, true),
         (&standalone, true),
+        (&agent_invocation, true),
         (&same_owner, false),
         (&next_issuance, false),
     ] {

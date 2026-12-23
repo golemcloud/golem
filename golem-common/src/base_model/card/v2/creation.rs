@@ -43,13 +43,17 @@ pub struct CreationIssuance {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CreationError {
-    #[error("an admitting card has ended")]
+    #[error("an admitting card, or the token that presented it, is revoked or has ended")]
     SourceEnded,
     #[error("the creation card would keep an unresolved self bound")]
     UnresolvedSelfBound,
-    #[error("an admitting card is confined to an invocation that does not hold the creation card")]
+    #[error(
+        "the confinement of the creation card does not fit its holder, or the admitting cards are confined to different invocations"
+    )]
     IncompatibleConfinement,
-    #[error("a session-bound token cannot admit a creation")]
+    #[error(
+        "a creation card cannot keep the session binding of a token that presented an admitting card"
+    )]
     SessionBoundToken,
     #[error("the lifetime is out of range")]
     LifetimeOutOfRange,
@@ -81,7 +85,9 @@ impl CreationRecord {
     /// A grantor presented through a token also gives the token's expiry as a time bound and
     /// its source networks as one more condition. A session-bound token is refused, because a
     /// card cannot keep a session. A confined record is refused when `creating_instance` names
-    /// another invocation, whose invocation wallet refuses the card. The card of a creator
+    /// another invocation, whose invocation wallet refuses the card. A record that an agent
+    /// invocation holds must be confined to that invocation, because the wallet of an agent
+    /// invocation holds only the issued cards that are confined to it. The card of a creator
     /// without a creating instance enters no wallet, so it keeps the confinement, and only code
     /// running for that invocation can use it. Each time bound has whole milliseconds, the
     /// precision that the stores keep, so the stored record gives back the card that this call
@@ -133,8 +139,9 @@ impl CreationRecord {
                 }
             }
         }
-        if let (Some(confined), Some(holder)) = (&confinement, &request.creating_instance)
-            && holder != confined
+        if let Some(holder) = &request.creating_instance
+            && confinement.as_ref() != Some(holder)
+            && (confinement.is_some() || matches!(holder, InvocationRef::Agent { .. }))
         {
             return Err(CreationError::IncompatibleConfinement);
         }
@@ -238,7 +245,9 @@ pub trait CreationRecordStore: Send + Sync {
 }
 
 /// Issues the creation card: builds the record, stores it, and returns the card only after the
-/// store accepted the record. It makes no token and changes no wallet.
+/// store accepted the record. It makes no token and changes no wallet. With a store scoped to a
+/// transaction, the call returns before the commit, so the owner gives out the card, or a token
+/// for it, only after the commit.
 pub async fn issue_creation_card(
     store: &dyn CreationRecordStore,
     request: CreationIssuance,

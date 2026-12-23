@@ -345,6 +345,7 @@ fn creation_keeps_the_confinement_of_its_grantors() {
     assert_eq!(record.confinement, Some(confined_to.clone()));
     assert_eq!(record.creating_instance, Some(confined_to.clone()));
     assert_eq!(record.card().confinement, record.confinement);
+    assert!(InvocationWallet::new(confined_to.clone(), None, vec![], vec![record.card()]).is_ok());
 
     // A creation card of a signed-in or anonymous creator enters no wallet, so it keeps the
     // confinement, and only code running for the invocation can use it.
@@ -370,6 +371,41 @@ fn creation_keeps_the_confinement_of_its_grantors() {
         ),
         Err(CreationError::IncompatibleConfinement)
     );
+
+    // A hosted tool invocation holds an unconfined record. The wallet of an agent invocation
+    // holds only the issued cards confined to it, so an agent invocation holds only a record
+    // confined to it.
+    let tool = hosted_tool_invocation(59);
+    let record = CreationRecord::issue(
+        held_by(Some(tool.clone())),
+        &supports(std::slice::from_ref(&free)),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(record.confinement, None);
+    assert_eq!(record.creating_instance, Some(tool.clone()));
+    assert!(InvocationWallet::new(tool, None, vec![], vec![record.card()]).is_ok());
+
+    assert_eq!(
+        CreationRecord::issue(
+            held_by(Some(agent_invocation(41))),
+            &supports(std::slice::from_ref(&free)),
+            now()
+        ),
+        Err(CreationError::IncompatibleConfinement)
+    );
+
+    let mut confined_to_agent = source(4, vec![], vec![], true);
+    confined_to_agent.confinement = Some(agent_invocation(41));
+    let record = CreationRecord::issue(
+        held_by(Some(agent_invocation(41))),
+        &supports(&[confined_to_agent]),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(record.confinement, Some(agent_invocation(41)));
+    assert_eq!(record.creating_instance, Some(agent_invocation(41)));
+    assert!(InvocationWallet::new(agent_invocation(41), None, vec![], vec![record.card()]).is_ok());
 
     let mut elsewhere = source(3, vec![], vec![], true);
     elsewhere.confinement = Some(agent_invocation(42));
