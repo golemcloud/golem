@@ -415,6 +415,19 @@ async fn a_read_of_a_missing_target_writes_no_audit_record() {
         );
     }
 
+    let share = api
+        .get(format!(
+            "/v1/accounts/{account_id}/permission-shares/missing"
+        ))
+        .header("Authorization", &fixture.bearer)
+        .send()
+        .await;
+    let share: Value = share.0.into_body().into_json().await.unwrap();
+    assert_eq!(
+        share["error"],
+        "Permission share for name missing not found"
+    );
+
     fixture.break_audit().await;
     for path in &paths {
         let response = api

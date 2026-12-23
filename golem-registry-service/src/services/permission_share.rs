@@ -362,9 +362,11 @@ impl PermissionShareService {
         .await?;
 
         record
-            .ok_or(PermissionShareError::PermissionShareNotFound(
-                PermissionShareId::new(),
-            ))?
+            .ok_or_else(|| {
+                PermissionShareError::PermissionShareByNameNotFound(PermissionShareName(
+                    name.to_string(),
+                ))
+            })?
             .try_into()
             .map_err(Into::into)
     }
