@@ -123,7 +123,7 @@ With a function whose `run` has no optional input stream, including the built-in
 
 ### Recover after a disconnect
 
-For functions that support cancellation, commands use a live invocation session. Opening the session has a ten-second limit. If an established connection drops, the client attempts to reconnect and retrieve the result; Ctrl+C can interrupt the wait. Functions without this support use a scalar call, which reports a connection failure without reconnecting.
+Each command uses a live invocation session, whether or not Ctrl+C can stop it. Opening the session has a ten-second limit. If an established connection drops, the client attempts to reconnect and retrieve the result; Ctrl+C can interrupt the wait.
 
 If the call fails before a result arrives, the command might already have run. Use the printed lookup command before retrying a command with side effects. The session exits with 255 because it no longer knows the working directory. If the actor itself has failed, recover or recreate it before running more commands.
 
