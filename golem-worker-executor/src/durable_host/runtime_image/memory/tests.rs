@@ -205,6 +205,9 @@ async fn a_memory_that_moved_on_growth_before_its_base_keeps_the_module_image_an
     let component = Component::new(&engine, MEMORY).unwrap();
     let (mut store, instance, memory) = start(&engine, &component).await;
     store_word(&mut store, &instance, 5 * PAGE, 55).await;
+    // Whether the module has an image depends on the host (Wasmtime keeps in-memory data in a
+    // memfd on Linux only), but the growth must not change it.
+    let has_image = memory.snapshot_data_image(&store).unwrap().is_some();
     let before = memory.data_ptr(&store);
     grow(&mut store, &instance).await;
     assert_ne!(
@@ -212,13 +215,17 @@ async fn a_memory_that_moved_on_growth_before_its_base_keeps_the_module_image_an
         before,
         "the growth moved the memory"
     );
-    assert!(matches!(memory.snapshot_data_image(&store), Ok(Some(_))));
+    assert_eq!(
+        memory.snapshot_data_image(&store).unwrap().is_some(),
+        has_image
+    );
     let base = initial(&store, &memory);
 
     // The move copied every page into a new mapping, so the pagemap lists them all, and the base
-    // reads the module's image under them; only a host without a pagemap copies every page.
+    // reads the module's image, if any, under them; only a host without a pagemap copies every
+    // page.
     if let Some(candidates) = super::written_pages(memory.data(&store)) {
-        assert!(matches!(base.under, Under::DataImage(Some(_))));
+        assert!(matches!(&base.under, Under::DataImage(image) if image.is_some() == has_image));
         for page in [1, 2, 3, 5] {
             assert!(candidates.contains(&page), "candidates {candidates:?}");
         }
