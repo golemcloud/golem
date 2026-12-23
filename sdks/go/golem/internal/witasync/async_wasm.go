@@ -304,6 +304,10 @@ func CurrentWeakOwner() WeakOwner {
 // export. From then on, a pending observation keeps the export alive until its
 // closure returns. Without it, an export whose goroutines all block exits, and
 // the host reports that it produced no result.
+//
+// A context whose Done waits for a weak observation must call KeepAlive on
+// every Done call, not only on the first: SubtaskWaitContext undoes the effect
+// of the Done call that it makes.
 func (o WeakOwner) KeepAlive() {
 	if o.task != nil {
 		o.task.keepWeak = true
@@ -572,6 +576,9 @@ func SubtaskWaitCancelable(status uint32, c *Cancellation) SubtaskStatus {
 // terminal status distinguishes cleanup of started calls from unconsumed inputs.
 // Only a terminal consumed by ordinary delivery reports success.
 // Cancellation returns CallCancelled, recording whether the host took inputs.
+//
+// ctx.Done must not yield: a KeepAlive that another goroutine calls meanwhile
+// would be lost.
 func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
 	if status&0xF == STATUS_RETURNED {
 		return STATUS_RETURNED, nil

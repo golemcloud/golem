@@ -544,11 +544,14 @@ async fn drain<'js>(
 }
 
 fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &'static str) {
-    use golem_rust::schema::wit::wire::ToolError;
+    use golem_rust::schema::wit::wire::{AgentError, ToolError};
     match error {
         RpcError::Cancelled(message) => (130, message, "cancelled"),
         RpcError::RemoteToolError(ToolError::Cancelled) => {
             (130, "tool invocation was cancelled".into(), "cancelled")
+        }
+        RpcError::RemoteAgentError(AgentError::Cancelled) => {
+            (130, "invocation was cancelled".into(), "cancelled")
         }
         RpcError::Denied(message) => (3, message, "denied"),
         RpcError::NotFound(message) => (127, message, "not-found"),
@@ -886,6 +889,12 @@ mod tests {
                 1,
                 "limit",
                 "rpc-error",
+            ),
+            (
+                RpcError::RemoteAgentError(AgentError::Cancelled),
+                130,
+                "invocation was cancelled",
+                "cancelled",
             ),
             (
                 RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),

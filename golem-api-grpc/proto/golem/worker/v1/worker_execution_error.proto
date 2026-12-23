@@ -10,9 +10,6 @@ import "golem/worker/worker_error.proto";
 import "golem/worker/public_oplog.proto";
 
 message WorkerExecutionError {
-  reserved 35;
-  reserved "cannot_cancel_running_invocation";
-
   oneof error {
     InvalidRequest invalid_request = 1;
     AgentAlreadyExists agent_already_exists = 2;

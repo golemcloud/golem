@@ -17,6 +17,7 @@ const KINDS = {
   AgentInvocationSettled: ['INVOKE SETTLED', 'invocation', 1],
   PendingAgentInvocation: ['ENQUEUED', 'invocation', 1],
   CancelPendingInvocation: ['CANCEL INVOCATION', 'invocation', 1],
+  AwaitedRpc: ['AWAITED RPC', 'invocation', 1],
   InvocationCancelRequested: ['INVOCATION CANCEL REQUESTED', 'invocation', 1],
   InvocationCancelDelivered: ['INVOCATION CANCEL DELIVERED', 'invocation', 1],
   Suspend: ['SUSPEND', 'lifecycle', 1],
