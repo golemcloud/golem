@@ -16,9 +16,12 @@
 //!
 //! A persistent card is recreated from its snapshot form, as a schema value that carries the card
 //! is: the card of the agent's wallet when the wallet holds it, and otherwise the card that the
-//! snapshot describes. A scope card is recorded only after its invocation retired it, because the
-//! executor retires the scope cards of an invocation when its export returns, and replay does the
-//! same. The retired card keeps its grants and lineage and cannot be attached again.
+//! snapshot describes. A scope card is recorded only after the executor retired its handle. The
+//! export's return cuts off the authority that the card lends, and the cleanup after the
+//! invocation's drain retires the handles of its scope cards, as a revocation of their roots does;
+//! replay retires them at the same points. A retired card keeps its grants and lineage and lends
+//! no authority. A handle that is not retired yet belongs to an invocation that is still running
+//! or draining, so the capture declines.
 
 use super::{PermissionCardEntry, handles::persistent_entry_from_snapshot};
 use crate::durable_host::runtime_image::codec::Decline;
@@ -46,7 +49,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         PermissionCardRecord,
     > {
         name: "golem:permissions/permission-card",
-        record: |handle| match handle
+        record: |_, handle| match handle
             .downcast_ref::<PermissionCardEntry>()
             .ok_or_else(|| Decline("the permission card holds another payload".to_string()))?
         {
@@ -65,7 +68,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
                 invocation_key: Some(_),
                 ..
             } => Err(Decline(
-                "a scope card belongs to an invocation that has not returned".to_string(),
+                "a scope card belongs to an invocation that has not finished its drain".to_string(),
             )),
         },
         recreate: |ctx, record| {
