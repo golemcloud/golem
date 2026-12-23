@@ -34,6 +34,7 @@ use crate::service::agent_resolution_cache::AgentResolutionCache;
 use crate::service::agent_types::AgentTypeResolver;
 use crate::service::auth::{AuthService, RemoteAuthService};
 use crate::service::component::{ComponentService, RemoteComponentService};
+use crate::service::connection_registry::ConnectionRegistry;
 use crate::service::limit::{LimitService, RemoteLimitService};
 use crate::service::worker::{WorkerClient, WorkerExecutorWorkerClient, WorkerService};
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
@@ -70,6 +71,8 @@ pub struct Services {
     pub registry_service: Arc<dyn RegistryService>,
     /// The lease state of this service's registry subscription.
     pub registry_freshness: Arc<RegistryFreshness>,
+    /// The open agent connections, which registry removals close.
+    pub connections: Arc<ConnectionRegistry>,
     pub agent_resolution_cache: Arc<AgentResolutionCache>,
     pub agent_types: Arc<AgentTypeResolver>,
     pub route_resolver: Arc<RouteResolver>,
@@ -191,6 +194,9 @@ impl Services {
             config.agent_resolution_cache.eviction_period,
         ));
 
+        let registry_freshness = Arc::new(RegistryFreshness::new());
+        let connections = Arc::new(ConnectionRegistry::new(registry_freshness.clone()));
+
         let worker_service: Arc<WorkerService> = Arc::new(WorkerService::new(
             component_service.clone(),
             auth_service.clone(),
@@ -200,6 +206,7 @@ impl Services {
             agent_types.clone(),
             golem_issuer.clone(),
             decision_audit,
+            connections.clone(),
         ));
 
         let api_definition_lookup_service: Arc<dyn HttpApiDefinitionsLookup> = Arc::new(
@@ -263,7 +270,8 @@ impl Services {
             openapi_service,
             mcp_capability_lookup,
             registry_service: registry_service_client,
-            registry_freshness: Arc::new(RegistryFreshness::new()),
+            registry_freshness,
+            connections,
             agent_resolution_cache,
             agent_types,
             route_resolver,

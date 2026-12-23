@@ -2115,6 +2115,7 @@ impl RestHarness {
                 agent_types,
                 test_golem_issuer(),
                 crate::service::worker::test_audit::test_audit(),
+                crate::service::connection_registry::tests::unleased_registry(),
             ),
             worker_client,
             registry,
@@ -2214,6 +2215,7 @@ impl RestHarness {
                 agent_types,
                 test_golem_issuer(),
                 crate::service::worker::test_audit::test_audit(),
+                crate::service::connection_registry::tests::unleased_registry(),
             ),
             worker_client,
             registry,
@@ -6594,6 +6596,7 @@ async fn new_invocations_resolve_the_deployed_type_and_existing_inputs_reach_exe
             agent_types,
             test_golem_issuer(),
             crate::service::worker::test_audit::test_audit(),
+            harness.worker_service.connections.clone(),
         ));
         let handler = CallAgentHandler::new(worker_service.clone());
         let mut request = RichRequest::new(

@@ -1488,6 +1488,7 @@ impl InvocationHarness {
                 )),
                 "https://golem.test".parse().unwrap(),
                 crate::service::worker::test_audit::test_audit(),
+                crate::service::connection_registry::tests::unleased_registry(),
             )),
             component_id,
             environment_id,

@@ -18,6 +18,7 @@ use crate::service::agent_resolution_cache::AgentResolutionCache;
 use crate::service::agent_types::AgentTypeResolver;
 use crate::service::auth::AuthService;
 use crate::service::component::ComponentService;
+use crate::service::connection_registry::ConnectionRegistry;
 use golem_common::model::agent::RegistryInvalidationEvent;
 use golem_service_base::clients::registry::{RegistryInvalidationHandler, RegistryService};
 use golem_service_base::model::registry_lease::RegistryFreshness;
@@ -32,6 +33,7 @@ pub(crate) struct WorkerServiceRegistryInvalidationHandler {
     route_resolver: Arc<RouteResolver>,
     auth_service: Arc<dyn AuthService>,
     mcp_capability_lookup: Arc<dyn McpCapabilityLookup>,
+    connections: Arc<ConnectionRegistry>,
 }
 
 impl WorkerServiceRegistryInvalidationHandler {
@@ -43,6 +45,7 @@ impl WorkerServiceRegistryInvalidationHandler {
         route_resolver: Arc<RouteResolver>,
         auth_service: Arc<dyn AuthService>,
         mcp_capability_lookup: Arc<dyn McpCapabilityLookup>,
+        connections: Arc<ConnectionRegistry>,
         freshness: Arc<RegistryFreshness>,
         shutdown_token: Option<CancellationToken>,
     ) {
@@ -58,6 +61,7 @@ impl WorkerServiceRegistryInvalidationHandler {
                     route_resolver,
                     auth_service,
                     mcp_capability_lookup,
+                    connections,
                 }),
             )
             .await;
@@ -123,8 +127,7 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
                 );
                 self.route_resolver.clear_all().await;
             }
-            RegistryInvalidationEvent::AccountTokensInvalidated { account_id, .. }
-            | RegistryInvalidationEvent::AccountTokenRevoked { account_id, .. } => {
+            RegistryInvalidationEvent::AccountTokensInvalidated { account_id, .. } => {
                 debug!(
                     account_id = %account_id,
                     "Received account tokens invalidated event"
@@ -135,6 +138,24 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
                 self.agent_resolution_cache
                     .invalidate_by_account(*account_id)
                     .await;
+            }
+            RegistryInvalidationEvent::AccountTokenRevoked {
+                account_id,
+                token_id,
+                ..
+            } => {
+                debug!(
+                    account_id = %account_id,
+                    token_id = %token_id,
+                    "Received account token revoked event"
+                );
+                self.auth_service
+                    .invalidate_tokens_for_account(*account_id)
+                    .await;
+                self.agent_resolution_cache
+                    .invalidate_by_account(*account_id)
+                    .await;
+                self.connections.close_account_token(*token_id).await;
             }
             RegistryInvalidationEvent::EnvironmentPermissionsChanged {
                 environment_id,
@@ -174,12 +195,16 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
                     .invalidate_domains_for_environment(*environment_id)
                     .await;
             }
+            RegistryInvalidationEvent::WalletCardUninstalled { card_id, .. }
+            | RegistryInvalidationEvent::CardTombstoned { card_id, .. } => {
+                self.connections.close_card(card_id).await;
+            }
+            RegistryInvalidationEvent::CardTokenRevoked { token_id, .. } => {
+                self.connections.close_card_token(*token_id).await;
+            }
             RegistryInvalidationEvent::CardRevoked { .. }
             | RegistryInvalidationEvent::AccountChanged { .. }
             | RegistryInvalidationEvent::WalletCardInstalled { .. }
-            | RegistryInvalidationEvent::WalletCardUninstalled { .. }
-            | RegistryInvalidationEvent::CardTombstoned { .. }
-            | RegistryInvalidationEvent::CardTokenRevoked { .. }
             | RegistryInvalidationEvent::CardLimitChanged { .. }
             | RegistryInvalidationEvent::CardDeclarationsChanged { .. } => {}
             RegistryInvalidationEvent::ApplicationDeleted {
@@ -290,6 +315,7 @@ mod tests {
                 &AuthServiceConfig::default(),
             )),
             mcp_capability_lookup: Arc::new(RegistryServiceMcpCapabilityLookup::new(registry)),
+            connections: crate::service::connection_registry::tests::unleased_registry(),
         }
     }
 
@@ -980,6 +1006,7 @@ mod tests {
             mcp_capability_lookup: Arc::new(RegistryServiceMcpCapabilityLookup::new(
                 registry.clone(),
             )),
+            connections: crate::service::connection_registry::tests::unleased_registry(),
         };
         // `None` stands for a reload.
         let events = [
@@ -1039,6 +1066,114 @@ mod tests {
                 deployed_revision().await,
                 ComponentRevision::new(2).ok(),
                 "{event_name}"
+            );
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn removal_events_return_only_after_their_connections_stopped() {
+        use crate::service::connection_registry::tests::current_registry;
+        use golem_common::model::account::AccountId;
+        use golem_common::model::auth::TokenId;
+        use golem_common::model::authority::CardTokenId;
+        use golem_common::model::caller::Pair;
+        use golem_common::model::card::v2::CardId;
+        use uuid::Uuid;
+
+        let mut handler = handler(Arc::new(TestRegistry::new(vec![], None)));
+        let connections = Arc::new(current_registry().await);
+        handler.connections = connections.clone();
+        let handler = Arc::new(handler);
+
+        let uninstalled = CardId::Stored(Uuid::from_u128(1));
+        let tombstoned = CardId::Stored(Uuid::from_u128(2));
+        let card_token = CardTokenId(Uuid::from_u128(3));
+        let account_token = TokenId(Uuid::from_u128(4));
+        let holder = Pair::new("https://golem.test", "holder");
+        let unrelated = connections
+            .register(
+                connections.generation(),
+                &[CardId::Stored(Uuid::from_u128(9))],
+                &[CardTokenId(Uuid::from_u128(9))],
+                Some(TokenId(Uuid::from_u128(9))),
+            )
+            .unwrap();
+
+        let cases = [
+            (
+                RegistryInvalidationEvent::WalletCardUninstalled {
+                    event_id: 1,
+                    holder,
+                    card_id: uninstalled.clone(),
+                },
+                vec![uninstalled],
+                vec![],
+                None,
+            ),
+            (
+                RegistryInvalidationEvent::CardTombstoned {
+                    event_id: 2,
+                    card_id: tombstoned.clone(),
+                },
+                vec![tombstoned],
+                vec![],
+                None,
+            ),
+            (
+                RegistryInvalidationEvent::CardTokenRevoked {
+                    event_id: 3,
+                    token_id: card_token,
+                },
+                vec![],
+                vec![card_token],
+                None,
+            ),
+            (
+                RegistryInvalidationEvent::AccountTokenRevoked {
+                    event_id: 4,
+                    account_id: AccountId::new(),
+                    token_id: account_token,
+                },
+                vec![],
+                vec![],
+                Some(account_token),
+            ),
+        ];
+        for (event, cards, card_tokens, account_token) in cases {
+            let event_name = format!("{event:?}");
+            let registration = connections
+                .register(
+                    connections.generation(),
+                    &cards,
+                    &card_tokens,
+                    account_token,
+                )
+                .unwrap();
+            let applied = tokio::spawn({
+                let handler = handler.clone();
+                async move { handler.on_event(event).await }
+            });
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                registration.cancellation().cancelled(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{event_name} must close its connection"));
+            tokio::task::yield_now().await;
+            assert!(
+                !applied.is_finished(),
+                "{event_name} must wait until its connection stopped"
+            );
+            drop(registration);
+            tokio::time::timeout(Duration::from_secs(5), applied)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                !unrelated.cancellation().is_cancelled(),
+                "{event_name} closed an unrelated connection"
             );
         }
     }

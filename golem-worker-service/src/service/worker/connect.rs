@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::WorkerStream;
+use crate::service::connection_registry::ConnectionRegistration;
 use crate::service::limit::LimitService;
 use futures::{Stream, StreamExt};
 use golem_api_grpc::proto::golem::worker::LogEvent;
@@ -20,10 +21,14 @@ use golem_common::model::AgentId;
 use golem_common::model::account::AccountId;
 use golem_service_support::tracing::TraceOrigin;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 pub struct ConnectWorkerStream {
     stream: WorkerStream<LogEvent>,
+    /// Drops with this stream. The transport holds the stream until it stops serving, so the
+    /// drop tells a waiting removal that the connection stopped.
+    registration: ConnectionRegistration,
     agent_id: AgentId,
     account_id: AccountId,
     limit_service: Arc<dyn LimitService>,
@@ -36,12 +41,14 @@ pub struct ConnectWorkerStream {
 impl ConnectWorkerStream {
     pub fn new(
         stream: WorkerStream<LogEvent>,
+        registration: ConnectionRegistration,
         agent_id: AgentId,
         account_id: AccountId,
         limit_service: Arc<dyn LimitService>,
     ) -> Self {
         Self {
             stream,
+            registration,
             agent_id,
             account_id,
             limit_service,
@@ -57,6 +64,11 @@ impl ConnectWorkerStream {
     /// to it.
     pub fn origin(&self) -> TraceOrigin {
         self.origin.clone()
+    }
+
+    /// Cancelled when a removal of authority closes this connection.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.registration.cancellation()
     }
 }
 
