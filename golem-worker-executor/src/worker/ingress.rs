@@ -89,6 +89,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         guard
             .ensure_not_deleting()
             .map_err(|_| WorkerExecutorError::invalid_request("Worker is being deleted"))?;
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
+        }
         self.state_actor.reserve_awaited_rpc(binding, guard).await
     }
 

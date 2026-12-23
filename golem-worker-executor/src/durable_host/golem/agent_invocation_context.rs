@@ -22,6 +22,7 @@ use crate::preview2::golem::agent::invocation_context::{
 use crate::services::HasWorker;
 use crate::worker::suspension::{RuntimeStore, SuspensionWait};
 use crate::workerctx::WorkerCtx;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::host_functions::GolemAgentIsCancelRequested;
 use golem_common::model::oplog::{HostRequestNoInput, HostResponseGolemAgentCancelRequested};
 use golem_schema::schema::wit::wire;
@@ -101,6 +102,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
             ctx.attribution.clone(),
             CancelRequestedProducer {
                 delivered,
+                suspended: ctx.runtime_suspension.as_ref().map(|runtime| {
+                    let suspended: SuspendedFuture = Box::pin(runtime.suspended());
+                    suspended
+                }),
                 runtime: ctx.runtime_suspension.clone(),
                 wait: None,
             },
@@ -121,6 +126,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 }
 
 type DeliveredFuture = Pin<Box<dyn Future<Output = Result<(), WorkerExecutorError>> + Send>>;
+type SuspendedFuture = Pin<Box<dyn Future<Output = InterruptKind> + Send>>;
 
 /// Resolves when the invocation's cancel request reached the guest code, and drives that delivery
 /// while the Store polls it. Without a delivery, outside an invocation, it never resolves. A
@@ -130,6 +136,9 @@ struct CancelRequestedProducer {
     runtime: Option<Arc<RuntimeStore>>,
     /// Lets the agent suspend while the read is pending: a cancel request resumes it.
     wait: Option<SuspensionWait>,
+    /// Stops the instance once the agent suspends. The read can be the only wait of the guest, so
+    /// it must not leave that to another import.
+    suspended: Option<SuspendedFuture>,
 }
 
 impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
@@ -149,6 +158,12 @@ impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
                 *delivered = Box::pin(delivery.delivered());
             }
             return Poll::Ready(Ok(None));
+        }
+        if let Some(suspended) = self.suspended.as_mut()
+            && let Poll::Ready(kind) = suspended.as_mut().poll(cx)
+        {
+            self.suspended = None;
+            return Poll::Ready(Err(wasmtime::Error::from_anyhow(kind.into())));
         }
         if self.wait.is_none()
             && let Some(activity) = store.runtime_activity()

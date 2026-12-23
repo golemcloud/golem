@@ -368,7 +368,10 @@ async fn cancelled<Ctx: WorkerCtx>(
     key: InvocationId,
     caller: &Caller,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
-    let cancelled = match worker.cancel_invocation(key, Some(caller)).await? {
+    let cancelled = match worker
+        .cancel_invocation_in_current_generation(key, Some(caller))
+        .await?
+    {
         CancelInvocationOutcome::Withdrawn | CancelInvocationOutcome::Requested => true,
         CancelInvocationOutcome::NotPending => false,
     };

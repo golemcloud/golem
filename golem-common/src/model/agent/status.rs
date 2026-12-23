@@ -1958,6 +1958,16 @@ impl AgentStatusRecord {
         })
     }
 
+    /// Whether a cancel request was recorded after the `Suspend` entry of a suspended agent. The
+    /// agent delivers it only after a start.
+    pub fn has_undelivered_cancel_request(&self) -> bool {
+        self.suspend_index.is_some_and(|suspended_at| {
+            self.cancel_requests
+                .values()
+                .any(|recorded_at| *recorded_at > suspended_at)
+        })
+    }
+
     /// Whether the agent has pending work that a recovery after a shard assignment starts it
     /// for. A suspended agent is started for a promise value sent or a cancel request recorded
     /// after its `Suspend` entry, because the start that either requested can be lost after the
@@ -1967,12 +1977,10 @@ impl AgentStatusRecord {
     pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
         if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
             return self.has_pending_work(now)
-                || self.suspend_index.is_some_and(|suspended_at| {
-                    self.latest_promise_send
-                        .iter()
-                        .chain(self.cancel_requests.values())
-                        .any(|recorded_at| *recorded_at > suspended_at)
-                });
+                || self.has_undelivered_cancel_request()
+                || self
+                    .suspend_index
+                    .is_some_and(|suspended_at| self.latest_promise_send > Some(suspended_at));
         }
         self.pending_invocations.iter().any(|pending| {
             pending.is_due(now)

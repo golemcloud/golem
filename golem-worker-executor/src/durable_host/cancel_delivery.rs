@@ -60,11 +60,8 @@ pub struct CancelDelivery {
     replay_state: ReplayState,
     oplog: Arc<dyn Oplog>,
     runtime: Arc<RuntimeStore>,
-    continue_live: Box<
-        dyn Fn() -> futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>
-            + Send
-            + Sync,
-    >,
+    /// Takes the Store live at the replay tail. `None` for a Store that never goes live.
+    continue_live: Option<ContinueLive>,
     phase: watch::Sender<Phase>,
     /// Held by the future that drives the delivery; another future takes over when it drops.
     driver: Mutex<()>,
@@ -75,6 +72,10 @@ pub struct CancelDelivery {
     barrier: std::sync::Mutex<BarrierSlot>,
     barrier_changed: Notify,
 }
+
+type ContinueLive = Box<
+    dyn Fn() -> futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>> + Send + Sync,
+>;
 
 enum BarrierSlot {
     Idle,
@@ -92,48 +93,39 @@ impl CancelDelivery {
         let runtime = ctx.runtime_suspension.clone()?;
         let replay = ctx.state.replay_state.clone();
         let role = ctx.state.store_replay_state.clone();
-        let rejected = ctx.rejects_live_continuation_at_replay_tail();
-        let transition = Arc::new(ctx.live_continuation_at_replay_tail_factory(
-            true,
-            "tool cancellation delivery".to_string(),
-        ));
-        let continue_live = Box::new(
-            move || -> futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>> {
-                let replay = replay.clone();
-                let role = role.clone();
-                let transition = transition.clone();
-                Box::pin(async move {
-                    use super::replay_to_live::StoreReplayState;
-                    if matches!(role, StoreReplayState::Primary) {
-                        replay.await_live_published().await;
+        let stays_replaying =
+            ctx.rejects_live_continuation_at_replay_tail() && !role.is_live(false);
+        let transition = Arc::new(
+            ctx.live_continuation_at_replay_tail_factory(true, "cancel delivery".to_string()),
+        );
+        // The wait for the request can be all that the guest does after its recorded calls. No
+        // host call then takes the Store live at the replay tail, so the delivery does.
+        let continue_live: ContinueLive = Box::new(move || {
+            let replay = replay.clone();
+            let role = role.clone();
+            let transition = transition.clone();
+            Box::pin(async move {
+                loop {
+                    if role.is_live(replay.is_live_published()) {
                         return Ok(());
                     }
-                    if role.is_live(false) {
-                        return Ok(());
-                    }
-                    if rejected {
-                        return std::future::pending().await;
-                    }
-                    loop {
-                        replay.await_natural_tail_end(None).await?;
-                        match transition().await? {
-                            super::BeginReplayToLive::ReplayResumed => continue,
-                            super::BeginReplayToLive::Pending(pending) => {
-                                pending.finish_at(None).await?.require_live()?;
-                                return Ok(());
-                            }
+                    replay.await_natural_tail_end(None).await?;
+                    match transition().await? {
+                        super::BeginReplayToLive::ReplayResumed => continue,
+                        super::BeginReplayToLive::Pending(pending) => {
+                            return pending.finish_at(None).await?.require_live();
                         }
                     }
-                })
-            },
-        );
+                }
+            })
+        });
         Some(Self {
             scope,
             requests: ctx.public_state.worker().cancel_requests().clone(),
             replay_state: ctx.state.replay_state.clone(),
             oplog: ctx.state.oplog.clone(),
             runtime,
-            continue_live,
+            continue_live: (!stays_replaying).then_some(continue_live),
             phase: watch::Sender::new(Phase::Open),
             driver: Mutex::new(()),
             barrier: std::sync::Mutex::new(BarrierSlot::Idle),
@@ -265,7 +257,13 @@ impl CancelDelivery {
         }
         self.requests.requested(self.scope).await;
         tracing::debug!(scope = ?self.scope, "Cancel delivery observed its committed request");
-        (self.continue_live)().await?;
+        let Some(continue_live) = &self.continue_live else {
+            return std::future::pending().await;
+        };
+        // An agent that suspends now is not started again for this request, because the request
+        // precedes its `Suspend`.
+        let _suspension_hold = self.runtime.hold_cancel_delivery();
+        continue_live().await?;
         tracing::debug!(scope = ?self.scope, "Cancel delivery waits for a guest block");
         self.runtime.hold_cancel_delivery().guest_block().await;
         tracing::debug!(scope = ?self.scope, "Cancel delivery reached a guest block");

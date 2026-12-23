@@ -579,7 +579,8 @@ generation when that work is due (`AgentStatusRecord::needs_start`, shared with 
 recovery: a due pending invocation, a pending update, a promise value sent after the `Suspend` of
 a suspended agent, or a retained running or retrying invocation, but not a webhook delivery alone
 for a failed or exited agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
-update). A rejected cut starts it only when the revert stopped active execution. The start runs in
+update). A rejected cut starts it only when the revert stopped active execution, or when a cancel
+request was recorded after its `Suspend` (`has_undelivered_cancel_request`). The start runs in
 the background behind a scheduled `StartPendingWork` that retries a failed start request. Both
 starts check `needs_start` again under the startup instance lock (`Worker::start_for_pending_work`),
 so they never resume an agent that was interrupted after the revert. A revert refused before it
@@ -3288,7 +3289,10 @@ good: `worker/invocations.rs::runs_no_more`). A withdrawn invocation ends with t
 `CancelPendingInvocation`, then publishes the completion, so callers that wait on the key wake with
 `cancelled`. A reused key, invoke-and-await, lookup mode (`InvocationStatus::Cancelled`) and RPC all
 answer the same outcome; RPC maps it to the permanent `rpc-error.cancelled`, so a caller never
-retries a cancelled callee.
+retries a cancelled callee. A dispatch whose binding matches a reservation that already has a
+disposition answers `InvocationCancelled` too: the source dropped that exact call. A generation that
+retired refuses to cancel, and external cancels go to the generation that replaces it
+(`Worker::cancel_invocation_in_current_generation`).
 
 **Cancel requests of started invocations.** Cancelling a started invocation is cooperative: it
 never aborts guest code or a host call in flight.
@@ -3321,8 +3325,11 @@ never aborts guest code or a host call in flight.
   invocation's entry closes the delivery under the lock that reserves the marker, so no marker
   follows the settlement, and a request no guest code waits for records no marker. The delivery is
   passive: it holds back neither settlement nor idle. A pending `cancel-requested` read lets the
-  agent suspend, as a promise wait does. An undelivered request holds back automatic
-  suspension (`CancelDeliveryHold`) and resumes a suspended agent; a recovery or a revert that
+  agent suspend, as a promise wait does, and its producer stops the instance when the agent commits
+  to suspend (`RuntimeStore::suspended`), because it can be the only wait of the guest. For the same reason the delivery of a request to a
+  replaying Store takes that Store live at the replay tail and does not wait for another host call
+  to do so. An undelivered request holds back automatic suspension (`CancelDeliveryHold`), from the
+  moment the delivery sees it, and resumes a suspended agent; a recovery or a revert that
   finds a request after the `Suspend` entry starts the agent
   (`AgentStatusRecord::has_pending_work_to_recover`).
 - *Outcome.* Guest code ends the invocation as cancelled by returning `agent-error.cancelled`. The

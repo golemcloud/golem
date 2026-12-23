@@ -450,6 +450,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         {
             return Ok(decided);
         }
+        // The generation that replaced a retired one took the decision, so it answers the lookup.
+        let current = worker.clone().unretired_generation().await;
+        let worker = Self::not_found_if_deleting(&worker, current).await?;
         // A deletion, even one that failed later and left the generation cached, can have
         // stopped its state actor. The lookup then fails, and the deletion answers instead.
         let lookup = match worker.try_lookup_invocation_result(&idempotency_key).await {
@@ -486,7 +489,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     ) -> Result<Option<bool>, WorkerExecutorError> {
         match Self::not_found_if_deleting(
             worker,
-            worker.cancel_invocation(idempotency_key, requester).await,
+            worker
+                .cancel_invocation_in_current_generation(idempotency_key, requester)
+                .await,
         )
         .await?
         {

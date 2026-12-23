@@ -25,7 +25,8 @@ use crate::services::oplog::{Oplog, OplogService, ScanPage};
 use crate::services::{HasComponentService, HasConfig, HasOplogService};
 use crate::worker::snapshot_selection::names_in_use;
 use crate::worker::state_actor::{
-    SendOutcome, SendRefusal, SendTarget, send_decision, send_starts_tracking,
+    SendOutcome, SendRefusal, SendTarget, cancel_request_starts_tracking, send_decision,
+    send_starts_tracking,
 };
 use crate::worker::status::fields::RunningAfter;
 use crate::worker::status::{
@@ -838,6 +839,72 @@ fn a_send_starts_recovery_tracking_exactly_when_the_status_after_it_is_tracked()
             !tracked(&before) && tracked(&after),
             expected,
             "{case}: the fold after the send agrees"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_request_starts_recovery_tracking_exactly_when_the_status_after_it_is_tracked() {
+    use crate::services::worker::DefaultWorkerService;
+
+    let tracked = DefaultWorkerService::should_track_for_assignment_recovery;
+    let id = InvocationId(Uuid::from_u128(33));
+    let started = || {
+        let payload = AgentInvocationPayload::AgentMethod {
+            method_name: "wait".to_string(),
+            allow_streams: false,
+            input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
+            caller: Caller::anonymous(),
+            scope_card: None,
+        };
+        OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
+            timestamp: Timestamp::now_utc(),
+            invocation_id: id,
+            operation: Box::new(payload.request_operation()),
+            payload: OplogPayload::Inline(Box::new(payload.into_stored().1)),
+            trace_id: TraceId::generate(),
+            trace_states: vec![],
+            invocation_context: vec![],
+            wallet_pin: Box::new(test_invocation_wallet_pin()),
+        }
+    };
+    for (case, history, expected) in [
+        ("a running agent", vec![started()], false),
+        (
+            "a suspended agent",
+            vec![started(), OplogEntry::suspend()],
+            true,
+        ),
+    ] {
+        let request_index = OplogIndex::from_u64(history.len() as u64 + 1);
+        let before = update_status_with_new_entries(
+            AgentMode::Durable,
+            AgentStatusRecord::default(),
+            history
+                .into_iter()
+                .zip(1..)
+                .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+                .collect(),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        let after = update_status_with_new_entries(
+            AgentMode::Durable,
+            before.clone(),
+            BTreeMap::from([(
+                request_index,
+                OplogEntry::invocation_cancel_requested(id, None),
+            )]),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(cancel_request_starts_tracking(&before), expected, "{case}");
+        assert_eq!(
+            !tracked(&before) && tracked(&after),
+            expected,
+            "{case}: the fold after the request agrees"
         );
     }
 }

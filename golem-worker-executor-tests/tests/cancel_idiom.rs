@@ -1405,6 +1405,80 @@ async fn a_method_that_catches_the_request_completes(
     Ok(())
 }
 
+/// The invocation waits for nothing but its cancel request, so only that wait can stop the
+/// instance when the agent suspends, and only that wait can take the replay live after the resume,
+/// also when the invocation recorded a call before it.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn an_agent_that_waits_only_for_a_cancel_request_suspends_and_resumes_for_it(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.suspend.suspend_after = Duration::from_secs(1);
+            config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+        }),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    for (method, input) in [
+        ("await_cancel_request", data_value!()),
+        ("sleep_sync_then_await_cancel", data_value!(10u64)),
+    ] {
+        let agent_id = agent_key!("RpcBlockingCounter", format!("idiom-lone-wait-{method}"));
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(&component, &agent_id, &key, method, input)
+            .await?;
+        let invocation_id = executor
+            .external_invocation_key(&worker_id.agent_id, &key, method)
+            .await?;
+
+        executor
+            .wait_for_status(&worker_id, AgentStatus::Suspended, OUTCOME_TIMEOUT)
+            .await?;
+        assert!(
+            executor
+                .cancel_invocation(&worker_id, &invocation_id)
+                .await?
+        );
+
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            InvocationLifecycleState::Completed
+        );
+        let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+        assert_eq!(
+            oplog
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !oplog
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::Error { .. })),
+            "the suspension and the resume must not use a retry"
+        );
+    }
+    executor.release().await?;
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -2629,19 +2703,13 @@ async fn a_durable_fence_refuses_the_original_dispatch_released_after_source_ack
         let invocation = *state.awaited_rpc.reservations.keys().next().unwrap();
         assert!(!state.invocation_results.contains_key(&invocation));
         assert!(state.pending_invocations.is_empty());
-        let refused = if wire {
-            golem_worker_executor::services::rpc::RpcError::ProtocolError {
-                details: "Invalid request: Invocation identity is protected by an awaited RPC reservation"
-                    .into(),
-            }
-        } else {
-            golem_worker_executor::services::rpc::RpcError::RemoteAgentError {
-                error: Box::new(golem_common::model::agent::AgentError::InvalidInput(
-                    "Invocation identity is protected by an awaited RPC reservation".into(),
-                )),
-            }
-        };
-        assert_eq!(held.release_dispatch().await.unwrap_err(), refused);
+        assert!(
+            matches!(
+                held.release_dispatch().await,
+                Err(golem_worker_executor::services::rpc::RpcError::Cancelled { .. })
+            ),
+            "the source must learn that its call was cancelled"
+        );
         let state = executor.attached_agent_status(&callee.agent_id).await?;
         assert!(!state.invocation_results.contains_key(&invocation));
         assert!(state.pending_invocations.is_empty());

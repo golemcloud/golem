@@ -1379,6 +1379,13 @@ impl RuntimeStore {
         self.wait(runtime, Wakeup::OnActivation)
     }
 
+    /// Completes once the agent committed to suspend, with the interrupt that stops the guest. For
+    /// a wait that a producer polls, which cannot use [`SuspensionWait::wait`].
+    pub fn suspended(self: &Arc<Self>) -> impl Future<Output = InterruptKind> + Send + 'static {
+        let owner = self.owner.clone();
+        async move { InterruptKind::Suspend(owner.stopped().await.suspend_at) }
+    }
+
     pub(crate) fn rpc_activity(
         &self,
         eligible_after: Duration,

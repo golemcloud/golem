@@ -425,6 +425,14 @@ pub(super) fn send_starts_tracking(status: &AgentStatusRecord, target: &SendTarg
     }
 }
 
+/// Whether a cancel request makes the recovery index track the owner, when its `status` does not.
+/// A request counts as work to recover only after a `Suspend` entry.
+pub fn cancel_request_starts_tracking(status: &AgentStatusRecord) -> bool {
+    status.suspend_index.is_some()
+        && !status.never_live
+        && !DefaultWorkerService::should_track_for_assignment_recovery(status)
+}
+
 /// A request processed by the status task, which exclusively owns the commit + status-fold
 /// transaction. Jobs are processed strictly in enqueue order, giving the same serialization the
 /// former `update_state_lock` mutex provided — without lock-ownership handoff to potentially
@@ -818,6 +826,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 (Some(_), None) => return Err(WorkerExecutorError::AwaitedRpcReservationLost {
                                     agent_id: state.owned_agent_id.agent_id,
                                 }),
+                                // The source dropped this exact call. It dispatches the call again
+                                // when a revert of the source removed the record of that drop.
+                                (Some(proof), Some(reservation))
+                                    if proof.binding.target == state.owned_agent_id
+                                        && proof.binding.target_fingerprint == state.fingerprint
+                                        && proof.binding.invocation_id() == id
+                                        && Some(reservation.binding_digest) == digest => {
+                                    return Err(WorkerExecutorError::InvocationCancelled);
+                                }
                                 _ => return Err(WorkerExecutorError::invalid_request("Invocation identity is protected by an awaited RPC reservation")),
                             }
                             let reservation_index = status.awaited_rpc.reservations.get(&id).map(|reservation| reservation.index);
@@ -1382,7 +1399,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     if track {
                                         state
                                             .status_flusher
-                                            .track_before_send()
+                                            .track_before_commit()
                                             .await
                                             .map_err(WorkerExecutorError::runtime)?;
                                     }

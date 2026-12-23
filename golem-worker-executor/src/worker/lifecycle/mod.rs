@@ -1487,6 +1487,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         "Cannot cancel an awaited RPC on a deleting worker",
                     )
                 })?;
+                // Nothing starts a retired generation, so it could not deliver the request. The
+                // source keeps its intent and sends it again to the next generation.
+                if worker.owner_retirement_requested.is_cancelled() {
+                    return Err(worker.retirement_error());
+                }
                 let (disposition, withdrawn) = worker
                     .state_actor
                     .cancel_awaited_rpc(evidence, guard)
@@ -1514,6 +1519,28 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
     }
 
+    /// [`Self::cancel_invocation`] on the generation that accepts work: when a revert or an
+    /// interrupt retires this one, the generation that replaces it decides.
+    pub async fn cancel_invocation_in_current_generation(
+        self: &Arc<Self>,
+        idempotency_key: InvocationId,
+        requester: Option<&Caller>,
+    ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
+        let mut worker = self.clone();
+        loop {
+            worker = worker.unretired_generation().await?;
+            let outcome = worker.cancel_invocation(idempotency_key, requester).await;
+            // The generation can retire while the cancel waits for its instance lock.
+            if outcome.is_ok()
+                || !worker.owner_retirement_requested.is_cancelled()
+                || worker.retired_for_lost_shard()
+                || worker.deletion_owns_retirement().await
+            {
+                return outcome;
+            }
+        }
+    }
+
     /// Withdraws an invocation that has not started, or records the cancel request of one that
     /// started and whose code can still react to it. The decision is taken under the instance
     /// lock, so a start that wins the race records a request instead of a withdrawal. Waiters of
@@ -1522,7 +1549,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// names it. Internal cleanup passes none.
     ///
     /// The decision runs on a task the worker owns, so a caller that stops awaiting cannot leave
-    /// a committed request or withdrawal without its publication and wakeup.
+    /// a committed request or withdrawal without its publication and wakeup. A retired generation
+    /// refuses: nothing starts it, so it could not deliver the request.
     pub async fn cancel_invocation(
         self: &Arc<Self>,
         idempotency_key: InvocationId,
@@ -1552,6 +1580,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 "Cannot cancel invocation on a deleting worker",
             ));
         };
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
+        }
 
         let status = self.get_repaired_status().await?;
         let pending = status
@@ -1607,6 +1638,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.cancel_requests.request(idempotency_key.into());
             self.resume_for_cancel_delivery(status);
             return Ok(CancelInvocationOutcome::Requested);
+        }
+        // The index takes the agent before the request is stored, so a crash before the start
+        // below does not hide the request from recovery. A failed write stores nothing.
+        if super::state_actor::cancel_request_starts_tracking(status) {
+            self.status_flusher
+                .track_before_commit()
+                .await
+                .map_err(WorkerExecutorError::runtime)?;
         }
         self.add_and_commit_oplog_internal(
             instance_guard,
@@ -1837,8 +1876,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             {
                 return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
             }
-            // A rejected cut restores execution only when this revert stopped it. The instance
-            // lock covers the cancel, so no start can begin between the check and the cancel.
+            // A rejected cut restores execution only when this revert stopped it, or when it
+            // refused the start that a recorded cancel request asked for. The instance lock
+            // covers the cancel, so no start can begin between the check and the cancel.
             let instance_guard = worker.lock_non_stopping_worker().await;
             let stopped_execution = !matches!(
                 instance_guard.state(),
@@ -1890,9 +1930,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await;
             drop(instance_guard);
             let needs_start = worker.agent_mode() == AgentMode::Durable
-                && (result.is_ok() || stopped_execution)
                 && match worker.state_actor.try_status().await {
-                    Ok(status) => status.needs_start(Timestamp::now_utc()),
+                    Ok(status) => {
+                        (result.is_ok()
+                            || stopped_execution
+                            || status.has_undelivered_cancel_request())
+                            && status.needs_start(Timestamp::now_utc())
+                    }
                     Err(error) => {
                         debug!(%error, "No status to decide the start after the revert");
                         false

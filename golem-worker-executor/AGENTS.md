@@ -225,6 +225,8 @@ began, which gets a request like a started invocation.
   the invocation's entry closes the delivery under the marker's lock, so no marker follows the
   settlement. The delivery is passive: it never holds back settlement or idle. An undelivered
   request holds back automatic suspension (`CancelDeliveryHold`) and resumes a suspended agent.
+  After a restart the delivery takes the Store live at the replay tail itself, because the guest
+  can wait only for the request and make no other host call.
 - **Outcome.** Guest code ends the invocation as cancelled by returning `agent-error.cancelled`.
   The live write records `AgentError::Cancelled` only when a request of the invocation is
   recorded, and `unrequested_cancel_failure` otherwise; replay accepts either recorded form,
