@@ -67,6 +67,7 @@ use golem_schema::proto::golem::schema::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_support::retriable_error::is_grpc_message_size_limit;
+use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
@@ -9873,8 +9874,7 @@ async fn check_bound_preparation_reconstruction(
         let error = repaired
             .await?
             .expect_err("invalid preparation must refuse repair");
-        let Some(WorkerExecutorError::InvocationFailed { error: cause, .. }) =
-            error.downcast_ref::<WorkerExecutorError>()
+        let Some(WorkerExecutorError::InvocationFailed { error: cause, .. }) = error.worker_error()
         else {
             panic!("{damage}: expected a typed invocation failure, got {error:?}");
         };
