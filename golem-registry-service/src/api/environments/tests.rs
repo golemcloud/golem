@@ -15,7 +15,9 @@
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
+use crate::services::application::ApplicationError;
 use crate::services::deployment::DeploymentError;
+use crate::services::environment::EnvironmentError;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::card::EffectiveSurface;
@@ -270,6 +272,81 @@ async fn a_parent_read_writes_no_audit_record() {
             .await;
         assert_eq!(response.0.status(), status, "{path}");
     }
+}
+
+/// A read by name of an application or an environment that does not exist makes no decision, and
+/// its parent's read answers: a caller that may not see the parent finds no parent, as it does
+/// for a name that exists, so it does not learn that the name is free, and a caller that may see
+/// the parent finds no row of that name. A read of a name that exists makes a decision.
+#[test]
+#[timeout("120s")]
+async fn a_read_of_a_missing_name_answers_as_its_parent_and_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let owner = fixture
+        .services
+        .auth_service
+        .authenticate_token(root.token.unwrap())
+        .await
+        .unwrap();
+    let stranger = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("stranger@test.invalid"),
+        EffectiveSurface::default(),
+    );
+    let applications = &fixture.services.application_service;
+    let environments = &fixture.services.environment_service;
+    let environment = environments
+        .get_unchecked(fixture.environment_id)
+        .await
+        .unwrap();
+    let application_id = environment.application_id;
+    let missing_application = ApplicationName("missing".into());
+    let missing_environment = EnvironmentName("missing".into());
+    fixture.take_audit_operations().await;
+
+    assert!(matches!(
+        applications
+            .get_in_account(root.id, &missing_application, &stranger)
+            .await,
+        Err(ApplicationError::ParentAccountNotFound(id)) if id == root.id
+    ));
+    assert!(matches!(
+        applications
+            .get_in_account(root.id, &missing_application, &owner)
+            .await,
+        Err(ApplicationError::ApplicationByNameNotFound(name)) if name == missing_application
+    ));
+    assert!(matches!(
+        environments
+            .get_in_application(application_id, &missing_environment, &stranger)
+            .await,
+        Err(EnvironmentError::ParentApplicationNotFound(id)) if id == application_id
+    ));
+    assert!(matches!(
+        environments
+            .get_in_application(application_id, &missing_environment, &owner)
+            .await,
+        Err(EnvironmentError::EnvironmentByNameNotFound(name)) if name == missing_environment
+    ));
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    assert!(matches!(
+        applications
+            .get_in_account(root.id, &environment.application_name, &stranger)
+            .await,
+        Err(ApplicationError::ParentAccountNotFound(id)) if id == root.id
+    ));
+    assert!(matches!(
+        environments
+            .get_in_application(application_id, &environment.name, &stranger)
+            .await,
+        Err(EnvironmentError::ParentApplicationNotFound(id)) if id == application_id
+    ));
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        vec!["view-application", "view-environment"]
+    );
 }
 
 /// The worker service asks the registry over gRPC whether a caller may view an environment. The
