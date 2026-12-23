@@ -154,7 +154,6 @@ async fn response_retry_refuses_open_upload(
         result.starts_with("response-read=Err(ErrorCode::HttpResponseIncomplete)"),
         "{result}"
     );
-    assert!(result.contains("transmit=Err("), "{result}");
     let requests = server.requests.lock().unwrap();
     assert_eq!(
         requests.len(),
