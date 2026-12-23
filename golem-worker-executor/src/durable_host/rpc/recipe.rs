@@ -20,9 +20,13 @@
 //! ephemeral agent type is rebuilt as it was made: deferred, with no environment and no
 //! configuration. The remote agent type, its method streams and its owner come from the
 //! immutable metadata of the remote component revision, so the record keeps them as they are.
+//! The record also keeps the connection span as the agent's invocation context holds it, so the
+//! next call finds the span and its trace origin.
 
 use super::WasmRpcTargetActivation;
 use super::{EphemeralRpcTarget, InvocationEntry, WasmRpcEntry, WasmRpcEntryPayload};
+use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
 use crate::workerctx::WorkerCtx;
@@ -68,9 +72,14 @@ struct ClientRecord {
     remote_component_id: ComponentId,
     remote_method_streams: BTreeMap<String, bool>,
     remote_owner: AgentOwnerPattern,
+    /// The connection span as the agent's invocation context holds it.
+    connection_span: Option<SpanChainRecord>,
 }
 
-fn client_record(entry: &WasmRpcEntry) -> Result<ClientRecord, Decline> {
+fn client_record<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    entry: &WasmRpcEntry,
+) -> Result<ClientRecord, Decline> {
     let payload = &entry.payload;
     let activation = match &payload.target_activation {
         WasmRpcTargetActivation::DeferredEphemeral { env, config } => ActivationRecord::Deferred {
@@ -100,10 +109,17 @@ fn client_record(entry: &WasmRpcEntry) -> Result<ClientRecord, Decline> {
         remote_component_id: payload.remote_component_id,
         remote_method_streams: (*payload.remote_method_streams).clone(),
         remote_owner: payload.remote_owner.clone(),
+        connection_span: record_span(ctx, &payload.span_id),
     })
 }
 
-fn recreated_client(record: ClientRecord) -> WasmRpcEntry {
+fn recreated_client<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    record: ClientRecord,
+) -> Result<WasmRpcEntry, String> {
+    if let Some(span) = record.connection_span {
+        restore_span(ctx, span)?;
+    }
     let target_activation = match record.activation {
         ActivationRecord::Deferred { env, config } => {
             WasmRpcTargetActivation::DeferredEphemeral { env, config }
@@ -114,7 +130,7 @@ fn recreated_client(record: ClientRecord) -> WasmRpcEntry {
             config: vec![],
         },
     };
-    WasmRpcEntry {
+    Ok(WasmRpcEntry {
         payload: Box::new(WasmRpcEntryPayload {
             remote_agent_id: record.remote_agent_id,
             ephemeral: record.ephemeral.map(|ephemeral| EphemeralRpcTarget {
@@ -130,18 +146,18 @@ fn recreated_client(record: ClientRecord) -> WasmRpcEntry {
             remote_method_streams: Arc::new(record.remote_method_streams),
             remote_owner: record.remote_owner,
         }),
-    }
+    })
 }
 
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, WasmRpcEntry, ClientRecord> {
         name: "golem:agent/wasm-rpc",
         record: client_record,
-        recreate: |_, record| Ok(recreated_client(record)),
+        recreate: recreated_client,
     }));
     recipes.push(Box::new(Plain::<Ctx, InvocationEntry, OwnedInvocationId> {
         name: "golem:agent/invocation",
-        record: |entry| Ok(entry.id.clone()),
+        record: |_, entry| Ok(entry.id.clone()),
         recreate: |_, id| Ok(InvocationEntry { id }),
     }));
 }

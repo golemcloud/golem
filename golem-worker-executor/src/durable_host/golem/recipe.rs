@@ -19,9 +19,20 @@
 //! by the recorded batches, and a span is the recorded `span_started`. The record is the state
 //! that the recorded calls leave, so a restore gives the resource that replay gives.
 //!
-//! A span and an invocation context name spans of the agent's invocation context. That context
-//! is execution state, not a resource, so these recipes recreate only the guest's handle.
+//! A span, an invocation context and an RPC client name spans of the agent's invocation context.
+//! Their records keep the span and its ancestors as the context holds them: the attributes, and
+//! for each span whether the context holds it and with which trace origin. A restore puts the
+//! spans that the context held back into it, and reuses a span that it holds already, so the
+//! handles share their spans again. A finished span is not in the context, so it stays out.
+//!
+//! The span of an RPC client or of a span handle is also kept for every invocation of the agent,
+//! because another invocation can use the resource. When the invocation that created it overlapped
+//! the one that settled last, the agent's context does not hold it, so the record reads it from
+//! the kept spans. A chain says for each of its spans whether the agent kept it, and a restore
+//! keeps it again and reuses a kept span that another record restored already, so the handles
+//! share it as they did, also when the context does not hold it.
 
+use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::golem::invocation_context_api::{InvocationContextEntry, SpanEntry};
 use crate::durable_host::golem::retry_scope::RetryPolicyScopeEntry;
 use crate::durable_host::golem::v1x::{
@@ -34,11 +45,14 @@ use desert_rust::BinaryCodec;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::invocation_context::{InvocationContextStack, SpanId, TraceId};
+use golem_common::model::invocation_context::{
+    InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
+};
 use golem_common::model::oplog::SpanData;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, OplogIndex, OwnedAgentId, PromiseId, ScanCursor,
 };
+use std::sync::Arc;
 
 #[derive(BinaryCodec)]
 struct OplogReadRecord {
@@ -77,14 +91,210 @@ struct SpanRecord {
     span_id: SpanId,
     creation_index: Option<OplogIndex>,
     finished: bool,
+    /// The span as the agent's invocation context holds it; `None` when the context does not.
+    chain: Option<SpanChainRecord>,
 }
 
 #[derive(BinaryCodec)]
 struct InvocationContextRecord {
     trace_id: TraceId,
     trace_states: Vec<String>,
-    /// The span of the context and its ancestors, the span first.
+    chain: SpanChainRecord,
+}
+
+/// A span and its ancestors as the agent's invocation context holds them.
+#[derive(BinaryCodec)]
+pub(crate) struct SpanChainRecord {
+    /// The span and its ancestors, the span first.
     spans: Vec<SpanData>,
+    /// For each span of `spans`, whether the context holds it.
+    held: Vec<HeldSpan>,
+    /// For each span of `spans`, the trace that it started in when the agent keeps it as the
+    /// span of a guest resource.
+    kept: Vec<Option<ResourceOrigin>>,
+}
+
+#[derive(BinaryCodec)]
+struct ResourceOrigin {
+    trace_id: TraceId,
+    trace_states: Vec<String>,
+}
+
+#[derive(BinaryCodec)]
+enum HeldSpan {
+    /// The context does not hold the span, for example because it finished.
+    No,
+    /// The context holds the span, without a trace origin.
+    Yes,
+    /// The context holds the span with the trace in which it started.
+    WithOrigin {
+        trace_id: TraceId,
+        trace_states: Vec<String>,
+    },
+}
+
+/// The chain of the span `span_id`, when the agent's invocation context holds it or the agent
+/// keeps it for a guest resource.
+pub(crate) fn record_span<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    span_id: &SpanId,
+) -> Option<SpanChainRecord> {
+    let span = held_span(ctx, span_id)?;
+    Some(record_chain(ctx, &span))
+}
+
+/// The span `span_id` as the agent's context holds it, or as the agent keeps it for a guest
+/// resource.
+fn held_span<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    span_id: &SpanId,
+) -> Option<Arc<InvocationContextSpan>> {
+    let context = &ctx.state.loop_invocation_state().invocation_context;
+    context.get(span_id).ok().or_else(|| {
+        ctx.state
+            .invocations
+            .resource_span(span_id)
+            .map(|(span, _, _)| span.clone())
+    })
+}
+
+fn record_chain<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    span: &Arc<InvocationContextSpan>,
+) -> SpanChainRecord {
+    let context = &ctx.state.loop_invocation_state().invocation_context;
+    let chain = span.to_chain();
+    let held = chain
+        .iter()
+        .map(|span| match context.spans.get(span.span_id()) {
+            Some(held) if Arc::ptr_eq(held, span) => match context.span_origin(span.span_id()) {
+                Some((trace_id, trace_states)) => HeldSpan::WithOrigin {
+                    trace_id,
+                    trace_states,
+                },
+                None => HeldSpan::Yes,
+            },
+            _ => HeldSpan::No,
+        })
+        .collect();
+    let kept = chain
+        .iter()
+        .map(
+            |span| match ctx.state.invocations.resource_span(span.span_id()) {
+                Some((kept, trace_id, trace_states)) if Arc::ptr_eq(kept, span) => {
+                    Some(ResourceOrigin {
+                        trace_id: trace_id.clone(),
+                        trace_states: trace_states.to_vec(),
+                    })
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    SpanChainRecord {
+        spans: SpanData::from_chain(&chain),
+        held,
+        kept,
+    }
+}
+
+/// Rebuilds the chain from its root, puts the spans that the context held back into the agent's
+/// invocation context and the spans that the agent kept back into its kept spans, and gives the
+/// span of the chain. A span that the context or the kept spans hold already is reused.
+pub(crate) fn restore_span<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    record: SpanChainRecord,
+) -> Result<Arc<InvocationContextSpan>, String> {
+    let SpanChainRecord { spans, held, kept } = record;
+    if spans.len() != held.len() || spans.len() != kept.len() {
+        return Err(
+            "the span chain does not say for each span whether it is held and kept".to_string(),
+        );
+    }
+    let (trace_id, trace_states) = {
+        let context = &ctx.state.loop_invocation_state().invocation_context;
+        (context.trace_id.clone(), context.trace_states.clone())
+    };
+    let mut span: Option<Arc<InvocationContextSpan>> = None;
+    for ((data, held), kept) in spans.into_iter().zip(held).zip(kept).rev() {
+        let span_id = match &data {
+            SpanData::LocalSpan { span_id, .. } | SpanData::ExternalSpan { span_id } => {
+                span_id.clone()
+            }
+        };
+        let in_context = match held {
+            HeldSpan::No => None,
+            HeldSpan::Yes | HeldSpan::WithOrigin { .. } => ctx
+                .state
+                .loop_invocation_state()
+                .invocation_context
+                .spans
+                .get(&span_id)
+                .cloned(),
+        };
+        let in_kept = match &kept {
+            Some(_) => ctx
+                .state
+                .invocations
+                .resource_span(&span_id)
+                .map(|(kept, _, _)| kept.clone()),
+            None => None,
+        };
+        let restored = match in_context.clone().or(in_kept.clone()) {
+            Some(existing) => existing,
+            None => match data {
+                SpanData::ExternalSpan { span_id } => {
+                    InvocationContextSpan::external_parent(span_id)
+                }
+                SpanData::LocalSpan {
+                    span_id,
+                    start,
+                    parent_id,
+                    linked_context,
+                    attributes,
+                    inherited,
+                } => InvocationContextSpan::local()
+                    .with_span_id(span_id)
+                    .with_start(start)
+                    .parent(parent_id.and(span.clone()))
+                    .with_attributes(attributes)
+                    .with_inherited(inherited)
+                    .linked_context(linked_context.map(|linked| {
+                        InvocationContextStack::from_oplog_data(
+                            trace_id.clone(),
+                            trace_states.clone(),
+                            linked,
+                        )
+                        .spans
+                        .first()
+                        .clone()
+                    }))
+                    .build(),
+            },
+        };
+        if in_context.is_none() {
+            let context = &mut ctx.state.loop_invocation_state_mut().invocation_context;
+            match held {
+                HeldSpan::No => {}
+                HeldSpan::Yes => {
+                    context.spans.insert(span_id.clone(), restored.clone());
+                }
+                HeldSpan::WithOrigin {
+                    trace_id,
+                    trace_states,
+                } => context.add_span_with_origin(restored.clone(), trace_id, trace_states),
+            }
+        }
+        if let (Some(origin), None) = (kept, in_kept) {
+            ctx.state.invocations.keep_restored_resource_span(
+                restored.clone(),
+                origin.trace_id,
+                origin.trace_states,
+            );
+        }
+        span = Some(restored);
+    }
+    span.ok_or_else(|| "the span chain is empty".to_string())
 }
 
 fn page_size(value: u64) -> Result<usize, String> {
@@ -94,7 +304,7 @@ fn page_size(value: u64) -> Result<usize, String> {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, GetOplogEntry, OplogReadRecord> {
         name: "golem:api/get-oplog",
-        record: |entry| {
+        record: |_, entry| {
             Ok(OplogReadRecord {
                 owned_agent_id: entry.owned_agent_id.clone(),
                 next_oplog_index: entry.next_oplog_index,
@@ -118,7 +328,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(
         Plain::<Ctx, SearchOplogEntry, OplogSearchRecord> {
             name: "golem:api/search-oplog",
-            record: |entry| {
+            record: |_, entry| {
                 Ok(OplogSearchRecord {
                     read: OplogReadRecord {
                         owned_agent_id: entry.owned_agent_id.clone(),
@@ -148,7 +358,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     ));
     recipes.push(Box::new(Plain::<Ctx, GetAgentsEntry, AgentListingRecord> {
         name: "golem:api/get-agents",
-        record: |entry| {
+        record: |_, entry| {
             Ok(AgentListingRecord {
                 agent_type_name: entry.agent_type_name.clone(),
                 filter: entry.filter.clone(),
@@ -179,7 +389,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         PromiseResultRecord,
     > {
         name: "golem:api/get-promise-result",
-        record: |entry| {
+        record: |_, entry| {
             Ok(PromiseResultRecord {
                 environment_id: entry.environment_id,
                 promise_id: entry.promise_id.clone(),
@@ -201,24 +411,35 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, RetryPolicyScopeEntry, u64> {
         name: "golem:api/retry-policy-scope",
-        record: |entry| Ok(entry.scope_id),
+        record: |_, entry| Ok(entry.scope_id),
         // Replay opens the scopes again in their order, so the next scope gets a later ID.
         recreate: |ctx, scope_id| {
+            let after = scope_id
+                .checked_add(1)
+                .ok_or_else(|| format!("the retry policy scope ID {scope_id} is the last one"))?;
             let next = &mut ctx.state.next_retry_policy_scope_id;
-            *next = (*next).max(scope_id + 1);
+            *next = (*next).max(after);
             Ok(RetryPolicyScopeEntry { scope_id })
         },
     }));
     recipes.push(Box::new(Plain::<Ctx, SpanEntry, SpanRecord> {
         name: "golem:api/span",
-        record: |entry| {
+        record: |ctx, entry| {
             Ok(SpanRecord {
                 span_id: entry.span_id.clone(),
                 creation_index: entry.creation_index,
                 finished: entry.finished,
+                chain: if entry.finished {
+                    None
+                } else {
+                    record_span(ctx, &entry.span_id)
+                },
             })
         },
-        recreate: |_, record| {
+        recreate: |ctx, record| {
+            if let Some(chain) = record.chain {
+                restore_span(ctx, chain)?;
+            }
             Ok(SpanEntry {
                 span_id: record.span_id,
                 creation_index: record.creation_index,
@@ -232,26 +453,18 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         InvocationContextRecord,
     > {
         name: "golem:api/invocation-context",
-        record: |entry| {
+        record: |ctx, entry| {
             Ok(InvocationContextRecord {
                 trace_id: entry.trace_id.clone(),
                 trace_states: entry.trace_states.clone(),
-                spans: SpanData::from_chain(&entry.span.to_chain()),
+                chain: record_chain(ctx, &entry.span),
             })
         },
-        recreate: |_, record| {
-            if record.spans.is_empty() {
-                return Err(Decline("the invocation context has no span".to_string()).0);
-            }
-            let stack = InvocationContextStack::from_oplog_data(
-                record.trace_id.clone(),
-                record.trace_states.clone(),
-                record.spans,
-            );
+        recreate: |ctx, record| {
             Ok(InvocationContextEntry {
                 trace_id: record.trace_id,
                 trace_states: record.trace_states,
-                span: stack.spans.first().clone(),
+                span: restore_span(ctx, record.chain)?,
             })
         },
     }));
