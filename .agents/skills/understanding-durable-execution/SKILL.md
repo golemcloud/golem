@@ -4499,21 +4499,22 @@ after the resolved cut, and no invocation that was queued after it has started) 
 writing, so a repaired or retried revert reports the revert it applied. An invocation that the
 revert left pending and that started after it does not make the dispatch stale.
 
-A failed count resolution of a new guest call refuses every caller with `PermissionDenied`,
-without a permission check, also a caller that may revert the target at every cutoff. The error
-describes the target's history: the target is missing, or it has fewer invocations than the
-count. An owner check cannot hide a missing target either. Its owner would be the component that
-implements its agent type now, but the owner of an existing agent is the component of its
-`Create` entry, and an agent type can move to another component between deployments. The
-worker service shows other resolution errors to a caller that may revert the target at every
-cutoff; the guest import cannot, because its permission check records a denial only for a
-refused lend, a failed authorization or in place of the targets, and an admitted call records
-no frozen error. A denied request records no resolved cut, so a caller that may not revert at
-the resolved cut gets the same result, the same `Start` request apart from the agent ID, and the
-same `End` for a missing target, a short history and a long history. Refusals use the immutable
-rejected-call path: `Start.denial` freezes the denial and `End` returns it. Recovery preserves
-that recorded result, including historical resolution errors. It never resolves the target again
-or dispatches the rejected revert, even when the recorded `Start` has no `End`.
+A failed count resolution of a new guest call refuses every caller with `PermissionDenied`, without
+a permission check, also a caller that may revert the target at every cutoff. The error describes
+the target's history: the target is missing, or it has fewer invocations than the count. A transient
+backend failure of the resolution gets the same recorded refusal, and the executor logs the real
+error at the debug level. An owner check cannot hide a missing target either. Its owner would be the
+component that implements its agent type now, but the owner of an existing agent is the component of
+its `Create` entry, and an agent type can move to another component between deployments. For an
+existing target, the worker service shows a resolution error to a caller that may revert the target
+at every cutoff; the guest import cannot, because its permission check records a denial only for a
+refused lend, a failed authorization or in place of the targets, and an admitted call records no
+frozen error. A denied request records no resolved cut, so a caller that may not revert at the
+resolved cut gets the same result, the same `Start` request apart from the agent ID, and the same
+`End` for a missing target, a short history and a long history. Refusals use the immutable
+rejected-call path: `Start.denial` freezes the denial and `End` returns it. Recovery preserves that
+recorded result, including historical resolution errors. It never resolves the target again or
+dispatches the rejected revert, even when the recorded `Start` has no `End`.
 
 Filesystem metadata has one deliberately deterministic exception to ordinary durable host-call
 recording. P2/P3 `stat` and `stat-at` of Golem's file at the exact path of a **read-only** component
