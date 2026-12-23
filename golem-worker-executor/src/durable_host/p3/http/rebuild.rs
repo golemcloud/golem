@@ -47,7 +47,7 @@ pub(crate) struct P3HttpSendRebuild {
     pub(super) recorded_request_body: OplogIndex,
     /// The live send's in-memory request-body recorder, present only in the
     /// session that performed the send (a replayed response carries `None`).
-    /// Response recovery in the same session requires a complete recording;
+    /// Response recovery in the same session requires a fresh or completely recorded body;
     /// after a restart the body is reconstructed from the recorded frames instead.
     pub(super) durable_body: Option<DurableRequestBody>,
     /// Completion of replay's request-body drain when the recorded frame stream was incomplete at
@@ -346,12 +346,12 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     let body = if let Some(durable_body) = &rebuild.durable_body {
         // Response recovery cannot wait for a writer that needs the response
         // before closing, or move its transmission result to another attempt.
-        // Only resend a complete recording in the same session.
+        // Only resend a fresh or completely recorded body in the same session.
         let replayable = durable_body.prepare_for_status_retry().await;
         if let Some(error) = recovery.error() {
             return ResendOutcome::RecoveryRequired(error);
         }
-        if !durable_body.recording_complete() {
+        if !durable_body.can_replay_after_send_failure() {
             return ResendOutcome::Refused(
                 "the request body is still open or incomplete".to_string(),
             );
