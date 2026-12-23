@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::unreadable_call_paths::StoredOplogRows;
 use golem_common::model::agent::{
     ParsedAgentKey, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
 };
@@ -36,7 +37,7 @@ use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    WorkerServiceOptions, initial_card, sqlite_storage_config, start_with_overrides,
+    WorkerServiceOptions, initial_card, start_with_overrides,
 };
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -871,10 +872,11 @@ struct RecordedRevertRefusal {
 /// Records the refusal that a caller got for a missing target before a failed resolution
 /// refused every caller: the missing-target backend error, which no caller now gets live.
 async fn record_historical_revert_refusal(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
     executor: TestWorkerExecutor,
     component: ComponentDto,
     caller_component: ComponentDto,
-    indexed_database: &str,
 ) -> anyhow::Result<RecordedRevertRefusal> {
     let target = agent_key!("GolemHostApi", "historical-refusal-target");
     let target_id = executor.start_agent(&component.id, target.clone()).await?;
@@ -928,15 +930,13 @@ async fn record_historical_revert_refusal(
     executor.release().await?;
 
     // Seed the historical denial only while no executor can cache or write this entry.
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{indexed_database}")).await?;
-    let key = caller_id.storage_key();
-    let original: Vec<u8> = sqlx::query_scalar(
-        "SELECT value FROM index_storage WHERE namespace = 'durable-worker-oplog' AND key = ? AND id = ?",
-    )
-    .bind(&key)
-    .bind(start_index.as_u64() as i64)
-    .fetch_one(&pool)
-    .await?;
+    let stored = StoredOplogRows::open(deps, context, &caller_id).await?;
+    let (_, original) = stored
+        .rows()
+        .await?
+        .into_iter()
+        .find(|(index, _)| *index == start_index.as_u64())
+        .expect("the retained Start must be stored");
     let mut entry: OplogEntry = decode(&original)?;
     let OplogEntry::Start { denial, .. } = &mut entry else {
         panic!("the retained entry must be Start");
@@ -945,17 +945,7 @@ async fn record_historical_revert_refusal(
     let historical_denial = format!("agent {target_id} does not exist");
     *denial = Some(historical_denial.clone());
     let bytes = serialize(&entry).map_err(anyhow::Error::msg)?;
-    assert_eq!(
-        sqlx::query("UPDATE index_storage SET value = ? WHERE namespace = 'durable-worker-oplog' AND key = ? AND id = ?")
-            .bind(bytes)
-            .bind(key)
-            .bind(start_index.as_u64() as i64)
-            .execute(&pool)
-            .await?
-            .rows_affected(),
-        1
-    );
-    pool.close().await;
+    stored.replace(start_index.as_u64(), &bytes).await?;
     Ok(RecordedRevertRefusal {
         caller_component,
         caller,
@@ -996,17 +986,9 @@ async fn recorded_revert_resolution_refusal_survives_reconstruction(
         .store()
         .await?;
     registry.add_card(initial_card(&caller_component, "GolemHostApi")?);
-    let indexed_config = golem_worker_executor::derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, &context),
-        "indexed",
-    );
-    let refusal = record_historical_revert_refusal(
-        executor,
-        component,
-        caller_component,
-        &indexed_config.database,
-    )
-    .await?;
+    let refusal =
+        record_historical_revert_refusal(deps, &context, executor, component, caller_component)
+            .await?;
 
     // Recovery completes the retained `Start` without `End` from its recorded denial.
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -1050,7 +1032,8 @@ async fn assert_recorded_refusal_returned(
         vec![Err(format!(
             "AgentOperationError::BackendError({:?})",
             refusal.denial
-        ))]
+        ))],
+        "recovery must return the recorded text, not the permission denial"
     );
     OplogShape::of(&oplog).assert_settled();
     let target_oplog = settled_oplog(executor, &refusal.target_id).await?;
