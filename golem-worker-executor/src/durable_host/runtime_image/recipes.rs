@@ -524,7 +524,7 @@ pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
 /// the record is the data that replay rebuilds the resource from.
 pub(crate) struct Plain<Ctx: WorkerCtx, T: 'static, R> {
     pub name: &'static str,
-    pub record: fn(&T) -> Result<R, Decline>,
+    pub record: fn(&DurableWorkerCtx<Ctx>, &T) -> Result<R, Decline>,
     pub recreate: fn(&mut DurableWorkerCtx<Ctx>, R) -> Result<T, String>,
 }
 
@@ -548,11 +548,14 @@ where
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
-            let resource = ctx
-                .table()
+            let ctx = &*ctx;
+            let table = ctx.table.lock().map_err(declined)?;
+            let resource = table
                 .get(&wasmtime::component::Resource::<T>::new_borrow(rep))
                 .map_err(declined)?;
-            Recorded::new(&(self.record)(resource)?)
+            let record = (self.record)(ctx, resource)?;
+            drop(table);
+            Recorded::new(&record)
         })
     }
 

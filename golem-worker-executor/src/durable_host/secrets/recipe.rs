@@ -30,7 +30,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(
         Plain::<Ctx, SecretHandleRep, SecretValuePayload> {
             name: "golem:core/secret",
-            record: |handle| {
+            record: |_, handle| {
                 handle
                     .downcast_ref::<SecretEntry>()
                     .map(SecretEntry::to_snapshot)

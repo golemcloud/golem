@@ -4170,12 +4170,20 @@ reconstruction of its type and adds no behaviour of its own:
 - A file stream comes back on its file at its offset; a preopen is matched by guest path and
   access, an opened descriptor by its path, kind and access, and a pollable is subscribed again
   on the recreated resource (a timer at the same guest-clock deadline).
-- A quota token comes back pending from its snapshot form, as the replayed `new_token` makes
-  it, with its credit time in whole milliseconds as the oplog keeps it; its first live use takes
-  a fresh lease. An RPC client of a durable agent comes back as `reconstruct_wasm_rpc_resource`
-  rebuilds it. Oplog readers and agent listings keep the position their recorded batches left.
-- A live custom durable invocation, a custom invocation context and a scope card that its
-  invocation has not retired have no reconstruction between invocations, so they decline.
+- A quota token comes back pending through `restore_quota_token`, with its `QuotaTokenId`, as
+  replay keeps every token. Every live quota call records the credit that it leaves, so the
+  live credit is the credit that replay gives. A reservation names its token by the table rep
+  of the `reserve` call (`ReservationEntry::token_rep`), so a capture declines when that slot
+  no longer holds the same token.
+- A span, an invocation context and an RPC client record their spans as the agent's invocation
+  context holds them (attributes, and whether the context holds each span, with its trace
+  origin); the restore puts those spans back, so handles share them and the next RPC call finds
+  its connection span's origin. A finished span stays out of the context.
+- An RPC client of a durable agent comes back as `reconstruct_wasm_rpc_resource` rebuilds it.
+  Oplog readers and agent listings keep the position their recorded batches left.
+- A scope-card handle is recorded once the cleanup after its invocation's drain has retired it
+  (the export's return only cuts off the lent authority). A live custom durable invocation, a
+  custom invocation context and a scope-card handle that is not retired yet decline.
 
 A payload holds no representation. A record names the resources it refers to (the socket of a
 stream, the stream of a pollable) only in `depends`, by their capture-time representations, and
