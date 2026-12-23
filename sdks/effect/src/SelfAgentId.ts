@@ -20,11 +20,10 @@ import { agentIdFromWit } from "./internal/agentId.js"
  * config), use `Agents.getSelfMetadata` directly.
  *
  * Requires view permission on the running agent because it reads full
- * self metadata before extracting the identity. Pure agent initialization
- * does not execute this effect. Restoration with an explicit snapshot
- * strategy, including `Snapshot.ref()`, does, to populate the restoration
- * context's `agentId`. Plain schema-state restoration without a strategy
- * does not execute this effect.
+ * self metadata before extracting the identity. Neither pure agent
+ * initialization nor snapshot restoration executes this effect: the
+ * restoration context's `agentId` comes from the caller of the load. A
+ * restore effect that yields this effect itself needs the permission.
  *
  * Outside the dispatcher (e.g. unit tests), provide `AgentHostClient`
  * with a host implementation. Host failures become Effect defects.
