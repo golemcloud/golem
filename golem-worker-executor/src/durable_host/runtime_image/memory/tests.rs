@@ -65,32 +65,46 @@ async fn grow(store: &mut Store<()>, instance: &Instance) {
         .unwrap();
 }
 
+fn initial(store: &Store<()>, memory: &Memory) -> MemoryBase {
+    MemoryBase::initial(
+        memory.data(store),
+        memory
+            .snapshot_data_image(store)
+            .map_err(|error| error.to_string()),
+    )
+}
+
 #[test]
 async fn agents_share_the_data_image_but_not_the_pages_their_guests_wrote() {
     let engine =
         Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
             .unwrap();
     let component = Component::new(&engine, MEMORY).unwrap();
-    let key = (Hash::new(blake3::hash(b"shared-data-image")), 0, 0);
 
     // The first agent writes a data page, a zero page and a page that it grew before its base
-    // is taken, so the shared copy holds bytes that are not the data image's.
+    // is taken.
     let (mut first, first_instance, first_memory) = start(&engine, &component).await;
     store_word(&mut first, &first_instance, 2 * PAGE, 99).await;
     store_word(&mut first, &first_instance, 5 * PAGE, 55).await;
     grow(&mut first, &first_instance).await;
     store_word(&mut first, &first_instance, 40 * PAGE, 40).await;
-    let first_base = MemoryBase::initial(key, first_memory.data(&first));
+    let first_base = initial(&first, &first_memory);
 
     let (mut second, second_instance, second_memory) = start(&engine, &component).await;
     store_word(&mut second, &second_instance, 3 * PAGE + 8, 33).await;
-    let second_base = MemoryBase::initial(key, second_memory.data(&second));
-    // Where the pagemap can be read, the agents share one copy, and the candidates hold at least
-    // the written page. A host page larger than 4 KiB lists its neighbours too, and a zero page
+    let second_base = initial(&second, &second_memory);
+    // Where the pagemap can be read, both bases read the one data image that the module keeps,
+    // copy only the pages that their own guest wrote, and the candidates hold at least the
+    // written page. A host page larger than 4 KiB lists its neighbours too, and a zero page
     // that was only read may count as written.
     let tracks = second_base.candidates(second_memory.data(&second));
     if let Some(candidates) = &tracks {
-        assert!(Arc::ptr_eq(&first_base.shared, &second_base.shared));
+        let image = |base: &MemoryBase| match &base.under {
+            Under::DataImage(Some(image)) => image.bytes().as_ptr(),
+            _ => panic!("a tracked base reads the data image"),
+        };
+        assert_eq!(image(&first_base), image(&second_base));
+        assert!(!second_base.pages.contains_key(&2) && !second_base.pages.contains_key(&5));
         assert!(candidates.contains(&3), "candidates {candidates:?}");
     }
 
@@ -143,73 +157,6 @@ async fn agents_share_the_data_image_but_not_the_pages_their_guests_wrote() {
     assert_eq!(
         next.page(40),
         second_memory.data(&second).page(40),
-        "a grown page is zero in the base, whatever the first agent wrote there"
+        "a grown page is zero in the base, whatever another agent wrote there"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn callers_that_miss_the_cache_at_the_same_time_share_one_copy() {
-    const CALLERS: usize = 8;
-    const PAGES: usize = 64;
-    // SAFETY: `sysconf` has no preconditions.
-    let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    let len = PAGES * PAGE.max(host_page);
-    let data: Vec<u8> = (0..len).map(|i| (i / PAGE) as u8 | 1).collect();
-    let mut file = tempfile::tempfile().unwrap();
-    std::io::Write::write_all(&mut file, &data).unwrap();
-    let key = (Hash::new(blake3::hash(b"concurrent-shared-copy")), 0, 0);
-    let barrier = std::sync::Barrier::new(CALLERS);
-
-    let bases: Vec<(MemoryBase, bool)> = std::thread::scope(|scope| {
-        let callers: Vec<_> = (0..CALLERS)
-            .map(|caller| {
-                let (file, data, barrier) = (&file, &data, &barrier);
-                scope.spawn(move || {
-                    // SAFETY: a fresh private mapping of a file this test owns; it is unmapped
-                    // below before the thread ends.
-                    let ptr = unsafe {
-                        libc::mmap(
-                            std::ptr::null_mut(),
-                            len,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_PRIVATE,
-                            std::os::fd::AsRawFd::as_raw_fd(file),
-                            0,
-                        )
-                    };
-                    assert_ne!(ptr, libc::MAP_FAILED);
-                    // SAFETY: the mapping is `len` bytes long and lives until the munmap below.
-                    let memory = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len) };
-                    // Each caller writes its own page, as an initializer does.
-                    memory[caller * PAGE] = 0xf0 + caller as u8;
-                    let tracks = written_pages(memory).is_some();
-                    barrier.wait();
-                    let base = MemoryBase::initial(key, memory);
-                    let mut expected = data.clone();
-                    expected[caller * PAGE] = 0xf0 + caller as u8;
-                    for page in 0..len / PAGE {
-                        assert_eq!(base.page(page), expected.page(page), "page {page}");
-                    }
-                    // SAFETY: unmaps the mapping created above; `memory` is not used afterwards.
-                    assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
-                    (base, tracks)
-                })
-            })
-            .collect();
-        callers
-            .into_iter()
-            .map(|caller| caller.join().unwrap())
-            .collect()
-    });
-
-    if bases.iter().all(|(_, tracks)| *tracks) {
-        let (first, _) = &bases[0];
-        for (base, _) in &bases[1..] {
-            assert!(
-                Arc::ptr_eq(&first.shared, &base.shared),
-                "every caller holds the one shared copy"
-            );
-        }
-    }
 }

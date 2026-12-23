@@ -47,11 +47,10 @@ const GUEST: &str = r#"
 struct Agent {
     store: Store<()>,
     instance: Instance,
-    wasm_hash: Hash,
 }
 
 impl Agent {
-    async fn start(engine: &Engine, component: &Component, wat: &str) -> Agent {
+    async fn start(engine: &Engine, component: &Component) -> Agent {
         let mut store = Store::new(engine, ());
         store.set_fuel(u64::MAX).unwrap();
         store.epoch_deadline_async_yield_and_update(1);
@@ -59,11 +58,7 @@ impl Agent {
             .instantiate_async(&mut store, component)
             .await
             .unwrap();
-        let mut agent = Agent {
-            store,
-            instance,
-            wasm_hash: Hash::new(blake3::hash(wat.as_bytes())),
-        };
+        let mut agent = Agent { store, instance };
         agent.call0("init").await;
         agent
     }
@@ -106,11 +101,7 @@ impl Agent {
     }
 
     fn images(&mut self) -> AgentImages {
-        AgentImages::after_initializer(
-            &mut self.store.as_context_mut(),
-            &self.instance,
-            self.wasm_hash,
-        )
+        AgentImages::after_initializer(&mut self.store.as_context_mut(), &self.instance)
     }
 
     async fn capture(&mut self, images: &mut AgentImages, index: u64) -> RuntimeImage {
@@ -160,7 +151,7 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
             .unwrap();
     let component = Component::new(&engine, GUEST).unwrap();
 
-    let mut live = Agent::start(&engine, &component, GUEST).await;
+    let mut live = Agent::start(&engine, &component).await;
     let mut images = live.images();
     // The agent writes the initializer's word back to zero: a full image must still carry it,
     // because a restore starts from the initializer's bytes, not from zeros.
@@ -198,9 +189,9 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
         (OplogIndex::from_u64(20), first_link),
         (OplogIndex::from_u64(30), second_link),
     ];
-    let mut fresh = Agent::start(&engine, &component, GUEST).await;
+    let mut fresh = Agent::start(&engine, &component).await;
     let mut restored = fresh.images();
-    let dropped = restored
+    let restored_image = restored
         .restore(
             &mut fresh.store.as_context_mut(),
             &fresh.instance,
@@ -211,7 +202,7 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
         .await
         .unwrap()
         .unwrap();
-    assert!(dropped.is_empty());
+    assert!(restored_image.dropped.is_empty());
     assert_eq!(fresh.load(PAGE).await, 0);
     assert_eq!(fresh.load(3 * PAGE).await, 31);
     assert_eq!(fresh.load(5 * PAGE).await, 50);
@@ -240,7 +231,7 @@ async fn a_chain_never_grows_past_what_a_restore_reads() {
         Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
             .unwrap();
     let component = Component::new(&engine, GUEST).unwrap();
-    let mut live = Agent::start(&engine, &component, GUEST).await;
+    let mut live = Agent::start(&engine, &component).await;
     let mut images = live.images();
 
     let mut bases = Vec::new();
