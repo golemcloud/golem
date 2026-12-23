@@ -14,6 +14,7 @@
 
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
+use crate::base_model::tool_middleware::ToolMiddlewareName;
 use crate::base_model::{AgentFingerprint, AgentId, OplogIndex};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -48,51 +49,6 @@ impl Display for AgentEntity {
             Self::Tool(name) => write!(f, "tool:{name}"),
             Self::ToolMiddleware(name) => write!(f, "tool-middleware:{name}"),
         }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(transparent))]
-#[serde(try_from = "String", into = "String")]
-pub struct ToolMiddlewareName(String);
-
-impl ToolMiddlewareName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn into_inner(self) -> String {
-        self.0
-    }
-}
-
-impl TryFrom<&str> for ToolMiddlewareName {
-    type Error = String;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        crate::base_model::validate_lower_kebab_case_identifier("Tool middleware name", value)?;
-        Ok(Self(value.to_string()))
-    }
-}
-
-impl TryFrom<String> for ToolMiddlewareName {
-    type Error = String;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::try_from(value.as_str())
-    }
-}
-
-impl From<ToolMiddlewareName> for String {
-    fn from(value: ToolMiddlewareName) -> Self {
-        value.0
-    }
-}
-
-impl Display for ToolMiddlewareName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
     }
 }
 

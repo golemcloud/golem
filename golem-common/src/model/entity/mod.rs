@@ -37,7 +37,8 @@ use std::sync::Arc;
 #[cfg(test)]
 mod tests;
 
-pub use crate::base_model::entity::{AgentEntity, EntityInvocationRef, ToolMiddlewareName};
+pub use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
+pub use crate::base_model::tool_middleware::ToolMiddlewareName;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "entity", rename_all = "camelCase")]
