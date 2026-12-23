@@ -65,7 +65,7 @@ When snapshotting is enabled and the implementation has no custom `save_snapshot
 use serde::{Serialize, Deserialize};
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)", snapshot_kind = "application")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 

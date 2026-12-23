@@ -2,6 +2,7 @@
  * @since 1.5.0
  */
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Predicate, Schema, Scope } from "effect"
+import { isCustomStrategy } from "./snapshotStrategy.js"
 import { nonEnumerableAliases } from "./nonEnumerableAliases.js"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as ApiHost from "golem:api/host@1.5.0"
@@ -920,7 +921,10 @@ export const registerAgent = <
         }
         compiledSnapshot = cs
       }
-      snapshotting = { tag: "enabled", val: yield* snapshottingToWit(metadata.name, def) }
+      snapshotting = {
+        tag: "enabled",
+        val: yield* snapshottingToWit(metadata.name, def, isCustomStrategy(impl.snapshot)),
+      }
     }
 
     let a2a: AgentCommon.A2aDetails | undefined

@@ -76,7 +76,7 @@ export const CounterAgentImpl = CounterAgent.implement({
 });
 ```
 
-A bare enabled policy without a `state` schema (e.g. `snapshotting: 'default'` or `snapshotting: { everyNInvocations: 5 }`) requires a custom `snapshot: { save, load }` implementation. Automatic loading is generated only when a `state` schema provides a JSON-deserializable state contract.
+A typed `state` schema without a `snapshot` block takes runtime images unless it declares `kind: 'application'`; declare it when the periodic snapshots must hold the schema's JSON, for example `snapshotting: { state, policy: { everyNInvocations: 1 }, kind: 'application' }`. A bare enabled policy without a `state` schema (e.g. `snapshotting: 'default'` or `snapshotting: { everyNInvocations: 5 }`) and without a `snapshot` block takes runtime images and needs no hooks. With `kind: 'application'`, it requires a custom `snapshot: { save, load }` implementation. A `snapshot: { load }` block without `save` is valid only next to a `state` schema, and a `save` without `load` is invalid. Automatic loading is generated only when a `state` schema provides a JSON-deserializable state contract.
 
 ### Evolving the State Schema
 

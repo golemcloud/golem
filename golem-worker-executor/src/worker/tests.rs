@@ -2955,4 +2955,33 @@ fn the_snapshot_kind_of_an_agent_type_overrides_the_server_default_and_an_unset_
         Application,
         "an oplog processor has no agent type and takes application snapshots"
     );
+
+    for (declared, default, expected) in [
+        (None, RuntimeImage, true),
+        (None, Application, false),
+        (Some(RuntimeImage), Application, true),
+        (Some(Application), RuntimeImage, false),
+    ] {
+        assert_eq!(
+            acquisition::takes_runtime_images(default, &counter, &enabled(declared)),
+            expected,
+            "enabled snapshotting with the declared {declared:?} and the server default {default:?}"
+        );
+    }
+    assert!(
+        !acquisition::takes_runtime_images(
+            RuntimeImage,
+            &counter,
+            &metadata(Snapshotting::Disabled(Empty {}))
+        ),
+        "an agent type with disabled snapshotting takes no images under the image default"
+    );
+    assert!(
+        !acquisition::takes_runtime_images(
+            RuntimeImage,
+            &ResolvedOwnerContext::OplogProcessor,
+            &enabled(Some(RuntimeImage))
+        ),
+        "an oplog processor takes no images"
+    );
 }
