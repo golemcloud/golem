@@ -606,6 +606,22 @@ async fn the_system_context_writes_no_record() {
     assert!(sink.records().is_empty());
 }
 
+/// A call site whose checks cannot decide its part has a defect: a caller that passes every
+/// check is still refused. A debug build stops on it, so that a test of the call site fails.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "The checks of the call site cannot decide view-agent")]
+async fn a_debug_build_stops_on_checks_that_cannot_decide_their_part() {
+    let _ = decide_with_todays_checks(
+        &user(&[VIEWER]),
+        AuthorizationRequest::new(caller(), view_agent()),
+        vec![PartChecks::Checks(Vec::new())],
+        &decision_audit(std::sync::Arc::new(KeepingSink::default()), 5),
+        surface::Surface::Rest,
+    )
+    .await;
+}
+
 #[derive(Debug)]
 enum Answer {
     Hidden,

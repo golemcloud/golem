@@ -27,6 +27,7 @@ use golem_common::model::card::{
     decide_with_checks,
 };
 use std::collections::HashMap;
+use tracing::error;
 
 /// Answers `decide` from the card checks that the call site makes today, for one authenticated
 /// request, until the switch to the new card model replaces it. Build one for each request: the
@@ -108,8 +109,14 @@ impl<'a> CompatibilityAuthorizer<'a> {
         }
         // Reached only when a part's check list is empty, a management part has only view checks
         // that cannot show it, a part on a deployed resource has no check of its class, or the
-        // checks do not match the parts, which no call site does.
-        AuthorizationError::SystemOnlyActionNotAllowed(request.operation.name().to_string())
+        // checks do not match the parts. Each is a defect of the call site, not a grant that the
+        // caller lacks: a debug build stops on it, so that a test of the call site fails, and a
+        // release build logs it and refuses.
+        if cfg!(debug_assertions) {
+            panic!("The checks of the call site cannot decide {operation}");
+        }
+        error!("The checks of the call site cannot decide {operation}");
+        AuthorizationError::SystemOnlyActionNotAllowed(operation.to_string())
     }
 
     /// The caller's card surface, or `None` for the system context, which today's checks allow.
