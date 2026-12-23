@@ -224,9 +224,10 @@ new prompt, as bash does without an INT trap. At the `$` prompt, before the shel
 the next command, a `cancel` changes nothing: the input queued before it runs, and `$?` stays. An
 INT trap does not run at a prompt.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
-before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
-the prompt `end-of-input` ends the shell as the end of `stdin` does. An `end-of-input` after a
-partial line ends no line; the shell reads on, as bash at a terminal does.
+before. An `end-of-input` that no command of the line reads is dropped when the line ends, also
+when the caller sent the next command before it, as in bash with readline: that command reads the
+input after it. At the prompt `end-of-input` ends the shell as the end of `stdin` does. An
+`end-of-input` after a partial line ends no line; the shell reads on, as bash at a terminal does.
 
 ## Implementation
 

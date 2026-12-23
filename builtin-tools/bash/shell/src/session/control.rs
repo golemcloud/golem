@@ -619,6 +619,27 @@ mod tests {
         );
     }
 
+    /// An end of input that the caller types ahead while a command that does not read `stdin`
+    /// runs ends with that command's line, as in bash with readline: a command that the caller
+    /// queued before it reads the input after it, and the next end of input ends that command.
+    #[test]
+    fn an_end_of_input_typed_ahead_during_a_command_ends_with_its_line() {
+        let mut steps = vec![
+            Input("sleep 0.3\n"),
+            Wait,
+            Input("cat; echo after-cat=$?\n"),
+            Control(ControlItem::EndOfInput),
+            Input("echo next\n"),
+        ];
+        steps.extend((0..5).map(|_| Wait));
+        steps.extend([Control(ControlItem::EndOfInput), Input("exit 37\n")]);
+        let run = session(steps);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ $ echo next\nafter-cat=0\n$ ", "exit\n")
+        );
+    }
+
     /// An end of input after a partial line ends no line also once the shell has taken those
     /// bytes, as it takes a full queue of 64 KiB with no newline: the bytes after it join the
     /// line.
