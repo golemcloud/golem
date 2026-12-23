@@ -28,6 +28,8 @@ use golem_common::model::oplog::OplogIndex;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::{AgentFingerprint, AgentId};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
@@ -148,18 +150,7 @@ impl Pages for [u8] {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WrittenPages {
     pub byte_len: usize,
-    pub pages: BTreeMap<u32, Box<[u8; PAGE]>>,
-}
-
-impl WrittenPages {
-    /// The bytes of `page`: the written bytes, else the bytes of `base`, which must be the base
-    /// the pages were written on.
-    fn page<'a>(&'a self, base: &'a (impl Pages + ?Sized), page: usize) -> &'a [u8] {
-        match self.pages.get(&(page as u32)) {
-            Some(bytes) => &bytes[..],
-            None => base.page(page),
-        }
-    }
+    pub pages: BTreeMap<u32, Arc<[u8; PAGE]>>,
 }
 
 impl MemoryDelta {
@@ -270,15 +261,18 @@ impl MemoryDelta {
             )));
         }
         for (page, xored) in self.pages.iter().zip(raw.as_chunks::<PAGE>().0) {
-            let mut bytes = Box::new([0u8; PAGE]);
-            for ((byte, before), x) in bytes
-                .iter_mut()
-                .zip(memory.page(base, *page as usize))
-                .zip(xored)
-            {
-                *byte = before ^ x;
+            // A page that an earlier image of the chain wrote takes this delta in place.
+            let bytes = match memory.pages.entry(*page) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut bytes = Arc::new([0u8; PAGE]);
+                    Arc::make_mut(&mut bytes).copy_from_slice(base.page(*page as usize));
+                    entry.insert(bytes)
+                }
+            };
+            for (byte, x) in Arc::make_mut(bytes).iter_mut().zip(xored) {
+                *byte ^= x;
             }
-            memory.pages.insert(*page, bytes);
         }
         memory.byte_len = byte_len;
         Ok(())
@@ -478,9 +472,15 @@ impl RuntimeImage {
     }
 }
 
-/// The memories that a chain restores, by core instance position and memory index, each as the
-/// pages that the chain wrote on top of the memory of a fresh instance.
-pub type RestoredMemories = Vec<((u32, u32), WrittenPages)>;
+/// A memory that a chain restores, as the pages that its full image and the whole chain wrote on
+/// top of the memory of a fresh instance.
+pub struct RestoredMemory {
+    pub full: WrittenPages,
+    pub last: WrittenPages,
+}
+
+/// The memories that a chain restores, by core instance position and memory index.
+pub type RestoredMemories = Vec<((u32, u32), RestoredMemory)>;
 
 /// Rebuilds the memories of the last image of a chain as the final bytes of each page that an
 /// image of the chain stores; every other page keeps the bytes of the fresh instance. `chain`
@@ -557,13 +557,18 @@ pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
             pages: BTreeMap::new(),
         };
         delta.apply(base, &mut memory)?;
-        memories.push(((delta.instance, delta.index), base, memory));
+        // The pages are shared until a link changes one of them.
+        let full = WrittenPages {
+            byte_len: memory.byte_len,
+            pages: memory.pages.clone(),
+        };
+        memories.push(((delta.instance, delta.index), base, full, memory));
     }
     for (_, link) in links {
         for delta in &link.memories {
-            let (_, base, memory) = memories
+            let (_, base, _, memory) = memories
                 .iter_mut()
-                .find(|(key, _, _)| *key == (delta.instance, delta.index))
+                .find(|(key, _, _, _)| *key == (delta.instance, delta.index))
                 .ok_or_else(|| {
                     ImageMiss::Shape("a link holds other memories than its base".to_string())
                 })?;
@@ -572,7 +577,7 @@ pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
     }
     Ok(memories
         .into_iter()
-        .map(|(key, _, memory)| (key, memory))
+        .map(|(key, _, full, last)| (key, RestoredMemory { full, last }))
         .collect())
 }
 

@@ -108,6 +108,8 @@ pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
 pub(crate) struct RestoreTimes {
     /// Reading and decoding the chain's entries and payloads.
     pub read: Duration,
+    /// The parts of `read`.
+    pub read_parts: ReadTimes,
     /// The images in the chain.
     pub images: usize,
     /// Recreating the held host resources.
@@ -115,6 +117,17 @@ pub(crate) struct RestoreTimes {
     pub decode: Duration,
     pub write: Duration,
     pub state: Duration,
+}
+
+/// How long each part of reading a chain took.
+#[derive(Debug, Default)]
+pub(crate) struct ReadTimes {
+    /// Reading the `Snapshot` entries.
+    pub entries: Duration,
+    /// Downloading the payloads and decoding them into bytes.
+    pub payloads: Duration,
+    /// Checking the digests and decoding the images.
+    pub parse: Duration,
 }
 
 /// Why a selected image record did not restore.
@@ -186,7 +199,7 @@ async fn restore_with<Ctx: WorkerCtx>(
         }
     };
     let started = Instant::now();
-    let chain = read_chain(store, index, &binding, &recorded).await?;
+    let (chain, read_parts) = read_chain(store, index, &binding, &recorded).await?;
     let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
 
@@ -241,6 +254,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     restore_host_state(ctx, &last.host_state);
     Ok(RestoreTimes {
         read,
+        read_parts,
         images: chain.len(),
         recipes: recipes_time,
         decode: restored.decode,
@@ -273,12 +287,17 @@ async fn read_chain<Ctx: WorkerCtx>(
     index: OplogIndex,
     binding: &ImageBinding,
     recorded: &RuntimeImageBinding,
-) -> Result<Vec<(OplogIndex, RuntimeImage)>, RestoreFailure> {
+) -> Result<(Vec<(OplogIndex, RuntimeImage)>, ReadTimes), RestoreFailure> {
     let oplog = store.as_context().data().get_public_state().oplog();
-    let mut chain = Vec::new();
+    let mut times = ReadTimes::default();
+
+    // Each entry names the base of its image, so the entries are read one after the other.
+    let started = Instant::now();
+    let mut entries = Vec::new();
+    let mut payloads = Vec::new();
     let mut next = Some(index);
     while let Some(at) = next {
-        if chain.len() == MAX_CHAIN_LEN {
+        if entries.len() == MAX_CHAIN_LEN {
             return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the image chain of the record at {index} holds more than {MAX_CHAIN_LEN} images"
             ))));
@@ -318,18 +337,41 @@ async fn read_chain<Ctx: WorkerCtx>(
                 "the image at {at} is based on a later entry"
             ))));
         }
-        let bytes = oplog
-            .download_payload_classified(payload)
-            .await
-            .map_err(|error| {
-                let reason = format!("the payload of the image at {at}: {error}");
-                match error {
-                    OplogPayloadDownloadError::Backend(_) => RestoreFailure::Unavailable(reason),
-                    OplogPayloadDownloadError::Corrupt(_) => {
-                        RestoreFailure::Miss(ImageMiss::Decode(reason))
+        entries.push((at, base, digest));
+        payloads.push((at, payload));
+        next = link_base;
+    }
+    entries.reverse();
+    payloads.reverse();
+    times.entries = started.elapsed();
+
+    // The payloads do not depend on each other, so they are downloaded at the same time.
+    let started = Instant::now();
+    let payloads = futures::future::try_join_all(payloads.into_iter().map(|(at, payload)| {
+        let oplog = &oplog;
+        async move {
+            oplog
+                .download_payload_classified(payload)
+                .await
+                .map_err(|error| {
+                    let reason = format!("the payload of the image at {at}: {error}");
+                    match error {
+                        OplogPayloadDownloadError::Backend(_) => {
+                            RestoreFailure::Unavailable(reason)
+                        }
+                        OplogPayloadDownloadError::Corrupt(_) => {
+                            RestoreFailure::Miss(ImageMiss::Decode(reason))
+                        }
                     }
-                }
-            })?;
+                })
+        }
+    }))
+    .await?;
+    times.payloads = started.elapsed();
+
+    let started = Instant::now();
+    let mut chain = Vec::with_capacity(entries.len());
+    for ((at, base, digest), bytes) in entries.into_iter().zip(payloads) {
         let image =
             RuntimeImage::from_bytes(&bytes, &digest, binding).map_err(RestoreFailure::Miss)?;
         if image.base != image_base(&base) {
@@ -338,10 +380,9 @@ async fn read_chain<Ctx: WorkerCtx>(
             ))));
         }
         chain.push((at, image));
-        next = link_base;
     }
-    chain.reverse();
-    Ok(chain)
+    times.parse = started.elapsed();
+    Ok((chain, times))
 }
 
 /// The base of an image as its oplog entry records it.
