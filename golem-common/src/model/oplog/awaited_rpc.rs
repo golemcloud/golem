@@ -48,9 +48,13 @@ impl AwaitedRpcBinding {
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 
-    /// Identifies the whole binding, input included, where the binding itself is not kept.
+    /// Identifies the call, input included, where the binding itself is not kept. It leaves out
+    /// the call's `Start` index: when the source is reverted into a tool body, the body makes the
+    /// same call again, with the same request key, under a new `Start`.
     pub fn digest(&self) -> Result<[u8; 32], String> {
-        let bytes = crate::serialization::serialize(self)?;
+        let mut call = self.clone();
+        call.source.start_index = OplogIndex::NONE;
+        let bytes = crate::serialization::serialize(&call)?;
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 

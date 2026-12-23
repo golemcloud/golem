@@ -1710,3 +1710,20 @@ async fn a_dispatch_whose_reservation_was_reverted_is_retryable_and_can_reserve_
     assert!(fixture.admit(reserved_again).await.is_ok());
     fixture.close().await;
 }
+
+#[test]
+#[timeout("60s")]
+async fn a_call_repeated_under_a_new_start_keeps_its_reservation() {
+    let mut fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    fixture.binding.source.start_index = OplogIndex::from_u64(41);
+    assert_eq!(fixture.reserve().await.unwrap(), reserved);
+    assert!(fixture.admit(reserved).await.is_ok());
+
+    fixture.binding.source_request_digest = [32; 32];
+    assert!(
+        fixture.reserve().await.is_err(),
+        "another request must not take over the reservation"
+    );
+    fixture.close().await;
+}
