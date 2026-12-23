@@ -90,11 +90,11 @@ struct AppendAttempt {
     close: bool,
 }
 
-struct Peer {
+pub(crate) struct Peer {
     reads: AtomicUsize,
-    authenticated_requests: AtomicUsize,
-    read_authorization: Mutex<Vec<String>>,
-    append_authorization: Mutex<Vec<String>>,
+    pub(crate) authenticated_requests: AtomicUsize,
+    pub(crate) read_authorization: Mutex<Vec<String>>,
+    pub(crate) append_authorization: Mutex<Vec<String>>,
     attempts: Mutex<Vec<AppendAttempt>>,
     effects: Mutex<Vec<AppendAttempt>>,
     hold_first_append: bool,
@@ -102,9 +102,9 @@ struct Peer {
     release: Notify,
 }
 
-struct Server {
-    peer: Arc<Peer>,
-    url: String,
+pub(crate) struct Server {
+    pub(crate) peer: Arc<Peer>,
+    pub(crate) url: String,
     _http_server: LocalHttpServer,
 }
 
@@ -115,7 +115,7 @@ impl Drop for Server {
 }
 
 impl Server {
-    async fn start(hold_first_append: bool) -> anyhow::Result<Self> {
+    pub(crate) async fn start(hold_first_append: bool) -> anyhow::Result<Self> {
         let peer = Arc::new(Peer {
             reads: AtomicUsize::new(0),
             authenticated_requests: AtomicUsize::new(0),
@@ -279,7 +279,10 @@ fn authorization(headers: &HeaderMap) -> String {
 
 /// An environment secret of `environment_id` at the path `bearer`, at its initial revision,
 /// that holds `value`.
-fn bearer_secret(environment_id: EnvironmentId, value: &str) -> anyhow::Result<AgentSecret> {
+pub(crate) fn bearer_secret(
+    environment_id: EnvironmentId,
+    value: &str,
+) -> anyhow::Result<AgentSecret> {
     let (secret_type, secret_value) = value.to_string().into_typed_schema_value()?.into_parts();
     Ok(AgentSecret {
         id: AgentSecretId::new(),
@@ -294,14 +297,14 @@ fn bearer_secret(environment_id: EnvironmentId, value: &str) -> anyhow::Result<A
 }
 
 /// Moves `secret` to its next revision, which holds `value`.
-fn rotate(secret: &mut AgentSecret, value: &str) -> anyhow::Result<()> {
+pub(crate) fn rotate(secret: &mut AgentSecret, value: &str) -> anyhow::Result<()> {
     secret.revision = secret.revision.next()?;
     secret.secret_value = Some(value.to_string().into_typed_schema_value()?.into_parts().1);
     Ok(())
 }
 
 /// The JSON items that the server answers to a read from offset `-1`, with their lexemes kept.
-fn json_lexemes() -> Vec<String> {
+pub(crate) fn json_lexemes() -> Vec<String> {
     vec![
         "[7,3]".to_string(),
         "9007199254740993".to_string(),
