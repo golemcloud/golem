@@ -420,6 +420,76 @@ mod tests {
         );
     }
 
+    /// Ctrl+C while `mapfile` waits for input runs the INT trap at once, as in bash. A trap that
+    /// exits ends the shell with its status, though no more input comes.
+    #[test]
+    fn a_cancel_runs_the_int_trap_while_mapfile_waits_and_the_trap_can_exit() {
+        let run = session(vec![
+            Input("trap 'echo caught; exit 43' INT\n"),
+            Input("mapfile x\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+        ]);
+        assert_eq!((run.code, run.stdout.as_str()), (43, "$ $ caught\n"));
+    }
+
+    /// Ctrl+C while `mapfile` holds part of a line runs the INT trap at once, as in bash: the
+    /// handler sees `$?` of the command before `mapfile`. A trap that returns lets `mapfile` go
+    /// on with the part of the line that it read.
+    #[test]
+    fn a_cancel_runs_the_int_trap_while_mapfile_waits_and_mapfile_goes_on() {
+        let run = session(vec![
+            Input("trap 'echo \"caught $?\"' INT\n"),
+            Input("false; mapfile -n 1 x; echo \"after=$? x=${x[0]}\"\n"),
+            Wait,
+            Input("hel"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("lo\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ caught 1\nafter=0 x=hello\n\n$ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+C while `select` waits for its reply runs the INT trap at once, as in bash. A trap
+    /// that exits ends the shell with its status, though no more input comes.
+    #[test]
+    fn a_cancel_runs_the_int_trap_while_select_waits_and_the_trap_can_exit() {
+        let run = session(vec![
+            Input("trap 'echo caught; exit 43' INT\n"),
+            Input("select x in a b; do break; done\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+        ]);
+        assert_eq!((run.code, run.stdout.as_str()), (43, "$ $ caught\n"));
+    }
+
+    /// Ctrl+C while `select` holds part of its reply runs the INT trap at once, as in bash: the
+    /// handler sees `$?` of the command before `select`. A trap that returns lets `select` go
+    /// on with the part of the reply that it read, and it shows no new prompt.
+    #[test]
+    fn a_cancel_runs_the_int_trap_while_select_waits_and_select_goes_on() {
+        let run = session(vec![
+            Input("trap 'echo \"caught $?\"' INT\n"),
+            Input("false; select x in a b; do echo \"x=$x REPLY=$REPLY\"; break; done\n"),
+            Wait,
+            Input("2"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ caught 1\nx=b REPLY=2\n$ ", "1) a\n2) b\n#? exit\n")
+        );
+    }
+
     /// A bound tool whose call never ends; it records when the shell drops the call.
     struct Waiting(Arc<AtomicBool>);
 
