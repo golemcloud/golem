@@ -17,7 +17,7 @@ pub mod sdk {
     pub const TS: &str = "2.0.6";
     pub const EFFECT_GOLEM: &str = "2.0.6";
     pub const SCALA: &str = "2.0.5";
-    pub const MOONBIT: &str = "0.6.6";
+    pub const MOONBIT: &str = "0.6.5";
     pub const GO: &str = "0.1.6";
     pub const MANIFEST: &str = "1.6.0";
 
