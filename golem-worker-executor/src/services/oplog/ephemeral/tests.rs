@@ -92,7 +92,7 @@ impl GatedArchive {
 
     /// Holds the next read: the first receiver fires when the read is held, and the read goes
     /// on once the sender fires.
-    fn pause_next_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub fn pause_next_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         *self.pause_read.lock().unwrap() = Some((started_tx, release_rx));
@@ -191,7 +191,7 @@ impl OplogArchive for GatedArchive {
     }
 }
 
-struct SingletonArchiveService(Arc<GatedArchive>);
+pub struct SingletonArchiveService(pub Arc<GatedArchive>);
 
 impl Debug for SingletonArchiveService {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -688,8 +688,18 @@ async fn read_after_retirement_is_unreadable_without_a_panic() {
         .oplog
         .read_exact(OplogIndex::INITIAL, 1)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("stopped"), "{error}");
+        .unwrap_err()
+        .error;
+    assert!(
+        matches!(
+            &error,
+            OplogReadError::SourceUnavailable {
+                source: OplogReadSource::EphemeralBuffer,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
