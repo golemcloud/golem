@@ -4,22 +4,29 @@ import { Cards } from "nextra/components"
 
 Golem runs applications built from [actors](/v1.6/concepts/agents) and [functions](/v1.6/concepts/tools). An actor keeps state across calls. A function handles an individual job. The runtime records completed operations so it can recover interrupted actor methods, and it checks access to files, networks and other actors.
 
-Consider a [spending tracker](/v1.6/spending-tracker). A household needs to import statements, keep its history and finish a report after a crash. Allow the actor to read the statements and deny outbound uploads.
-
 ## Summary
+
+Compare complete applications. For each option, decide where state lives, what resumes after a crash, who enforces permissions and which resources stay allocated between requests.
 
 | Starting point | Where to put the work | What to evaluate |
 | --- | --- | --- |
-| Golem | A router handles import requests. A household actor owns transactions and runs reports. | Interrupt a report and inspect a denied connection. Check [idle compute and retained storage](/v1.6/concepts/agent-lifecycle). |
-| Cloudflare Workers and Durable Objects | Route requests with a Worker and give each household a Durable Object. | Compare object storage, workflow recovery, outbound access controls and how idle time is charged. |
-| Rivet | Give each household an actor and connect the dashboard to it. | Compare persistence, real-time client behavior and what happens to a partially completed report. |
-| A workflow engine | Model the report as a workflow behind your API. | Decide where the UI, transaction history and permissions live. |
+| Golem | Functions handle requests. Durable actors keep state and run methods that can resume. | Test a denied connection and interrupt a method. Check [idle compute and retained storage](/v1.6/concepts/agent-lifecycle). |
+| Cloudflare Workers and Durable Objects | Route requests with a Worker and give each independent entity a Durable Object. | Compare object storage, workflow recovery, outbound access controls and how idle time is charged. |
+| Rivet | Keep each entity’s state in an actor and connect clients to it. | Compare persistence, real-time client behavior and recovery when a task is interrupted. |
+| A workflow engine | Run a sequence of tasks as a workflow behind your API. | Decide where the UI, application data and access controls live, and what runs between jobs. |
 
-Try two tests with the [sample application](/v1.6/spending-tracker). Attempt an upload to a blocked destination and inspect the execution log. Then interrupt a report after its exchange rate lookup and count the requests the provider receives during recovery.
+### Test the same workload
+
+Try a small app that imports a file, saves the data and generates a report using one external lookup. The [spending tracker](/v1.6/spending-tracker) implements this workload on Golem.
+
+1. **Access.** Allow the app to read a sample file. Attempt to upload it to a blocked destination. Verify the denial in the execution log and check that the receiver got no data.
+2. **Recovery.** Interrupt the report after the app records the lookup result. Change the service’s answer. Check which value the report uses and count the requests the service received.
+3. **Updates.** [Change a previously recorded result](/v1.6/develop/updating#try-an-incompatible-change) in a test release. Check which instances adopt the new code and how to recover if an update fails.
+4. **Cost.** Compare one shared service with a separate app for each user. Count the databases, servers and credentials you would maintain. Separate idle compute from retained storage. If users need one searchable catalog, include the shared index.
 
 ## Using an application framework
 
-[Shem](https://degoes.net/shem/) is a TypeScript framework for building actors and functions with Effect. You can use it with Golem. For example, you can define a household actor in Shem and deploy it through [Shem’s Golem provider](https://degoes.net/shem/docs/providers/golem/). The provider packages the code with the Golem Effect SDK. Golem runs the actor, recovers its state and enforces the permissions you set for the deployment.
+[Shem](https://degoes.net/shem/) is a TypeScript framework for building actors and functions with Effect. You can use it with Golem. For example, you can define an actor in Shem and deploy it through [Shem’s Golem provider](https://degoes.net/shem/docs/providers/golem/). The provider packages the code with the Golem Effect SDK. Golem runs the actor, recovers its state and enforces the permissions you set for the deployment.
 
 ## Durable execution engines
 
@@ -32,7 +39,7 @@ Try two tests with the [sample application](/v1.6/spending-tracker). Attempt an 
 ### Temporal
 
 - **Provides:** Deterministic workflows, including long-lived entity workflows, with I/O in activities, plus signals, timers, and mature operational tooling.
-- **Different on Golem:** The long-lived entity is an actor with ordinary memory, files, and permissions, and all of its code is durable without a workflow/activity split or determinism rules. Updating to new code is checked against the actor's history; see [Actor lifecycle](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
+- **Different on Golem:** The long-lived entity is an actor with ordinary memory, files, and permissions, and the runtime records supported operations without a workflow/activity split. Replaying an actor’s history must reproduce its recorded operations and results. Updating to new code is checked against the actor's history; see [Actor lifecycle](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
 - **Choose Temporal, or combine, when:** Temporal is your organization's standard, or its integrations, languages, and existing workers matter most.
 
 ### Inngest and Trigger.dev

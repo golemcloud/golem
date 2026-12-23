@@ -110,7 +110,7 @@ class ToolRpcCodegenSpec extends munit.FunSuite {
     assert(content.contains("""val toolName: _root_.scala.Predef.String = "grep""""))
     assert(content.contains("def apply(): GrepClient = apply(toolName)"))
     assert(content.contains("def apply(lookupName: _root_.scala.Predef.String): GrepClient = new Root(lookupName)"))
-    assert(content.contains("ToolRpcClient.wireTransport(lookupName)"))
+    assert(content.contains("ToolRpcClient.wireTransport(this.__lookupName)"))
     assert(!content.contains("new _root_.golem.tool.AmbientToolCallBackend"))
   }
 
@@ -216,7 +216,64 @@ class ToolRpcCodegenSpec extends munit.FunSuite {
     val prefixIdx  = content.indexOf("""WireToolInputField("git-dir"""")
     val verboseIdx = content.indexOf("""WireToolInputField("verbose"""")
     assert(prefixIdx >= 0 && verboseIdx >= 0 && prefixIdx < verboseIdx)
-    assert(content.contains("new GitClient.RemoteClient(\n        __wireTransport,"))
+    assert(content.contains("new GitClient.RemoteClient(\n        this.__lookupName,\n        __wireTransport,"))
+  }
+
+  test("root and nested acceptance retain typed terminals, canonical inputs, lookup name and reconstruction") {
+    val content = generate("Git.scala" -> gitSource).files.find(_.relativePath == "example/GitClient.scala").get.content
+    assert(content.contains("def statusTrigger(gitDir: Option[String], short: Boolean)"))
+    assert(
+      content.contains("def statusScheduleAt(gitDir: Option[String], short: Boolean, __at: _root_.golem.Datetime)")
+    )
+    assert(content.contains("def statusInvocation(id: _root_.golem.InvocationId)"))
+    assert(content.contains("ToolRpcClient.triggerWire[GitError, String](this.__lookupName"))
+    assert(content.contains("ToolRpcClient.scheduleWire[GitError, String](this.__lookupName, __at"))
+    assert(content.contains("ToolRpcClient.getWire[GitError, String](id"))
+    assert(content.contains("def addTrigger(name: String, url: String)"))
+    assert(content.contains("def addScheduleAt(name: String, url: String, __at: _root_.golem.Datetime)"))
+    assert(content.contains("__inheritedPrefix ++"))
+    assert(content.contains("_root_.scala.List(\"remote\", \"add\")"))
+    val grep = generate("Grep.scala" -> grepSource).files.head.content
+    assert(grep.contains("scheduled command requires stdin"))
+  }
+
+  test("acceptance names do not collide with tool methods or ordinary parameters") {
+    val source = """package example
+                   |import golem.runtime.annotations._
+                   |@toolDefinition trait Names {
+                   |  def run(lookupName: String, at: String): String
+                   |  def runTrigger(): String
+                   |}
+                   |""".stripMargin
+    val content = generate("Names.scala" -> source).files.head.content
+    assert(content.contains("def runTrigger2(lookupName: String, at: String)"))
+    assert(content.contains("def runScheduleAt(lookupName: String, at: String, __at: _root_.golem.Datetime)"))
+    assert(content.contains("(this.__lookupName, __at,"))
+  }
+
+  test("acceptance locals avoid authored double-underscore and inherited names") {
+    val source = """package example
+                   |import golem.runtime.annotations._
+                   |@toolDefinition trait Names {
+                   |  @arg("at", scope = "global")
+                   |  def names(__at: String): String
+                   |  def run(__lookupName: String, __at2: String): String
+                   |  def nested(__lookupName: String): Nested
+                   |}
+                   |@toolDefinition trait Nested {
+                   |  def run(__at: String, __lookupName: String): String
+                   |}
+                   |""".stripMargin
+    val content =
+      generate("Names.scala" -> source).files.find(_.relativePath == "example/NamesClient.scala").get.content
+    assert(
+      content.contains(
+        "def runScheduleAt(__at: String, __lookupName: String, __at2: String, __at3: _root_.golem.Datetime)"
+      )
+    )
+    assert(content.contains("(this.__lookupName2, __at3,"))
+    assert(content.contains("private val __lookupName2:"))
+    assert(content.contains("new NamesClient.NestedClient(\n        this.__lookupName2,"))
   }
 
   test("wrapper leaf methods reuse concrete wire fields without schema-model conversion") {

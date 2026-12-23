@@ -1183,9 +1183,32 @@ impl StreamSession {
         let mut events = Vec::new();
         let mut nested_mappings = HashMap::new();
         let mut observations = HashMap::new();
-        for index in self.consumer_history_positions(reader_id).await? {
-            let record = self.session_record_at(index).await?;
-            if let Some(original_index) = record.reobserves() {
+        let positions = self.consumer_history_positions(reader_id).await?;
+        let mut entries = std::collections::BTreeMap::new();
+        for (position, &index) in positions.iter().enumerate() {
+            if !entries.contains_key(&index) {
+                // Batch consecutive records only: interleaved history must not fetch unrelated
+                // entries without saving a read.
+                let count = positions[position..]
+                    .iter()
+                    .take(1024)
+                    .enumerate()
+                    .take_while(|(offset, selected)| {
+                        selected.as_u64() == index.as_u64() + *offset as u64
+                    })
+                    .count();
+                entries = self.oplog.read_exact(index, count as u64).await?;
+            }
+            let record = DurableStreamStore::decode_session_record(
+                self.oplog.as_ref(),
+                self.producer.agent_id(),
+                index,
+                entries
+                    .remove(&index)
+                    .expect("exact read includes the selected consumer record"),
+            )
+            .await?;
+            let original = if let Some(original_index) = record.reobserves() {
                 let original = self.session_record_at(original_index).await?;
                 if original_index >= index || !record.matches_reobserved(&original) {
                     return Err(SessionError::from(
@@ -1196,7 +1219,22 @@ impl StreamSession {
                         ),
                     ));
                 }
-            }
+                Some(original)
+            } else {
+                None
+            };
+            // Only packed guest reads share an original across multiple logical ordinals.
+            // Unpacked payloads move into the replay queue without retaining a second copy.
+            let original = if matches!(
+                original.as_ref().unwrap_or(&record),
+                StreamSessionRecord::ConsumerItemValue(record)
+                    if record.packed_u8
+                        && matches!(record.observation, StreamConsumerObservation::Guest { .. })
+            ) {
+                Some(Arc::new(original.unwrap_or_else(|| record.clone())))
+            } else {
+                None
+            };
             match &record {
                 StreamSessionRecord::ConsumerItemValue(record) => {
                     for offset in 0..record.logical_item_count() {
@@ -1206,6 +1244,7 @@ impl StreamSession {
                                 .entry(ordinal)
                                 .or_insert_with(|| ConsumerObservations {
                                     original_index: record.reobserves.unwrap_or(index),
+                                    original: original.clone(),
                                     boundaries: Vec::new(),
                                 });
                         observed
@@ -1218,6 +1257,7 @@ impl StreamSession {
                         .entry(record.consumer_read_ordinal)
                         .or_insert_with(|| ConsumerObservations {
                             original_index: record.reobserves.unwrap_or(index),
+                            original: original.clone(),
                             boundaries: Vec::new(),
                         });
                     observed

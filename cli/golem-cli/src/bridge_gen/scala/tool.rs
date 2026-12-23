@@ -20,17 +20,12 @@ use super::{
     scala_string_literal,
 };
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{
-    command_path, field_names, global_surfaces, idx_to_usize, synthetic_agent_type,
-};
+use crate::bridge_gen::tool_common::{ToolPlan, idx_to_usize, synthetic_agent_type};
 use crate::fs;
 use crate::sdk_overrides::workspace_root;
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
-use golem_common::schema::graph::{SchemaGraph, reachable_defs};
-use golem_common::schema::tool::canonical::{
-    CanonicalInputField, CanonicalSurfaceRef, record_schema_from_field_graphs,
-};
+use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
 use golem_common::schema::tool::{CommandBody, CommandNode, Tool};
 use heck::ToUpperCamelCase;
 use std::cell::RefCell;
@@ -42,7 +37,6 @@ const SCALA_NOTHING: &str = "_root_.scala.Nothing";
 struct ClientNode {
     index: usize,
     struct_name: String,
-    provided: Vec<CanonicalSurfaceRef>,
 }
 
 type CollectedNames = (
@@ -53,7 +47,7 @@ type CollectedNames = (
 
 /// Generates a Scala.js guest TOOL client project.
 pub struct ScalaToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     target_path: Utf8PathBuf,
@@ -83,8 +77,9 @@ impl ScalaToolBridgeGenerator {
             .name()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let (clients, error_names, reserved) = collect_names(&tool, &tool_name)?;
-        let mut synthetic = synthetic_agent_type(&tool, &tool_name)?;
+        let plan = ToolPlan::new(tool, |_| anyhow!("child command index out of bounds"))?;
+        let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
+        let mut synthetic = synthetic_agent_type(&plan, &tool_name)?;
         synthetic.type_name = golem_common::model::agent::AgentTypeName(rpc_tool_name.clone());
         let inner = ScalaBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
@@ -93,7 +88,7 @@ impl ScalaToolBridgeGenerator {
             reserved,
         )?;
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             target_path: target_path.to_path_buf(),
@@ -178,8 +173,62 @@ impl ScalaToolBridgeGenerator {
             writer.blank();
             writer.line(definition);
         }
+        self.function_type_aliases(&mut writer)?;
 
         Ok(self.inner.rewrite_guest_runtime_refs(writer.finish()))
+    }
+
+    fn function_type_aliases(&self, writer: &mut ScalaWriter) -> anyhow::Result<()> {
+        let mut used = self
+            .clients
+            .values()
+            .map(|client| client.struct_name.clone())
+            .chain(self.error_names.values().cloned())
+            .chain(
+                self.inner
+                    .type_naming
+                    .types()
+                    .map(|(_, name)| name.0.clone()),
+            )
+            .chain(self.inner.multimodals.iter().map(|(_, name)| name.clone()))
+            .chain(self.inner.quantity_units.names())
+            .collect::<BTreeSet<_>>();
+        for (index, client) in &self.clients {
+            let path = self
+                .plan
+                .reachable_path(*index)?
+                .iter()
+                .skip(1)
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Some(preferred) = fallback_function_type_name(&self.tool_name, &path, "Client") {
+                let alias = unique_name(preferred, &mut used);
+                writer.blank();
+                writer.line(format!("type {alias} = {}", client.struct_name));
+                if *index == 0 {
+                    writer.line(format!(
+                        "val {alias}: {}.type = {}",
+                        client.struct_name, client.struct_name
+                    ));
+                }
+            }
+        }
+        for (index, error_name) in &self.error_names {
+            let path = self
+                .plan
+                .reachable_path(*index)?
+                .iter()
+                .skip(1)
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Some(preferred) = fallback_function_type_name(&self.tool_name, &path, "Error") {
+                let alias = unique_name(preferred, &mut used);
+                writer.blank();
+                writer.line(format!("type {alias} = {error_name}"));
+                writer.line(format!("val {alias}: {error_name}.type = {error_name}"));
+            }
+        }
+        Ok(())
     }
 
     fn client_items(&mut self, writer: &mut ScalaWriter) -> anyhow::Result<()> {
@@ -201,6 +250,11 @@ impl ScalaToolBridgeGenerator {
             if client.index == 0 {
                 writer.line(format!("object {} {{", client.struct_name));
                 writer.indent();
+                writer.line(format!(
+                    "val toolName: _root_.scala.Predef.String = {}",
+                    scala_string_literal(&self.rpc_tool_name)
+                ));
+                writer.line("def functionName: _root_.scala.Predef.String = toolName");
                 writer.line(format!(
                     "def apply(): {} = new {}(_root_.golem.runtime.tool.client.ToolRpcClient.transport({}), {LIST}())",
                     client.struct_name,
@@ -267,12 +321,16 @@ impl ScalaToolBridgeGenerator {
         let reserved_refs = reserved.iter().map(String::as_str).collect::<Vec<_>>();
         let method_names = unique_idents_with_reserved(planned_names, &reserved_refs);
         reserved.extend(method_names.clone());
+        let mut used = reserved.into_iter().collect::<BTreeSet<_>>();
 
         for ((index, is_accessor), method_name) in planned.into_iter().zip(method_names) {
             if is_accessor {
-                self.accessor_method(writer, index, client, &method_name)?;
+                self.accessor_method(writer, index, &method_name)?;
             } else {
-                self.leaf_method(writer, index, client, &method_name)?;
+                let base = method_name.trim_matches('`');
+                let acceptance_names = ["Trigger", "ScheduleAt", "Invocation"]
+                    .map(|suffix| unique_name(format!("{base}{suffix}"), &mut used));
+                self.leaf_method(writer, index, &method_name, &acceptance_names)?;
             }
             writer.blank();
         }
@@ -293,7 +351,6 @@ impl ScalaToolBridgeGenerator {
         &mut self,
         writer: &mut ScalaWriter,
         child_index: usize,
-        parent: &ClientNode,
         method_name: &str,
     ) -> anyhow::Result<()> {
         let child_client = self
@@ -303,11 +360,9 @@ impl ScalaToolBridgeGenerator {
             .context("missing child client")?;
         let child = self.node(child_index)?;
         write_doc(writer, &child.doc.summary, &child.doc.description);
-        let fields = global_surfaces(&self.tool, child_index)
-            .into_iter()
-            .filter(|surface| !parent.provided.contains(surface))
-            .map(|surface| self.field(child_index, surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let fields = self
+            .plan
+            .accessor_fields(child_index, |s| self.field(child_index, s))?;
         let param_names = self.param_names(&fields, &["stdin"]);
         let params = self.param_decls(&fields, &param_names)?;
         writer.line(format!(
@@ -338,8 +393,8 @@ impl ScalaToolBridgeGenerator {
         &mut self,
         writer: &mut ScalaWriter,
         command_index: usize,
-        client: &ClientNode,
         method_name: &str,
+        acceptance_names: &[String; 3],
     ) -> anyhow::Result<()> {
         let node = self.node(command_index)?.clone();
         let body = node
@@ -347,14 +402,15 @@ impl ScalaToolBridgeGenerator {
             .as_ref()
             .context("leaf method needs command body")?;
         write_doc(writer, &node.doc.summary, &node.doc.description);
-        let (provided_fields, remaining_fields) =
-            self.leaf_fields(command_index, &client.provided)?;
-        let mut all_fields = provided_fields.clone();
-        all_fields.extend(remaining_fields.clone());
-        let schema = self.record_schema(&all_fields)?;
+        let fields = self
+            .plan
+            .leaf_fields(command_index, |surface| self.field(command_index, surface))?;
+        let schema = self.plan.record_schema(&fields)?;
+        let remaining_fields = fields.remaining;
         let schema = self.schema_graphs.borrow_mut().intern(schema);
         let param_names = self.param_names(&remaining_fields, &["stdin"]);
-        let mut params = self.param_decls(&remaining_fields, &param_names)?;
+        let structured_params = self.param_decls(&remaining_fields, &param_names)?;
+        let mut params = structured_params.clone();
         let stdin_expr = match &body.stdin {
             Some(stdin) if stdin.required => {
                 params.push("stdin: _root_.golem.tool.ToolInputStream".to_string());
@@ -369,7 +425,7 @@ impl ScalaToolBridgeGenerator {
             None => "_root_.scala.None".to_string(),
         };
         let result_ty = self.result_type(body)?;
-        let path_expr = self.command_path_expr(command_index)?;
+        let path_expr = self.command_path_expr(command_index);
         let error_type = self.error_type_ref(command_index, body);
         let has_stdout = body.stdout.is_some();
         let has_stderr = body.stderr.is_some();
@@ -387,6 +443,99 @@ impl ScalaToolBridgeGenerator {
             ));
         }
         writer.indent();
+        self.write_input(writer, &schema, &remaining_fields, &param_names)?;
+
+        let error_decoder = if body.errors.is_empty() {
+            format!(
+                "((_: _root_.golem.tool.NamedToolError) => _root_.scala.Left(\"remote tool returned an undeclared custom error\"): _root_.scala.Either[_root_.scala.Predef.String, {SCALA_NOTHING}])"
+            )
+        } else {
+            format!("{}.decodeError", self.error_type_ref(command_index, body))
+        };
+        if has_output {
+            writer.line(format!(
+                "_root_.golem.tool.ToolClientRuntime.start[{error_type}, {result_ty}](rpc, {path_expr}, __input, {stdin_expr}, {has_stdout}, {has_stderr}, {error_decoder}) {{ __result =>"
+            ));
+        } else {
+            let call = self.invoke_call(command_index, body, &path_expr, &stdin_expr)?;
+            writer.line(format!("val __call = {call}"));
+            writer.line("_root_.golem.tool.ToolClientRuntime.complete(__call) { __result =>");
+        }
+        writer.indent();
+        self.result_decode(writer, body)?;
+        writer.dedent();
+        writer.line("}");
+        writer.dedent();
+        writer.line("}");
+
+        let handle = format!(
+            "_root_.golem.runtime.rpc.Invocation[_root_.scala.Either[_root_.golem.tool.ToolError[{error_type}], {result_ty}]]"
+        );
+        let accepted = format!(
+            "_root_.scala.concurrent.Future[_root_.scala.Either[_root_.golem.tool.ToolError[{error_type}], {handle}]]"
+        );
+        let tool_name = scala_string_literal(&self.rpc_tool_name);
+        for schedule in [false, true] {
+            writer.blank();
+            let mut accepted_params = if schedule {
+                structured_params.clone()
+            } else {
+                params.clone()
+            };
+            if schedule {
+                accepted_params.push("__at: _root_.golem.Datetime".to_string());
+            }
+            let name = &acceptance_names[usize::from(schedule)];
+            writer.line(format!(
+                "def {name}({}): {accepted} = {{",
+                accepted_params.join(", ")
+            ));
+            writer.indent();
+            if schedule && body.stdin.as_ref().is_some_and(|stdin| stdin.required) {
+                writer.line("_root_.scala.concurrent.Future.successful(_root_.scala.Left(_root_.golem.tool.ToolError.InvalidInput(\"scheduled command requires stdin\")))");
+            } else {
+                self.write_input(writer, &schema, &remaining_fields, &param_names)?;
+                let call = if schedule {
+                    format!(
+                        "_root_.golem.runtime.tool.client.ToolRpcClient.schedule[{error_type}]({tool_name}, __at, {path_expr}, __record, {error_decoder})"
+                    )
+                } else {
+                    format!(
+                        "_root_.golem.runtime.tool.client.ToolRpcClient.trigger[{error_type}]({tool_name}, {path_expr}, __record, {stdin_expr}, {error_decoder})"
+                    )
+                };
+                writer.line(format!("val __call = __input match {{ case _root_.scala.Left(__e) => _root_.scala.concurrent.Future.successful(_root_.scala.Left(__e)); case _root_.scala.Right(__record) => {call} }}"));
+                writer.line(format!("_root_.golem.runtime.tool.client.ToolRpcClient.completeAcceptance[{error_type}, {result_ty}](__call) {{ __result =>"));
+                writer.indent();
+                self.result_decode(writer, body)?;
+                writer.dedent();
+                writer.line("}");
+            }
+            writer.dedent();
+            writer.line("}");
+        }
+        writer.blank();
+        writer.line(format!(
+            "def {}(__id: _root_.golem.InvocationId): {handle} =",
+            acceptance_names[2]
+        ));
+        writer.indent();
+        writer.line(format!("_root_.golem.runtime.tool.client.ToolRpcClient.decodeInvocation[{error_type}, {result_ty}](_root_.golem.runtime.tool.client.ToolRpcClient.get[{error_type}](__id, {error_decoder})) {{ __result =>"));
+        writer.indent();
+        self.result_decode(writer, body)?;
+        writer.dedent();
+        writer.line("}");
+        writer.dedent();
+        Ok(())
+    }
+
+    fn write_input(
+        &mut self,
+        writer: &mut ScalaWriter,
+        schema: &str,
+        remaining_fields: &[CanonicalInputField],
+        param_names: &[String],
+    ) -> anyhow::Result<()> {
         writer.line(format!(
             "val __input: _root_.scala.Either[_root_.golem.tool.ToolError[{SCALA_NOTHING}], _root_.golem.schema.TypedSchemaValue] ="
         ));
@@ -415,29 +564,6 @@ impl ScalaToolBridgeGenerator {
         writer.dedent();
         writer.line("}");
         writer.dedent();
-
-        if has_output {
-            let error_decoder = if body.errors.is_empty() {
-                format!(
-                    "((_: _root_.golem.tool.NamedToolError) => _root_.scala.Left(\"remote tool returned an undeclared custom error\"): _root_.scala.Either[_root_.scala.Predef.String, {SCALA_NOTHING}])"
-                )
-            } else {
-                format!("{}.decodeError", self.error_type_ref(command_index, body))
-            };
-            writer.line(format!(
-                "_root_.golem.tool.ToolClientRuntime.start[{error_type}, {result_ty}](rpc, {path_expr}, __input, {stdin_expr}, {has_stdout}, {has_stderr}, {error_decoder}) {{ __result =>"
-            ));
-        } else {
-            let call = self.invoke_call(command_index, body, &path_expr, &stdin_expr)?;
-            writer.line(format!("val __call = {call}"));
-            writer.line("_root_.golem.tool.ToolClientRuntime.complete(__call) { __result =>");
-        }
-        writer.indent();
-        self.result_decode(writer, body)?;
-        writer.dedent();
-        writer.line("}");
-        writer.dedent();
-        writer.line("}");
         Ok(())
     }
 
@@ -590,49 +716,6 @@ impl ScalaToolBridgeGenerator {
         }
     }
 
-    fn leaf_fields(
-        &self,
-        command_index: usize,
-        provided: &[CanonicalSurfaceRef],
-    ) -> anyhow::Result<(Vec<CanonicalInputField>, Vec<CanonicalInputField>)> {
-        let provided_fields = provided
-            .iter()
-            .map(|surface| self.field(command_index, *surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let provided_names = provided_fields
-            .iter()
-            .flat_map(field_names)
-            .collect::<BTreeSet<_>>();
-        let mut remaining = Vec::new();
-        for surface in self.tool.canonical_input_surfaces(command_index) {
-            let field = self.field(command_index, surface)?;
-            if provided.contains(&surface)
-                || field_names(&field)
-                    .into_iter()
-                    .any(|name| provided_names.contains(&name))
-            {
-                continue;
-            }
-            remaining.push(field);
-        }
-        Ok((provided_fields, remaining))
-    }
-
-    fn record_schema(&self, fields: &[CanonicalInputField]) -> anyhow::Result<SchemaGraph> {
-        let field_graphs = fields
-            .iter()
-            .map(|field| FieldGraph {
-                name: field.name.clone(),
-                graph: SchemaGraph {
-                    defs: reachable_defs(&self.tool.schema, &field.type_),
-                    root: field.type_.clone(),
-                },
-            })
-            .collect::<Vec<_>>();
-        record_schema_from_field_graphs(field_graphs.iter().map(|f| (f.name.as_str(), &f.graph)))
-            .map_err(|e| anyhow!("failed to build tool input record schema: {e}"))
-    }
-
     fn param_names(&self, fields: &[CanonicalInputField], extra_reserved: &[&str]) -> Vec<String> {
         let mut reserved = vec![
             "__input",
@@ -643,6 +726,8 @@ impl ScalaToolBridgeGenerator {
             "__typed",
             "__decoded",
             "__stdout",
+            "__at",
+            "__id",
             "rpc",
             "inherited",
             "decodeResultValue",
@@ -684,13 +769,15 @@ impl ScalaToolBridgeGenerator {
             .collect()
     }
 
-    fn command_path_expr(&self, command_index: usize) -> anyhow::Result<String> {
-        let segments = command_path(&self.tool, command_index)?
-            .into_iter()
+    fn command_path_expr(&self, command_index: usize) -> String {
+        let segments = self
+            .plan
+            .path(command_index)
+            .iter()
             .skip(1)
-            .map(|segment| scala_string_literal(&segment))
+            .map(|segment| scala_string_literal(segment))
             .collect::<Vec<_>>();
-        Ok(format!("{LIST}({})", segments.join(", ")))
+        format!("{LIST}({})", segments.join(", "))
     }
 
     fn client_package_segment(&self) -> String {
@@ -709,7 +796,8 @@ impl ScalaToolBridgeGenerator {
     }
 
     fn node(&self, index: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(index)
@@ -729,7 +817,8 @@ impl ScalaToolBridgeGenerator {
         command_index: usize,
         surface: CanonicalSurfaceRef,
     ) -> anyhow::Result<CanonicalInputField> {
-        self.tool
+        self.plan
+            .tool
             .canonical_field_for_surface(command_index, surface)
             .ok_or_else(|| {
                 anyhow!("canonical surface {surface:?} did not resolve for command {command_index}")
@@ -737,96 +826,43 @@ impl ScalaToolBridgeGenerator {
     }
 }
 
-struct FieldGraph {
-    name: String,
-    graph: SchemaGraph,
-}
-
-fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames> {
+fn collect_names(plan: &ToolPlan, tool_name: &str) -> CollectedNames {
     let mut clients = BTreeMap::new();
     let mut error_names = BTreeMap::new();
     let mut reserved = BTreeSet::new();
     let mut used = BTreeSet::new();
-    collect_node_names(
-        tool,
-        tool_name,
-        0,
-        Vec::new(),
-        Vec::new(),
-        &mut clients,
-        &mut error_names,
-        &mut used,
-        &mut reserved,
-    )?;
-    Ok((clients, error_names, reserved.into_iter().collect()))
+    for (index, node, path) in plan.preorder() {
+        if !node.subcommands.is_empty() || index == 0 {
+            let struct_name = unique_name(client_struct_name(tool_name, path), &mut used);
+            reserved.insert(struct_name.clone());
+            clients.insert(index, ClientNode { index, struct_name });
+        }
+        if node
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.errors.is_empty())
+        {
+            let error_name = unique_name(error_enum_name(tool_name, path), &mut used);
+            reserved.insert(error_name.clone());
+            error_names.insert(index, error_name);
+        }
+    }
+    (clients, error_names, reserved.into_iter().collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_node_names(
-    tool: &Tool,
-    tool_name: &str,
-    index: usize,
-    path: Vec<String>,
-    provided: Vec<CanonicalSurfaceRef>,
-    clients: &mut BTreeMap<usize, ClientNode>,
-    error_names: &mut BTreeMap<usize, String>,
-    used: &mut BTreeSet<String>,
-    reserved: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let node = tool
-        .commands
-        .nodes
-        .get(index)
-        .context("command index out of bounds")?;
-    if !node.subcommands.is_empty() || index == 0 {
-        let struct_name = unique_name(client_struct_name(tool_name, &path), used);
-        reserved.insert(struct_name.clone());
-        clients.insert(
-            index,
-            ClientNode {
-                index,
-                struct_name,
-                provided: provided.clone(),
-            },
-        );
+fn fallback_function_type_name(tool_name: &str, path: &[String], suffix: &str) -> Option<String> {
+    let mut name = tool_name.to_upper_camel_case();
+    for segment in path {
+        name.push_str(&segment.to_upper_camel_case());
     }
-    if node
-        .body
-        .as_ref()
-        .is_some_and(|body| !body.errors.is_empty())
-    {
-        let error_name = unique_name(error_enum_name(tool_name, &path), used);
-        reserved.insert(error_name.clone());
-        error_names.insert(index, error_name);
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        Some(to_scala_type_ident(
+            &format!("Function{name}{suffix}"),
+            false,
+        ))
+    } else {
+        None
     }
-    for child_index in &node.subcommands {
-        let child_index = idx_to_usize(*child_index)?;
-        let mut child_path = path.clone();
-        let child = tool
-            .commands
-            .nodes
-            .get(child_index)
-            .context("child command index out of bounds")?;
-        child_path.push(child.name.clone());
-        let mut child_provided = provided.clone();
-        child_provided.extend(
-            global_surfaces(tool, child_index)
-                .into_iter()
-                .filter(|surface| !provided.contains(surface)),
-        );
-        collect_node_names(
-            tool,
-            tool_name,
-            child_index,
-            child_path,
-            child_provided,
-            clients,
-            error_names,
-            used,
-            reserved,
-        )?;
-    }
-    Ok(())
 }
 
 fn client_struct_name(tool_name: &str, path: &[String]) -> String {
@@ -895,187 +931,16 @@ fn _tool_library_name(tool_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::schema::graph::SchemaTypeDef;
+    use crate::bridge_gen::tool_test_fixture::{body, doc, grep_tool, positional};
+    use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef};
     use golem_common::schema::metadata::TypeId;
     use golem_common::schema::schema_type::SchemaType;
     use golem_common::schema::tool::validation::validate_tool;
     use golem_common::schema::tool::{
-        BoolFlagShape, CommandBody, CommandIndex, CommandTree, Doc, ErrorCase, ErrorKind,
-        FlagShape, FlagSpec, Formatter, Globals, OptionShape, OptionSpec, Positional, Positionals,
-        ResultSpec, StreamSpec, TailPositional,
+        CommandBody, Doc, Formatter, Globals, Positionals, ResultSpec,
     };
     use golem_common::schema::{MetadataEnvelope, NamedFieldType};
     use test_r::test;
-
-    fn doc(summary: &str) -> Doc {
-        Doc {
-            summary: summary.to_string(),
-            description: String::new(),
-            examples: vec![],
-        }
-    }
-
-    fn body() -> CommandBody {
-        CommandBody {
-            prompt_hint: None,
-            positionals: Positionals::default(),
-            options: vec![],
-            flags: vec![],
-            constraints: vec![],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: vec![],
-            annotations: None,
-        }
-    }
-
-    fn node(name: &str) -> CommandNode {
-        CommandNode {
-            name: name.to_string(),
-            aliases: vec![],
-            doc: doc(name),
-            http: None,
-            globals: Globals::default(),
-            subcommands: vec![],
-            body: None,
-        }
-    }
-
-    fn positional(name: &str, type_: SchemaType) -> Positional {
-        Positional {
-            name: name.to_string(),
-            doc: doc(name),
-            value_name: None,
-            type_,
-            default: None,
-            required: true,
-            accepts_stdio: false,
-        }
-    }
-
-    fn option(long: &str, shape: OptionShape) -> OptionSpec {
-        OptionSpec {
-            long: long.to_string(),
-            short: None,
-            aliases: vec![],
-            doc: doc(long),
-            value_name: None,
-            shape,
-            default: None,
-            required: false,
-            env_var: None,
-        }
-    }
-
-    fn flag(long: &str, shape: FlagShape) -> FlagSpec {
-        FlagSpec {
-            long: long.to_string(),
-            short: None,
-            aliases: vec![],
-            doc: doc(long),
-            shape,
-            env_var: None,
-        }
-    }
-
-    fn grep_tool() -> Tool {
-        let color_type = TypeId::from("color-mode");
-        let color_ref = SchemaType::ref_to(color_type.clone());
-        let mut root = node("grep");
-        root.globals = Globals {
-            options: vec![option("color", OptionShape::Scalar(color_ref))],
-            flags: vec![flag(
-                "case-sensitive",
-                FlagShape::BoolFlag(BoolFlagShape {
-                    default: false,
-                    negatable: false,
-                }),
-            )],
-        };
-        root.subcommands = vec![CommandIndex(1)];
-        root.body = Some(CommandBody {
-            positionals: Positionals {
-                fixed: vec![positional("pattern", SchemaType::string())],
-                tail: Some(TailPositional {
-                    name: "files".to_string(),
-                    doc: doc("files"),
-                    value_name: None,
-                    item_type: SchemaType::string(),
-                    min: 0,
-                    max: None,
-                    separator: None,
-                    verbatim: false,
-                    accepts_stdio: false,
-                }),
-            },
-            options: vec![option(
-                "max-count",
-                OptionShape::OptionalScalar(SchemaType::u32()),
-            )],
-            flags: vec![flag("verbosity", FlagShape::CountFlag(None))],
-            result: Some(ResultSpec {
-                type_: SchemaType::list(SchemaType::string()),
-                doc: doc("matches"),
-                formatters: vec![],
-                default_formatter: String::new(),
-            }),
-            errors: vec![
-                ErrorCase {
-                    name: "bad-pattern".to_string(),
-                    doc: doc("bad pattern"),
-                    kind: ErrorKind::UsageError,
-                    exit_code: 2,
-                    payload: Some(SchemaType::string()),
-                },
-                ErrorCase {
-                    name: "io".to_string(),
-                    doc: doc("io"),
-                    kind: ErrorKind::RuntimeError,
-                    exit_code: 1,
-                    payload: None,
-                },
-            ],
-            ..body()
-        });
-        let mut replace = node("replace");
-        replace.body = Some(CommandBody {
-            positionals: Positionals {
-                fixed: vec![
-                    positional("pattern", SchemaType::string()),
-                    positional("replacement", SchemaType::string()),
-                ],
-                tail: None,
-            },
-            stdout: Some(StreamSpec {
-                doc: doc("stdout"),
-                mime: vec![],
-                required: true,
-            }),
-            ..body()
-        });
-        Tool {
-            version: "1".to_string(),
-            requires_filesystem: false,
-            http_mount: None,
-            commands: CommandTree {
-                nodes: vec![root, replace],
-            },
-            schema: SchemaGraph {
-                defs: vec![SchemaTypeDef {
-                    id: color_type,
-                    name: None,
-                    body: SchemaType::r#enum(vec![
-                        "never".to_string(),
-                        "always".to_string(),
-                        "auto".to_string(),
-                    ]),
-                }],
-                root: SchemaType::record(vec![]),
-            },
-        }
-    }
 
     fn generate(tool: Tool, dir_name: &str) -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1199,6 +1064,75 @@ mod tests {
             source.contains("sealed trait Tool123Error"),
             "missing prefixed error name:\n{source}"
         );
+        assert!(
+            source.contains("type Function123Client = Tool123Client"),
+            "{source}"
+        );
+        assert!(
+            source.contains("val Function123Client: Tool123Client.type = Tool123Client"),
+            "{source}"
+        );
+        assert!(
+            source.contains("type Function123Error = Tool123Error"),
+            "{source}"
+        );
+        assert!(
+            source.contains("val Function123Error: Tool123Error.type = Tool123Error"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn fallback_function_aliases_preserve_existing_schema_allocations() {
+        let mut tool = grep_tool();
+        tool.commands.nodes[0].name = "123".to_string();
+        for (name, field) in [("function123Client", 0), ("function123Error", 1)] {
+            let id = TypeId::from(name);
+            tool.schema.defs.push(SchemaTypeDef {
+                id: id.clone(),
+                name: Some(name.to_string()),
+                body: SchemaType::record(vec![NamedFieldType {
+                    name: "value".to_string(),
+                    body: SchemaType::string(),
+                    metadata: MetadataEnvelope::default(),
+                }]),
+            });
+            let body = tool.commands.nodes[0].body.as_mut().unwrap();
+            if field == 0 {
+                body.positionals.fixed[0].type_ = SchemaType::ref_to(id);
+            } else {
+                body.errors[0].payload = Some(SchemaType::ref_to(id));
+            }
+        }
+        let (_dir, target) = generate(tool, "numeric-alias-collisions");
+        let source = std::fs::read_to_string(
+            target.join("src/main/scala/golem/bridge/client/agent_123/Tool123Client.scala"),
+        )
+        .unwrap();
+        assert!(
+            source.contains("final case class Function123Client("),
+            "{source}"
+        );
+        assert!(
+            source.contains("final case class Function123Error("),
+            "{source}"
+        );
+        assert!(
+            source.contains("type Function123Client2 = Tool123Client"),
+            "{source}"
+        );
+        assert!(
+            source.contains("type Function123Error2 = Tool123Error"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn function_aliases_do_not_rewrite_user_tool_names() {
+        for name in ["ToolSearch", "my-tool", "tool123"] {
+            assert_eq!(fallback_function_type_name(name, &[], "Client"), None);
+            assert_eq!(fallback_function_type_name(name, &[], "Error"), None);
+        }
     }
 
     #[test]
@@ -1233,6 +1167,13 @@ mod tests {
             "_root_.golem.schema.TypedSchemaValue(__schema, _root_.golem.schema.SchemaValue.RecordValue(__fields))",
             "_root_.golem.tool.ToolClientRuntime.invokeAndAwait[_root_.golem.bridge.client.grep.GrepError]",
             "_root_.golem.tool.ToolClientRuntime.start[_root_.scala.Nothing, _root_.scala.Unit]",
+            "def grepTrigger(",
+            "def grepScheduleAt(",
+            "def grepInvocation(__id: _root_.golem.InvocationId)",
+            "ToolRpcClient.trigger[_root_.golem.bridge.client.grep.GrepError](\"grep\"",
+            "ToolRpcClient.schedule[_root_.golem.bridge.client.grep.GrepError](\"grep\", __at",
+            "ToolRpcClient.completeAcceptance[",
+            "ToolRpcClient.decodeInvocation[",
             "object Codecs",
         ] {
             assert!(source.contains(shape), "missing {shape}:\n{source}");

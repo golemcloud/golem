@@ -284,7 +284,16 @@ object ToolMiddlewareGuest {
                     .recoverWith { case error @ js.JavaScriptException(value) =>
                       decodeUnderlyingError(value) match {
                         case Some(declared) => Future.successful(Left(declared))
-                        case None           => Future.failed(error)
+                        case None           =>
+                          val rpc = golem.runtime.rpc.host.WasmRpcApi.decodeRpcError(value)
+                          rpc.kind match {
+                            case "not-found" | "conflict" | "cannot-cancel-running" | "reentrant-call" |
+                                "remote-agent-error" =>
+                              Future.failed(
+                                golem.runtime.rpc.AgentRpcException(golem.runtime.rpc.AgentRpcError.fromRpcError(rpc))
+                              )
+                            case _ => Future.failed(error)
+                          }
                       }
                     }
                     .transform { outcome =>
@@ -316,11 +325,12 @@ object ToolMiddlewareGuest {
   private def decodeUnderlyingError(value: Any): Option[ToolUnderlyingError[golem.schema.TypedSchemaValue]] =
     try
       value.asInstanceOf[js.Dynamic].tag.asInstanceOf[String] match {
-        case "tool-error"     => decodeToolError(value.asInstanceOf[js.Dynamic].`val`).map(ToolUnderlyingError.Tool(_))
+        case "remote-tool-error" =>
+          decodeToolError(value.asInstanceOf[js.Dynamic].`val`).map(ToolUnderlyingError.Tool(_))
         case "protocol-error" =>
           Some(ToolUnderlyingError.ProtocolError(value.asInstanceOf[js.Dynamic].`val`.asInstanceOf[String]))
-        case "denied"         => Some(ToolUnderlyingError.Denied(value.asInstanceOf[js.Dynamic].`val`.asInstanceOf[String]))
-        case "internal-error" =>
+        case "denied"                => Some(ToolUnderlyingError.Denied(value.asInstanceOf[js.Dynamic].`val`.asInstanceOf[String]))
+        case "remote-internal-error" =>
           Some(ToolUnderlyingError.InternalError(value.asInstanceOf[js.Dynamic].`val`.asInstanceOf[String]))
         case "cancelled"          => Some(ToolUnderlyingError.Cancelled)
         case "resource-exhausted" =>

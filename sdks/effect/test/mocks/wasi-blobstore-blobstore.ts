@@ -15,24 +15,24 @@ import {
 } from "./wasi-blobstore-container.js"
 import type { ObjectId } from "./wasi-blobstore-types.js"
 
-export const createContainer = (name: string): Container => {
+export const createContainer = async (name: string): Promise<Container> => {
   return new Container(__ensureContainer(name))
 }
 
-export const getContainer = (name: string): Container => {
+export const getContainer = async (name: string): Promise<Container> => {
   if (!__hasContainer(name)) {
     throw new Error(`container ${name} does not exist`)
   }
   return new Container(__getContainerEntry(name)!)
 }
 
-export const deleteContainer = (name: string): void => {
+export const deleteContainer = async (name: string): Promise<void> => {
   __deleteContainerEntry(name)
 }
 
-export const containerExists = (name: string): boolean => __hasContainer(name)
+export const containerExists = async (name: string): Promise<boolean> => __hasContainer(name)
 
-export const copyObject = (src: ObjectId, dest: ObjectId): void => {
+export const copyObject = async (src: ObjectId, dest: ObjectId): Promise<void> => {
   const srcEntry = __getContainerEntry(src.container)
   if (!srcEntry) throw new Error(`source container ${src.container} not found`)
   const obj = srcEntry.objects.get(src.object)
@@ -42,8 +42,8 @@ export const copyObject = (src: ObjectId, dest: ObjectId): void => {
   destEntry.objects.set(dest.object, { bytes: obj.bytes, createdAt: BigInt(Date.now()) })
 }
 
-export const moveObject = (src: ObjectId, dest: ObjectId): void => {
-  copyObject(src, dest)
+export const moveObject = async (src: ObjectId, dest: ObjectId): Promise<void> => {
+  await copyObject(src, dest)
   const srcEntry = __getContainerEntry(src.container)!
   srcEntry.objects.delete(src.object)
 }

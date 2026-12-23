@@ -1,0 +1,857 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{
+    AgentAccess, AgentPermission, WorkerResult, WorkerService, WorkerServiceError,
+    agent_verb_for_invocation_mode, is_agent_not_found, native_tool_result, request_key_text,
+    tool_access,
+};
+use crate::api::agents::{
+    NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+    NativeToolInvocationRequest, NativeToolInvocationResponse,
+};
+use crate::service::auth::AuthServiceError;
+use crate::service::worker::RoutedTarget;
+use golem_api_grpc::proto::golem::worker::{ExternalToolInvocation, InvocationStart};
+use golem_common::model::agent::OwnerKind;
+use golem_common::model::authority::{CatalogOperation, Resource};
+use golem_common::model::card::{AgentResourcePattern, AgentVerb};
+use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
+use golem_common::model::invocation_session_public::validate_env_overlay;
+use golem_common::model::tool::{
+    ToolActivationSnapshot, ToolBindingOwner, ToolDeploymentState, ToolName,
+};
+use golem_common::model::{
+    AgentFingerprint, AgentId, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
+    OwnedInvocationId, StandaloneToolInvocation,
+};
+use golem_common::schema::TypedSchemaValue;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
+use golem_service_base::model::component::Component;
+
+impl WorkerService {
+    /// The target of a tool call: an existing host agent, or a standalone declaration owner.
+    /// Returns the target, the consumer identity, the expected fingerprint of an
+    /// existing agent, whether the owner is fresh, and the canonical form of the command path,
+    /// from which the invocation ID and a fresh owner's agent ID are derived, the final key,
+    /// and the validated tool name.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn tool_target(
+        &self,
+        environment_id: EnvironmentId,
+        agent_id: Option<AgentId>,
+        request_key: &InvocationRequestKey,
+        tool_name: &str,
+        command_path: &[String],
+        input: &TypedSchemaValue,
+        verb: AgentVerb,
+        auth: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<(
+        RoutedTarget,
+        EnvironmentIdentity,
+        Option<AgentFingerprint>,
+        bool,
+        Vec<String>,
+        Option<IdempotencyKey>,
+        ToolName,
+        Option<Vec<u8>>,
+    )> {
+        let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
+        match agent_id {
+            Some(agent_id) => {
+                self.require_agent_address(
+                    &OwnedAgentId::new(environment_id, &agent_id),
+                    auth,
+                    verb,
+                    AgentResourcePattern::Any,
+                    surface,
+                )
+                .await?;
+                let agent = self
+                    .managed_agent(
+                        &OwnedAgentId::new(environment_id, &agent_id),
+                        None,
+                        auth,
+                        &tool_access(
+                            verb == AgentVerb::View,
+                            request_key_text(request_key),
+                            verb,
+                            tool_name,
+                            command_path,
+                        ),
+                        surface,
+                    )
+                    .await?;
+                if agent.metadata.owner_kind != OwnerKind::ComponentAgent {
+                    return Err(WorkerServiceError::TypeChecker(
+                        "existing external-tool target is not a real component agent".to_string(),
+                    ));
+                }
+                let owner = match (&agent.metadata.owner_kind, &agent.metadata.agent_type_name) {
+                    (OwnerKind::ComponentAgent, Some(agent_type_name)) => {
+                        ToolBindingOwner::AgentType {
+                            agent_type_name: agent_type_name.clone(),
+                        }
+                    }
+                    _ => ToolBindingOwner::ComponentBaseline {
+                        component_id: agent.component.id,
+                    },
+                };
+                let command_path = self
+                    .canonical_tool_command_path(
+                        &agent.component,
+                        &owner,
+                        tool_name,
+                        command_path,
+                        auth,
+                    )
+                    .await?;
+                let fingerprint = agent.metadata.fingerprint;
+                Ok((
+                    agent.routed(),
+                    EnvironmentIdentity::from(&agent.component),
+                    Some(fingerprint),
+                    false,
+                    command_path,
+                    None,
+                    name,
+                    None,
+                ))
+            }
+            None => {
+                let (target, identity, command_path, final_key, admitted_activation) = self
+                    .standalone_tool_target(
+                        environment_id,
+                        tool_name,
+                        command_path,
+                        input,
+                        request_key,
+                        &AgentAccess::new(
+                            CatalogOperation::InvokeTool,
+                            Resource::None,
+                            [AgentPermission::Agent(verb, AgentResourcePattern::Any)],
+                        ),
+                        auth,
+                        surface,
+                    )
+                    .await?;
+                Ok((
+                    target,
+                    identity,
+                    None,
+                    true,
+                    command_path,
+                    final_key,
+                    name,
+                    Some(admitted_activation),
+                ))
+            }
+        }
+    }
+
+    pub async fn invoke_tool_rest(
+        &self,
+        environment_id: EnvironmentId,
+        request: NativeToolInvocationRequest,
+        idempotency_key: Option<IdempotencyKey>,
+        auth: AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<NativeToolInvocationResponse> {
+        if request.input.is_none() {
+            return Err(WorkerServiceError::TypeChecker(
+                "external tool input is required".to_string(),
+            ));
+        }
+        validate_env_overlay(&request.env_overlay).map_err(WorkerServiceError::TypeChecker)?;
+        if request.schedule_at.is_some()
+            && !matches!(request.mode, NativeToolInvocationMode::Schedule)
+        {
+            return Err(WorkerServiceError::TypeChecker(
+                "schedule_at requires schedule mode".to_string(),
+            ));
+        }
+        let request_key = InvocationRequestKey::external(
+            self.rest_idempotency_scope(&auth),
+            idempotency_key.as_ref(),
+        );
+        let proto_mode = match request.mode {
+            NativeToolInvocationMode::Await => {
+                golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32
+            }
+            NativeToolInvocationMode::Schedule => {
+                golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32
+            }
+        };
+        let typed_input: TypedSchemaValue = request
+            .input
+            .as_ref()
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker("external tool input is required".into())
+            })?
+            .clone()
+            .into_inner();
+        let (
+            target,
+            identity,
+            expected_callee_fingerprint,
+            fresh_owner,
+            command_path,
+            final_key,
+            name,
+            admitted_activation,
+        ) = self
+            .tool_target(
+                environment_id,
+                request.agent_id,
+                &request_key,
+                &request.tool_name,
+                &request.command_path,
+                &typed_input,
+                agent_verb_for_invocation_mode(proto_mode),
+                &auth,
+                surface,
+            )
+            .await?;
+
+        let input = request
+            .input
+            .map(|input| input.into_inner().try_into())
+            .transpose()
+            .map_err(|error| {
+                WorkerServiceError::TypeChecker(format!(
+                    "external tool input cannot cross the worker boundary: {error}"
+                ))
+            })?;
+        let caller: golem_api_grpc::proto::golem::component::Caller =
+            self.rest_caller(&auth).into();
+        let mut start = InvocationStart {
+            requires_own_record: false,
+            target: None,
+            constructor: None,
+            component_id: None,
+            method_name: None,
+            captured_method_input: None,
+            allow_streams: false,
+            input: None,
+            request_key: Some(request_key.into()),
+            idempotency_key: final_key.or(idempotency_key).map(Into::into),
+            context: None,
+            auth_ctx: Some(auth.into()),
+            caller: Some(caller),
+            environment_id: Some(environment_id.into()),
+            config: Vec::new(),
+            component_owner_account_id: Some(identity.account_id.into()),
+            mode: proto_mode,
+            schedule_at: request.schedule_at.map(|at| ::prost_types::Timestamp {
+                seconds: at.0.as_nanosecond().div_euclid(1_000_000_000) as i64,
+                nanos: at.0.as_nanosecond().rem_euclid(1_000_000_000) as i32,
+            }),
+            freshness_disposition:
+                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+                    as i32,
+            attempt_id: Some(uuid::Uuid::new_v4().into()),
+            expected_callee_fingerprint: expected_callee_fingerprint
+                .map(|fingerprint| fingerprint.0.into()),
+            durable_input_mappings: Vec::new(),
+            scope_card: None,
+            origin_invocation: None,
+            ancestors: None,
+            external_tool: Some(ExternalToolInvocation {
+                tool_name: request.tool_name,
+                command_path,
+                input,
+                stdin: false,
+                stdout: false,
+                stderr: false,
+                fresh_owner,
+                expected_deployment_revision: None,
+                env_overlay: request.env_overlay.into_iter().collect(),
+                admitted_activation,
+            }),
+        };
+        target.apply(&mut start);
+        let public_tool = (fresh_owner && target.agent_id.type_id().is_some()).then_some(name);
+        let mut output = self
+            .worker_client
+            .invoke_agent_session_one_shot(&target.agent_id, start)
+            .await
+            .map_err(|error| match (error, public_tool.as_ref()) {
+                (
+                    WorkerServiceError::AcceptedInvocation {
+                        mut accepted,
+                        source,
+                    },
+                    Some(name),
+                ) => {
+                    accepted.id = golem_common::model::OwnedInvocationId::new(
+                        golem_common::model::InvocationOwner::Tool(name.clone()),
+                        accepted.id.id(),
+                    );
+                    WorkerServiceError::AcceptedInvocation { accepted, source }
+                }
+                (error, _) => error,
+            })?;
+        let response_agent_id = output.agent_id.take().unwrap_or(target.agent_id);
+        let response_key = output
+            .idempotency_key
+            .take()
+            .ok_or_else(|| WorkerServiceError::Internal("Missing idempotency key".to_string()))?;
+        let result = match output.result {
+            golem_common::model::AgentInvocationResult::ExternalTool { result } => {
+                Some(native_tool_result(result)?)
+            }
+            _ if proto_mode
+                != golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32 =>
+            {
+                None
+            }
+            _ => {
+                return Err(WorkerServiceError::Internal(
+                    "native external-tool invocation returned a non-tool result".to_string(),
+                ));
+            }
+        };
+        Ok(NativeToolInvocationResponse {
+            agent_id: public_tool.is_none().then_some(response_agent_id),
+            invocation_id: match public_tool {
+                Some(tool) => OwnedInvocationId::new(
+                    golem_common::model::InvocationOwner::Tool(tool),
+                    response_key,
+                )
+                .to_string(),
+                None => {
+                    golem_common::model::OwnedInvocationId::new(response_agent_id, response_key)
+                        .to_string()
+                }
+            },
+            idempotency_key: response_key,
+            result,
+            status: output.invocation_status,
+            component_revision: output.component_revision,
+            agent_fingerprint: output.agent_fingerprint,
+            oplog_index: output.oplog_index,
+        })
+    }
+
+    pub async fn describe_tool_rest(
+        &self,
+        environment_id: EnvironmentId,
+        request: NativeToolDescribeRequest,
+        auth: AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<NativeToolDefinition> {
+        // A tool name that is not valid names no tool, so the request is refused before any
+        // check, and reveals nothing.
+        let tool_name = ToolName::try_from(request.tool_name.as_str())
+            .map_err(WorkerServiceError::TypeChecker)?;
+        if let Some(agent_id) = request.agent_id {
+            self.require_agent_address(
+                &OwnedAgentId::new(environment_id, &agent_id),
+                &auth,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+                surface,
+            )
+            .await?;
+            let agent = self
+                .managed_agent(
+                    &OwnedAgentId::new(environment_id, &agent_id),
+                    None,
+                    &auth,
+                    &AgentAccess::hosted_tool(tool_name.clone()),
+                    surface,
+                )
+                .await?;
+            let agent_type_name =
+                match (&agent.metadata.owner_kind, &agent.metadata.agent_type_name) {
+                    (OwnerKind::ComponentAgent, Some(agent_type_name)) => agent_type_name.clone(),
+                    _ => {
+                        return Err(WorkerServiceError::TypeChecker(
+                            "existing external-tool target is not a real component agent"
+                                .to_string(),
+                        ));
+                    }
+                };
+            let (definition, deployment_revision) = self
+                .effective_tool_definition(
+                    &agent.component,
+                    &ToolBindingOwner::AgentType { agent_type_name },
+                    tool_name.as_str(),
+                    &auth,
+                )
+                .await?;
+            return Ok(NativeToolDefinition {
+                definition,
+                component_revision: Some(agent.component.revision),
+                deployment_revision,
+            });
+        }
+        let identity = self
+            .agent_types
+            .environment_identity(environment_id)
+            .await?;
+        self.authorize_declaration_view(&auth, &identity, &tool_name, surface)
+            .await?;
+        let state = self
+            .agent_types
+            .tool_deployment(environment_id)
+            .await?
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker("no tool deployment is active".into())
+            })?;
+        let activation = self
+            .resolve_tool_activation(
+                &state,
+                &identity,
+                &ToolBindingOwner::Declaration,
+                &tool_name,
+                &auth,
+            )
+            .await?;
+        let component_revision = match activation.binding.source {
+            golem_common::model::tool::ToolSource::Component {
+                component_revision, ..
+            } => Some(component_revision),
+            golem_common::model::tool::ToolSource::Host { .. } => None,
+        };
+        Ok(NativeToolDefinition {
+            definition: Self::tool_definition(&activation).clone(),
+            component_revision,
+            deployment_revision: state.deployment_revision,
+        })
+    }
+
+    async fn authorize_declaration_view(
+        &self,
+        auth: &AuthCtx,
+        identity: &EnvironmentIdentity,
+        tool_name: &ToolName,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let (operation, checks) =
+            golem_service_base::model::auth::tool_invocation::tool_view_authorization(
+                identity,
+                tool_name.clone(),
+            )
+            .map_err(WorkerServiceError::TypeChecker)?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            checks,
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
+    }
+
+    /// The declaration's canonical definition, with the deployment revision that selected it.
+    /// The owner attributes the activation; it does not select the declaration's configuration.
+    async fn effective_tool_definition(
+        &self,
+        component: &Component,
+        owner: &ToolBindingOwner,
+        tool_name: &str,
+        auth: &AuthCtx,
+    ) -> WorkerResult<(golem_common::schema::tool::Tool, DeploymentRevision)> {
+        let state = self
+            .component_service
+            .get_tool_deployment_state(component.environment_id, component.id, component.revision)
+            .await?
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker(
+                    "no tool deployment is active for the target".to_string(),
+                )
+            })?;
+        let tool_name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
+        let identity = EnvironmentIdentity::from(component);
+        let activation = self
+            .resolve_tool_activation(&state, &identity, owner, &tool_name, auth)
+            .await?;
+        Ok((
+            Self::tool_definition(&activation).clone(),
+            state.deployment_revision,
+        ))
+    }
+
+    pub(super) fn tool_definition(
+        activation: &ToolActivationSnapshot,
+    ) -> &golem_common::schema::tool::Tool {
+        activation
+            .middleware_chain
+            .as_ref()
+            .map(|chain| &chain.effective_definition)
+            .unwrap_or(&activation.registered_tool.definition)
+    }
+
+    async fn resolve_tool_activation(
+        &self,
+        state: &ToolDeploymentState,
+        identity: &EnvironmentIdentity,
+        owner: &ToolBindingOwner,
+        tool_name: &ToolName,
+        auth: &AuthCtx,
+    ) -> WorkerResult<ToolActivationSnapshot> {
+        if let Some(activation) = state
+            .declaration_activation(tool_name, &ToolBindingOwner::Declaration)
+            .map_err(WorkerServiceError::TypeChecker)?
+        {
+            return Ok(activation);
+        }
+        {
+            if !state.mcp_imports.is_empty() {
+                self.agent_types
+                    .authorize_environment(identity.environment_id, auth)
+                    .await?;
+            }
+            for index in 0..state.mcp_imports.len() {
+                let source = golem_common::model::mcp_import::McpImportSource {
+                    environment_id: identity.environment_id,
+                    deployment_revision: state.deployment_revision,
+                    import_index: index.try_into().map_err(|_| {
+                        WorkerServiceError::TypeChecker("too many MCP imports".into())
+                    })?,
+                    upstream_tool_name: String::new(),
+                };
+                let observation = self
+                    .component_service
+                    .resolve_mcp_import(&source, auth)
+                    .await?;
+                if let Some(tool) = observation
+                    .tools
+                    .into_iter()
+                    .find(|tool| tool.definition.name() == Some(tool_name.as_str()))
+                {
+                    let activation =
+                        golem_service_base::model::mcp_import::tool_activation_from_mcp(
+                            source,
+                            observation.protocol_version,
+                            tool,
+                            state,
+                            identity,
+                            owner,
+                        )
+                        .map_err(WorkerServiceError::TypeChecker)?;
+                    return Ok(activation);
+                }
+            }
+            Err(WorkerServiceError::TypeChecker(format!(
+                "tool '{tool_name}' is not registered"
+            )))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn standalone_tool_target(
+        &self,
+        environment_id: EnvironmentId,
+        tool_name: &str,
+        command_path: &[String],
+        input: &TypedSchemaValue,
+        request_key: &InvocationRequestKey,
+        access: &AgentAccess,
+        auth: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<(
+        RoutedTarget,
+        EnvironmentIdentity,
+        Vec<String>,
+        Option<IdempotencyKey>,
+        Vec<u8>,
+    )> {
+        let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
+        let identity = self
+            .agent_types
+            .environment_identity(environment_id)
+            .await?;
+        if let Some((operation, checks)) =
+            golem_service_base::model::auth::tool_invocation::tool_invocation_denial_preflight(
+                auth,
+                &identity,
+                &name,
+                command_path,
+            )
+            .map_err(WorkerServiceError::TypeChecker)?
+        {
+            self.decide_with(
+                &self.audit.denials_only(),
+                auth,
+                self.access_request(auth, access, operation),
+                checks,
+                surface,
+            )
+            .await
+            .map_err(AuthServiceError::Unauthorized)?;
+            return Err(WorkerServiceError::Internal(
+                "tool denial preflight and ordinary admission decisions disagree".into(),
+            ));
+        }
+        let state = self.agent_types.tool_deployment(environment_id).await?;
+        let activation = state
+            .as_ref()
+            .map(|state| state.declaration_activation(&name, &ToolBindingOwner::Declaration))
+            .transpose()
+            .map_err(WorkerServiceError::TypeChecker)?
+            .flatten();
+        // The root has no aliases. Named retries use the current presentation, not the
+        // retained activation: an old canonical spelling may now name another command.
+        let retained_path = if command_path.is_empty() {
+            Some(Vec::new())
+        } else if let Some(activation) = &activation {
+            Self::tool_definition(activation).canonical_command_path(command_path)
+        } else if let Some(state) = &state {
+            let registrations = state
+                .registered_tool_middlewares
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            let configuration = &state.tool_middleware_configuration;
+            golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
+                &registrations,
+                &configuration.universal,
+                configuration.environment_bindings.get(&name),
+                None,
+            )
+            .map_err(WorkerServiceError::TypeChecker)?
+            .map_or_else(
+                || Some(command_path.to_vec()),
+                |definition| definition.canonical_command_path(command_path),
+            )
+        } else {
+            Some(command_path.to_vec())
+        };
+        if let Some(command_path) = retained_path
+            && let Some(type_id) = self.agent_types.tool_type_id(environment_id, &name).await?
+        {
+            let (owner, final_key) = Self::standalone_tool_identity(
+                environment_id,
+                type_id,
+                &name,
+                &command_path,
+                request_key,
+            );
+            match self
+                .worker_client
+                .get_metadata(&owner, environment_id, false, auth.clone())
+                .await
+            {
+                Ok(existing) => {
+                    if existing.metadata.owner_kind != OwnerKind::StandaloneTool {
+                        return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                            agent_id: owner,
+                        }
+                        .into());
+                    }
+                    let pin = existing.standalone_tool.ok_or_else(|| {
+                        WorkerServiceError::Internal(
+                            "Standalone tool metadata has no accepted activation".into(),
+                        )
+                    })?;
+                    pin.validate_owner(owner, environment_id, existing.component_id)
+                        .map_err(WorkerServiceError::TypeChecker)?;
+                    if pin.tool_name != name || pin.command_path != command_path {
+                        return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                            agent_id: owner,
+                        }
+                        .into());
+                    }
+                    self.authorize_fresh_tool_owner(
+                        auth,
+                        &pin.consumer,
+                        &name,
+                        Self::tool_definition(&pin.activation),
+                        &command_path,
+                        input,
+                        access,
+                        surface,
+                    )
+                    .await?;
+                    let admitted_activation =
+                        golem_common::serialization::serialize(&(&pin.consumer, &pin.activation))
+                            .map_err(WorkerServiceError::Internal)?;
+                    return Ok((
+                        RoutedTarget::fresh_tool_owner(owner),
+                        pin.consumer,
+                        command_path,
+                        final_key,
+                        admitted_activation,
+                    ));
+                }
+                Err(error) if is_agent_not_found(&error) => {
+                    if access.is_lookup() {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if access.is_lookup() {
+            return Err(WorkerServiceError::TypeChecker(
+                "tool lookup has no retained owner".into(),
+            ));
+        }
+        let state = state.ok_or_else(|| {
+            WorkerServiceError::TypeChecker("no tool deployment is active".into())
+        })?;
+        let activation = match activation {
+            Some(activation) => activation,
+            None => {
+                self.resolve_tool_activation(
+                    &state,
+                    &identity,
+                    &ToolBindingOwner::Declaration,
+                    &name,
+                    auth,
+                )
+                .await?
+            }
+        };
+        let definition = Self::tool_definition(&activation);
+        let command_path = definition
+            .canonical_command_path(command_path)
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker(format!(
+                    "command path {command_path:?} does not name a command of tool '{name}'"
+                ))
+            })?;
+        let actual = golem_service_base::model::auth::tool_invocation::tool_invocation(
+            definition,
+            &command_path,
+            input,
+        )
+        .map_err(WorkerServiceError::TypeChecker)?;
+        let retained = self.agent_types.tool_type_id(environment_id, &name).await?;
+        let allocation = match retained {
+            Some(type_id) => {
+                golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Allowed(
+                    type_id,
+                )
+            }
+            None => {
+                self.agent_types
+                    .allocate_imported_tool_type_id(
+                        &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation {
+                            environment_id,
+                            tool_name: name.clone(),
+                            command_path: command_path.clone(),
+                            unique: StandaloneToolInvocation::for_request(
+                                environment_id,
+                                &name,
+                                &command_path,
+                                request_key,
+                            ),
+                            input: input.clone(),
+                        },
+                        auth,
+                    )
+                    .await?
+            }
+        };
+        use golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation;
+        let (ToolTypeIdAllocation::Allowed(type_id) | ToolTypeIdAllocation::Denied(type_id)) =
+            allocation;
+        let (owner, final_key) = Self::standalone_tool_identity(
+            environment_id,
+            type_id,
+            &name,
+            &command_path,
+            request_key,
+        );
+        let target = RoutedTarget::fresh_tool_owner(owner);
+        if matches!(allocation, ToolTypeIdAllocation::Denied(_)) {
+            let (operation, checks) =
+                golem_service_base::model::auth::tool_invocation::tool_invocation_authorization(
+                    &identity,
+                    name.clone(),
+                    &actual,
+                )
+                .map_err(WorkerServiceError::TypeChecker)?;
+            self.decide_with(
+                &self.audit.denials_only(),
+                auth,
+                self.access_request(auth, access, operation),
+                checks,
+                surface,
+            )
+            .await
+            .map_err(AuthServiceError::Unauthorized)?;
+            return Err(WorkerServiceError::Internal(
+                "tool allocation and ordinary admission decisions disagree".into(),
+            ));
+        }
+        self.authorize_fresh_tool_owner(
+            auth,
+            &identity,
+            &name,
+            definition,
+            &command_path,
+            input,
+            access,
+            surface,
+        )
+        .await?;
+        let admitted_activation = golem_common::serialization::serialize(&(&identity, &activation))
+            .map_err(WorkerServiceError::Internal)?;
+        Ok((
+            target,
+            identity,
+            command_path,
+            final_key,
+            admitted_activation,
+        ))
+    }
+
+    fn standalone_tool_identity(
+        environment_id: EnvironmentId,
+        type_id: golem_common::model::type_id::TypeId,
+        name: &ToolName,
+        command_path: &[String],
+        request_key: &InvocationRequestKey,
+    ) -> (AgentId, Option<IdempotencyKey>) {
+        let unique =
+            StandaloneToolInvocation::for_request(environment_id, name, command_path, request_key);
+        (
+            AgentId::standalone_tool_invocation(environment_id, type_id, unique),
+            Some(IdempotencyKey::new(unique.to_string())),
+        )
+    }
+
+    /// The canonical form of `command_path` in the tool named `tool_name` as `owner` of
+    /// `component` sees it. Invocation IDs are derived from the canonical form, so an alias and
+    /// the name of a command give the same ID.
+    pub(super) async fn canonical_tool_command_path(
+        &self,
+        component: &Component,
+        owner: &ToolBindingOwner,
+        tool_name: &str,
+        command_path: &[String],
+        auth: &AuthCtx,
+    ) -> WorkerResult<Vec<String>> {
+        let (definition, _) = self
+            .effective_tool_definition(component, owner, tool_name, auth)
+            .await?;
+        definition
+            .canonical_command_path(command_path)
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker(format!(
+                    "command path {command_path:?} does not name a command of tool '{tool_name}'"
+                ))
+            })
+    }
+}

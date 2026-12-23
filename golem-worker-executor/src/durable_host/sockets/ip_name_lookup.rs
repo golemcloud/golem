@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::wasi_oplog::sockets as wire;
 use wasmtime::component::Resource;
 
 use crate::durable_host::authorization::targets::dns_target;
@@ -22,7 +23,6 @@ use crate::durable_host::durability::{GuestTaskContext, HostFailureKind, Interna
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::host_functions::SocketsIpNameLookupResolveAddresses;
-use golem_common::model::oplog::types::{SerializableIpAddresses, SerializableSocketError};
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequestSocketsResolveName, HostResponseSocketsResolveName,
 };
@@ -144,8 +144,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             };
 
             let serializable_result = match result {
-                Ok(addresses) => Ok(SerializableIpAddresses::from(addresses)),
-                Err(error) => Err(SerializableSocketError::from(error)),
+                Ok(addresses) => Ok(wire::record_ips(addresses)),
+                Err(error) => Err(wire::record_lookup_socket_error(error)),
             };
             handle
                 .complete(
@@ -166,11 +166,15 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     recorded,
                 )
                 .map_err(|error| SocketError::trap(wasmtime::Error::from(error)))?;
-                let addresses = addresses.0.into_iter().map(|a| a.into()).collect();
+                let addresses = addresses
+                    .0
+                    .into_iter()
+                    .map(std::net::IpAddr::from)
+                    .collect();
                 let stream = ResolveAddressStream::from_addresses(addresses);
                 Ok(self.table().push(stream)?)
             }
-            Err(err) => Err(err.into()),
+            Err(err) => Err(wire::replay_socket_error(err)),
         }
     }
 }

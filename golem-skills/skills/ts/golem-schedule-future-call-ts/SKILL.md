@@ -1,13 +1,13 @@
 ---
 name: golem-schedule-future-call-ts
-description: "Scheduling a future agent invocation in a TypeScript Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed agent execution."
+description: "Scheduling a future actor (agent) invocation in a TypeScript Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed actor execution."
 ---
 
-# Scheduling a Future Agent Invocation (TypeScript)
+# Scheduling a Future Actor Invocation (TypeScript)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call resolves once the target has durably accepted the invocation; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call resolves once the target has durably accepted the invocation; the target actor processes it when the scheduled time arrives.
 
 ## Usage
 
@@ -22,14 +22,14 @@ cancel the invocation.
 import { Datetime } from '@golemcloud/golem-ts-sdk';
 import { Counter } from './counter-agent.js';
 
-const counter = Counter.client.upsert({ name: 'my-counter' });
+const counter = await Counter.client.upsert({ name: 'my-counter' });
 
 // Schedule increment to run 60 seconds from now.
 const inOneMinute = Datetime.fromDate(new Date(Date.now() + 60_000));
 await counter.increment.schedule(inOneMinute);
 
 // Schedule with arguments.
-const reporter = ReportAgent.client.upsert({ name: 'daily' });
+const reporter = await ReportAgent.client.upsert({ name: 'daily' });
 await reporter.generateReport.schedule(
     Datetime.parse('2026-01-02T00:00:00Z'),
     { kind: 'summary' },
@@ -65,7 +65,7 @@ const withdrawn = await run.cancel();
 
 `cancel()` resolves to `true` when it withdrew the invocation, `false` when it already finished or was already cancelled, and rejects with a `cannot-cancel-running` `RemoteCallError` when it is running. Awaiting a cancelled invocation with `run.awaitResult()` rejects with `cancelled`.
 
-To cancel from a later invocation of the same agent, keep `run.id.toString()` in agent state and rebuild the handle without a remote call:
+To cancel from a later invocation of the same actor, keep `run.id.toString()` in actor state and rebuild the handle without a remote call:
 
 ```typescript
 import { Invocation, InvocationId } from '@golemcloud/golem-ts-sdk';
@@ -73,9 +73,9 @@ import { Invocation, InvocationId } from '@golemcloud/golem-ts-sdk';
 await Invocation.get(InvocationId.parse(this.pendingRun), Counter.methods.increment).cancel();
 ```
 
-The ID only locates the invocation; it is not authority. Only the agent that scheduled the invocation, or a caller with management permission, can observe or cancel it. `.schedule()` never sends a scope card and rejects methods with streams.
+The ID only locates the invocation; it is not authority. Only the actor that scheduled the invocation, or a caller with management permission, can observe or cancel it. `.schedule()` never sends a scope card and rejects methods with streams.
 
-(To withdraw an awaited call, pass `{ signal }` as the trailing option, for example `method(input, { signal })`, and abort it: an abort before the invocation starts withdraws it on a best-effort basis, and an abort after it starts only stops waiting. You can also gate a method on agent state, or cancel from the CLI with a known idempotency key via `golem invocation cancel` — see `golem-cancel-queued-invocation`.)
+(To withdraw an awaited call, pass `{ signal }` as the trailing option, for example `method(input, { signal })`, and abort it: an abort before the invocation starts withdraws it on a best-effort basis, and an abort after it starts only stops waiting. You can also gate a method on actor state, or cancel from the CLI with a known idempotency key via `golem invocation cancel` — see `golem-cancel-queued-invocation`.)
 
 ## Use Cases
 

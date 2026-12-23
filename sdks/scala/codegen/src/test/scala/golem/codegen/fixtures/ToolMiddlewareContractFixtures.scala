@@ -243,6 +243,7 @@ object ToolMiddlewareContractFixtures {
 
   val ordinaryClientSurface: List[String] = List(
     "trait BaselineToolClient {",
+    "def functionName: _root_.scala.Predef.String = toolName",
     "def baselineTool(config: String): _root_.scala.concurrent.Future[_root_.scala.Either[_root_.golem.tool.ToolError[_root_.scala.Nothing], _root_.scala.Unit]]",
     "def run(config: String, value: String, stdin: _root_.golem.tool.ToolInputStream): _root_.scala.Either[_root_.golem.tool.ToolError[BaselineError], _root_.golem.tool.ToolInvocation[BaselineError, Long]]",
     "def nested(config: String, prefix: String): BaselineToolClient.NestedClient",
@@ -251,5 +252,5 @@ object ToolMiddlewareContractFixtures {
   )
 
   val ordinaryClientSnapshotSha256: String =
-    "acb1e6733aa811f7c26728dcd77fa19da9ae96e367e27b92864caa9fc582134c"
+    "f5e602fbb3c94ac01f393ee263d22f2f9d629b1210d2f7d753a5219924df635b"
 }

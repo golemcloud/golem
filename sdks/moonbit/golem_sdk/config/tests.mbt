@@ -7,12 +7,6 @@
 // graph for the declared value type.
 
 ///|
-extern "wasm" fn reset_resource_drop_counts() = "golem:test" "reset-resource-drop-counts"
-
-///|
-extern "wasm" fn resource_drop_count(kind : Int32) -> Int32 = "golem:test" "resource-drop-count"
-
-///|
 priv struct ValueFieldFixture {
   value : String
 }
@@ -23,17 +17,6 @@ test "materialized Config retains whole-record access and a value field escape h
   let whole : ValueFieldFixture = loaded.value
   assert_eq(whole.value, "captured")
   assert_eq(loaded.value.value, "captured")
-}
-
-///|
-test "opaque secret capability is borrowed and dropped without reveal" {
-  reset_resource_drop_counts()
-  let seen = with_owned_handle(@types.Secret::Secret(77), fn(handle) {
-    let @types.Secret::Secret(raw) = handle
-    raw
-  })
-  assert_eq(seen, 77)
-  assert_eq(resource_drop_count(0), 1)
 }
 
 ///|
@@ -376,7 +359,7 @@ test "config projection rejects colliding record names" {
       ["settings"],
     )
   catch {
-    @common.AgentError::InvalidInput(message) => {
+    @types.AgentError::InvalidInput(message) => {
       assert_true(message.contains("settings"))
       assert_true(message.contains("maxChars"))
     }
@@ -391,7 +374,7 @@ test "invalid defaults return diagnostics without preventing later declarations"
   let encoder = @schema.WireTypeEncoder::new()
   let tag = (@schema.type_tag() : @schema.TypeTag[UInt32])
   try local_entry(tag, ["settings", "limit"], default_value="\"wrong\"") catch {
-    @common.AgentError::InvalidInput(message) =>
+    @types.AgentError::InvalidInput(message) =>
       assert_true(message.contains("settings.limit"))
     other => fail(repr(other))
   } noraise {
@@ -405,7 +388,7 @@ test "invalid defaults return diagnostics without preventing later declarations"
       default_value="\"wrong\"",
     )
   catch {
-    @common.AgentError::InvalidInput(message) =>
+    @types.AgentError::InvalidInput(message) =>
       assert_true(message.contains("settings.limit"))
     other => fail(repr(other))
   } noraise {

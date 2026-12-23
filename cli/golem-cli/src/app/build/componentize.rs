@@ -13,21 +13,15 @@
 // limitations under the License.
 
 use crate::app::build::command::execute_build_command;
+use crate::app::build::plan::BuildStage;
 use crate::app::context::BuildContext;
 use crate::log::{LogColorize, LogIndent, log_action, log_warn_action};
-use golem_common::model::component::ComponentName;
 
-pub async fn build_components(
-    ctx: &BuildContext<'_>,
-    component_name: &ComponentName,
-) -> anyhow::Result<()> {
-    let build_commands = ctx
-        .application()
-        .component(component_name)
-        .build_commands()
-        .clone();
+pub async fn build_component(ctx: &BuildContext<'_>, stage: &BuildStage) -> anyhow::Result<()> {
+    let component_name = &stage.component;
+    let mut commands = stage.commands().peekable();
 
-    if build_commands.is_empty() {
+    if commands.peek().is_none() {
         log_warn_action(
             "Skipping",
             format!(
@@ -44,8 +38,8 @@ pub async fn build_components(
 
         ctx.application_context()
             .ensure_component_npm_common(component_name)?;
-        for build_step in build_commands {
-            execute_build_command(ctx, component_name, &build_step).await?;
+        for (command, requirements) in commands {
+            execute_build_command(ctx, component_name, command, requirements).await?;
         }
     }
 

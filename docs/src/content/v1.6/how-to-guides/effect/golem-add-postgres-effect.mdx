@@ -12,7 +12,7 @@ Import PostgreSQL support from its package subpath:
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient } from "effect/sql";
 import { method } from "@golemcloud/effect-golem";
 import { Pg, PgClient } from "@golemcloud/effect-golem/postgres";
 ```
@@ -39,7 +39,7 @@ const findNote = (noteId: number) =>
 const runnable = findNote(1).pipe(Effect.provide(PostgresLive));
 ```
 
-Import `SqlSchema`, `SqlResolver`, or `Migrator` from `effect/unstable/sql` when a repository needs
+Import `SqlSchema`, `SqlResolver`, or `Migrator` from `effect/sql` when a repository needs
 schema decoding, request batching, or migrations. They consume the same canonical `SqlClient`
 service; do not replace them with PostgreSQL-driver-specific wrappers. Keep `Pg` imports only for
 PostgreSQL-specific rich parameter values or dialect-specific behavior.
@@ -251,7 +251,7 @@ every table target. A statement that reads one table and writes another needs bo
 Starting a transaction currently requires both `query` and `mutate` on `app.*.*`; grants limited
 to one table do not satisfy this requirement. Statements inside the transaction are still checked.
 
-Use `Migrator` from `effect/unstable/sql` with `PgClient.layer` through the canonical `SqlClient` service.
+Use `Migrator` from `effect/sql` with `PgClient.layer` through the canonical `SqlClient` service.
 Normal migrations should work with ordinary grants for their tracking table and application
 tables. Supported SQL includes reads, writes, table creation and alteration, index creation,
 table locks, and CTEs whose underlying reads and writes can be determined. Row-locking
@@ -308,7 +308,7 @@ adapter does not read `DATABASE_URL` or another environment variable automatical
 
 - Keep SQL work inside Effects; do not replace handlers with `async` functions.
 - Prefer repository code that consumes `SqlClient.SqlClient`; provide it with `PgClient.layer`.
-- Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/unstable/sql` with the same adapter
+- Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` with the same adapter
   layer when their schema, batching, or migration behavior is needed.
 - Create and reuse a client in the implementation closure rather than opening one per method call.
 - Declare every added handler in the actor's `methods` map with an Effect Schema.

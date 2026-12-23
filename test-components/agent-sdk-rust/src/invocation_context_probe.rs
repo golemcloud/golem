@@ -100,7 +100,7 @@ pub trait InvocationContextProbe {
     fn caller_summary(&self, ctx: InvocationContext) -> String;
 
     /// A new promise, for `caller_around_promise`.
-    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn create_promise(&self) -> golem_rust::PromiseId;
 
     /// The caller of this call before it waits for `promise` and after the promise completes,
     /// each in the form of `caller_summary`.
@@ -178,8 +178,8 @@ impl InvocationContextProbe for InvocationContextProbeImpl {
         caller_text(ctx.caller())
     }
 
-    fn create_promise(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn caller_around_promise(
@@ -203,16 +203,17 @@ impl InvocationContextProbe for InvocationContextProbeImpl {
     }
 
     async fn report_of_peer(&self, peer: String) -> String {
-        let client = InvocationContextProbeClient::upsert(peer.clone());
+        let client = InvocationContextProbeClient::upsert(peer.clone()).await;
         let report: serde_json::Value =
             serde_json::from_str(&client.report().await).expect("peer report should be JSON");
         let rpc = WasmRpc::upsert(
-            "InvocationContextProbe",
+            "InvocationContextProbe".into(),
             golem_rust::encode_schema_value(&SchemaValue::Record {
                 fields: vec![SchemaValue::String(peer)],
             })
             .expect("constructor should encode"),
         )
+        .await
         .expect("failed to create the RPC client");
         let input = golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
             .expect("input should encode");

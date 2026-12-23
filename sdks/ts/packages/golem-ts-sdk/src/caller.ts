@@ -289,6 +289,10 @@ export class AgentPrincipal extends BasePrincipal {
     this.agentType = inner.agentType;
     this.environmentId = EnvironmentId.from(inner.environmentId);
   }
+
+  get actorId(): AgentId {
+    return this.agentId;
+  }
 }
 
 /** A tool that made a call. */

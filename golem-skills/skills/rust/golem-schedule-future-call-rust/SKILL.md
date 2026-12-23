@@ -1,11 +1,11 @@
 ---
 name: golem-schedule-future-call-rust
-description: "Schedules a future agent invocation from Rust. Use for delayed processing, reminders, retries, or timed agent execution."
+description: "Schedules a future actor (agent) invocation from Rust. Use for delayed processing, reminders, retries, or timed actor execution."
 ---
 
-# Schedule a future agent invocation (Rust)
+# Schedule a future actor invocation (Rust)
 
-Generated agent clients expose an async `schedule_<method>`. Pass the method arguments first and a
+Generated actor clients expose an async `schedule_<method>`. Pass the method arguments first and a
 `golem_rust::ScheduledTime` last:
 
 ```rust
@@ -21,7 +21,7 @@ let scheduled_time = ScheduledTime {
     nanoseconds: at.subsec_nanos(),
 };
 
-let reporter = ReportAgentClient::upsert("daily".to_string());
+let reporter = ReportAgentClient::upsert("daily".to_string()).await;
 let report = reporter
     .schedule_generate_report("summary".to_string(), scheduled_time)
     .await
@@ -49,18 +49,18 @@ finished or was already cancelled, and fails with `GolemReflectError::CannotCanc
 is running. `report.await_result().await` fails with `GolemReflectError::Cancelled` for a
 cancelled invocation.
 
-To cancel from a later invocation of the same agent, store the ID instead of the handle and
+To cancel from a later invocation of the same actor, store the ID instead of the handle and
 rebuild the handle with `golem_rust::Invocation::<R>::get`:
 
 ```rust
 use golem_rust::{Invocation, OwnedInvocationId};
 
-let id: OwnedInvocationId = report.id().clone(); // keep in agent state
+let id: OwnedInvocationId = report.id().clone(); // keep in actor state
 // ...later:
 Invocation::<Report>::get(&id).cancel().await?;
 ```
 
-The ID only locates the invocation; it is not authority. Only the agent that scheduled the
+The ID only locates the invocation; it is not authority. Only the actor that scheduled the
 invocation, or a caller with management permission, can observe or cancel it. Scheduled calls
 never lend a scope card and reject methods with stream parameters or results.
 

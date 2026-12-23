@@ -1,15 +1,15 @@
 ---
 name: golem-enable-otlp-moonbit
-description: "Enabling the OpenTelemetry (OTLP) plugin for a MoonBit Golem agent — exporting traces, logs, and metrics to an OTLP collector, adding custom spans with the @context API."
+description: "Enabling the OpenTelemetry (OTLP) plugin for a MoonBit Golem actor (agent) — exporting traces, logs, and metrics to an OTLP collector, adding custom spans with the @context API."
 ---
 
-# Enabling OpenTelemetry for a MoonBit Agent
+# Enabling OpenTelemetry for a MoonBit Actor
 
-The `golem-otlp-exporter` is a built-in plugin that exports agent telemetry (traces, logs, metrics) to any OTLP-compatible collector via OTLP/HTTP. No plugin installation is needed — just enable it in the application manifest.
+The `golem-otlp-exporter` is a built-in plugin that exports actor telemetry (traces, logs, metrics) to any OTLP-compatible collector via OTLP/HTTP. No plugin installation is needed — just enable it in the application manifest.
 
 ## Step 1 — Enable the Plugin in golem.yaml
 
-Add the plugin to the component (or agent) that should emit telemetry:
+Add the plugin to the component (or actor) that should emit telemetry:
 
 ```yaml
 components:
@@ -38,15 +38,15 @@ components:
 golem deploy --yes
 ```
 
-After deployment, newly created agents from this component automatically send telemetry to the configured collector.
+After deployment, newly created actors from this component automatically send telemetry to the configured collector.
 
 ## What Gets Exported
 
 ### Traces
 
 Spans are created automatically for:
-- Agent invocations
-- RPC calls to other agents
+- Actor invocations
+- RPC calls to other actors
 - Outgoing HTTP requests
 
 Trace and span IDs propagate from inbound HTTP requests (via code-first routes) and are included in outgoing HTTP request headers automatically.
@@ -88,7 +88,7 @@ When `metrics` is included in `signals`, exported metrics include the following 
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `golem.invocation.count` | Counter | Number of agent method invocations |
+| `golem.invocation.count` | Counter | Number of actor method invocations |
 | `golem.invocation.duration_ns` | Counter | Invocation duration |
 | `golem.invocation.fuel_consumed` | Counter | Fuel consumed by invocations |
 | `golem.invocation.pending_count` | Counter | Number of queued invocation requests, not current queue depth |
@@ -114,15 +114,15 @@ When `metrics` is included in `signals`, exported metrics include the following 
 
 These are emitted OTLP names. A backend such as Prometheus may normalize dots to underscores and add suffixes; use that backend's mapping when writing queries.
 
-Each metric includes `service.name`, `golem.agent.id`, `golem.agent.type` (when the agent has a type), and `golem.component.version` attributes.
+Each metric includes `service.name`, `golem.agent.id`, `golem.agent.type` (when the actor has a type), and `golem.component.version` attributes.
 
 ## Export Semantics
 
 - Long-lived spans retain their origin trace across invocations. Failed or retrying attempts do not close the logical span. Logs use their recorded trace context.
 - Streams export aggregate item counts, not a span per item. Query active-resource counts and initial/total memory as gauges.
-- Use `agent-type` service-name mode to set `service.name` to the agent type name, without constructor parameters. `golem.agent.id` is always the agent ID.
+- Use `agent-type` service-name mode to set `service.name` to the actor type name, without constructor parameters. `golem.agent.id` is always the actor ID.
 - Treat collector export as best effort, not exactly-once delivery. A failed send can lose telemetry; traces, logs, and metrics are attempted independently.
-- Fork/revert cannot retract exported telemetry. Agent deletion does not close open spans, and switching plugin instances can lose open-span state.
+- Fork/revert cannot retract exported telemetry. Actor deletion does not close open spans, and switching plugin instances can lose open-span state.
 
 ## Local Observability Stack
 
@@ -174,7 +174,7 @@ components:
 - **Deploy required** — run `golem deploy` after adding the plugin configuration
 - Trace context propagates automatically through HTTP routes and RPC calls
 - Use `@context.with_span` for custom spans with automatic lifecycle management
-- Plugin can be activated/deactivated per agent with `golem agent activate-processor` / `golem agent deactivate-processor`
+- Plugin can be activated/deactivated per actor with `golem actor activate-processor` / `golem actor deactivate-processor`
 
 ## Related Skills
 

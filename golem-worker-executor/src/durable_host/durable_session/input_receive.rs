@@ -275,11 +275,23 @@ impl PrepareInputObservation {
         let mut record = self.observation.record;
         let mut recorded_index = None;
         if let Some(recorded) = &self.observation.recorded {
-            let original = self
-                .streams
-                .session_record_at(recorded.original_index)
-                .await?;
-            if !record.matches_reobserved(&original) {
+            self.streams
+                .oplog
+                .retention()
+                .check_agent_from(self.streams.producer.agent_id(), recorded.original_index)
+                .map_err(SessionError::from)?;
+            let original;
+            let original = match &recorded.original {
+                Some(original) => original.as_ref(),
+                None => {
+                    original = self
+                        .streams
+                        .session_record_at(recorded.original_index)
+                        .await?;
+                    &original
+                }
+            };
+            if !record.matches_reobserved(original) {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
                     recorded.original_index,
                     "unchanged logical consumer input",
@@ -922,6 +934,7 @@ impl DurableInputEndpoint {
             queued_events.append(&mut resident_journal);
             Ok(DurableInputRead {
                 reader,
+                reader_id,
                 event,
                 endpoints,
                 guest_bytes,
@@ -937,8 +950,12 @@ impl DurableInputEndpoint {
         self.reader = read.reader.take();
         self.journal.append(&mut read.queued_events);
         if read.event.is_some() {
-            self.consumer_read_ordinal +=
-                read.guest_bytes.as_ref().map_or(1, |bytes| bytes.len()) as u64;
+            let end = self.consumer_read_ordinal
+                + read.guest_bytes.as_ref().map_or(1, |bytes| bytes.len()) as u64;
+            for ordinal in self.consumer_read_ordinal..end {
+                self.observations.remove(&ordinal);
+            }
+            self.consumer_read_ordinal = end;
         }
     }
 }

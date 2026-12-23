@@ -1,0 +1,40 @@
+manifestVersion: 1.6.0
+app: file-check
+environments:
+  local:
+    server: local
+    tools:
+      defaults: []
+tools:
+  read-file:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: read-file
+      version: 0.4.2
+components:
+  file-check:ts-main:
+    dir: ""
+    templates: ts
+    dependencies:
+      tools: [read-file]
+agents:
+  Reviewer:
+    tools:
+      read-file:
+        filesystemAccess: allowed
+    files:
+      - sourcePath: ./draft.txt
+        targetPath: /reports/draft.txt
+        permissions: read-only
+      - sourcePath: ./notes.txt
+        targetPath: /private/notes.txt
+        permissions: read-only
+    initialCard:
+      lowerBound:
+        positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "tool(?component/read-file) @ ?agent : invoke : *"
+          - "filesystem(?agent) @ ?agent : read : /reports/**"
+      upperBound:
+        negative:
+          - "filesystem(?agent) @ ?agent : read : /private/**"

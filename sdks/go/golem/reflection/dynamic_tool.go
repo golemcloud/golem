@@ -21,8 +21,8 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 	"github.com/golemcloud/golem/sdks/go/golem/tool"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 // DynamicToolClient invokes a tool by name and command path, with values the

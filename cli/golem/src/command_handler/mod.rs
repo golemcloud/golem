@@ -23,8 +23,8 @@ use golem_cli::error::NonSuccessfulExit;
 use golem_cli::fs;
 use golem_cli::log::{LogColorize, Output as CliOutput, log_warn_action, set_log_output};
 use golem_cli::model::app::ResolvedLocalServer;
-use golem_common::tracing::{Output, TracingConfig, filter};
 use golem_registry_service::services::builtin_artifact::BuiltinArtifactShutdown;
+use golem_service_support::tracing::{Output, TracingConfig, filter};
 use golem_worker_executor::services::shutdown::{SHUTDOWN_GRACE, Shutdown};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -225,7 +225,7 @@ impl CommandHandlerHooks for ServerCommandHandler {
         verbosity: Verbosity,
     ) -> anyhow::Result<()> {
         self.handle_with_tracing(ctx, subcommand, verbosity, |logging, make_filter| {
-            golem_common::tracing::init_tracing(logging, make_filter)
+            golem_service_support::tracing::init_tracing(logging, make_filter)
         })
         .await
     }

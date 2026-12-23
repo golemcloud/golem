@@ -1,4 +1,4 @@
-# Calling Agents with Runtime Reflection (Rust)
+# Calling Actors with Runtime Reflection (Rust)
 
 Choose the narrowest of four client approaches:
 
@@ -9,13 +9,13 @@ Choose the narrowest of four client approaches:
 | Discovered clients | The environment's immutable metadata snapshot | Types or methods are selected at runtime and need validation or JSON projection |
 | Fully dynamic clients | Manually packed `SchemaValue` / `TypedSchemaValue` | Infrastructure deliberately retains no schema authority |
 
-An agent ID (`golem_rust::AgentId`) is a UUID that Golem issues; it cannot be
-computed from the constructor parameters. A method-only agent client connects to
-an existing durable agent by its `AgentId` and never creates or discovers one. A
+An actor ID (`golem_rust::AgentId`) is a UUID that Golem issues; it cannot be
+computed from the constructor parameters. A method-only actor client connects to
+an existing durable actor by its `AgentId` and never creates or discovers one. A
 full client declares the type, constructor, lifecycle, and optional config, so it
-owns `upsert` (the keyed agent of the constructor parameters), `create`, and
-`get_by_id`; an ephemeral full client has only `upsert`. Dynamic agent clients
-connect to an existing durable agent by its `AgentId`. Tool namespaces are
+owns `upsert` (the keyed actor of the constructor parameters), `create`, and
+`get_by_id`; an ephemeral full client has only `upsert`. Dynamic actor clients
+connect to an existing durable actor by its `AgentId`. Function namespaces are
 discoverable but only nodes with command bodies are callable.
 
 ## Validation and Optional Values
@@ -24,7 +24,7 @@ Validation happens at three different boundaries:
 
 | Boundary | What Rust validates | What remains authoritative remotely |
 |---|---|---|
-| Definition/build | Schema well-formedness, duplicate caller-owned tool paths, command-tree restrictions | Whether an optimistic caller-defined target is deployed |
+| Definition/build | Schema well-formedness, duplicate caller-owned function paths, command-tree restrictions | Whether an optimistic caller-defined target is deployed |
 | Pack/create/start | JSON shape, exact integer range, constructor/config shape, required stdin/stdout/stderr, defaults, `Present`, nested `ValueIs`, and command constraints | Authorization, registered lifecycle, effective config and secrets |
 | Completion | Result cardinality, resolved graph equivalence, declared custom-error payloads, and value decoding | Execution failures and undeclared remote errors |
 
@@ -33,11 +33,11 @@ treats an omitted optional record field or an explicit `null` as absent; re-enco
 may include that field with `null`, and reflection JSON Schema omits it from
 `required`. When using
 `SchemaValue` directly, use `SchemaValue::Option { inner: None }` or
-`SchemaValue::Option { inner: Some(Box::new(value)) }`. Optional tool scalar
+`SchemaValue::Option { inner: Some(Box::new(value)) }`. Optional function scalar
 positionals and options use that option carrier. Repeatable/tail inputs use an
 empty list for absence, flags use their effective boolean/count value, and an
 explicit default is represented by the default value. Do not replace an absent
-optional carrier with a zero or empty string. In tool command JSON, an omitted
+optional carrier with a zero or empty string. In function command JSON, an omitted
 scalar option, positional with a declared default, or flag takes its declared
 default, and the command input JSON Schema does not require it.
 
@@ -51,15 +51,15 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected
 JSON. Their reflection JSON Schema projection is unsatisfiable; use
 schema-native value APIs for those leaves.
 
-## Discover Agent Types
+## Discover Actor Types
 
-Discover the agent types registered in the current environment:
+Discover the actor types registered in the current environment:
 
 ```rust
 use golem_rust::{get_agent_type, get_all_agent_types};
 
-let available = get_all_agent_types()?;
-let counter_type = get_agent_type("CounterAgent")?;
+let available = get_all_agent_types().await?;
+let counter_type = get_agent_type("CounterAgent").await?;
 
 println!("{} {:?}", counter_type.name(), counter_type.mode());
 for method in counter_type.methods() {
@@ -67,7 +67,7 @@ for method in counter_type.methods() {
 }
 ```
 
-Agent type names are environment-unique. `AgentType` exposes the current
+Actor type names are environment-unique. `AgentType` exposes the current
 implementation component, lifecycle mode, constructor schema, and method
 schemas. Discovery is authoritative for reflected calls; it does not modify a
 caller-owned definition or retry a call after schema changes. Rust lookup helpers
@@ -101,7 +101,10 @@ name:
 ```rust
 use serde_json::json;
 
-let counter = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let counter = counter_type
+    .client()
+    .upsert_json(&json!({ "name": "main" }))
+    .await?;
 let result = counter
     .method("add")?
     .invoke_json(&json!({ "by": 5 }))
@@ -111,16 +114,16 @@ println!("{:?}", result.value);
 println!("{}", result.metadata.agent_id.uuid);
 ```
 
-The reflected factory has `upsert_json` / `upsert_value` (the keyed agent of the
-constructor, created when missing), the async `create_json` / `create_value`, and
-`get_by_id(&agent_id)` for an existing durable agent. Ephemeral types support only
+The reflected factory has the async `upsert_json` / `upsert_value` (the keyed actor of the
+constructor, created when missing), the async `create_json` / `create_value`, and the
+async `get_by_id(&agent_id)` for an existing durable actor. Ephemeral types support only
 `upsert_*`. A reflected client's async `agent_id()` returns its `AgentId`.
 
 Creation-time overrides go into the `golem_rust::CreateOptions` of `create_json`
 (canonical JSON entries `(path, value)`) or `create_value` (schema-native
-`AgentConfigValue` entries). With `keyed: true`, `create` creates the keyed agent
+`AgentConfigValue` entries). With `keyed: true`, `create` creates the keyed actor
 and fails with `GolemReflectError::Conflict` when it already exists; otherwise the
-new agent has no key and a new agent ID. `env` adds environment variables.
+new actor has no key and a new actor ID. `env` adds environment variables.
 Override entries with undeclared paths, secret fields, or invalid values are
 rejected before constructing RPC. Component defaults may satisfy required local
 fields; the host validates effective config at creation and provisions secrets.
@@ -154,7 +157,7 @@ with streams and never lend a scope card.
 
 `#[agent_client]` has two forms. A trait containing only instance
 methods is a method-only client: `get_by_id` connects it to any existing durable
-agent by its `AgentId`, whatever its type. The trait's Rust `IntoSchema` and
+actor by its `AgentId`, whatever its type. The trait's Rust `IntoSchema` and
 `FromSchema` codecs are the method-schema authority:
 
 ```rust
@@ -166,13 +169,13 @@ trait CounterApi {
     fn reset(&self);
 }
 
-fn connect(agent_id: &AgentId) -> Result<CounterApiClient, golem_rust::GolemReflectError> {
-    CounterApiClient::get_by_id(agent_id)
+async fn connect(agent_id: &AgentId) -> Result<CounterApiClient, golem_rust::GolemReflectError> {
+    CounterApiClient::get_by_id(agent_id).await
 }
 ```
 
 Method-only clients do not declare a name, constructor, mode, or config and
-do not discover the remote lifecycle. They never create an agent. Statically
+do not discover the remote lifecycle. They never create an actor. Statically
 named methods are awaited calls returning
 `Result<InvocationOutput<R>, GolemReflectError>`. The client also generates the
 async `trigger_<method>(args...)` and `schedule_<method>(at, args...)`, which
@@ -194,7 +197,7 @@ trait CounterApi {
     fn add(&self, by: u32) -> u32;
 }
 
-let keyed = CounterApiClient::upsert("main".to_string())?;
+let keyed = CounterApiClient::upsert("main".to_string()).await?;
 let fresh = CounterApiClient::create(
     "main".to_string(),
     golem_rust::CreateOptions {
@@ -204,16 +207,16 @@ let fresh = CounterApiClient::create(
     },
 )
 .await?;
-let existing = CounterApiClient::get_by_id(&agent_id)?;
+let existing = CounterApiClient::get_by_id(&agent_id).await?;
 let id = fresh.agent_id().await?;
 ```
 
 A fully defined client encodes the constructor through its locally declared
 constructor shape before creating RPC transport, so `upsert` and `create` return
-`Result`. `get_by_id` connects only to an agent of the declared type name; an
-unknown ID or an agent of another type is `GolemReflectError::RemoteNotFound`.
-`create` without `keyed` creates a new agent without a key; with `keyed: true` it
-fails with `GolemReflectError::Conflict` when the keyed agent exists. A fully
+`Result`. `get_by_id` connects only to an actor of the declared type name; an
+unknown ID or an actor of another type is `GolemReflectError::RemoteNotFound`.
+`create` without `keyed` creates a new actor without a key; with `keyed: true` it
+fails with `GolemReflectError::Conflict` when the keyed actor exists. A fully
 defined ephemeral client uses `mode = "ephemeral"` and has only `upsert`.
 
 The programmatic equivalent starts by selecting the method-only form:
@@ -230,7 +233,7 @@ let full = MethodOnlyAgentClientDefinition::builder()
     .build();
 
 let constructor = CounterId { name: "main".to_string() };
-let keyed = full.upsert(&constructor)?;
+let keyed = full.upsert(&constructor).await?;
 let configured = full
     .create(
         &constructor,
@@ -241,14 +244,14 @@ let configured = full
         },
     )
     .await?;
-let existing = full.get_by_id(&agent_id)?;
-let any_type = method_only.get_by_id(&agent_id)?;
+let existing = full.get_by_id(&agent_id).await?;
+let any_type = method_only.get_by_id(&agent_id).await?;
 
 let ephemeral = MethodOnlyAgentClientDefinition::builder()
     .ephemeral::<CounterId>("CounterRequest")
     .method::<AddInput, u32>("add")?
     .build();
-let logical = ephemeral.upsert(&constructor)?;
+let logical = ephemeral.upsert(&constructor).await?;
 ```
 
 `upsert` and `create` validate the constructor value against `CounterId`
@@ -262,38 +265,38 @@ keep their established call signatures. Malformed declared remote outputs,
 including unexpected unit values on awaited calls or awaited handles, report
 `GolemReflectError::MalformedRemoteOutput`.
 
-## Look Up and Connect by Agent ID
+## Look Up and Connect by Actor ID
 
 An `AgentId` comes from Golem: from a client's `agent_id()`, from invocation
-metadata, or from agent metadata. To find the agent ID of an existing keyed
-agent, let the reflected constructor schema validate the constructor and ask the
-host. The lookup never creates the agent and returns `None` when no keyed agent
+metadata, or from actor metadata. To find the actor ID of an existing keyed
+actor, let the reflected constructor schema validate the constructor and ask the
+host. The lookup never creates the actor and returns `None` when no keyed actor
 of these constructor parameters exists:
 
 ```rust
 use serde_json::json;
 
-if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" }))? {
-    let reflected = counter_type.client().get_by_id(&agent_id)?;
-    let typed = CounterApiClient::get_by_id(&agent_id)?;
+if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" })).await? {
+    let reflected = counter_type.client().get_by_id(&agent_id).await?;
+    let typed = CounterApiClient::get_by_id(&agent_id).await?;
 }
 ```
 
 `get_agent_type_for(&agent_id)` resolves the currently registered type from the
-type tag of an agent ID. It does not create the agent.
+type tag of an actor ID. It does not create the actor.
 
 ## Invoke Direct Schema Values
 
 Use `DynamicAgentClient` only when the caller intentionally owns manually packed
 Golem values and arbitrary method names. `DynamicAgentClient::from_agent_id`
-connects to the existing agent with the ID, whatever its type, and never creates
+connects to the existing actor with the ID, whatever its type, and never creates
 it. Constructor and input record fields must be in declaration order; the
 runtime authoritatively accepts or rejects the invocation:
 
 ```rust
 use golem_rust::SchemaValue;
 
-let result = golem_rust::DynamicAgentClient::from_agent_id(&agent_id)?
+let result = golem_rust::DynamicAgentClient::from_agent_id(&agent_id).await?
     .method("add")
     .invoke_value(SchemaValue::Record {
         fields: vec![SchemaValue::U32(5)],
@@ -305,7 +308,7 @@ Dynamic methods also support `trigger_value` and `schedule_value`, which return
 an invocation handle; `DynamicAgentMethod::invocation(&id)` rebuilds one from its
 ID. They never use caller-authored or reflected schemas.
 
-## Discovery to a Fully Dynamic Agent
+## Discovery to a Fully Dynamic Actor
 
 Keep the discovered schemas beside the dynamic client and apply their policy
 explicitly. Moving a packed value into `DynamicAgentClient` does not make that
@@ -316,7 +319,7 @@ use golem_rust::{AgentMode, DynamicAgentClient, GolemReflectError, get_agent_typ
 use serde_json::{Value, json};
 
 async fn search_dynamically() -> Result<Value, GolemReflectError> {
-    let agent_type = get_agent_type("SearchAgent")?;
+    let agent_type = get_agent_type("SearchAgent").await?;
     if agent_type.mode() != AgentMode::Durable {
         return Err(GolemReflectError::InvalidType(
             "SearchAgent must be durable".to_string(),
@@ -330,10 +333,11 @@ async fn search_dynamically() -> Result<Value, GolemReflectError> {
 
     let agent_id = agent_type
         .client()
-        .upsert_json(&json!({ "tenant": "docs" }))?
+        .upsert_json(&json!({ "tenant": "docs" }))
+        .await?
         .agent_id()
         .await?;
-    let result = match DynamicAgentClient::from_agent_id(&agent_id)?
+    let result = match DynamicAgentClient::from_agent_id(&agent_id).await?
         .method(method.name())
         .invoke_value(input)
         .await
@@ -365,22 +369,22 @@ owned streams, transfer each input once and consume or close every returned
 stream. Dropping an invocation handle only detaches; call `cancel` first when a
 not-yet-started invocation is no longer wanted.
 
-## Discover and Call Tools
+## Discover and Call Functions
 
-Tool discovery returns one immutable registration snapshot. Walk `root()` or
+Function discovery returns one immutable registration snapshot. Walk `root()` or
 `node()` to show every namespace and its documentation; check `is_callable()`
 before converting a node to a `ToolCommand`:
 
 Rust deliberately keeps metadata-only `ToolNode` separate from callable
-`ToolCommand`. Tool reflection uses `ToolReflectionError` so metadata and local
+`ToolCommand`. Function reflection uses `ToolReflectionError` so metadata and local
 input failures remain distinct from the nested transport and remote `ToolError`;
-agent schema helpers continue to use `GolemReflectError`.
+actor schema helpers continue to use `GolemReflectError`.
 
 ```rust
 use golem_rust::{SchemaValue, get_tool_type};
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let tool = get_tool_type("search")?;
+    let tool = get_tool_type("search").await?;
     for child in tool.root().children() {
         println!("{} callable={}", child.name(), child.is_callable());
     }
@@ -442,28 +446,29 @@ async fn search() -> Result<Vec<String>, Box<dyn std::error::Error>> {
 `client()` uses the definition's declared name; `client_for()` supplies a name
 for an unnamed reusable definition. Both are fallible. They validate the local
 typed schema before transport creation and invocation but intentionally do not
-discover the remote tool. Use `DynamicToolClient` only for already packed
+discover the remote function. Use `DynamicToolClient` only for already packed
 `TypedSchemaValue` inputs and explicit command paths.
 
 ## Durable and Ephemeral Lifecycles
 
-Reflected durable factories support `upsert_*` for the keyed agent, `create_*`
-for a new agent (keyed or without a key), and `get_by_id` for an existing agent.
+Reflected durable factories support `upsert_*` for the keyed actor, `create_*`
+for a new actor (keyed or without a key), and `get_by_id` for an existing actor.
 
-Ephemeral agent types have only `upsert_*`. The client is a logical proxy, and
+Ephemeral actor types have only `upsert_*`. The client is a logical proxy, and
 each invocation runs on a new one-shot instance:
 
 ```rust
 use golem_rust::{AgentMode, SchemaValue, get_agent_type};
 use serde_json::json;
 
-let request_type = get_agent_type("RequestAgent")?;
+let request_type = get_agent_type("RequestAgent").await?;
 if request_type.mode() != AgentMode::Ephemeral {
     return Err("RequestAgent must be ephemeral".into());
 }
 let request = request_type
     .client()
-    .upsert_json(&json!({ "task": "summarize" }))?;
+    .upsert_json(&json!({ "task": "summarize" }))
+    .await?;
 
 let result = request
     .method("run")?
@@ -474,7 +479,7 @@ let result = request
 println!("{}", result.metadata.agent_id.uuid);
 ```
 
-No reusable identity exists for an ephemeral call. The agent ID of the one-shot
+No reusable identity exists for an ephemeral call. The actor ID of the one-shot
 instance comes from invocation metadata and cannot be resumed or invoked again.
 
 ## Choose an Invocation Path

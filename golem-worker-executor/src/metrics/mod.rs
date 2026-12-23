@@ -19,7 +19,7 @@
 pub(crate) mod resource_release;
 
 use golem_common::golem_version;
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use prometheus::{IntGaugeVec, Registry, default_registry};
 use std::sync::LazyLock;
 

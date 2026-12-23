@@ -19,6 +19,7 @@ package golem.runtime.rpc.host
 import golem.{Datetime, FutureInterop, InvocationId}
 import golem.host.js.{JsAgentId, JsDatetime}
 import golem.host.js.schema.{JsAgentError, JsSchemaValueTree, JsTypedAgentConfigValue, JsUuid}
+import golem.host.js.tool.JsToolError
 import golem.runtime.rpc.{InvocationMetadata, InvocationResult}
 
 import scala.concurrent.Future
@@ -28,7 +29,7 @@ import scala.util.control.NonFatal
 import scala.scalajs.js.annotation.{JSImport, JSName}
 
 // ---------------------------------------------------------------------------
-// `golem:agent/host@2.0.0` `rpc-error` JS facade (schema-native variant).
+// `golem:core/types@2.0.0` `rpc-error` JS facade (schema-native variant).
 //
 // The `remote-agent-error` payload carries the schema `JsAgentError` (whose
 // `custom-error` is a `JsTypedSchemaValue`); the string-carrying cases follow
@@ -50,17 +51,20 @@ sealed trait JsRpcErrorRemoteAgent extends JsRpcError {
   @JSName("val") def value: JsAgentError = js.native
 }
 
+@js.native
+sealed trait JsRpcErrorRemoteTool extends JsRpcError {
+  @JSName("val") def value: JsToolError = js.native
+}
+
 private[golem] object WasmRpcApi {
 
   /** A client of the keyed agent of the constructor parameters (`upsert`). */
-  def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): Either[RpcError, WasmRpcClient] =
-    try Right(new WasmRpcClient(RawWasmRpc.upsert(agentTypeName, constructorPayload)))
-    catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): Future[Either[RpcError, WasmRpcClient]] =
+    rpcFuture(RawWasmRpc.upsert(agentTypeName, constructorPayload)).map(_.map(new WasmRpcClient(_)))
 
   /** A client of the existing agent with the given ID (`get-by-id`). */
-  def getById(agentTypeName: String, agentId: JsAgentId): Either[RpcError, WasmRpcClient] =
-    try Right(new WasmRpcClient(RawWasmRpc.getById(agentTypeName, agentId)))
-    catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def getById(agentTypeName: String, agentId: JsAgentId): Future[Either[RpcError, WasmRpcClient]] =
+    rpcFuture(RawWasmRpc.getById(agentTypeName, agentId)).map(_.map(new WasmRpcClient(_)))
 
   /** Creates a durable agent and returns its ID and a client (`create`). */
   def create(
@@ -81,11 +85,9 @@ private[golem] object WasmRpcApi {
       .map(_.map(created => (created.agentId, new WasmRpcClient(created.client))))
   }
 
-  def bindSelf(): Either[RpcError, (JsAgentId, WasmRpcClient)] =
-    try {
-      val bound = RawWasmRpc.bindSelf()
-      Right((bound._1, new WasmRpcClient(bound._2)))
-    } catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def bindSelf(): Future[Either[RpcError, (JsAgentId, WasmRpcClient)]] =
+    rpcFuture(RawWasmRpc.bindSelf())
+      .map(_.map(bound => (bound._1, new WasmRpcClient(bound._2))))
 
   /**
    * Awaits a host promise whose rejection is an `rpc-error`. A synchronous
@@ -97,7 +99,7 @@ private[golem] object WasmRpcApi {
       .map[Either[RpcError, A]](Right(_))
       .recover { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
 
-  private def datetimeToJs(datetime: Datetime): JsDatetime = {
+  private[golem] def datetimeToJs(datetime: Datetime): JsDatetime = {
     val totalMs            = datetime.epochMillis
     val truncatedWholeMs   = if (totalMs < 0.0) Math.ceil(totalMs) else Math.floor(totalMs)
     val wholeMs            = js.BigInt(truncatedWholeMs)
@@ -133,12 +135,16 @@ private[golem] object WasmRpcApi {
           RpcError("remote-internal-error", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "remote-agent-error" =>
           RpcError("remote-agent-error", None, Some(value.asInstanceOf[JsRpcErrorRemoteAgent].value))
+        case "remote-tool-error" =>
+          RpcError("remote-tool-error", toolError = Some(value.asInstanceOf[JsRpcErrorRemoteTool].value))
         case "conflict" =>
           RpcError("conflict", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "cancelled" =>
           RpcError("cancelled", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "cannot-cancel-running" =>
           RpcError("cannot-cancel-running", Some(value.asInstanceOf[JsRpcErrorString].value))
+        case "resource-exhausted" =>
+          RpcError("resource-exhausted", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "reentrant-call" =>
           RpcError("reentrant-call", Some(value.asInstanceOf[JsRpcErrorString].value))
         case other =>
@@ -159,7 +165,7 @@ private[golem] object WasmRpcApi {
 
     private def metadata(raw: RawInvocationMetadata): InvocationMetadata = {
       val agentId = JsAgentId.toAgentId(raw.agentId)
-      InvocationMetadata(agentId, InvocationId(agentId, JsUuid.toUuid(raw.invocationId.id)))
+      InvocationMetadata(agentId, invocationIdFromJs(raw.invocationId))
     }
 
     /**
@@ -205,10 +211,11 @@ private[golem] object WasmRpcApi {
   final case class RpcError(
     kind: String,
     message: Option[String] = None,
-    agentError: Option[JsAgentError] = None
+    agentError: Option[JsAgentError] = None,
+    toolError: Option[JsToolError] = None
   ) {
     override def toString: String =
-      agentError match {
+      agentError.orElse(toolError) match {
         case Some(err) =>
           val rendered =
             try js.JSON.stringify(err.asInstanceOf[js.Any])
@@ -240,16 +247,25 @@ private[golem] object WasmRpcApi {
   private[golem] def invocationIdFromJs(raw: RawInvocationIdRecord): InvocationId =
     raw.owner.tag match {
       case "agent" =>
-        InvocationId(JsAgentId.toAgentId(raw.owner.value.asInstanceOf[JsAgentId]), JsUuid.toUuid(raw.id))
+        InvocationId(
+          InvocationId.Owner.Agent(JsAgentId.toAgentId(raw.owner.value.asInstanceOf[JsAgentId])),
+          JsUuid.toUuid(raw.id)
+        )
+      case "tool" =>
+        InvocationId(InvocationId.Owner.Tool(raw.owner.value.asInstanceOf[String]), JsUuid.toUuid(raw.id))
       case other =>
-        throw new IllegalStateException(s"protocol-error: invocation $other owner is not an agent")
+        throw new IllegalStateException(s"protocol-error: unknown invocation owner $other")
     }
 
   private def invocationIdToJs(id: InvocationId): RawInvocationIdRecord =
     js.Dynamic
       .literal(
-        "owner" -> js.Dynamic.literal("tag" -> "agent", "val" -> JsAgentId.fromAgentId(id.agentId)),
-        "id"    -> JsUuid.fromUuid(id.uuid)
+        "owner" -> (id.owner match {
+          case InvocationId.Owner.Agent(agentId) =>
+            js.Dynamic.literal("tag" -> "agent", "val" -> JsAgentId.fromAgentId(agentId))
+          case InvocationId.Owner.Tool(toolName) => js.Dynamic.literal("tag" -> "tool", "val" -> toolName)
+        }),
+        "id" -> JsUuid.fromUuid(id.uuid)
       )
       .asInstanceOf[RawInvocationIdRecord]
 
@@ -259,14 +275,20 @@ private[golem] object WasmRpcApi {
     def result: js.UndefOr[JsSchemaValueTree] = js.native
   }
 
+  @js.native
+  private[golem] trait RawInvocationOutput extends js.Object {
+    def tag: String                  = js.native
+    @JSName("val") def value: js.Any = js.native
+  }
+
   /** The `invocation` resource of `golem:agent/host`. */
   @js.native
   @JSImport("golem:agent/host@2.0.0", "Invocation")
   private[golem] class RawInvocation extends js.Object {
-    def id(): RawInvocationIdRecord                         = js.native
-    def status(): js.Promise[String]                        = js.native
-    def await_(): js.Promise[js.UndefOr[JsSchemaValueTree]] = js.native
-    def cancel(): js.Promise[Boolean]                       = js.native
+    def id(): RawInvocationIdRecord               = js.native
+    def status(): js.Promise[String]              = js.native
+    def await_(): js.Promise[RawInvocationOutput] = js.native
+    def cancel(): js.Promise[Boolean]             = js.native
   }
 
   @js.native
@@ -318,13 +340,13 @@ private[golem] object WasmRpcApi {
   @js.native
   @JSImport("golem:agent/host@2.0.0", "WasmRpc")
   private object RawWasmRpc extends js.Object {
-    def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): RawWasmRpc = js.native
-    def getById(agentTypeName: String, agentId: JsAgentId): RawWasmRpc                   = js.native
+    def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): js.Promise[RawWasmRpc] = js.native
+    def getById(agentTypeName: String, agentId: JsAgentId): js.Promise[RawWasmRpc]                   = js.native
     def create(
       agentTypeName: String,
       constructorPayload: JsSchemaValueTree,
       options: RawCreateOptions
-    ): js.Promise[RawCreated]                        = js.native
-    def bindSelf(): js.Tuple2[JsAgentId, RawWasmRpc] = js.native
+    ): js.Promise[RawCreated]                                    = js.native
+    def bindSelf(): js.Promise[js.Tuple2[JsAgentId, RawWasmRpc]] = js.native
   }
 }

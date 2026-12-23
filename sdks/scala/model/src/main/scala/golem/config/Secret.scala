@@ -19,12 +19,14 @@ package golem.config
 import golem.schema.GuestSecretHandle
 import zio.blocks.schema.Schema
 
+import scala.concurrent.Future
+
 final class Secret[T](
   private[golem] val path: List[String],
-  private[golem] val loader: () => T,
+  private[golem] val loader: () => Future[T],
   private[golem] val handleLoader: () => GuestSecretHandle
 ) {
-  def get: T = loader()
+  def get: Future[T] = loader()
 
   /** Acquire an owned handle without revealing the configured secret. */
   def handle(): GuestSecretHandle = handleLoader()
@@ -36,9 +38,9 @@ object Secret {
       a =>
         new Secret[A](
           Nil,
-          () => a,
+          () => Future.successful(a),
           () => throw new IllegalStateException("secret handles are available only for configured secrets")
         ),
-      _.get
+      _ => throw new IllegalStateException("secrets cannot be synchronously unwrapped; use Secret.get")
     )
 }

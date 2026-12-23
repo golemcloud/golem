@@ -691,8 +691,7 @@ mod tests {
                     assert_eq!(
                         command.targets.len(),
                         1,
-                        "{template_name}.{preset_name}: `{}` must declare exactly one target, \
-                         because the up-to-date check takes the newest of them",
+                        "{template_name}.{preset_name}: `{}` must declare exactly one target",
                         command.command
                     );
                     checked += 1;

@@ -232,7 +232,7 @@ function setEntries(entries, opts) {
 }
 
 // ---------------------------------------------------------------------------
-// Live mode: the page is served by `golem agent oplog --serve` and loads entries page by page
+// Live mode: the page is served by `golem actor oplog --serve` and loads entries page by page
 // through the server's JSON API, which forwards to the worker service.
 // ---------------------------------------------------------------------------
 async function api(path, params) {

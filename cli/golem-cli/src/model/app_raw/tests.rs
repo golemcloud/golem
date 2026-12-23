@@ -30,6 +30,136 @@ use test_r::test;
 use url::Url;
 
 #[test]
+fn manifest_section_splitting_covers_the_raw_model() {
+    // Keep this exhaustive so every new manifest field needs a splitting decision.
+    let Application {
+        manifest_version,
+        app,
+        package,
+        packages,
+        includes,
+        component_templates,
+        components,
+        agents,
+        tools,
+        custom_commands,
+        clean,
+        http_api,
+        mcp,
+        local_server,
+        environments,
+        version,
+        bridge,
+        config,
+        secret_defaults,
+        retry_policy_defaults,
+        resource_defaults,
+        tool_releases,
+        tool_middleware_releases,
+    } = Application::default();
+    let sections = [
+        (
+            "manifestVersion",
+            serde_json::json!(manifest_version),
+            false,
+        ),
+        ("app", serde_json::json!(app), false),
+        ("package", serde_json::json!(package), false),
+        ("packages", serde_json::json!(packages), true),
+        ("includes", serde_json::json!(includes), false),
+        (
+            "componentTemplates",
+            serde_json::json!(component_templates),
+            true,
+        ),
+        ("components", serde_json::json!(components), true),
+        ("agents", serde_json::json!(agents), true),
+        ("tools", serde_json::json!(tools), true),
+        ("customCommands", serde_json::json!(custom_commands), true),
+        ("clean", serde_json::json!(clean), false),
+        ("httpApi", serde_json::json!(http_api), false),
+        ("mcp", serde_json::json!(mcp), false),
+        ("localServer", serde_json::json!(local_server), false),
+        ("environments", serde_json::json!(environments), true),
+        ("version", serde_json::json!(version), false),
+        ("bridge", serde_json::json!(bridge), false),
+        ("config", serde_json::json!(config), true),
+        ("secretDefaults", serde_json::json!(secret_defaults), true),
+        (
+            "retryPolicyDefaults",
+            serde_json::json!(retry_policy_defaults),
+            true,
+        ),
+        (
+            "resourceDefaults",
+            serde_json::json!(resource_defaults),
+            true,
+        ),
+        ("toolReleases", serde_json::json!(tool_releases), true),
+        (
+            "toolMiddlewareReleases",
+            serde_json::json!(tool_middleware_releases),
+            true,
+        ),
+    ];
+    for name in NAMED_DECLARATION_SECTIONS {
+        assert!(
+            sections.iter().any(|(section, _, _)| section == name),
+            "{name}"
+        );
+    }
+    for (section, value, named) in sections {
+        if named {
+            assert!(value.is_object(), "{section}");
+        }
+        serde_json::from_value::<Application>(serde_json::json!({section: value})).unwrap();
+        let source = format!("{section}: {{first: 1, second: 2}}\n");
+        let documents =
+            crate::app::edit::golem_yaml::split_documents(&source, &[], NAMED_DECLARATION_SECTIONS)
+                .unwrap();
+        let documents = documents
+            .iter()
+            .map(|document| serde_yaml::from_str::<serde_yaml::Value>(document).unwrap())
+            .collect::<Vec<_>>();
+        if named {
+            assert_eq!(documents.len(), 2, "{section}");
+            assert_eq!(documents[0][section]["first"], 1, "{section}");
+            assert!(documents[0][section]["second"].is_null(), "{section}");
+            assert_eq!(documents[1][section]["second"], 2, "{section}");
+        } else {
+            assert_eq!(documents.len(), 1, "{section}");
+            assert_eq!(documents[0][section]["first"], 1, "{section}");
+            assert_eq!(documents[0][section]["second"], 2, "{section}");
+        }
+    }
+    let Mcp {
+        deployments,
+        imports,
+    } = serde_yaml::from_str("{}").unwrap();
+    let HttpApi {
+        deployments: http_deployments,
+    } = serde_yaml::from_str("{}").unwrap();
+    for (section, group, value, independently_sourced) in [
+        ("mcp", "imports", serde_json::json!(imports), true),
+        ("mcp", "deployments", serde_json::json!(deployments), false),
+        (
+            "httpApi",
+            "deployments",
+            serde_json::json!(http_deployments),
+            false,
+        ),
+    ] {
+        serde_json::from_value::<Application>(serde_json::json!({section: {group: value}}))
+            .unwrap();
+        assert_eq!(
+            NESTED_DECLARATION_GROUPS.contains(&(section, Some(group))),
+            independently_sourced,
+            "{section}.{group}"
+        );
+    }
+}
+
+#[test]
 fn processor_config_rejects_config_selection_cycles_in_the_manifest() {
     let manifest = indoc::indoc! {"
         config:

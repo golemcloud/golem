@@ -30,7 +30,7 @@ test("production unit task continues independent binaries, preserves retries and
     await fs.mkdir(join(dir, "src"))
     await fs.writeFile(
       join(dir, "Cargo.toml"),
-      `[workspace]\n[package]\nname="runner-fixture"\nversion="0.0.0"\nedition="2024"\n[dependencies]\ntest-r="=3.0.16"\n[lib]\nharness=false\n`
+      `[workspace]\n[package]\nname="runner-fixture"\nversion="0.0.0"\nedition="2024"\n[dependencies]\ntest-r="=3.0.18"\n[lib]\nharness=false\n`
     )
     await fs.writeFile(
       join(dir, "src/lib.rs"),

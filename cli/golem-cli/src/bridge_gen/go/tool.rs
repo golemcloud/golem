@@ -18,7 +18,9 @@
 //! under an identity type of its own, and each command with the same field-bound spec a Go tool is written with,
 //! mirroring the published metadata. The guest SDK then builds the canonical
 //! input record, invokes through tool RPC and decodes the result exactly as for
-//! a tool declared in Go, so the generator emits no codec:
+//! a tool declared in Go, so the generator emits no codec. Command values also
+//! expose Trigger, Schedule and Invocation, returning typed golem.Invocation
+//! handles through that same runtime:
 //!
 //! ```go
 //! res, err := vcs.Commit.Call(func(a *vcs.CommitArgs) { a.Message = "fix" })
@@ -33,7 +35,7 @@ use super::restriction;
 use super::type_ref::VALUES;
 use super::{GOLEM_PKG, GoBridgeGenerator, TOOL_PKG};
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{command_path, idx_to_usize, synthetic_agent_type};
+use crate::bridge_gen::tool_common::{ToolPlan, synthetic_agent_type};
 use crate::fs;
 use anyhow::{Context, anyhow};
 use camino::Utf8Path;
@@ -45,7 +47,7 @@ use std::collections::BTreeMap;
 
 /// Generates a Go guest TOOL client module.
 pub struct GoToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     inner: GoBridgeGenerator,
@@ -102,8 +104,9 @@ impl GoToolBridgeGenerator {
             .name()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let names = ToolNames::new(&tool)?;
-        let synthetic = synthetic_agent_type(&tool, &tool_name)?;
+        let plan = ToolPlan::new(tool, |index| anyhow!("missing command node {index}"))?;
+        let names = ToolNames::new(&plan)?;
+        let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = GoBridgeGenerator::new_tool_guest(
             synthetic,
             target_path,
@@ -111,7 +114,7 @@ impl GoToolBridgeGenerator {
             names.reserved(),
         )?;
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             inner,
@@ -133,7 +136,8 @@ impl GoToolBridgeGenerator {
     }
 
     fn node(&self, index: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(index)
@@ -168,11 +172,43 @@ impl GoToolBridgeGenerator {
         ));
         writer.blank();
 
+        let (function, function_marker) = self.function_names();
+        writer.line(format!("type {function_marker} = {marker}"));
+        writer.blank();
+        writer.line(format!("var {function} = {TOOL_VAR}"));
+        writer.blank();
+
         for error in &self.names.errors {
             self.write_error(error, &mut writer)?;
         }
-        self.write_node(0, &mut writer)?;
+        for (index, _, _) in self.plan.preorder() {
+            self.write_node(index, &mut writer)?;
+        }
         Ok(writer.finish(&self.inner.package_name()))
+    }
+
+    fn function_names(&self) -> (String, String) {
+        // Allocate synonyms after every existing declaration, including user
+        // types and their cases, so no existing public identifier moves.
+        let taken = self
+            .names
+            .reserved()
+            .into_iter()
+            .chain(self.inner.named_types().into_iter().map(|(_, name)| name))
+            .chain(self.inner.quantity_units.names())
+            .chain(self.inner.content_markers.names())
+            .chain(self.inner.case_names.values().flatten().cloned())
+            .collect::<Vec<_>>();
+        let reserved = taken.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut names = unique_idents_with_reserved(
+            vec![
+                "Function".to_string(),
+                format!("{}Function", to_exported_ident(&self.tool_name)),
+            ],
+            &reserved,
+        )
+        .into_iter();
+        (names.next().expect("a name"), names.next().expect("a name"))
     }
 
     /// The Go expression a node's children are declared on.
@@ -187,7 +223,7 @@ impl GoToolBridgeGenerator {
     fn write_node(&self, index: usize, writer: &mut GoWriter) -> anyhow::Result<()> {
         let node = self.node(index)?.clone();
         if index != 0 && !node.subcommands.is_empty() {
-            let parent = self.parent_of(index)?;
+            let parent = self.plan.parent_of(index)?;
             writer.line(format!(
                 "var {} = {}.Group({})",
                 self.names.groups[&index],
@@ -202,7 +238,7 @@ impl GoToolBridgeGenerator {
         if node.body.is_some() {
             self.write_command(index, writer)?;
         } else if index != 0 && node.subcommands.is_empty() {
-            let parent = self.parent_of(index)?;
+            let parent = self.plan.parent_of(index)?;
             writer.line(format!(
                 "var _ = {}.Group({})",
                 self.parent_expr(parent),
@@ -210,21 +246,7 @@ impl GoToolBridgeGenerator {
             ));
             writer.blank();
         }
-        for child in &node.subcommands {
-            self.write_node(idx_to_usize(*child)?, writer)?;
-        }
         Ok(())
-    }
-
-    fn parent_of(&self, index: usize) -> anyhow::Result<usize> {
-        for (parent, node) in self.tool.commands.nodes.iter().enumerate() {
-            for child in &node.subcommands {
-                if idx_to_usize(*child)? == index {
-                    return Ok(parent);
-                }
-            }
-        }
-        Err(anyhow!("command node {index} has no parent"))
     }
 
     fn write_globals(&self, index: usize, name: &str, writer: &mut GoWriter) -> anyhow::Result<()> {
@@ -246,7 +268,7 @@ impl GoToolBridgeGenerator {
 
         writer.doc(&format!(
             "{name} holds the global options of {}, which every command below it inherits.",
-            self.label(index)?
+            self.label(index)
         ));
         write_struct(name, &[], &fields, false, writer);
         writer.line(format!(
@@ -271,6 +293,7 @@ impl GoToolBridgeGenerator {
 
         let embedded = self.ancestor_globals(index)?;
         let surfaces = self
+            .plan
             .tool
             .canonical_input_surfaces(index)
             .into_iter()
@@ -309,7 +332,7 @@ impl GoToolBridgeGenerator {
         } else {
             writer.doc(&format!(
                 "{args} holds the arguments of {}.",
-                self.label(index)?
+                self.label(index)
             ));
             write_struct(args, &embedded, &fields, true, writer);
             args.clone()
@@ -317,10 +340,13 @@ impl GoToolBridgeGenerator {
 
         let summary = node.doc.summary.trim();
         writer.doc(&if summary.is_empty() {
-            format!("{var} runs {}.", self.label(index)?)
+            format!("{var} runs {}.", self.label(index))
         } else {
             format!("{var} {}", lower_first(summary))
         });
+        writer.doc(&format!(
+            "{var}.Trigger and {var}.Schedule return typed invocation handles; {var}.Invocation rebuilds a handle from its ID."
+        ));
         let outputs = [("Stdout", &body.stdout), ("Stderr", &body.stderr)]
             .into_iter()
             .filter_map(|(method, spec)| {
@@ -344,7 +370,7 @@ impl GoToolBridgeGenerator {
         let owner = if index == 0 || !node.subcommands.is_empty() {
             self.parent_expr(index)
         } else {
-            self.parent_expr(self.parent_of(index)?)
+            self.parent_expr(self.plan.parent_of(index)?)
         };
         let raises = body
             .errors
@@ -381,7 +407,7 @@ impl GoToolBridgeGenerator {
         let mut chain = vec![index];
         let mut at = index;
         while at != 0 {
-            at = self.parent_of(at)?;
+            at = self.plan.parent_of(at)?;
             chain.push(at);
         }
         chain.reverse();
@@ -391,8 +417,8 @@ impl GoToolBridgeGenerator {
             .collect())
     }
 
-    fn label(&self, index: usize) -> anyhow::Result<String> {
-        Ok(format!("`{}`", command_path(&self.tool, index)?.join(" ")))
+    fn label(&self, index: usize) -> String {
+        format!("`{}`", self.plan.path(index).join(" "))
     }
 
     /// The struct fields and spec bindings of canonical input surfaces.
@@ -406,7 +432,8 @@ impl GoToolBridgeGenerator {
         let mut canonical = Vec::with_capacity(surfaces.len());
         for surface in surfaces {
             canonical.push(
-                self.tool
+                self.plan
+                    .tool
                     .canonical_field_for_surface(command_index, *surface)
                     .with_context(|| format!("unresolved input surface {surface:?}"))?,
             );
@@ -638,12 +665,13 @@ impl GoToolBridgeGenerator {
 }
 
 impl ToolNames {
-    fn new(tool: &Tool) -> anyhow::Result<Self> {
+    fn new(plan: &ToolPlan) -> anyhow::Result<Self> {
+        let tool = &plan.tool;
         let mut commands = Vec::new();
         let mut globals = Vec::new();
         let mut groups = BTreeMap::new();
         for (index, node) in tool.commands.nodes.iter().enumerate() {
-            let path = command_path(tool, index)?;
+            let path = plan.reachable_path(index)?;
             let stem = if index == 0 {
                 "Root".to_string()
             } else {
@@ -915,14 +943,41 @@ fn unit(writer: &mut GoWriter) -> String {
 mod tests {
     use super::{GoToolBridgeGenerator, go_kebab};
     use camino::Utf8Path;
-    use golem_common::schema::graph::SchemaGraph;
+    use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef};
+    use golem_common::schema::metadata::TypeId;
     use golem_common::schema::schema_type::SchemaType;
-    use golem_common::schema::tool::{CommandNode, CommandTree, Doc, Globals, Tool};
+    use golem_common::schema::tool::{
+        CommandBody, CommandNode, CommandTree, Doc, Globals, Positionals, ResultSpec, Tool,
+    };
     use test_r::test;
 
     #[test]
-    fn presented_tool_generation_keeps_rpc_lookup_identity() {
-        let tool = Tool {
+    fn mixed_group_embeds_globals_in_ancestor_order_even_when_the_leaf_precedes_it() {
+        use crate::bridge_gen::tool_test_fixture::{body, grep_tool, node};
+        use golem_common::schema::tool::CommandIndex;
+
+        let mut tool = grep_tool();
+        let mut group = node("edit");
+        group.body = Some(body());
+        group.subcommands = vec![CommandIndex(1)];
+        let root = &mut tool.commands.nodes[0];
+        group.globals.flags = std::mem::take(&mut root.globals.flags);
+        root.subcommands = vec![CommandIndex(2)];
+        tool.commands.nodes.push(group);
+        let generator = GoToolBridgeGenerator::new(tool, Utf8Path::new("grep"), true).unwrap();
+        let source = generator.client_file().unwrap();
+        for expected in [
+            "type EditArgs struct {\n\tRootGlobals\n\tEditGlobals\n}",
+            "type EditReplaceArgs struct {\n\tRootGlobals\n\tEditGlobals\n\tPattern",
+            "var Edit = editGroup.Body[",
+            "var EditReplace = editGroup.OutputCommand[",
+        ] {
+            assert!(source.contains(expected), "missing {expected}:\n{source}");
+        }
+    }
+
+    fn tool_schema() -> Tool {
+        Tool {
             version: "1".to_string(),
             requires_filesystem: false,
             http_mount: None,
@@ -945,7 +1000,12 @@ mod tests {
                 defs: vec![],
                 root: SchemaType::record(vec![]),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn presented_tool_generation_keeps_rpc_lookup_identity() {
+        let tool = tool_schema();
         let dir = tempfile::TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();
         let mut generator = GoToolBridgeGenerator::new_with_rpc_tool_name(
@@ -965,6 +1025,12 @@ mod tests {
             client.contains("tool.DefineToolClient[PresentedSearchTool](\"lookup-tool\")"),
             "{client}"
         );
+        assert!(client.contains("var Function = Tool"), "{client}");
+        assert!(
+            client.contains("type PresentedSearchFunction = PresentedSearchTool"),
+            "{client}"
+        );
+        assert_eq!(client.matches("tool.DefineToolClient[").count(), 1);
         assert!(!client.contains("(\"presented-search\")"), "{client}");
         for file in ["client.go", "types.go", "registry.go"] {
             let source = std::fs::read_to_string(target.join(file)).unwrap();
@@ -978,6 +1044,57 @@ mod tests {
             module.contains("module golem.local/bridge/lookup-tool-tool-guest-client"),
             "{module}"
         );
+    }
+
+    #[test]
+    fn function_synonyms_do_not_rename_user_types() {
+        for user_name in ["Function", "PresentedSearchFunction"] {
+            let mut tool = tool_schema();
+            let id = TypeId::new(user_name);
+            tool.schema.defs.push(SchemaTypeDef {
+                id: id.clone(),
+                name: Some(user_name.to_string()),
+                body: SchemaType::record_from_fields([("value", SchemaType::string())]),
+            });
+            tool.commands.nodes[0].body = Some(CommandBody {
+                positionals: Positionals::default(),
+                options: vec![],
+                flags: vec![],
+                constraints: vec![],
+                stdin: None,
+                stdout: None,
+                stderr: None,
+                result: Some(ResultSpec {
+                    type_: SchemaType::ref_to(id),
+                    doc: tool.commands.nodes[0].doc.clone(),
+                    formatters: vec![],
+                    default_formatter: String::new(),
+                }),
+                errors: vec![],
+                annotations: None,
+                prompt_hint: None,
+            });
+            let generator =
+                GoToolBridgeGenerator::new(tool, Utf8Path::new("unused"), true).unwrap();
+            let client = generator.client_file().unwrap();
+            let types = generator.inner.types_file().unwrap();
+            assert!(
+                types.contains(&format!("type {user_name} struct")),
+                "{types}"
+            );
+            let (function, marker) = generator.function_names();
+            if user_name == "Function" {
+                assert_eq!(function, "Function2");
+                assert!(client.contains("var Function2 = Tool"), "{client}");
+            } else {
+                assert_eq!(marker, "PresentedSearchFunction2");
+                assert!(
+                    client.contains("type PresentedSearchFunction2 = PresentedSearchTool"),
+                    "{client}"
+                );
+            }
+            assert!(client.contains("var Root = Tool."), "{client}");
+        }
     }
 
     #[test]

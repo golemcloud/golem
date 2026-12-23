@@ -1,35 +1,35 @@
 ---
 name: golem-call-another-agent-ts
-description: "Calling another agent and awaiting the result in a TypeScript Golem project. Use when the user asks about agent-to-agent RPC, calling remote agents, or inter-component communication."
+description: "Calling another actor (agent) and awaiting the result in a TypeScript Golem project. Use when the user asks about actor-to-actor RPC, calling remote actors, or inter-component communication."
 ---
 
-# Calling Another Agent (TypeScript)
+# Calling Another Actor (TypeScript)
 
-There are two typed RPC APIs. Use a definition's `.client` when both agents are defined in the
+There are two typed RPC APIs. Use a definition's `.client` when both actors are defined in the
 same component. Use a generated guest client when the target is in another
 component (including a component written in another language).
 
 ## Same Component: Definition Client
 
-The `.upsert` examples below target durable agents. Ephemeral definitions have only
+The `.upsert` examples below target durable actors. Ephemeral definitions have only
 `upsert`; each call runs on a new one-shot instance. Awaited ephemeral calls return
 `{ metadata, value }`; for a declared result inspect `response.value.isErr()`, not
 `response.isErr()`.
 
-Use the `.client` attached to the agent's **definition** (the value returned by
-`defineAgent`), then call `.upsert` with the target agent's **id record**:
+Use the `.client` attached to the actor's **definition** (the value returned by
+`defineAgent`), then call `.upsert` with the target actor's **id record**:
 
 ```typescript
 import { Counter } from './counter-agent.js';
 
-// Get a handle to the keyed agent of this id record.
-const c1 = Counter.client.upsert({ name: 'my-counter' });
+// Get a handle to the keyed actor of this id record.
+const c1 = await Counter.client.upsert({ name: 'my-counter' });
 ```
 
-The id argument is the record declared in the target agent's `id: { … }` (for a
+The id argument is the record declared in the target actor's `id: { … }` (for a
 `Counter` with `id: { name: z.string() }`, that is `{ name: 'my-counter' }`).
-The `Type(params)` text of the id record is the agent's **key**. `upsert` creates
-the keyed agent when it is missing and returns after its initialization. If it
+The `Type(params)` text of the id record is the actor's **key**. `upsert` creates
+the keyed actor when it is missing and returns after its initialization. If it
 already exists, you get a handle to the existing instance without rerunning its
 constructor.
 
@@ -41,19 +41,19 @@ const count = await c1.increment();          // input: {}
 const next = await c1.add({ by: 5 });        // input: { by: z.number() }
 ```
 
-The calling agent **blocks** until the target agent processes the request and
+The calling actor **blocks** until the target actor processes the request and
 returns. This is the standard RPC pattern. Invocation or transport failures can
 throw a `RemoteCallError`. A declared `s.result(ok, err)` is instead decoded as an
 ordinary `Result` return value, including `Result.err`; inspect it with `.isErr()`
 and `.unwrapErr()` rather than catching it as an RPC failure.
 
-## Agents Without a Key
+## Actors Without a Key
 
-For durable agents, `await Def.client.create(id)` creates a new agent with a new agent
-ID (a UUID) and no key, even when another agent has the same id record. Read its ID
+For durable actors, `await Def.client.create(id)` creates a new actor with a new actor
+ID (a UUID) and no key, even when another actor has the same id record. Read its ID
 with `await client.agentId()`, save it, and reconnect later with
-`Def.client.getById(agentId)`. `getById` never creates an agent: an unknown ID
-throws a `not-found` `RemoteCallError`. See the
+`await Def.client.getById(agentId)`. `getById` never creates an actor: an unknown ID
+rejects with a `not-found` `RemoteCallError`. See the
 `golem-multi-instance-agent-ts` skill.
 
 ## Different Component: Generated Guest Client
@@ -97,14 +97,14 @@ The generated package is
 ```
 
 Import that alias. Generated constructors flatten the target's id fields into
-parameters rather than taking an id record. Durable agents have static `upsert`,
-`create`, and `getById`; ephemeral agents have only `upsert`. This example targets a
-durable agent:
+parameters rather than taking an id record. Durable actors have static `upsert`,
+`create`, and `getById`; ephemeral actors have only `upsert`. This example targets a
+durable actor:
 
 ```typescript
 import { CounterAgent } from 'counter-agent-guest-client';
 
-const counter = CounterAgent.upsert('my-counter');
+const counter = await CounterAgent.upsert('my-counter');
 const count = await counter.increment();
 
 const triggered = await counter.increment.trigger();

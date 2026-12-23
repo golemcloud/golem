@@ -170,7 +170,7 @@ pub(super) fn invocation_ancestors_to_wit(
     value
         .iter()
         .map(|(agent_id, invocations)| oplog::AgentAncestors {
-            agent_id: (*agent_id).into(),
+            agent_id: golem_component_host::agent::encode_agent_id(*agent_id),
             invocations: invocations
                 .iter()
                 .map(|invocation| match invocation {
@@ -192,7 +192,7 @@ pub(super) fn invocation_ancestors_from_wit(
     value
         .into_iter()
         .flat_map(|agent| {
-            let agent_id = golem_common::model::AgentId::from(agent.agent_id);
+            let agent_id = golem_component_host::agent::decode_agent_id(agent.agent_id);
             agent.invocations.into_iter().map(move |invocation| {
                 (
                     agent_id,
@@ -218,7 +218,7 @@ pub(super) fn public_agent_ancestors_to_wit(
     value
         .into_iter()
         .map(|agent| oplog::AgentAncestors {
-            agent_id: agent.agent_id.into(),
+            agent_id: golem_component_host::agent::encode_agent_id(agent.agent_id),
             invocations: agent
                 .invocation_ids
                 .into_iter()

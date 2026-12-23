@@ -27,8 +27,9 @@ async fn provider_handles(providers: &str) -> Result<Vec<GuestSecretHandle>, Str
     let mut handles = Vec::new();
     for provider in providers.split(',') {
         let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
-        let client =
-            SecretHandleAgentClient::get_by_id(&id.into()).map_err(|error| error.to_string())?;
+        let client = SecretHandleAgentClient::get_by_id(&id.into())
+            .await
+            .map_err(|error| error.to_string())?;
         handles = client
             .secret_handles(handles)
             .await
@@ -45,19 +46,19 @@ async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    handles
-        .into_iter()
-        .map(|handle| {
-            let value = handle
-                .with_handle(|handle| {
-                    golem_rust::bindings::golem::secrets::reveal::reveal(handle, &expected)
-                })
-                .ok_or_else(|| "secret handle was transferred".to_string())?
+    let mut values = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let borrowed = handle
+            .borrow_handle()
+            .ok_or_else(|| "secret handle was transferred".to_string())?;
+        let value =
+            golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected.clone())
+                .await
                 .map_err(|error| format!("{error:?}"))?;
-            let value = decode_schema_value(value).map_err(|error| error.to_string())?;
-            String::from_value(&value).map_err(|error| error.to_string())
-        })
-        .collect()
+        let value = decode_schema_value(value).map_err(|error| error.to_string())?;
+        values.push(String::from_value(&value).map_err(|error| error.to_string())?);
+    }
+    Ok(values)
 }
 
 /// Disguises the first provider handle and sends a GET to each comma-separated URL with the
@@ -361,6 +362,7 @@ impl OplogProcessorGuest for OplogProcessorComponent {
             indexed_entries,
             metadata.component_revision,
         )
+        .await
         .unwrap();
         for (oplog_index, entry) in oplog_indexes
             .iter()
@@ -417,6 +419,10 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                         caller_roles(&process_params.caller),
                     ),
                     AgentInvocation::ManualUpdate(_) => ("manual-update".to_string(), None),
+                    AgentInvocation::WebhookDelivery(delivery_params) => (
+                        "webhook-delivery".to_string(),
+                        caller_roles(&delivery_params.caller),
+                    ),
                 };
                 CURRENT_INVOCATIONS.with(|ci| {
                     ci.borrow_mut().insert(

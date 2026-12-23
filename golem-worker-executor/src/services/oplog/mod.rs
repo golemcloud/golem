@@ -15,6 +15,7 @@
 use crate::durable_host::durable_stream::SessionError;
 use crate::metrics::oplog::record_oplog_epoch_fence;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::indexed::{
@@ -30,7 +31,6 @@ use desert_rust::BinaryCodec;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::base_model::InvocationAncestors;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::InvocationWalletPin;
 use golem_common::model::component::ComponentRevision;
@@ -50,10 +50,12 @@ use golem_common::model::{
     AgentMetadata, AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation,
     OwnedAgentId, ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
 };
-use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use serde::{Deserialize, Serialize};
 
 pub use ephemeral::EphemeralOplog;
@@ -430,6 +432,17 @@ pub trait OplogService: Debug + Send + Sync {
         payload_id: PayloadId,
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String>;
+
+    /// Deletes the external payload `payload_id` of the agent, which no entry refers to.
+    async fn delete_raw_payload(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _payload_id: PayloadId,
+        _md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        Err("this oplog service keeps no external payloads".to_string())
+    }
 
     async fn download_raw_payload_classified(
         &self,
@@ -866,6 +879,20 @@ pub trait Oplog: Any + Debug + Send + Sync {
         level: CommitLevel,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError>;
 
+    /// Settles writes admitted before this barrier, even after fencing or retirement. Success
+    /// proves that this writer can no longer persist those writes, not that they were stored.
+    /// Inspect persisted history through the outer service to resolve an uncertain receipt.
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        if let Some(inner) = self.inner() {
+            inner.settle_pending_writes().await
+        } else {
+            self.commit(CommitLevel::Always)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    }
+
     /// Registers the callback that the leaf oplog calls after it committed entries by itself.
     /// The owner then collects the entries with [`CommitLevel::ReportOnly`]. A new registration
     /// replaces the earlier one.
@@ -978,6 +1005,19 @@ pub trait Oplog: Any + Debug + Send + Sync {
         self.download_raw_payload(payload_id, md5_hash)
             .await
             .map_err(|message| RawOplogPayloadDownloadError::Backend(anyhow::Error::msg(message)))
+    }
+
+    /// Deletes the external payload `payload_id`, which this oplog uploaded and which no entry
+    /// refers to. A wrapper deletes through its inner oplog.
+    async fn delete_raw_payload(
+        &self,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        match self.inner() {
+            Some(inner) => inner.delete_raw_payload(payload_id, md5_hash).await,
+            None => Err("this oplog keeps no external payloads".to_string()),
+        }
     }
 
     /// Reserves a reference for a (possibly large) `serialized_request` payload, builds the call's

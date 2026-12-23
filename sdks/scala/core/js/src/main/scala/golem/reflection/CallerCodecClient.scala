@@ -72,12 +72,14 @@ final class AgentClientDefinition[Capability <: AgentClientCapability, Construct
    */
   def getById(agentId: AgentId)(implicit
     canBind: CanBindAgentClient[Capability]
-  ): Either[GolemReflectError, CallerCodecAgentClient] =
+  ): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
     contractName
-      .map(Right(_))
+      .map(name => Future.successful(Right(name)))
       .getOrElse(Transport.typeNameOf(agentId))
-      .flatMap(Transport.getById(_, agentId))
-      .map(new CallerCodecAgentClient(_))
+      .flatMap {
+        case Left(error)     => Future.successful(Left(error))
+        case Right(typeName) => Transport.getById(typeName, agentId).map(_.map(new CallerCodecAgentClient(_)))
+      }
 }
 
 object AgentClientDefinition {
@@ -140,10 +142,12 @@ final class CallerCodecClientFactory[Constructor, Config] private[reflection] (
    * is created when it is missing; every invocation of an ephemeral agent runs
    * on a new one-shot instance.
    */
-  def upsert(input: Constructor): Either[GolemReflectError, CallerCodecAgentClient] =
-    encodeConstructor(input)
-      .flatMap(Transport.upsert(definition.contractName.get, _))
-      .map(new CallerCodecAgentClient(_))
+  def upsert(input: Constructor): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
+    encodeConstructor(input) match {
+      case Left(error)    => Future.successful(Left(error))
+      case Right(payload) =>
+        Transport.upsert(definition.contractName.get, payload).map(_.map(new CallerCodecAgentClient(_)))
+    }
 
   /**
    * Creates a durable agent. With `keyed`, it is the keyed agent of the
@@ -172,10 +176,12 @@ final class CallerCodecClientFactory[Constructor, Config] private[reflection] (
     }
 
   /** See [[AgentClientDefinition.getById]]. */
-  def getById(agentId: AgentId): Either[GolemReflectError, CallerCodecAgentClient] =
-    requireDurable("getById")
-      .flatMap(_ => Transport.getById(definition.contractName.get, agentId))
-      .map(new CallerCodecAgentClient(_))
+  def getById(agentId: AgentId): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
+    requireDurable("getById") match {
+      case Left(error) => Future.successful(Left(error))
+      case Right(_)    =>
+        Transport.getById(definition.contractName.get, agentId).map(_.map(new CallerCodecAgentClient(_)))
+    }
 
   private def createWithOverrides(
     input: Constructor,

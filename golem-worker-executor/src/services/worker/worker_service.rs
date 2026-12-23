@@ -219,6 +219,7 @@ impl WorkerService for DefaultWorkerService {
                         total_linear_memory_size: initial_total_linear_memory_size,
                         active_plugins: initial_active_plugins,
                         invocation_results: self.config.invocation_results.membership(),
+                        finished_targets: self.config.invocation_results.finished_targets(),
                         export_fork_admissions: golem_common::model::ExportForkAdmissions {
                             owner_fingerprint: Some(AgentFingerprint(instance_id)),
                             ..Default::default()
@@ -286,13 +287,15 @@ impl WorkerService for DefaultWorkerService {
                             }
                         };
 
-                        // The persisted result index is a cache of the same oplog, so it goes
-                        // with the status it was caught up to and is rebuilt from the oplog.
-                        // Ephemeral agents have no persisted index. A cold read writes no status:
+                        // The persisted result index and the webhook and promise index are caches
+                        // of the same oplog, so they go with the status they were caught up to and
+                        // are rebuilt from the oplog. Ephemeral agents have no persisted index. A cold read writes no status:
                         // an archived agent keeps none, and a worker that loads writes it with
                         // its first flush.
                         if agent_mode != AgentMode::Ephemeral {
                             self.clear_invocation_result_index(owned_agent_id, fingerprint)
+                                .await?;
+                            self.clear_webhook_and_promise_index(owned_agent_id, fingerprint)
                                 .await?;
                         }
                         status_is_cached = false;
@@ -443,10 +446,13 @@ impl WorkerService for DefaultWorkerService {
         fingerprint: AgentFingerprint,
     ) -> Result<(), WorkerExecutorError> {
         record_worker_call("remove_cached_status");
-        // The result index is part of the status cache. Besides deletion, the cached status is
-        // removed when the oplog is fully archived, so that an archived agent keeps nothing in
-        // primary storage; the index goes with it and is rebuilt from the oplog on next access.
+        // The result index and the webhook and promise index are part of the status cache.
+        // Besides deletion, the cached status is removed when the oplog is fully archived, so
+        // that an archived agent keeps nothing in primary storage; the indexes go with it and are
+        // rebuilt from the oplog on next access.
         self.clear_invocation_result_index(owned_agent_id, fingerprint)
+            .await?;
+        self.clear_webhook_and_promise_index(owned_agent_id, fingerprint)
             .await?;
         self.remove_split_status(
             owned_agent_id,
@@ -869,6 +875,260 @@ impl WorkerService for DefaultWorkerService {
         Ok(InvocationResultIndexLookup::Found(value.position))
     }
 
+    async fn catch_up_webhook_and_promise_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        status: &AgentStatusRecord,
+    ) -> Result<(), WorkerExecutorError> {
+        // An ephemeral agent keeps every finished webhook and promise in its status.
+        if agent_mode == AgentMode::Ephemeral {
+            return Ok(());
+        }
+
+        let lock = self.invocation_result_index_lock(owned_agent_id);
+        let _guard = lock.inner.lock().await;
+        let namespace = Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint);
+        let status_generation = status.invocation_results.revert_generation();
+        let retention = self
+            .oplog_service
+            .retention(owned_agent_id, agent_mode)
+            .await?;
+        'reload: loop {
+            let values = self
+                .key_value_storage
+                .with_entity("worker", "read_webhook_and_promise_index", "metadata")
+                .get_many_raw(
+                    namespace.clone(),
+                    vec![
+                        WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
+                        WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD.to_string(),
+                    ]
+                    .into(),
+                )
+                .await
+                .map_err(WorkerExecutorError::runtime)?;
+            let observed = values[0].as_deref().map(<[u8]>::to_vec);
+            let persisted = observed
+                .as_deref()
+                .map(decode::<WebhookAndPromiseIndexMetadata>)
+                .transpose();
+            let persisted_open = values[1]
+                .as_deref()
+                .map(decode::<OpenWebhooksAndPromises>)
+                .transpose();
+            let (mut metadata, mut expected, mut open) = match (persisted, persisted_open) {
+                (Ok(Some(metadata)), _) if metadata.revert_generation > status_generation => {
+                    return Ok(());
+                }
+                (Ok(Some(metadata)), Ok(open))
+                    if metadata.revert_generation == status_generation =>
+                {
+                    (metadata, observed, open.unwrap_or_default())
+                }
+                // A missing index, an index of an older revert generation, or a field that
+                // does not decode: start again from the beginning of the oplog. Every write
+                // of the index sets its metadata, so the compare-and-set below fails when the
+                // index changed after the read.
+                _ => {
+                    let metadata = WebhookAndPromiseIndexMetadata {
+                        covered_through: OplogIndex::NONE,
+                        revert_generation: status_generation,
+                    };
+                    let encoded = serialize(&metadata).map_err(WorkerExecutorError::runtime)?;
+                    let fields = self
+                        .key_value_storage
+                        .with("worker", "reset_webhook_and_promise_index")
+                        .keys(namespace.clone())
+                        .await
+                        .map_err(WorkerExecutorError::runtime)?;
+                    let deletions: Vec<&str> = fields
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|field| *field != WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD)
+                        .collect();
+                    let installed = self
+                        .key_value_storage
+                        .with_entity("worker", "reset_webhook_and_promise_index", "metadata")
+                        .compare_and_mutate_many_raw(
+                            namespace.clone(),
+                            WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD,
+                            observed.as_deref(),
+                            &[(WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD, encoded.as_slice())],
+                            &deletions,
+                            DERIVED_CACHE_EXPIRY,
+                        )
+                        .await
+                        .inspect_err(|_| {
+                            record_derived_cache_publication_failed("webhook_and_promise_index");
+                        })
+                        .map_err(WorkerExecutorError::runtime)?;
+                    if !installed {
+                        continue 'reload;
+                    }
+                    (metadata, Some(encoded), OpenWebhooksAndPromises::default())
+                }
+            };
+
+            // The fold needs every entry after the covered index except the `Create` entry,
+            // which it ignores. When the oplog no longer keeps one of them, the catch-up fails as
+            // expired: a fold from the retained start would miss the creation of a target that
+            // finishes in the retained oplog, and the index would answer the target as unknown.
+            let needed = metadata
+                .covered_through
+                .next()
+                .max(OplogIndex::INITIAL.next());
+            if needed <= status.oplog_idx {
+                retention.check_agent_from(&owned_agent_id.agent_id, needed)?;
+            }
+            while let Some(chunk) = retention.chunk(
+                metadata.covered_through.next(),
+                status.oplog_idx,
+                self.config
+                    .invocation_results
+                    .physical_index_catch_up_chunk_size,
+            ) {
+                let start = chunk.start;
+                let entries = self
+                    .oplog_service
+                    .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                    .await?;
+                let Some(last) = entries.keys().max().copied() else {
+                    return Err(WorkerExecutorError::runtime(format!(
+                        "failed to advance the webhook and promise index for {owned_agent_id}: oplog range starting at {start} was empty"
+                    )));
+                };
+                // A failed compare-and-set reloads the index, so the fold moves the open state
+                // and the coverage without a copy.
+                let folded = fold_finished_webhooks_and_promises(
+                    &mut open,
+                    &status.deleted_regions,
+                    &entries,
+                );
+                metadata.covered_through = last;
+
+                let mut fields = Vec::with_capacity(
+                    folded.finished.len() + folded.closed_after_finish.len() + 2,
+                );
+                for record in &folded.finished {
+                    fields.push((
+                        finished_target_field(record.number),
+                        serialize(record).map_err(WorkerExecutorError::runtime)?,
+                    ));
+                }
+                for number in folded.closed_after_finish {
+                    fields.push((
+                        closed_webhook_field(number),
+                        serialize(&()).map_err(WorkerExecutorError::runtime)?,
+                    ));
+                }
+                if folded.open_changed {
+                    fields.push((
+                        WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD.to_string(),
+                        serialize(&open).map_err(WorkerExecutorError::runtime)?,
+                    ));
+                }
+                let encoded = serialize(&metadata).map_err(WorkerExecutorError::runtime)?;
+                fields.push((
+                    WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
+                    encoded,
+                ));
+                let pairs: Vec<(&str, &[u8])> = fields
+                    .iter()
+                    .map(|(field, value)| (field.as_str(), value.as_slice()))
+                    .collect();
+                let updated = self
+                    .key_value_storage
+                    .with_entity(
+                        "worker",
+                        "advance_webhook_and_promise_index",
+                        "finished_target",
+                    )
+                    .compare_and_mutate_many_raw(
+                        namespace.clone(),
+                        WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD,
+                        expected.as_deref(),
+                        &pairs,
+                        &[],
+                        DERIVED_CACHE_EXPIRY,
+                    )
+                    .await
+                    .inspect_err(|_| {
+                        record_derived_cache_publication_failed("webhook_and_promise_index");
+                    })
+                    .map_err(WorkerExecutorError::runtime)?;
+                if !updated {
+                    continue 'reload;
+                }
+                expected = fields.pop().map(|(_, value)| value);
+            }
+
+            return Ok(());
+        }
+    }
+
+    async fn lookup_webhook_and_promise_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        status: &AgentStatusRecord,
+        number: u64,
+    ) -> Result<FinishedTargetLookup, String> {
+        let namespace = Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint);
+        let values = self
+            .key_value_storage
+            .with_entity(
+                "worker",
+                "lookup_webhook_and_promise_index",
+                "finished_target",
+            )
+            .get_many_raw(
+                namespace.clone(),
+                vec![
+                    WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
+                    finished_target_field(number),
+                    closed_webhook_field(number),
+                ]
+                .into(),
+            )
+            .await?;
+        // Metadata that is missing or does not decode is a miss of the derived index: the next
+        // catch-up rebuilds it from the oplog.
+        let Some(Ok(metadata)) = values[0]
+            .as_deref()
+            .map(decode::<WebhookAndPromiseIndexMetadata>)
+        else {
+            return Ok(FinishedTargetLookup::Incomplete);
+        };
+        if metadata.revert_generation != status.invocation_results.revert_generation()
+            || metadata.covered_through < status.oplog_idx
+        {
+            return Ok(FinishedTargetLookup::Incomplete);
+        }
+
+        let Some(value) = values[1].as_deref() else {
+            return Ok(FinishedTargetLookup::DefinitiveMiss);
+        };
+        let Ok(mut record) = decode::<FinishedTargetRecord>(value) else {
+            // A field that does not decode makes the whole index suspect: the next catch-up
+            // rebuilds it from the oplog.
+            self.invalidate_webhook_and_promise_index(&namespace, values[0].as_deref())
+                .await?;
+            return Ok(FinishedTargetLookup::Incomplete);
+        };
+        // Only a `Revert` entry adds a deleted region, and it also changes the revert generation,
+        // so the index of this generation was folded with the deleted regions of `status`. Its
+        // records are final, also one finished at a deleted entry, such as a used webhook whose
+        // last delivery lost its start to a revert.
+        if values[2].is_some()
+            && let FinishedTarget::Webhook(webhook) = &mut record.target
+        {
+            webhook.state = WebhookState::Closed;
+        }
+        Ok(FinishedTargetLookup::Found(record))
+    }
+
     async fn resolve_agent_identity(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -1016,51 +1276,23 @@ impl WorkerService for DefaultWorkerService {
             return Ok(());
         }
 
-        let shard_assignment = self
-            .shard_service
-            .current_assignment()
-            .expect("sharding assignment is not ready");
-
-        let shard_id =
-            ShardId::from_agent_id(&owned_agent_id.agent_id, shard_assignment.number_of_shards);
-        let running_worker = RunningWorker {
-            owned_agent_id: owned_agent_id.clone(),
-            fingerprint,
-        };
-
         if Self::should_track_for_assignment_recovery(status_value) {
-            debug!("Adding worker to the set of running workers in shard {shard_id}");
-
-            self.key_value_storage
-                .with_entity("worker", "add", "agent_id")
-                .add_to_set(
-                    KeyValueStorageNamespace::RunningWorkers,
-                    &Self::running_in_shard_key(&shard_id),
-                    &running_worker,
-                )
+            self.add_running_worker(owned_agent_id, fingerprint, "add")
                 .await
-                .map_err(|err| {
-                    format!(
-                        "failed to add worker to the set of running workers per shard ids on KV storage: {err}"
-                    )
-                })
         } else {
-            debug!("Removing worker from the set of running workers in shard {shard_id}");
-
-            self.key_value_storage
-                .with_entity("worker", "remove", "agent_id")
-                .remove_from_set(
-                    KeyValueStorageNamespace::RunningWorkers,
-                    &Self::running_in_shard_key(&shard_id),
-                    &running_worker,
-                )
+            self.remove_running_worker(owned_agent_id, fingerprint)
                 .await
-                .map_err(|err| {
-                    format!(
-                        "failed to remove worker from the set of running worker ids per shard on KV storage: {err}"
-                    )
-                })
         }
+    }
+
+    async fn track_for_assignment_recovery(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), String> {
+        record_worker_call("track_for_assignment_recovery");
+        self.add_running_worker(owned_agent_id, fingerprint, "add_before_commit")
+            .await
     }
 
     async fn remove_if_stale(

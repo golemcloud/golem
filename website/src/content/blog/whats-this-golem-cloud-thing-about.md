@@ -363,8 +363,8 @@ Sometimes a parent agent decides at runtime which sub-agents and tools a task ne
 ```typescript
 import { getAllAgentTypes, getReflectedAgentType } from "@golemcloud/golem-ts-sdk";
 
-const available = getAllAgentTypes();
-const counterType = getReflectedAgentType("CounterAgent");
+const available = await getAllAgentTypes();
+const counterType = await getReflectedAgentType("CounterAgent");
 const schema = counterType!.method("add")!.input.toJsonSchema();
 const result = await counterType!.client.get({ name: "main" }).method("add").invoke({ by: 5 });
 ```

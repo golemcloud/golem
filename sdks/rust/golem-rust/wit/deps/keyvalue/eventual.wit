@@ -29,7 +29,7 @@ interface eventual {
 	/// bucket, it returns `Ok(none)`. 
 	///
 	/// If any other error occurs, it returns an `Err(error)`.
-	get: func(bucket: borrow<bucket>, key: key) -> result<option<incoming-value>, error>;
+	get: async func(bucket: borrow<bucket>, key: key) -> result<option<incoming-value>, error>;
 
 	/// Set the value associated with the key in the bucket. If the key already
 	/// exists in the bucket, it overwrites the value.
@@ -37,14 +37,14 @@ interface eventual {
 	/// If the key does not exist in the bucket, it creates a new key-value pair.
 	/// 
 	/// If any other error occurs, it returns an `Err(error)`.
-	set: func(bucket: borrow<bucket>, key: key, outgoing-value: borrow<outgoing-value>) -> result<_, error>;
+	set: async func(bucket: borrow<bucket>, key: key, outgoing-value: borrow<outgoing-value>) -> result<_, error>;
 
 	/// Delete the key-value pair associated with the key in the bucket.
 	/// 
 	/// If the key does not exist in the bucket, it does nothing.
 	///
 	/// If any other error occurs, it returns an `Err(error)`.
-	delete: func(bucket: borrow<bucket>, key: key) -> result<_, error>;
+	delete: async func(bucket: borrow<bucket>, key: key) -> result<_, error>;
 
 	/// Check if the key exists in the bucket.
 	/// 
@@ -52,5 +52,5 @@ interface eventual {
 	/// not exist in the bucket, it returns `Ok(false)`.
 	/// 
 	/// If any other error occurs, it returns an `Err(error)`.
-	exists: func(bucket: borrow<bucket>, key: key) -> result<bool, error>;
+	exists: async func(bucket: borrow<bucket>, key: key) -> result<bool, error>;
 }

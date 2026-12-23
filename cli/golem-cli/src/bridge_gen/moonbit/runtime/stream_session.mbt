@@ -106,7 +106,6 @@ priv struct LiveStreamSession {
   agent_id : AgentId
   idempotency_key : String
   inputs : Array[InputRegistration]
-  input_channels : Map[String, UInt32]
   input_tokens : Map[String, InputRegistration]
   mut next_input_index : Int32
   input_replay_bytes : Ref[Int32]
@@ -596,7 +595,6 @@ async fn resume_session(
   session.socket = socket
   session.socket_write.release()
   session.attempt_id = attempt_id
-  session.input_channels.clear()
   session.output_channels.clear()
   for input in session.inputs {
     input.channel = None
@@ -1001,22 +999,6 @@ fn validate_object_fields(
 }
 
 ///|
-fn channel_is_installed(session : LiveStreamSession, channel : UInt32) -> Bool {
-  let mut found = false
-  session.input_channels.each((_, installed) => {
-    if installed == channel {
-      found = true
-    }
-  })
-  session.output_channels.each((_, installed) => {
-    if installed == channel {
-      found = true
-    }
-  })
-  found
-}
-
-///|
 fn stable_mapping_count(session : LiveStreamSession) -> Int32 {
   let mut count = 0
   session.input_tokens.each((_, _) => count += 1)
@@ -1142,7 +1124,7 @@ async fn install_mappings(
     if channel == 0U {
       raise BridgeError("invalid-channel: channel is outside the u32 range")
     }
-    if channels.contains(channel) || channel_is_installed(session, channel) {
+    if channels.contains(channel) {
       raise BridgeError("invalid-channel: duplicate channel mapping")
     }
     channels[channel] = true
@@ -1151,12 +1133,35 @@ async fn install_mappings(
       raise BridgeError("stream-conflict: invalid or duplicate stream token")
     }
     tokens[token] = true
+    let direction = expect_string(get_field(mapping, "direction"))
+    session.input_tokens.each((installed_token, input) => {
+      if input.channel is Some(installed) {
+        if installed == channel &&
+          (installed_token != token || direction != "input") {
+          raise BridgeError("stream-conflict: stream channel rebound")
+        }
+        if installed_token == token && installed != channel {
+          raise BridgeError(
+            "stream-conflict: stream token received two channels",
+          )
+        }
+      }
+    })
+    session.output_channels.each((installed_token, installed) => {
+      if installed == channel &&
+        (installed_token != token || direction != "output") {
+        raise BridgeError("stream-conflict: stream channel rebound")
+      }
+      if installed_token == token && installed != channel {
+        raise BridgeError("stream-conflict: stream token received two channels")
+      }
+    })
     let known_token = session.input_tokens.contains(token) ||
       session.output_queues.contains(token)
     if !known_token && stable_mapping_count(session) >= 4096 {
       raise BridgeError("resource-exhausted: too many stream mappings")
     }
-    match expect_string(get_field(mapping, "direction")) {
+    match direction {
       "input" => {
         let high_water = expect_object(get_field(mapping, "inputHighWater"))
         validate_object_fields(high_water, ["sequence", "terminal"], ["outcome"])
@@ -1185,7 +1190,10 @@ async fn install_mappings(
         if input.stream_token is Some(existing) && existing != token {
           raise BridgeError("stream-conflict: input stream token changed")
         }
-        session.input_channels[input.id] = channel
+        if session.input_tokens.get(token) is Some(existing) &&
+          existing.id != input.id {
+          raise BridgeError("stream-conflict: input stream token rebound")
+        }
         session.input_tokens[token] = input
         input.stream_token = Some(token)
         input.channel = Some(channel)
@@ -2305,6 +2313,7 @@ async fn cancel_output(
 }
 
 ///|
+#alias(invoke_streaming_actor)
 pub async fn invoke_streaming_agent(
   context : StreamEncodeContext,
   constructor_codec : PublicValueCodec,
@@ -2387,7 +2396,6 @@ pub async fn invoke_streaming_agent(
     agent_id,
     idempotency_key: accepted_key,
     inputs,
-    input_channels: {},
     input_tokens: {},
     next_input_index: 0,
     input_replay_bytes: context.replay_bytes,

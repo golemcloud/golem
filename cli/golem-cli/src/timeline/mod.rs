@@ -62,6 +62,8 @@ const CALLS: &[&str] = &[
     "golem::rpc::wasm-rpc::invoke_and_await",
     "golem::rpc::wasm-rpc::trigger",
     "golem::rpc::wasm-rpc::schedule",
+    "golem::tool::host::tool-rpc::trigger",
+    "golem::tool::host::tool-rpc::schedule",
     "golem::entity::invoke",
     "golem::tool::mcp::call",
     "http::client::send",
@@ -511,6 +513,11 @@ pub(crate) fn operation(
         I::ProcessOplogEntries(params) => (
             Some(params.invocation_id),
             "process-oplog-entries".to_string(),
+            Some(&params.caller),
+        ),
+        I::WebhookDelivery(params) => (
+            Some(params.invocation_id),
+            format!("webhook-delivery:{}", params.webhook_number),
             Some(&params.caller),
         ),
         I::SaveSnapshot(params) => (None, "save-snapshot".to_string(), Some(&params.caller)),

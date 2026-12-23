@@ -634,6 +634,215 @@ fn durable_stream_session_index_serialization_stays_bounded() {
     );
 }
 
+#[test]
+fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
+    use crate::model::oplog::{
+        AgentError, FinishedResult, OplogEntry, OplogErrorKind, OplogPayload,
+    };
+
+    let key = invocation_id(16);
+    let at = OplogIndex::from_u64(10);
+    let failed = |entity_parent_start_index| OplogEntry::AgentInvocationFailed {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index,
+        invocation_id: key,
+        error: AgentError::Unknown("failed".into()),
+        start_index: OplogIndex::from_u64(2),
+        awaits_settlement: false,
+    };
+    let error = |invocation_id, parent, kind, error| {
+        OplogEntry::error(
+            parent,
+            kind,
+            invocation_id,
+            error,
+            OplogIndex::from_u64(2),
+            None,
+            None,
+            None,
+        )
+    };
+    let success = OplogEntry::AgentInvocationFinished {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: key,
+        result: FinishedResult::Payload(OplogPayload::Inline(Box::new(
+            crate::model::AgentInvocationResult::AgentInitialization,
+        ))),
+        method_name: None,
+        consumed_fuel: 0,
+        component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: false,
+    };
+    let cases = [
+        ("success", success, true, true),
+        ("failure", failed(None), true, false),
+        (
+            "cancel",
+            OplogEntry::cancel_pending_invocation(key, None, None),
+            true,
+            false,
+        ),
+        (
+            "invalid request",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            true,
+            false,
+        ),
+        (
+            "permission denied",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::PermissionDenied("denied".into()),
+            ),
+            true,
+            false,
+        ),
+        (
+            "entity failure",
+            failed(Some(OplogIndex::from_u64(3))),
+            false,
+            false,
+        ),
+        (
+            "entity error",
+            error(
+                Some(key),
+                Some(OplogIndex::from_u64(3)),
+                OplogErrorKind::Invocation,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "retryable root error",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::Unknown("retry".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "unnamed rejection",
+            error(
+                None,
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::PermissionDenied("denied".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "recovery error",
+            error(
+                None,
+                None,
+                OplogErrorKind::Recovery,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            false,
+            false,
+        ),
+    ];
+    for (name, entry, ended, successful) in cases {
+        let mut status = AgentStatusRecord::default();
+        status.durable_stream_sessions.insert(
+            key,
+            DurableStreamSessionStatus {
+                session_key: Some(key),
+                prepared: Some(OplogIndex::from_u64(2)),
+                ..Default::default()
+            },
+        );
+        status
+            .durable_stream_sessions
+            .apply_oplog_entry(at, &entry)
+            .unwrap();
+        let session = status.durable_stream_sessions.get(&key).unwrap();
+        assert_eq!(session.invocation_ended, ended, "{name}");
+        assert_eq!(
+            session.invocation_result,
+            successful.then_some(at),
+            "{name}"
+        );
+        assert_eq!(
+            status.has_pending_stream_session_completion(),
+            ended,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pending_stream_session_completion_requires_unfinished_prepared_session() {
+    use crate::model::oplog::OplogErrorKind;
+
+    let key = invocation_id(17);
+    for (owner, error_kind, ended, result, expected) in [
+        (AgentStatus::Idle, None, false, None, false),
+        (AgentStatus::Idle, None, true, None, true),
+        (
+            AgentStatus::Idle,
+            None,
+            false,
+            Some(OplogIndex::from_u64(3)),
+            true,
+        ),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Invocation),
+            false,
+            None,
+            true,
+        ),
+        (AgentStatus::Exited, None, false, None, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Recovery),
+            false,
+            None,
+            false,
+        ),
+    ] {
+        for prepared in [None, Some(OplogIndex::from_u64(2))] {
+            for finished in [None, Some(OplogIndex::from_u64(4))] {
+                let mut status = AgentStatusRecord {
+                    status: owner,
+                    last_error_kind: error_kind,
+                    ..Default::default()
+                };
+                status.durable_stream_sessions.insert(
+                    key,
+                    DurableStreamSessionStatus {
+                        session_key: Some(key),
+                        prepared,
+                        finished,
+                        invocation_ended: ended,
+                        invocation_result: result,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    status.has_pending_stream_session_completion(),
+                    expected && prepared.is_some() && finished.is_none(),
+                    "owner={owner:?}, kind={error_kind:?}, ended={ended}, result={result:?}, prepared={prepared:?}, finished={finished:?}"
+                );
+            }
+        }
+    }
+}
+
 fn stream_acceptance(key: InvocationId) -> crate::model::durable_stream::StreamSessionAcceptance {
     crate::model::durable_stream::StreamSessionAcceptance {
         public_session_id: key.to_string(),
@@ -1972,6 +2181,75 @@ fn agent_status_record_has_pending_work_for_pending_updates() {
 #[test]
 fn agent_status_record_has_pending_work_is_false_without_pending_queues() {
     assert!(!AgentStatusRecord::default().has_pending_work(Timestamp::now_utc()));
+}
+
+#[test]
+fn needs_start_covers_every_status_and_kind_of_work() {
+    let now = Timestamp::from(10_000);
+    let invocation = |not_before| PendingInvocationRef {
+        ancestors_here: Default::default(),
+        timestamp: Timestamp::from(1_000),
+        not_before,
+        oplog_index: OplogIndex::from_u64(4),
+        idempotency_key: Some(InvocationId::new()),
+        manual_update_target_revision: None,
+        operation: None,
+        caller_waits: false,
+    };
+    let status = |agent_status, never_live, due, not_due, pending_update| {
+        let mut status = AgentStatusRecord {
+            status: agent_status,
+            never_live,
+            ..Default::default()
+        };
+        if due {
+            status.pending_invocations.push(invocation(None));
+        }
+        if not_due {
+            status
+                .pending_invocations
+                .push(invocation(Some(Timestamp::from(20_000))));
+        }
+        if pending_update {
+            status.pending_updates.push_back(PendingUpdateRef {
+                timestamp: Timestamp::from(1_000),
+                oplog_index: OplogIndex::from_u64(5),
+                admission_index: OplogIndex::from_u64(5),
+                target_revision: ComponentRevision::INITIAL,
+                kind: PendingUpdateKind::Automatic,
+            });
+        }
+        status
+    };
+    // (status, without work, with due work)
+    let cases = [
+        (AgentStatus::Running, true, true),
+        (AgentStatus::Idle, false, true),
+        (AgentStatus::Suspended, false, true),
+        (AgentStatus::Interrupted, false, false),
+        (AgentStatus::Retrying, true, true),
+        (AgentStatus::Failed, false, true),
+        (AgentStatus::Exited, false, true),
+        (AgentStatus::Sandboxed, false, true),
+    ];
+
+    for (agent_status, without_work, with_due_work) in cases {
+        let check = |never_live, due, not_due, pending_update, expected| {
+            assert_eq!(
+                status(agent_status, never_live, due, not_due, pending_update).needs_start(now),
+                expected,
+                "{agent_status:?}, never live {never_live}, due invocation {due}, \
+                 invocation not due {not_due}, pending update {pending_update}"
+            );
+        };
+        check(false, false, false, false, without_work);
+        check(false, false, true, false, without_work);
+        check(false, true, false, false, with_due_work);
+        check(false, false, false, true, with_due_work);
+        check(true, false, false, false, false);
+        check(true, true, false, false, false);
+        check(true, false, false, true, true);
+    }
 }
 
 #[test]

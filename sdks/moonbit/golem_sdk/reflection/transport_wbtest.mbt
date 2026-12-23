@@ -23,14 +23,16 @@ test "a failed awaited input encode keeps argument permission cards" {
 
 ///|
 test "connection facades retain constructor schema errors" {
-  let invalid = @model.SchemaValue::S8(128)
-  try Transport::upsert("Counter", invalid) catch {
-    Schema(message) =>
-      assert_true(message.has_prefix("failed to encode constructor value:"))
-    error => fail("expected a schema error, got \{repr(error)}")
-  } noraise {
-    _ => fail("expected constructor encoding to fail before connection")
-  }
+  @test_support.run_async(async fn() {
+    let invalid = @model.SchemaValue::S8(128)
+    try Transport::upsert("Counter", invalid) catch {
+      Schema(message) =>
+        assert_true(message.has_prefix("failed to encode constructor value:"))
+      error => fail("expected a schema error, got \{repr(error)}")
+    } noraise {
+      _ => fail("expected constructor encoding to fail before connection")
+    }
+  })
 }
 
 ///|
@@ -44,8 +46,12 @@ test "a failed reflected tool input encode keeps argument permission cards" {
     },
     value: Record(@test_support.failing_card_input(card_a, 625)),
   }
-  let result : Result[_, @tool.ToolError[Unit]] = encode_reflected_input(input)
-  assert_true(result is Err(_))
+  @test_support.run_async(async fn() {
+    let result : Result[_, @tool.ToolError[Unit]] = encode_reflected_input(
+      input,
+    )
+    assert_true(result is Err(_))
+  })
   assert_true(card_a.is_present())
   assert_eq(
     @test_support.resource_drop_count(@test_support.QUOTA_TOKEN_DROPS),

@@ -4,7 +4,7 @@ use futures_concurrency::future::Join;
 use golem_rust::agentic::AgentStream;
 use golem_rust::bindings::golem::agent::host::{Datetime, WasmRpc};
 use golem_rust::bindings::golem::api::oplog::{GetOplog, OplogReadError, SearchOplog};
-use golem_rust::bindings::golem::tool::host as tool_host;
+use golem_rust::golem_agentic::golem::tool::host as tool_host;
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
     get_retry_policies, get_retry_policy_by_name, remove_retry_policy, set_retry_policy,
@@ -19,6 +19,10 @@ use golem_rust::{
     infallible_transaction, oplog_commit, resolve_component_id, update_agent,
 };
 use serde::{Deserialize, Serialize};
+
+#[path = "../../tool-streaming/rust-caller/src/nested_call.rs"]
+mod nested_call;
+use nested_call::NestedRpc;
 
 pub(crate) mod gated_host_bindings {
     wit_bindgen::generate!({
@@ -70,14 +74,15 @@ fn wire_agent_id(agent_id: AgentId) -> golem_rust::schema::wit::wire::AgentId {
 }
 
 /// Gets the ID of the keyed agent of `agent_type` whose single constructor parameter is `name`.
-fn lookup_agent_id(
+async fn lookup_agent_id(
     agent_type: &str,
     name: &str,
 ) -> Result<Option<golem_rust::schema::wit::wire::AgentId>, String> {
     agent_host::lookup_agent_id(
-        agent_type,
+        agent_type.to_string(),
         encode_parameters(vec![SchemaValue::String(name.to_string())])?,
     )
+    .await
     .map_err(|error| format!("{error:?}"))
 }
 
@@ -127,38 +132,47 @@ fn encode_tool_input(
 pub trait GolemHostApi {
     fn new(name: String) -> Self;
 
-    fn resolve_component(&self) -> ResolveComponentResult;
+    async fn resolve_component(&self) -> ResolveComponentResult;
 
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     fn await_promise(&self, promise_id: PromiseId) -> Vec<u8>;
     /// Makes `count` local durable calls, which commit nothing explicitly, then awaits the promise.
     fn local_calls_then_await_promise(&self, count: u64, promise_id: PromiseId) -> Vec<u8>;
-    fn create_and_await_promise(&self) -> Vec<u8>;
+    async fn create_and_await_promise(&self) -> Vec<u8>;
     fn fail_with_custom_max_retries(&self, max_retries: u64);
     fn trap_after_recorded_effect(&self, authority: String, via_host: bool) -> String;
-    fn explicit_commit(&self, replicas: u8);
+    async fn explicit_commit(&self, replicas: u8);
     async fn fallible_transaction_test(&self) -> u64;
     async fn infallible_transaction_test(&self) -> u64;
-    fn fork_test(&self, input: String) -> String;
+    async fn fork_test(&self, input: String) -> String;
 
-    fn get_workers(
+    async fn get_workers(
         &self,
         agent_type: String,
         filter: Option<AgentAnyFilter>,
         precise: bool,
     ) -> Vec<AgentMetadata>;
-    fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String>;
-    fn get_agents_across_promise(
+    async fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String>;
+    async fn get_agents_across_promise(
         &self,
         agent_type: String,
         promise_id: PromiseId,
     ) -> Result<Vec<Vec<String>>, String>;
-    fn get_self_metadata_result(&self) -> Result<String, String>;
-    fn lookup_agent_id_result(&self, agent_type: String, name: String) -> Result<bool, String>;
-    fn self_fork_result(&self) -> Result<String, String>;
-    fn get_self_uri(&self) -> AgentMetadata;
-    fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata>;
-    fn update_worker(&self, agent_id: AgentId, component_revision: u64, update_mode: UpdateMode);
+    async fn get_self_metadata_result(&self) -> Result<String, String>;
+    async fn lookup_agent_id_result(
+        &self,
+        agent_type: String,
+        name: String,
+    ) -> Result<bool, String>;
+    async fn self_fork_result(&self) -> Result<String, String>;
+    async fn get_self_uri(&self) -> AgentMetadata;
+    async fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata>;
+    async fn update_worker(
+        &self,
+        agent_id: AgentId,
+        component_revision: u64,
+        update_mode: UpdateMode,
+    );
     fn generate_idempotency_keys(&self) -> (Uuid, Uuid);
     fn list_retry_policy_names(&self) -> Vec<String>;
     fn get_retry_policy_count(&self) -> u64;
@@ -166,9 +180,9 @@ pub trait GolemHostApi {
     fn remove_named_retry_policy(&self, name: String);
     fn has_retry_policy(&self, name: String) -> bool;
 
-    fn get_all_tools(&self) -> Vec<ToolSummary>;
-    fn get_tool(&self, name: String) -> Option<ToolSummary>;
-    fn record_all_tools(&mut self) -> Vec<ToolSummary>;
+    async fn get_all_tools(&self) -> Vec<ToolSummary>;
+    async fn get_tool(&self, name: String) -> Option<ToolSummary>;
+    async fn record_all_tools(&mut self) -> Vec<ToolSummary>;
     fn get_recorded_tools(&self) -> Vec<ToolSummary>;
     async fn outbound_agent_rpc_trigger_result(
         &self,
@@ -182,6 +196,14 @@ pub trait GolemHostApi {
         constructor: String,
         method: String,
     ) -> Result<(), String>;
+    async fn lend_rpc_scope_for_upsert(
+        &self,
+        target: String,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+        agent_owner: String,
+    ) -> Option<Result<(), String>>;
     async fn outbound_agent_rpc_create_unkeyed_result(
         &self,
         agent_type: String,
@@ -219,60 +241,68 @@ pub trait GolemHostApi {
         &self,
         method: String,
     ) -> Result<Vec<u64>, String>;
-    fn read_own_oplog_result(&self) -> Result<(), String>;
-    fn search_own_oplog_result(&self, query: String) -> Result<(), String>;
+    async fn read_own_oplog_result(&self) -> Result<(), String>;
+    async fn search_own_oplog_result(&self, query: String) -> Result<(), String>;
     /// Reads a search of the agent's own oplog until it ends, and gives the number of batches.
     /// Fails when the search has not ended after `max_batches` batches.
-    fn search_own_oplog_to_end(&self, query: String, max_batches: u64) -> Result<u64, String>;
+    async fn search_own_oplog_to_end(&self, query: String, max_batches: u64)
+    -> Result<u64, String>;
     /// Opens a search of the agent's own oplog, reads its first batch, and keeps the search for
     /// `continue_kept_oplog_search`.
-    fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String>;
+    async fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String>;
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
-    fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
+    async fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
     /// Opens a search of the oplog of `agent_id` for `query`, reads its first batch, and keeps the
     /// search for `continue_kept_oplog_search`.
-    fn open_kept_oplog_search_of(&mut self, agent_id: AgentId, query: String)
-    -> Result<(), String>;
+    async fn open_kept_oplog_search_of(
+        &mut self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<(), String>;
     /// Opens a read of the oplog of `agent_id` from `start`, reads its first batch, and keeps the
     /// read for `continue_kept_oplog_read`.
-    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String>;
+    async fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String>;
     /// Reads the kept read until it ends, and gives the number of entries that it read. Fails
     /// when the read has not ended after `max_batches` batches.
-    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String>;
-    fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
+    async fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String>;
+    async fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the number of its
     /// entries.
-    fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String>;
+    async fn read_oplog_batch_size(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Option<u64>, String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the name of each agent
     /// method invocation in it with the `u64` values of its decoded input.
-    fn read_oplog_method_inputs(
+    async fn read_oplog_method_inputs(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Vec<(String, Vec<u64>)>, String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the method name of each
     /// finished agent method invocation in it with the `u64` values of its decoded output.
-    fn read_oplog_method_outputs(
+    async fn read_oplog_method_outputs(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Vec<(String, Vec<u64>)>, String>;
     /// The number of entries in the first batch from `start`, and the values of the expected
     /// request of each failed update in it.
-    fn read_oplog_divergence_requests(
+    async fn read_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String>;
     /// The index of each failed update in the first batch of a search, with the values of its
     /// expected request.
-    fn search_oplog_divergence_requests(
+    async fn search_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String>;
-    fn search_oplog_result(
+    async fn search_oplog_result(
         &mut self,
         agent_id: AgentId,
         query: String,
@@ -280,21 +310,21 @@ pub trait GolemHostApi {
     /// The index of each entry in the first batch of a search, with the start indexes of the
     /// entity invocations that executed it, from the root to the immediate one; none for an entry
     /// that the agent itself executed.
-    fn search_oplog_attributions(
+    async fn search_oplog_attributions(
         &self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<(u64, Vec<u64>)>>, String>;
     /// Enriches a forged raw failed update at `entry_index` of the agent's own oplog, whose
     /// divergence names `divergence_index` with an expected host call of unknown request.
-    fn enrich_forged_failed_update_result(
+    async fn enrich_forged_failed_update_result(
         &self,
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String>;
     /// Enriches a forged raw failed update at `entry_index` of the oplog of `agent_id`, whose
     /// divergence names `divergence_index` with an expected host call of unknown request.
-    fn enrich_forged_failed_update_of(
+    async fn enrich_forged_failed_update_of(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -302,7 +332,7 @@ pub trait GolemHostApi {
     ) -> Result<(), String>;
     /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the oplog of
     /// `agent_id`, whose result refers to the `AgentInvocationReturned` at `returned_index`.
-    fn enrich_forged_finished_result(
+    async fn enrich_forged_finished_result(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -310,7 +340,7 @@ pub trait GolemHostApi {
     ) -> Result<(), String>;
     /// Enriches a forged raw `End` at `entry_index` of the oplog of `agent_id`, whose call starts
     /// at `start_index` and whose inline response holds the serialized `response`.
-    fn enrich_forged_end(
+    async fn enrich_forged_end(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -320,26 +350,34 @@ pub trait GolemHostApi {
     /// Enriches a forged raw `Log` at `entry_index` of the oplog of `agent_id`, whose writer is
     /// the agent invocation that starts at `invocation_index`, and gives the invocation ID that
     /// the enriched line names.
-    fn enrich_forged_log(
+    async fn enrich_forged_log(
         &self,
         agent_id: AgentId,
         entry_index: u64,
         invocation_index: u64,
     ) -> Result<Option<String>, String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
-    fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
-    fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
-    fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String>;
-    fn fork_agent_result(&self, source_agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
-    fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
-    fn revert_last_invocations_result(&self, agent_id: AgentId, count: u64) -> Result<(), String>;
-    async fn tool_rpc_invoke_result(
+    async fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
+    async fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
+    async fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String>;
+    async fn fork_agent_result(
+        &self,
+        source_agent_id: AgentId,
+        oplog_index: u64,
+    ) -> Result<(), String>;
+    async fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
+    async fn revert_last_invocations_result(
+        &self,
+        agent_id: AgentId,
+        count: u64,
+    ) -> Result<(), String>;
+    async fn tool_rpc_trigger_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
         input: String,
     ) -> Result<(), String>;
-    async fn tool_rpc_async_invoke_and_await_result(
+    async fn tool_rpc_spawned_invoke_and_await_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
@@ -365,7 +403,7 @@ pub trait GolemHostApi {
 #[agent_definition(mode = "ephemeral")]
 pub trait EphemeralPromise {
     fn new(name: String) -> Self;
-    fn create_and_await_promise(&self) -> Vec<u8>;
+    async fn create_and_await_promise(&self) -> Vec<u8>;
     /// Awaits its own promise in `turns` turns of `turn_millis` each, then completes it and
     /// awaits it once more. A turn that times out drops its wait, which cancels the host call;
     /// with `keep_waits` it leaves the wait running in a spawned task instead, as a guest
@@ -386,8 +424,8 @@ impl EphemeralPromise for EphemeralPromiseImpl {
         Self
     }
 
-    fn create_and_await_promise(&self) -> Vec<u8> {
-        golem_rust::blocking_await_promise(&golem_rust::create_promise())
+    async fn create_and_await_promise(&self) -> Vec<u8> {
+        golem_rust::blocking_await_promise(&golem_rust::create_promise().await)
     }
 
     async fn await_promise_in_turns(
@@ -398,7 +436,7 @@ impl EphemeralPromise for EphemeralPromiseImpl {
     ) -> Vec<u8> {
         use futures_concurrency::future::Race;
 
-        let promise_id = golem_rust::create_promise();
+        let promise_id = golem_rust::create_promise().await;
         for _ in 0..turns {
             let timer = async {
                 golem_rust::wasip3::clocks::monotonic_clock::wait_for(
@@ -423,7 +461,7 @@ impl EphemeralPromise for EphemeralPromiseImpl {
                 return result;
             }
         }
-        golem_rust::complete_promise(&promise_id, &[7, 7]);
+        golem_rust::complete_promise(&promise_id, &[7, 7]).await;
         golem_rust::await_promise(&promise_id).await
     }
 }
@@ -467,7 +505,7 @@ fn summarize_tool(tool: tool_host::RegisteredTool) -> ToolSummary {
 pub trait ToolDiscoveryOther {
     fn new(name: String) -> Self;
 
-    fn get_all_tools(&self) -> Vec<ToolSummary>;
+    async fn get_all_tools(&self) -> Vec<ToolSummary>;
 }
 
 pub struct ToolDiscoveryOtherImpl {
@@ -480,8 +518,9 @@ impl ToolDiscoveryOther for ToolDiscoveryOtherImpl {
         Self { _name: name }
     }
 
-    fn get_all_tools(&self) -> Vec<ToolSummary> {
+    async fn get_all_tools(&self) -> Vec<ToolSummary> {
         tool_host::get_all_tools()
+            .await
             .into_iter()
             .map(summarize_tool)
             .collect()
@@ -500,11 +539,14 @@ impl GolemHostApi for GolemHostApiImpl {
         }
     }
 
-    fn resolve_component(&self) -> ResolveComponentResult {
-        let component_id = resolve_component_id("component-resolve-target");
-        let worker_id = lookup_agent_id("RpcCounter", "counter-1").expect("agent lookup failed");
-        let strict_worker_id =
-            lookup_agent_id("RpcCounter", "counter-2").expect("agent lookup failed");
+    async fn resolve_component(&self) -> ResolveComponentResult {
+        let component_id = resolve_component_id("component-resolve-target").await;
+        let worker_id = lookup_agent_id("RpcCounter", "counter-1")
+            .await
+            .expect("agent lookup failed");
+        let strict_worker_id = lookup_agent_id("RpcCounter", "counter-2")
+            .await
+            .expect("agent lookup failed");
         ResolveComponentResult {
             component_found: component_id.is_some(),
             worker_found: worker_id.is_some(),
@@ -512,8 +554,8 @@ impl GolemHostApi for GolemHostApiImpl {
         }
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn await_promise(&self, promise_id: PromiseId) -> Vec<u8> {
@@ -527,8 +569,8 @@ impl GolemHostApi for GolemHostApiImpl {
         golem_rust::blocking_await_promise(&promise_id)
     }
 
-    fn create_and_await_promise(&self) -> Vec<u8> {
-        golem_rust::blocking_await_promise(&golem_rust::create_promise())
+    async fn create_and_await_promise(&self) -> Vec<u8> {
+        golem_rust::blocking_await_promise(&golem_rust::create_promise().await)
     }
 
     fn fail_with_custom_max_retries(&self, max_retries: u64) {
@@ -564,10 +606,10 @@ impl GolemHostApi for GolemHostApiImpl {
         "trap returned".to_string()
     }
 
-    fn explicit_commit(&self, replicas: u8) {
+    async fn explicit_commit(&self, replicas: u8) {
         let now = std::time::SystemTime::now();
         println!("Starting commit with {replicas} replicas at {now:?}");
-        oplog_commit(replicas);
+        oplog_commit(replicas).await;
         println!("Finished commit");
     }
 
@@ -608,10 +650,11 @@ impl GolemHostApi for GolemHostApiImpl {
         })
     }
 
-    fn fork_test(&self, input: String) -> String {
+    async fn fork_test(&self, input: String) -> String {
         let port = std::env::var("PORT").unwrap_or("9999".to_string());
         let authority = format!("localhost:{port}");
         let self_name = get_self_metadata()
+            .await
             .expect("self metadata access should be allowed")
             .agent_id
             .uuid
@@ -626,13 +669,14 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let part1: String = serde_json::from_str(&part1_raw).unwrap();
 
-        let path = match fork().expect("self fork should be allowed") {
+        let path = match fork().await.expect("self fork should be allowed") {
             ForkResult::Original(details) => {
                 let uuid = details.forked_agent_id.uuid;
                 format!("/fork-test/step2/{self_name}/original/{uuid}")
             }
             ForkResult::Forked(details) => {
                 let self_name = get_self_metadata()
+                    .await
                     .expect("self metadata access should be allowed")
                     .agent_id
                     .uuid
@@ -652,7 +696,7 @@ impl GolemHostApi for GolemHostApiImpl {
         format!("{part1}::{part2}")
     }
 
-    fn get_workers(
+    async fn get_workers(
         &self,
         agent_type: String,
         filter: Option<AgentAnyFilter>,
@@ -662,6 +706,7 @@ impl GolemHostApi for GolemHostApiImpl {
         let getter = GetAgents::new(&agent_type, filter.as_ref(), precise);
         while let Some(values) = getter
             .get_next()
+            .await
             .expect("agent enumeration should be allowed")
         {
             workers.extend(values);
@@ -669,15 +714,16 @@ impl GolemHostApi for GolemHostApiImpl {
         workers
     }
 
-    fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String> {
+    async fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String> {
         let getter = host_api::GetAgents::new(&agent_type, None, false);
         getter
             .get_next()
+            .await
             .map(|agents| agents.map_or(0, |agents| agents.len() as u64))
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_agents_across_promise(
+    async fn get_agents_across_promise(
         &self,
         agent_type: String,
         promise_id: PromiseId,
@@ -685,17 +731,20 @@ impl GolemHostApi for GolemHostApiImpl {
         let getter = GetAgents::new(&agent_type, None, false);
         let first = getter
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .ok_or_else(|| "expected first agent page".to_string())?;
 
-        golem_rust::blocking_await_promise(&promise_id);
+        golem_rust::await_promise(&promise_id).await;
 
         let second = getter
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .ok_or_else(|| "expected second agent page".to_string())?;
         if getter
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .is_some()
         {
@@ -714,19 +763,27 @@ impl GolemHostApi for GolemHostApiImpl {
         ])
     }
 
-    fn get_self_metadata_result(&self) -> Result<String, String> {
+    async fn get_self_metadata_result(&self) -> Result<String, String> {
         host_api::get_self_metadata()
+            .await
             .map(|metadata| golem_rust::Uuid::from(metadata.agent_id.uuid).to_string())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn lookup_agent_id_result(&self, agent_type: String, name: String) -> Result<bool, String> {
-        lookup_agent_id(&agent_type, &name).map(|agent_id| agent_id.is_some())
+    async fn lookup_agent_id_result(
+        &self,
+        agent_type: String,
+        name: String,
+    ) -> Result<bool, String> {
+        lookup_agent_id(&agent_type, &name)
+            .await
+            .map(|agent_id| agent_id.is_some())
     }
 
-    fn self_fork_result(&self) -> Result<String, String> {
+    async fn self_fork_result(&self) -> Result<String, String> {
         println!("fork checkpoint");
         host_api::fork()
+            .await
             .map(|result| match result {
                 host_api::ForkResult::Original(_) => "original".to_string(),
                 host_api::ForkResult::Forked(_) => "forked".to_string(),
@@ -734,16 +791,24 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_self_uri(&self) -> AgentMetadata {
-        get_self_metadata().expect("self metadata access should be allowed")
+    async fn get_self_uri(&self) -> AgentMetadata {
+        get_self_metadata()
+            .await
+            .expect("self metadata access should be allowed")
     }
 
-    fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata> {
-        get_agent_metadata(&agent_id)
+    async fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata> {
+        get_agent_metadata(&agent_id).await
     }
 
-    fn update_worker(&self, agent_id: AgentId, component_revision: u64, update_mode: UpdateMode) {
+    async fn update_worker(
+        &self,
+        agent_id: AgentId,
+        component_revision: u64,
+        update_mode: UpdateMode,
+    ) {
         update_agent(&agent_id, component_revision, update_mode)
+            .await
             .expect("agent update should be allowed");
     }
 
@@ -791,19 +856,20 @@ impl GolemHostApi for GolemHostApiImpl {
         get_retry_policy_by_name(&name).is_some()
     }
 
-    fn get_all_tools(&self) -> Vec<ToolSummary> {
+    async fn get_all_tools(&self) -> Vec<ToolSummary> {
         tool_host::get_all_tools()
+            .await
             .into_iter()
             .map(summarize_tool)
             .collect()
     }
 
-    fn get_tool(&self, name: String) -> Option<ToolSummary> {
-        tool_host::get_tool(&name).map(summarize_tool)
+    async fn get_tool(&self, name: String) -> Option<ToolSummary> {
+        tool_host::get_tool(name).await.map(summarize_tool)
     }
 
-    fn record_all_tools(&mut self) -> Vec<ToolSummary> {
-        let tools = self.get_all_tools();
+    async fn record_all_tools(&mut self) -> Vec<ToolSummary> {
+        let tools = self.get_all_tools().await;
         self.recorded_tools = Some(tools.clone());
         tools
     }
@@ -821,9 +887,10 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<(), String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         rpc.trigger(method, encode_parameters(Vec::new())?)
             .await
@@ -838,14 +905,60 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<(), String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
+    }
+
+    async fn lend_rpc_scope_for_upsert(
+        &self,
+        target: String,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+        agent_owner: String,
+    ) -> Option<Result<(), String>> {
+        use crate::snapshot_card_recovery::ScopeCardAgentClient;
+        use golem_rust::permissions::{self, Bounds, PatternGrant, WalletCard};
+        let parent = permissions::wallet()
+            .await
+            .into_iter()
+            .find_map(|card| match card {
+                WalletCard::Template(card) => Some(card),
+                _ => None,
+            })
+            .expect("scope lender has its initial template");
+        let agent_grant = parent
+            .inspect()
+            .await
+            .expect("inspect the scope lender's template")
+            .lower_positive
+            .into_iter()
+            .find(|grant| grant.class == "agent")
+            .expect("the scope lender's template grants agent access");
+        let scope = permissions::derive_scope(
+            &[(&parent).into()],
+            &Bounds {
+                lower_positive: vec![PatternGrant {
+                    owner: agent_owner,
+                    ..agent_grant
+                }],
+                ..Bounds::default()
+            },
+        )
+        .await
+        .expect("derive RPC scope");
+        ScopeCardAgentClient::upsert(target)
+            .await
+            .with_scope_card(&scope)
+            .upsert_before_return(witness, begin, discard)
+            .await
     }
 
     async fn outbound_agent_rpc_create_unkeyed_result(
@@ -873,7 +986,8 @@ impl GolemHostApi for GolemHostApiImpl {
         agent_id: Uuid,
         method: String,
     ) -> Result<(), String> {
-        let rpc = WasmRpc::get_by_id(&agent_type, AgentId { uuid: agent_id }.into())
+        let rpc = WasmRpc::get_by_id(agent_type, AgentId { uuid: agent_id }.into())
+            .await
             .map_err(|error| format!("{error:?}"))?;
         rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await
@@ -888,9 +1002,10 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<String, String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         let invocation = rpc
             .schedule(
@@ -921,9 +1036,10 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<(), String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await
@@ -984,11 +1100,14 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn read_own_oplog_result(&self) -> Result<(), String> {
-        let metadata = get_self_metadata().map_err(|error| format!("{error:?}"))?;
+    async fn read_own_oplog_result(&self) -> Result<(), String> {
+        let metadata = get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let agent_id = wire_agent_id(metadata.agent_id);
         GetOplog::new(agent_id, 0)
             .get_next()
+            .await
             .map(|_| ())
             .map_err(|error| match error {
                 OplogReadError::PermissionDenied => "permission denied".to_string(),
@@ -997,21 +1116,28 @@ impl GolemHostApi for GolemHostApiImpl {
             })
     }
 
-    fn search_own_oplog_result(&self, query: String) -> Result<(), String> {
+    async fn search_own_oplog_result(&self, query: String) -> Result<(), String> {
         let agent_id = wire_agent_id(
             get_self_metadata()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .agent_id,
         );
         SearchOplog::new(agent_id, &query)
             .get_next()
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn search_own_oplog_to_end(&self, query: String, max_batches: u64) -> Result<u64, String> {
+    async fn search_own_oplog_to_end(
+        &self,
+        query: String,
+        max_batches: u64,
+    ) -> Result<u64, String> {
         let agent_id = wire_agent_id(
             get_self_metadata()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .agent_id,
         );
@@ -1019,6 +1145,7 @@ impl GolemHostApi for GolemHostApiImpl {
         for batch in 0..max_batches {
             if search
                 .get_next()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .is_none()
             {
@@ -1030,26 +1157,34 @@ impl GolemHostApi for GolemHostApiImpl {
         ))
     }
 
-    fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String> {
+    async fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String> {
         let agent_id = wire_agent_id(
             get_self_metadata()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .agent_id,
         );
         let search = SearchOplog::new(agent_id, &query);
-        search.get_next().map_err(|error| format!("{error:?}"))?;
+        search
+            .get_next()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(())
     }
 
-    fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String> {
+    async fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String> {
         let search = self
             .kept_search
             .as_ref()
             .ok_or("open_kept_oplog_search must be called first")?;
         let mut found = Vec::new();
         for _ in 0..max_batches {
-            match search.get_next().map_err(|error| format!("{error:?}"))? {
+            match search
+                .get_next()
+                .await
+                .map_err(|error| format!("{error:?}"))?
+            {
                 Some(batch) => found.extend(batch.into_iter().map(|(index, _)| index)),
                 None => return Ok(found),
             }
@@ -1059,32 +1194,41 @@ impl GolemHostApi for GolemHostApiImpl {
         ))
     }
 
-    fn open_kept_oplog_search_of(
+    async fn open_kept_oplog_search_of(
         &mut self,
         agent_id: AgentId,
         query: String,
     ) -> Result<(), String> {
         let search = SearchOplog::new(wire_agent_id(agent_id), &query);
-        search.get_next().map_err(|error| format!("{error:?}"))?;
+        search
+            .get_next()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(())
     }
 
-    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String> {
+    async fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String> {
         let read = GetOplog::new(wire_agent_id(agent_id), start);
-        read.get_next().map_err(|error| format!("{error:?}"))?;
+        read.get_next()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         self.kept_read = Some(read);
         Ok(())
     }
 
-    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String> {
+    async fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String> {
         let read = self
             .kept_read
             .as_ref()
             .ok_or("open_kept_oplog_read must be called first")?;
         let mut entries = 0;
         for _ in 0..max_batches {
-            match read.get_next().map_err(|error| format!("{error:?}"))? {
+            match read
+                .get_next()
+                .await
+                .map_err(|error| format!("{error:?}"))?
+            {
                 Some(batch) => entries += batch.len() as u64,
                 None => return Ok(entries),
             }
@@ -1092,21 +1236,27 @@ impl GolemHostApi for GolemHostApiImpl {
         Err(format!("the read did not end after {max_batches} batches"))
     }
 
-    fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {
+    async fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {
         GetOplog::new(wire_agent_id(agent_id), 0)
             .get_next()
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String> {
+    async fn read_oplog_batch_size(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Option<u64>, String> {
         GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map(|batch| batch.map(|entries| entries.len() as u64))
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn read_oplog_method_inputs(
+    async fn read_oplog_method_inputs(
         &self,
         agent_id: AgentId,
         start: u64,
@@ -1115,6 +1265,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let entries = GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .unwrap_or_default();
         Ok(entries
@@ -1144,7 +1295,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .collect())
     }
 
-    fn read_oplog_method_outputs(
+    async fn read_oplog_method_outputs(
         &self,
         agent_id: AgentId,
         start: u64,
@@ -1153,6 +1304,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let entries = GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .unwrap_or_default();
         Ok(entries
@@ -1185,13 +1337,14 @@ impl GolemHostApi for GolemHostApiImpl {
             .collect())
     }
 
-    fn read_oplog_divergence_requests(
+    async fn read_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String> {
         let batch = GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(batch.map(|entries| {
             (
@@ -1204,13 +1357,14 @@ impl GolemHostApi for GolemHostApiImpl {
         }))
     }
 
-    fn search_oplog_divergence_requests(
+    async fn search_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String> {
         let batch = SearchOplog::new(wire_agent_id(agent_id), &query)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(batch.map(|entries| {
             entries
@@ -1222,18 +1376,21 @@ impl GolemHostApi for GolemHostApiImpl {
         }))
     }
 
-    fn search_oplog_result(
+    async fn search_oplog_result(
         &mut self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<u64>>, String> {
         let search = SearchOplog::new(wire_agent_id(agent_id), &query);
-        let batch = search.get_next().map_err(|error| format!("{error:?}"))?;
+        let batch = search
+            .get_next()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(batch.map(|entries| entries.into_iter().map(|(index, _)| index).collect()))
     }
 
-    fn search_oplog_attributions(
+    async fn search_oplog_attributions(
         &self,
         agent_id: AgentId,
         query: String,
@@ -1242,6 +1399,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let batch = SearchOplog::new(wire_agent_id(agent_id), &query)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(batch.map(|entries| {
             entries
@@ -1262,14 +1420,16 @@ impl GolemHostApi for GolemHostApiImpl {
         }))
     }
 
-    fn enrich_forged_failed_update_result(
+    async fn enrich_forged_failed_update_result(
         &self,
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String> {
         use gated_host_bindings::golem::api::oplog;
 
-        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let divergence = divergence_index.map(|oplog_index| oplog::ReplayDivergence {
             oplog_index,
             expected: oplog::ReplayStep::HostCall(oplog::ReplayHostCall {
@@ -1300,10 +1460,11 @@ impl GolemHostApi for GolemHostApiImpl {
             vec![(entry_index, entry)],
             metadata.component_revision,
         )
+        .await
         .map(|_| ())
     }
 
-    fn enrich_forged_failed_update_of(
+    async fn enrich_forged_failed_update_of(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -1311,7 +1472,9 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         use gated_host_bindings::golem::api::oplog;
 
-        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let entry = oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
             timestamp: golem_rust::wasip3::clocks::system_clock::now(),
             target_revision: metadata.component_revision,
@@ -1341,10 +1504,11 @@ impl GolemHostApi for GolemHostApiImpl {
             vec![(entry_index, entry)],
             metadata.component_revision,
         )
+        .await
         .map(|_| ())
     }
 
-    fn enrich_forged_finished_result(
+    async fn enrich_forged_finished_result(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -1352,7 +1516,9 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         use gated_host_bindings::golem::api::oplog;
 
-        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let entry = oplog::OplogEntry::AgentInvocationFinished(
             oplog::RawAgentInvocationFinishedParameters {
                 timestamp: golem_rust::wasip3::clocks::system_clock::now(),
@@ -1373,10 +1539,11 @@ impl GolemHostApi for GolemHostApiImpl {
             vec![(entry_index, entry)],
             metadata.component_revision,
         )
+        .await
         .map(|_| ())
     }
 
-    fn enrich_forged_end(
+    async fn enrich_forged_end(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -1385,7 +1552,9 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         use gated_host_bindings::golem::api::oplog;
 
-        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let entry = oplog::OplogEntry::End(oplog::RawEndParameters {
             timestamp: golem_rust::wasip3::clocks::system_clock::now(),
             start_index,
@@ -1400,10 +1569,11 @@ impl GolemHostApi for GolemHostApiImpl {
             vec![(entry_index, entry)],
             metadata.component_revision,
         )
+        .await
         .map(|_| ())
     }
 
-    fn enrich_forged_log(
+    async fn enrich_forged_log(
         &self,
         agent_id: AgentId,
         entry_index: u64,
@@ -1411,7 +1581,9 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<Option<String>, String> {
         use gated_host_bindings::golem::api::oplog;
 
-        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let entry = oplog::OplogEntry::Log(oplog::RawLogParameters {
             timestamp: golem_rust::wasip3::clocks::system_clock::now(),
             parent_start_index: None,
@@ -1426,7 +1598,8 @@ impl GolemHostApi for GolemHostApiImpl {
             wire_agent_id(agent_id),
             vec![(entry_index, entry)],
             metadata.component_revision,
-        )?;
+        )
+        .await?;
         match enriched.into_iter().next().map(|enriched| enriched.entry) {
             Some(oplog::PublicOplogEntry::Log(log)) => Ok(log.invocation_id.map(|id| {
                 let hex = format!(
@@ -1456,48 +1629,63 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String> {
+    async fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String> {
         agent_host::create_webhook((&promise_id).into())
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String> {
-        Ok(host_api::get_agent_metadata(wire_agent_id(agent_id)).is_some())
+    async fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String> {
+        Ok(host_api::get_agent_metadata(wire_agent_id(agent_id))
+            .await
+            .is_some())
     }
 
-    fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String> {
+    async fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String> {
         host_api::update_agent(
             wire_agent_id(agent_id),
             revision,
             host_api::UpdateMode::Automatic,
         )
+        .await
         .map_err(|error| format!("{error:?}"))
     }
 
-    fn fork_agent_result(&self, source_agent_id: AgentId, oplog_index: u64) -> Result<(), String> {
+    async fn fork_agent_result(
+        &self,
+        source_agent_id: AgentId,
+        oplog_index: u64,
+    ) -> Result<(), String> {
         host_api::fork_agent(wire_agent_id(source_agent_id), oplog_index)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String> {
+    async fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String> {
         host_api::revert_agent(
             wire_agent_id(agent_id),
             host_api::RevertAgentTarget::RevertToOplogIndex(oplog_index),
         )
+        .await
         .map_err(|error| format!("{error:?}"))
     }
 
-    fn revert_last_invocations_result(&self, agent_id: AgentId, count: u64) -> Result<(), String> {
+    async fn revert_last_invocations_result(
+        &self,
+        agent_id: AgentId,
+        count: u64,
+    ) -> Result<(), String> {
         host_api::revert_agent(
             wire_agent_id(agent_id),
             host_api::RevertAgentTarget::RevertLastInvocations(count),
         )
+        .await
         .map_err(|error| format!("{error:?}"))
     }
 
-    async fn tool_rpc_invoke_result(
+    async fn tool_rpc_trigger_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
@@ -1505,21 +1693,22 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         tool_host::ToolRpc::create(&tool_name)
             .map_err(|error| format!("{error:?}"))?
-            .invoke(&command_path, encode_tool_input(input)?, None)
+            .trigger(command_path, encode_tool_input(input)?, None)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    async fn tool_rpc_async_invoke_and_await_result(
+    async fn tool_rpc_spawned_invoke_and_await_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
         input: String,
     ) -> Result<(), String> {
-        tool_host::ToolRpc::create(&tool_name)
+        nested_call::Rpc::create(&tool_name)
             .map_err(|error| format!("{error:?}"))?
-            .async_invoke_and_await(&command_path, encode_tool_input(input)?, None, None, None)
-            .get()
+            .start_nested(&command_path, encode_tool_input(input)?, None, None, None)
+            .observe()
             .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
@@ -1544,10 +1733,10 @@ impl GolemHostApi for GolemHostApiImpl {
         tool_name: String,
         checkpoint: Option<String>,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let result = tool_host::ToolRpc::create(&tool_name)
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
+        let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
-            .async_invoke_and_await(
+            .start_nested(
                 &[],
                 encode_tool_input(String::new()).expect("encode empty tool input"),
                 None,
@@ -1576,7 +1765,7 @@ impl GolemHostApi for GolemHostApiImpl {
             }
             Ok(bytes)
         };
-        let (result, stdout) = (result.get(), read).join().await;
+        let (result, stdout) = (result.observe(), read).join().await;
         (
             result.map(|_| ()).map_err(|error| format!("{error:?}")),
             stdout,
@@ -1587,10 +1776,10 @@ impl GolemHostApi for GolemHostApiImpl {
         &self,
         tool_name: String,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let result = tool_host::ToolRpc::create(&tool_name)
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
+        let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
-            .async_invoke_and_await(
+            .start_nested(
                 &[],
                 encode_tool_input(String::new()).expect("encode empty tool input"),
                 None,
@@ -1617,7 +1806,7 @@ impl GolemHostApi for GolemHostApiImpl {
             }
             Ok(bytes)
         };
-        let (result, stdout) = (result.get(), read).join().await;
+        let (result, stdout) = (result.observe(), read).join().await;
         // Make the observed stream terminal part of a subsequent durable claim.
         // Returning it alone does not validate what reconstruction recomputes.
         let _ = tool_host::ToolRpc::create(&tool_name)

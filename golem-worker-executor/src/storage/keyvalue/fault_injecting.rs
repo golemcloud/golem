@@ -28,6 +28,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// The control handle for a [`FaultInjectingKeyValueStorage`]. Clone it: one clone goes to the
 /// decorator, the test keeps another to arm faults and read call counts.
@@ -41,6 +42,7 @@ struct FaultState {
     armed: Vec<ArmedFault>,
     calls: HashMap<&'static str, usize>,
     entity_calls: HashMap<(&'static str, &'static str), usize>,
+    bytes_read: HashMap<&'static str, usize>,
     attempts: usize,
     /// When set, a failing operation is applied to the inner storage before its failure is
     /// reported - the lost-response case, where the backend did the work and the answer never
@@ -74,17 +76,20 @@ struct ArmedFault {
     error: Option<KeyValueStorageError>,
     gate: Option<Arc<GateState>>,
     pass_after_gate: bool,
+    /// The released operation reports success without reaching the inner storage.
+    lose_after_gate: bool,
 }
 
 #[derive(Default)]
 struct GateState {
     entered: Notify,
     release: Notify,
+    exited: CancellationToken,
 }
 
 /// A paused operation. The test awaits [`entered`](Gate::entered) to learn the operation has
 /// reached the fault, does whatever it needs to interleave, then [`release`](Gate::release)s it,
-/// at which point the operation proceeds or fails with the armed error.
+/// at which point the operation proceeds, fails with the armed error, or is lost.
 pub struct Gate {
     state: Arc<GateState>,
 }
@@ -97,6 +102,11 @@ impl Gate {
     pub fn release(&self) {
         self.state.release.notify_one();
     }
+
+    /// Waits until the intercepted operation leaves the gate, including cancellation.
+    pub async fn exited(&self) {
+        self.state.exited.cancelled().await;
+    }
 }
 
 enum Decision {
@@ -105,6 +115,7 @@ enum Decision {
         error: KeyValueStorageError,
         apply_first: bool,
     },
+    Lose,
 }
 
 impl KeyValueStorageFaults {
@@ -190,6 +201,23 @@ impl KeyValueStorageFaults {
             error: None,
             gate: Some(state.clone()),
             pass_after_gate: true,
+            lose_after_gate: false,
+        });
+        Gate { state }
+    }
+
+    /// Pauses the next operation labelled `api_name`. On release it reports success without
+    /// reaching the inner storage, as a write that an executor crash lost.
+    pub fn gate_next_lose(&self, api_name: &'static str) -> Gate {
+        let state = Arc::new(GateState::default());
+        self.state.lock().unwrap().armed.push(ArmedFault {
+            selector: Selector::Label(api_name),
+            skip: 0,
+            remaining: 1,
+            error: None,
+            gate: Some(state.clone()),
+            pass_after_gate: false,
+            lose_after_gate: true,
         });
         Gate { state }
     }
@@ -233,6 +261,28 @@ impl KeyValueStorageFaults {
         self.state.lock().unwrap().attempts
     }
 
+    /// How many value bytes the `get`, `get_many` and `get_all` operations labelled `api_name`
+    /// returned.
+    pub fn bytes_read(&self, api_name: &'static str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .bytes_read
+            .get(api_name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_read(&self, api_name: &'static str, bytes: usize) {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .bytes_read
+            .entry(api_name)
+            .or_default() += bytes;
+    }
+
     fn arm(
         &self,
         selector: Selector,
@@ -252,6 +302,7 @@ impl KeyValueStorageFaults {
             error: Some(error),
             gate,
             pass_after_gate,
+            lose_after_gate: false,
         });
     }
 
@@ -285,12 +336,15 @@ impl KeyValueStorageFaults {
         let error = fault.error.clone();
         let gate = fault.gate.clone();
         let pass_after_gate = fault.pass_after_gate;
+        let lose_after_gate = fault.lose_after_gate;
         if fault.remaining == 0 {
             state.armed.remove(index);
         }
         let apply_first = state.apply_before_failing;
         (
-            if pass_after_gate {
+            if lose_after_gate {
+                Decision::Lose
+            } else if pass_after_gate {
                 Decision::Pass
             } else {
                 error.map_or(Decision::Pass, |error| Decision::Fail {
@@ -305,6 +359,7 @@ impl KeyValueStorageFaults {
     async fn intercept(&self, api_name: &'static str, entity_name: &'static str) -> Decision {
         let (decision, gate) = self.decide(api_name, entity_name);
         if let Some(gate) = gate {
+            let _lifetime = gate.exited.clone().drop_guard();
             gate.entered.notify_one();
             gate.release.notified().await;
         }
@@ -337,7 +392,7 @@ impl FaultInjectingKeyValueStorage {
 
     /// Runs `op` against the inner storage unless a fault selects it. `op` is built before the
     /// decision but only awaited when the decision says so.
-    async fn run<T>(
+    async fn run<T: Default>(
         &self,
         api_name: &'static str,
         entity_name: &'static str,
@@ -345,6 +400,7 @@ impl FaultInjectingKeyValueStorage {
     ) -> Result<T, KeyValueStorageError> {
         match self.faults.intercept(api_name, entity_name).await {
             Decision::Pass => op.await,
+            Decision::Lose => Ok(T::default()),
             Decision::Fail {
                 error,
                 apply_first: true,
@@ -505,13 +561,17 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         key: &str,
     ) -> Result<Option<Bytes>, KeyValueStorageError> {
-        self.run(
-            api_name,
-            entity_name,
-            self.inner
-                .get(svc_name, api_name, entity_name, namespace, key),
-        )
-        .await
+        let value = self
+            .run(
+                api_name,
+                entity_name,
+                self.inner
+                    .get(svc_name, api_name, entity_name, namespace, key),
+            )
+            .await?;
+        self.faults
+            .record_read(api_name, value.as_ref().map_or(0, Bytes::len));
+        Ok(value)
     }
 
     async fn get_many(
@@ -522,13 +582,17 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         keys: Arc<[String]>,
     ) -> Result<Vec<Option<Bytes>>, KeyValueStorageError> {
-        self.run(
-            api_name,
-            entity_name,
-            self.inner
-                .get_many(svc_name, api_name, entity_name, namespace, keys),
-        )
-        .await
+        let values = self
+            .run(
+                api_name,
+                entity_name,
+                self.inner
+                    .get_many(svc_name, api_name, entity_name, namespace, keys),
+            )
+            .await?;
+        self.faults
+            .record_read(api_name, values.iter().flatten().map(Bytes::len).sum());
+        Ok(values)
     }
 
     async fn get_all(
@@ -538,13 +602,17 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         entity_name: &'static str,
         namespace: KeyValueStorageNamespace,
     ) -> Result<Vec<(String, Bytes)>, KeyValueStorageError> {
-        self.run(
-            api_name,
-            entity_name,
-            self.inner
-                .get_all(svc_name, api_name, entity_name, namespace),
-        )
-        .await
+        let values = self
+            .run(
+                api_name,
+                entity_name,
+                self.inner
+                    .get_all(svc_name, api_name, entity_name, namespace),
+            )
+            .await?;
+        self.faults
+            .record_read(api_name, values.iter().map(|(_, value)| value.len()).sum());
+        Ok(values)
     }
 
     async fn del(

@@ -26,6 +26,6 @@ interface reveal {
   /// Unpack a secret resource to its inner typed value. `expected` is the
   /// guest's inner-type graph; the host validates it against the secret's
   /// pinned inner type and returns the stored value as a schema-value-tree.
-  reveal: func(s: borrow<secret>, expected: schema-graph)
+  reveal: async func(s: borrow<secret>, expected: schema-graph)
     -> result<schema-value-tree, secret-error>;
 }

@@ -21,7 +21,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/secretref"
 	wire "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_durable_streams"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // withAuth lends the secret's handle to create while it runs; the host keeps
@@ -41,7 +41,7 @@ func withAuth[R any](auth golem.Option[golem.Secret[string]], create func(witTyp
 
 func hostReader(url string, mode wire.DurableStreamMode, options ReadOptions) (readCall, func()) {
 	reader := withAuth(options.Auth, func(auth witTypes.Option[*types.Secret]) *wire.DurableStreamReader {
-		return wire.MakeDurableStreamReader(wire.DurableStreamReaderOptions{
+		return wire.DurableStreamReaderOpen(wire.DurableStreamReaderOptions{
 			Url: url, Mode: mode, TimeoutMs: uint64(options.Timeout.Milliseconds()),
 		}, auth)
 	})
@@ -56,7 +56,7 @@ func hostReader(url string, mode wire.DurableStreamMode, options ReadOptions) (r
 
 func hostWriter(url, contentType, producerID string, options WriteOptions) (appendCall, func()) {
 	writer := withAuth(options.Auth, func(auth witTypes.Option[*types.Secret]) *wire.DurableStreamWriter {
-		return wire.MakeDurableStreamWriter(wire.DurableStreamWriterOptions{
+		return wire.DurableStreamWriterOpen(wire.DurableStreamWriterOptions{
 			Url: url, ContentType: contentType, ProducerId: producerID, ProducerEpoch: options.Epoch,
 			TimeoutMs: uint64(options.Timeout.Milliseconds()),
 		}, auth)

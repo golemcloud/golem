@@ -28,7 +28,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     deactivate_plugin_response,
 };
 use golem_common::model::agent::AgentInvocationPayload;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::{
     ComponentDto, ComponentId, InstalledPlugin, PluginInstallationId, PluginPriority,
 };

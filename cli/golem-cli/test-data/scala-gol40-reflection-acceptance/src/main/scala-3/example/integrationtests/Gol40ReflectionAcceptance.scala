@@ -114,9 +114,9 @@ final class ScalaGol40ReflectionAcceptanceImpl(name: String) extends ScalaGol40R
       .named("scala-gol40-reflection-acceptance")(Gol40ReflectionToolClient.apply)
       .client
       .fold(error => throw new IllegalStateException(error.toString), identity)
-    val reflectedTool = Reflection
+    val discoveredTool = Reflection
       .getToolType("scala-gol40-reflection-acceptance")
-      .fold(error => throw new IllegalStateException(error.toString), identity)
+      .map(_.fold(error => throw new IllegalStateException(error.toString), identity))
 
     val generated = for {
       nested    <- expectRight(named.nested("shared-prefix").inspect(input))
@@ -129,7 +129,8 @@ final class ScalaGol40ReflectionAcceptanceImpl(name: String) extends ScalaGol40R
     } yield (nested, failure, principal, stream)
 
     val reflected = for {
-      nested <- invokeJson(
+      reflectedTool <- discoveredTool
+      nested        <- invokeJson(
                   reflectedTool,
                   List("nested", "inspect"),
                   Json.Object(

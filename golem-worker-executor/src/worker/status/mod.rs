@@ -52,7 +52,10 @@ use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
-pub(crate) use fields::{InvocationRequests, fold_invocation_result_entries};
+pub(crate) use fields::{
+    InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
+    fold_invocation_result_entries,
+};
 pub use reconstruction::calculate_last_known_status;
 pub use reconstruction::calculate_last_known_status_for_existing_worker;
 pub use reconstruction::calculate_last_known_status_with_checkpoint;
@@ -298,9 +301,21 @@ fn update_status_with_precomputed_regions(
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
+    let webhooks_and_promises = fields::WebhookAndPromiseFields {
+        webhooks: last_known.webhooks,
+        promises: last_known.promises,
+        webhook_deliveries: last_known.webhook_deliveries,
+        finished: last_known.finished_targets,
+        latest_promise_send: last_known.latest_promise_send,
+        next_number: last_known.next_webhook_or_promise_number,
+        evicts: agent_mode == AgentMode::Durable,
+        open_changed: false,
+    }
+    .fold(&new_entries, deleted_regions);
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
+    let mut suspend_index = last_known.suspend_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
         last_known.invocation_results,
         requests,
@@ -322,6 +337,7 @@ fn update_status_with_precomputed_regions(
             &new_entries,
             &mut terminal_failure_at,
             &mut terminal_failure_index,
+            &mut suspend_index,
         );
 
     let agent_id = new_entries
@@ -535,6 +551,7 @@ fn update_status_with_precomputed_regions(
         last_error_kind,
         terminal_failure_at,
         terminal_failure_index,
+        suspend_index,
         overridden_retry_config,
         pending_invocations,
         pending_card_events,
@@ -557,6 +574,12 @@ fn update_status_with_precomputed_regions(
         pending_durable_stream_cancellations,
         running: requests.running,
         rpc_waiters,
+        webhooks: webhooks_and_promises.webhooks,
+        promises: webhooks_and_promises.promises,
+        webhook_deliveries: webhooks_and_promises.webhook_deliveries,
+        finished_targets: webhooks_and_promises.finished,
+        latest_promise_send: webhooks_and_promises.latest_promise_send,
+        next_webhook_or_promise_number: webhooks_and_promises.next_number,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,

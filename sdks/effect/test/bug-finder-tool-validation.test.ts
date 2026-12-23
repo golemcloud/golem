@@ -200,28 +200,23 @@ describe("tool metadata WIT validation", () => {
       fail: vi.fn(async () => {}),
     }
     const source = {}
-    const invoke = vi.fn((_path, _value, input) => {
+    const invoke = vi.fn(async (_path, _value, input) => {
       expect(input).toBe(source)
-      return {
-        get: async () => {
-          await finished
-          return {}
-        },
-        cancel,
-      }
+      await finished
+      return {}
     })
     const host = ToolClient.of({
-      getAllTools: () => [],
-      getTool: () => undefined,
+      getAllTools: async () => [],
+      getTool: async () => undefined,
       createStdinFromStream: () => {
         throw new Error("must use concurrent writer pump")
       },
-      createStdin: () => [writer, source, { wait: () => new Promise(() => {}) }],
+      createStdin: async () => [writer, source, { wait: () => new Promise(() => {}) }],
       createOutput: () => {
         throw new Error("no stdout declared")
       },
-      rpc: () => ({ asyncInvokeAndAwait: invoke }) as never,
-      createRpc: () => ({ asyncInvokeAndAwait: invoke }) as never,
+      rpc: () => ({ invokeAndAwait: invoke }) as never,
+      createRpc: () => ({ invokeAndAwait: invoke }) as never,
     })
     const definition = toolDefinition("pumped").body((body) => body.input({ required: true }))
     await Effect.runPromise(

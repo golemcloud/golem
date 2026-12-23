@@ -70,6 +70,7 @@ use golem_common::model::caller::{Caller, Principal};
 use golem_common::model::card::{AgentMethodName, AgentResourcePattern, AgentVerb, ScopeCard};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentInvocationResult, IdempotencyKey,
@@ -126,20 +127,61 @@ pub fn invocation_handle_environment(
     }
 }
 
-/// The agent that owns the invocation a handle addresses. Handles address agent method
-/// invocations only, so a tool-owned ID is refused before any authority or storage read.
-fn invocation_handle_owner(
+const TOOL_HANDLE_DENIED: &str = "authority over the tool invocation could not be established";
+
+/// Resolves only the stable address of an accepted invocation, without resolving an activation
+/// or creating its owner. Absence of a symbolic mapping establishes no authority to disclose it.
+async fn invocation_handle_owner(
     invocation_id: &golem_common::model::OwnedInvocationId,
-) -> Result<&AgentId, WorkerExecutorError> {
-    invocation_id.agent_id().ok_or_else(|| {
-        WorkerExecutorError::invalid_request(
-            "invocation handles address agent invocations, not tool-owned invocations",
-        )
-    })
+    environment_id: golem_common::model::environment::EnvironmentId,
+    environments: &dyn EnvironmentStateService,
+) -> Result<AgentId, WorkerExecutorError> {
+    match invocation_id.owner() {
+        golem_common::model::InvocationOwner::Agent(agent) => Ok(*agent),
+        golem_common::model::InvocationOwner::Tool(tool) => {
+            let type_id = environments
+                .resolve_tool_type_id(environment_id, tool)
+                .await
+                .map_err(|_| invocation_handle::unestablished())?
+                .ok_or_else(|| WorkerExecutorError::permission_denied(TOOL_HANDLE_DENIED))?;
+            Ok(AgentId::standalone_tool_invocation(
+                environment_id,
+                type_id,
+                invocation_id.id(),
+            ))
+        }
+    }
+}
+
+/// Symbolic handles must not distinguish an absent mapping from an unauthorized owner, nor
+/// expose its derived internal address in a denial.
+fn tool_handle_error(
+    invocation_id: &golem_common::model::OwnedInvocationId,
+    error: WorkerExecutorError,
+) -> WorkerExecutorError {
+    if matches!(
+        invocation_id.owner(),
+        golem_common::model::InvocationOwner::Tool(_)
+    ) && matches!(error, WorkerExecutorError::PermissionDenied { .. })
+    {
+        WorkerExecutorError::permission_denied(TOOL_HANDLE_DENIED)
+    } else {
+        error
+    }
 }
 
 #[async_trait]
 pub trait Rpc: Send + Sync {
+    /// Commits a top-level tool invocation and its startup handoff, without awaiting its result.
+    async fn admit_external_tool(
+        &self,
+        _request: InvocationStart,
+    ) -> Result<InvocationAccepted, RpcError> {
+        Err(RpcError::ProtocolError {
+            details: "tool admission is not supported by this RPC implementation".into(),
+        })
+    }
+
     /// Observes or cancels an existing accepted invocation in the environment of the caller's
     /// immediate principal. The target answers only its recorded starter, or a caller with the
     /// applicable management permission; any other caller is denied before anything about the
@@ -405,6 +447,12 @@ pub enum RpcError {
     RemoteAgentError {
         error: Box<ModelAgentError>,
     },
+    RemoteToolError {
+        error: Box<golem_common::model::tool::SerializableToolError>,
+    },
+    ResourceExhausted {
+        details: String,
+    },
     /// A keyed create found an agent that already has the key, or the agent at the ID that a
     /// key derives has another key.
     Conflict {
@@ -441,6 +489,10 @@ impl From<SerializableRpcError> for RpcError {
                 Self::RemoteInternalError { details }
             }
             SerializableRpcError::RemoteAgentError { error } => Self::RemoteAgentError { error },
+            SerializableRpcError::RemoteToolError { error } => Self::RemoteToolError { error },
+            SerializableRpcError::ResourceExhausted { details } => {
+                Self::ResourceExhausted { details }
+            }
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
             SerializableRpcError::CannotCancelRunning { details } => {
@@ -464,6 +516,10 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::RemoteAgentError { error } => {
                 SerializableRpcError::RemoteAgentError { error }
             }
+            RpcError::RemoteToolError { error } => SerializableRpcError::RemoteToolError { error },
+            RpcError::ResourceExhausted { details } => {
+                SerializableRpcError::ResourceExhausted { details }
+            }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
             RpcError::CannotCancelRunning { details } => {
@@ -485,6 +541,8 @@ impl Display for RpcError {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
+            RpcError::RemoteToolError { error } => write!(f, "Remote tool error: {error:?}"),
+            RpcError::ResourceExhausted { details } => write!(f, "Resource exhausted: {details}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
             RpcError::CannotCancelRunning { details } => {
@@ -580,48 +638,67 @@ impl From<WorkerProxyError> for RpcError {
     }
 }
 
-impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
-    fn from(value: crate::preview2::golem::agent::host::RpcError) -> Self {
-        use crate::preview2::golem::agent::host::RpcError as WitRpcError;
+impl From<golem_common::model::tool::SerializableToolRpcError> for RpcError {
+    fn from(value: golem_common::model::tool::SerializableToolRpcError) -> Self {
+        use golem_common::model::tool::SerializableToolRpcError;
         match value {
-            WitRpcError::ProtocolError(details) => Self::ProtocolError { details },
-            WitRpcError::Denied(details) => Self::Denied { details },
-            WitRpcError::NotFound(details) => Self::NotFound { details },
-            WitRpcError::RemoteInternalError(details) => Self::RemoteInternalError { details },
-            WitRpcError::Conflict(details) => Self::Conflict { details },
-            WitRpcError::Cancelled(details) => Self::Cancelled { details },
-            WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
-            WitRpcError::ReentrantCall(details) => Self::ReentrantCall { details },
-            WitRpcError::RemoteAgentError(err) => {
-                match golem_common::schema::agent::wit::decode_agent_error(err) {
-                    Ok(error) => Self::RemoteAgentError {
-                        error: Box::new(error),
-                    },
-                    Err(err) => Self::RemoteInternalError {
-                        details: format!("Failed to decode remote agent error: {err}"),
-                    },
-                }
+            SerializableToolRpcError::ProtocolError(details) => Self::ProtocolError { details },
+            SerializableToolRpcError::Denied(details) => Self::Denied { details },
+            SerializableToolRpcError::NotFound(details) => Self::NotFound { details },
+            SerializableToolRpcError::RemoteInternalError(details) => {
+                Self::RemoteInternalError { details }
+            }
+            SerializableToolRpcError::RemoteToolError(error) => Self::RemoteToolError { error },
+            SerializableToolRpcError::Cancelled => Self::Cancelled {
+                details: "tool invocation was cancelled".to_string(),
+            },
+            SerializableToolRpcError::ResourceExhausted(details) => {
+                Self::ResourceExhausted { details }
             }
         }
     }
 }
 
-impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
-    fn from(value: RpcError) -> Self {
-        match value {
-            RpcError::ProtocolError { details } => Self::ProtocolError(details),
-            RpcError::Denied { details } => Self::Denied(details),
-            RpcError::NotFound { details } => Self::NotFound(details),
+impl RpcError {
+    pub fn into_wit<Ctx: WorkerCtx>(
+        self,
+        ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
+    ) -> crate::preview2::golem::core::types::RpcError {
+        self.into_wit_for_reply(ctx, None)
+    }
+
+    /// Projects the error of the RPC reply that the call at `call_start` observes. A custom tool
+    /// error takes the quota tokens it carries under that reply's identity, as a successful value
+    /// does, so each observation of one reply gets its own tokens.
+    pub fn into_wit_for_reply<Ctx: WorkerCtx>(
+        self,
+        ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
+        call_start: Option<OplogIndex>,
+    ) -> crate::preview2::golem::core::types::RpcError {
+        use crate::preview2::golem::core::types::RpcError as WitRpcError;
+        match self {
+            RpcError::ProtocolError { details } => WitRpcError::ProtocolError(details),
+            RpcError::Denied { details } => WitRpcError::Denied(details),
+            RpcError::NotFound { details } => WitRpcError::NotFound(details),
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => Self::RemoteInternalError(details),
-            RpcError::Conflict { details } => Self::Conflict(details),
-            RpcError::Cancelled { details } => Self::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
-            RpcError::ReentrantCall { details } => Self::ReentrantCall(details),
+            | RpcError::PendingBoundFull { details, .. } => {
+                WitRpcError::RemoteInternalError(details)
+            }
+            RpcError::Conflict { details } => WitRpcError::Conflict(details),
+            RpcError::Cancelled { details } => WitRpcError::Cancelled(details),
+            RpcError::CannotCancelRunning { details } => WitRpcError::CannotCancelRunning(details),
+            RpcError::ReentrantCall { details } => WitRpcError::ReentrantCall(details),
+            RpcError::ResourceExhausted { details } => WitRpcError::ResourceExhausted(details),
+            RpcError::RemoteToolError { error } => crate::durable_host::tool::project_tool_error(
+                *error,
+                &mut crate::durable_host::schema_value_stream::StoreValueResolver::for_rpc_reply(
+                    ctx, call_start,
+                ),
+            ),
             RpcError::RemoteAgentError { error } => {
-                match golem_common::schema::agent::wit::encode_agent_error(&error) {
-                    Ok(error) => Self::RemoteAgentError(error),
-                    Err(err) => Self::RemoteInternalError(format!(
+                match golem_component_host::agent::encode_agent_error(&error) {
+                    Ok(error) => WitRpcError::RemoteAgentError(error),
+                    Err(err) => WitRpcError::RemoteInternalError(format!(
                         "Failed to encode remote agent error: {err}"
                     )),
                 }
@@ -638,6 +715,7 @@ pub trait RpcDemand: Send + Sync {
 pub struct RemoteInvocationRpc {
     worker_proxy: Arc<dyn WorkerProxy>,
     _shard_service: Arc<dyn ShardService>,
+    environment_state_service: Arc<dyn EnvironmentStateService>,
 }
 
 struct LoggingDemand {
@@ -759,4 +837,4 @@ mod remote;
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod protocol_tests;
+pub(crate) mod protocol_tests;

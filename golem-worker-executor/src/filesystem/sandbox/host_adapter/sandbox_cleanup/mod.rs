@@ -16,7 +16,7 @@ use super::SandboxFilesystem;
 use crate::filesystem::errors::OperationContext;
 use crate::filesystem::sandbox::FilesystemStorageError;
 use golem_common::model::RetryConfig;
-use golem_common::retries::RetryState;
+use golem_service_support::retries::RetryState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};

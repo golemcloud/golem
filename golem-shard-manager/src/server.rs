@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::LoadOrDump;
-use golem_common::tracing::init_tracing_with_default_env_filter;
+use golem_service_support::config::LoadOrDump;
+use golem_service_support::tracing::init_tracing_with_default_env_filter;
 use golem_shard_manager::config::{
     ShardManagerConfig, make_config_loader, reject_legacy_db_env_vars,
 };
