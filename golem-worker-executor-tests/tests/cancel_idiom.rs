@@ -2853,6 +2853,7 @@ async fn a_lost_target_reply_retries_without_duplicate_requests_or_execution(
 async fn stalled_source_acknowledgements_do_not_starve_a_new_source_or_queue_repeated_jobs(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
