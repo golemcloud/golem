@@ -109,7 +109,7 @@ export const model = {
     {
       kind: "function",
       title: "Stateless functions",
-      copy: "Each function call starts with fresh, private memory. Independent calls can run in parallel. To keep data between calls, a function can call an actor.",
+      copy: "Each function call starts with fresh, private memory. Independent calls can run in parallel.",
       caption: "Three calls, three fresh sandboxes",
       link: "Explore functions",
       href: `${learn}/concepts/tools`,
