@@ -178,6 +178,8 @@ struct SplitStatusParts {
     promises: BTreeMap<u64, PromiseRecord>,
     webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
     finished_targets: FinishedTargets,
+    awaited_rpc_reservations:
+        im::OrdMap<InvocationId, golem_common::model::oplog::AwaitedRpcReservation>,
 }
 
 #[derive(Debug, Clone)]

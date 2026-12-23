@@ -67,7 +67,7 @@ use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
 pub(crate) use reconstruction::latest_agent_status;
-pub use reconstruction::read_awaited_rpc_state;
+pub use reconstruction::read_awaited_rpc_history;
 pub use reconstruction::read_retained_oplog_evidence;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;

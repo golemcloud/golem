@@ -18,6 +18,7 @@ use crate::model::{
     OwnedAgentId, ShardEpoch, StoredAgentInvocationPayload,
 };
 use desert_rust::BinaryCodec;
+use im::OrdMap;
 use std::collections::BTreeMap;
 
 /// The durable call that owns an awaited dispatch, including calls made by a tool body.
@@ -44,6 +45,12 @@ pub struct AwaitedRpcBinding {
 impl AwaitedRpcBinding {
     pub fn request_digest(request: &super::HostRequest) -> Result<[u8; 32], String> {
         let bytes = crate::serialization::serialize(request)?;
+        Ok(*blake3::hash(&bytes).as_bytes())
+    }
+
+    /// Identifies the whole binding, input included, where the binding itself is not kept.
+    pub fn digest(&self) -> Result<[u8; 32], String> {
+        let bytes = crate::serialization::serialize(self)?;
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 
@@ -251,26 +258,109 @@ pub enum AwaitedRpcRecord {
 }
 
 /// Durable target protection. Neither a restart nor a repeated preparation reopens it.
-#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+/// The input and the output stay in the oplog entries that it refers to.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct AwaitedRpcReservation {
+    /// The `Reserved` entry, which holds the binding.
     pub index: OplogIndex,
-    pub binding: Box<AwaitedRpcBinding>,
+    pub binding_digest: [u8; 32],
     pub disposition: Option<DroppedRpcCancelDisposition>,
-    pub observation: Option<Box<AgentInvocationOutput>>,
+    /// The `Observed` entry, which holds the output.
+    pub observation: Option<OplogIndex>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
+/// The committed binding of a source call. The binding itself stays in its `Bound` entry.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct AwaitedRpcBindingRef {
+    /// The `Bound` entry.
+    pub index: OplogIndex,
+    pub digest: [u8; 32],
+    pub invocation_id: InvocationId,
+}
+
+/// The awaited RPC part of the agent status. It holds references, never inputs or outputs. It
+/// forgets finished source calls, so only [`AwaitedRpcHistory`] detects a second terminal or a
+/// binding that follows its call's terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BinaryCodec)]
 pub struct AwaitedRpcState {
-    pub reservations: BTreeMap<InvocationId, AwaitedRpcReservation>,
-    pub bindings: BTreeMap<OplogIndex, (OplogIndex, Box<AwaitedRpcBinding>)>,
-    /// The terminal index of each bound source call, independently of guest replay skips.
-    pub source_terminals: BTreeMap<OplogIndex, OplogIndex>,
+    /// Every reservation this target made. They protect against delayed dispatches, so they are
+    /// never removed; the status cache keeps each one in a field of its own.
+    pub reservations: OrdMap<InvocationId, AwaitedRpcReservation>,
+    /// The bound source calls, by `Start` index, that have no terminal or whose cancellation is
+    /// not acknowledged.
+    pub bindings: BTreeMap<OplogIndex, AwaitedRpcBindingRef>,
     /// Intent-bearing Cancelled index to its immutable binding index.
     pub pending_cancellations: BTreeMap<OplogIndex, OplogIndex>,
+}
+
+/// The state together with the facts about finished source calls. It grows with the history, so
+/// it is folded on demand and never becomes part of the agent status.
+#[derive(Clone, Debug, Default)]
+pub struct AwaitedRpcHistory {
+    pub state: AwaitedRpcState,
+    /// The terminal index of each bound source call, independently of guest replay skips.
+    pub source_terminals: BTreeMap<OplogIndex, OplogIndex>,
     pub acknowledgements: BTreeMap<OplogIndex, (OplogIndex, DroppedRpcCancelDisposition)>,
 }
 
+impl AwaitedRpcHistory {
+    pub fn apply_entry(
+        &mut self,
+        index: OplogIndex,
+        entry: &super::OplogEntry,
+    ) -> Result<(), String> {
+        match entry {
+            super::OplogEntry::End { start_index, .. }
+            | super::OplogEntry::Cancelled { start_index, .. } => {
+                if self.source_terminals.contains_key(start_index) {
+                    return Err(format!("duplicate bound call terminal at {index}"));
+                }
+                if self.state.bindings.contains_key(start_index) {
+                    self.source_terminals.insert(*start_index, index);
+                }
+            }
+            super::OplogEntry::AwaitedRpc {
+                record: super::OplogPayload::Inline(record),
+                ..
+            } => match record.as_ref() {
+                AwaitedRpcRecord::Bound { binding }
+                    if self
+                        .source_terminals
+                        .contains_key(&binding.source.start_index) =>
+                {
+                    return Err(format!(
+                        "awaited RPC binding at {index} follows its call's terminal"
+                    ));
+                }
+                AwaitedRpcRecord::Acknowledged {
+                    cancelled_index,
+                    binding_index,
+                    disposition,
+                    ..
+                } => {
+                    self.acknowledgements
+                        .insert(*cancelled_index, (*binding_index, *disposition));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.state.apply_entry(index, entry)
+    }
+}
+
 impl AwaitedRpcState {
+    /// The `Start` index and the reference of the binding committed at `binding_index`.
+    pub fn binding_at(
+        &self,
+        binding_index: OplogIndex,
+    ) -> Option<(OplogIndex, &AwaitedRpcBindingRef)> {
+        self.bindings
+            .iter()
+            .find(|(_, binding)| binding.index == binding_index)
+            .map(|(start_index, binding)| (*start_index, binding))
+    }
+
     pub fn apply_entry(
         &mut self,
         index: OplogIndex,
@@ -285,26 +375,28 @@ impl AwaitedRpcState {
             }
             super::OplogEntry::End { start_index, .. }
             | super::OplogEntry::Cancelled { start_index, .. } => {
+                let bound_at = self.bindings.get(start_index).map(|binding| binding.index);
+                if bound_at.is_some_and(|bound_at| {
+                    self.pending_cancellations
+                        .values()
+                        .any(|cancelled| *cancelled == bound_at)
+                }) {
+                    return Err(format!("duplicate bound call terminal at {index}"));
+                }
                 if let super::OplogEntry::Cancelled {
                     awaited_rpc_binding: Some(binding_index),
                     ..
                 } = entry
                 {
-                    if !self
-                        .bindings
-                        .get(start_index)
-                        .is_some_and(|(bound_at, _)| bound_at == binding_index)
-                    {
+                    if bound_at != Some(*binding_index) {
                         return Err(format!(
                             "awaited RPC cancellation at {index} has no matching binding"
                         ));
                     }
+                    // The relay still needs the binding, until the target's answer is recorded.
                     self.pending_cancellations.insert(index, *binding_index);
-                }
-                if self.bindings.contains_key(start_index)
-                    && self.source_terminals.insert(*start_index, index).is_some()
-                {
-                    return Err(format!("duplicate bound call terminal at {index}"));
+                } else {
+                    self.bindings.remove(start_index);
                 }
                 Ok(())
             }
@@ -324,7 +416,7 @@ impl AwaitedRpcState {
                     id,
                     AwaitedRpcReservation {
                         index,
-                        binding: binding.clone(),
+                        binding_digest: binding.digest()?,
                         disposition: fenced.then_some(DroppedRpcCancelDisposition::Fenced),
                         observation: None,
                     },
@@ -334,8 +426,14 @@ impl AwaitedRpcState {
                 if self.bindings.contains_key(&binding.source.start_index) {
                     return Err(format!("duplicate awaited RPC binding at {index}"));
                 }
-                self.bindings
-                    .insert(binding.source.start_index, (index, binding.clone()));
+                self.bindings.insert(
+                    binding.source.start_index,
+                    AwaitedRpcBindingRef {
+                        index,
+                        digest: binding.digest()?,
+                        invocation_id: binding.invocation_id(),
+                    },
+                );
             }
             AwaitedRpcRecord::Disposition {
                 invocation_id,
@@ -360,7 +458,7 @@ impl AwaitedRpcState {
             AwaitedRpcRecord::Observed {
                 invocation_id,
                 reservation_index,
-                output,
+                ..
             } => {
                 let reservation = self
                     .reservations
@@ -374,26 +472,27 @@ impl AwaitedRpcState {
                         "awaited RPC observation at {index} follows acceptance or cancellation"
                     ));
                 }
-                reservation.observation = Some(output.clone());
+                reservation.observation = Some(index);
             }
             AwaitedRpcRecord::Acknowledged {
                 invocation_id,
                 cancelled_index,
                 binding_index,
-                disposition,
+                ..
             } => {
-                if self.pending_cancellations.get(cancelled_index) != Some(binding_index)
-                    || !self.bindings.values().any(|(index, binding)| {
-                        index == binding_index && binding.invocation_id() == *invocation_id
+                let start_index = self
+                    .binding_at(*binding_index)
+                    .filter(|(_, binding)| {
+                        binding.invocation_id == *invocation_id
+                            && self.pending_cancellations.get(cancelled_index)
+                                == Some(binding_index)
                     })
-                {
-                    return Err(format!(
-                        "awaited RPC acknowledgement at {index} has no intent"
-                    ));
-                }
+                    .map(|(start_index, _)| start_index)
+                    .ok_or_else(|| {
+                        format!("awaited RPC acknowledgement at {index} has no intent")
+                    })?;
                 self.pending_cancellations.remove(cancelled_index);
-                self.acknowledgements
-                    .insert(*cancelled_index, (*binding_index, *disposition));
+                self.bindings.remove(&start_index);
             }
             AwaitedRpcRecord::Forked { .. } => {}
         }

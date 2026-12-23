@@ -2,7 +2,7 @@ use super::*;
 use crate::services::HasOplogService;
 use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc};
 use golem_common::model::oplog::{
-    AwaitedRpcBinding, AwaitedRpcSource, DroppedRpcCancelDisposition,
+    AwaitedRpcBinding, AwaitedRpcSource, AwaitedRpcState, DroppedRpcCancelDisposition,
 };
 use golem_common::model::{AgentInvocation, IdempotencyKey, InvocationRequestKey};
 use test_r::{test, timeout};
@@ -180,24 +180,61 @@ impl Fixture {
     }
 
     async fn source() -> (Self, OplogIndex) {
+        let mut fixture =
+            Self::with_epoch(AgentMode::Durable, Some(golem_common::model::ShardEpoch(0))).await;
+        std::mem::swap(
+            &mut fixture.binding.target,
+            &mut fixture.binding.source.owner,
+        );
+        std::mem::swap(
+            &mut fixture.binding.target_fingerprint,
+            &mut fixture.binding.source.fingerprint,
+        );
+        let bound = fixture
+            .bind_call(SchemaValue::Tuple {
+                elements: vec![SchemaValue::U32(17)],
+            })
+            .await;
+        (fixture, bound)
+    }
+
+    /// Replaces the invocation, and the binding that dispatches it, with a new call of `input`.
+    fn next_invocation(&mut self, input: SchemaValue) {
+        let request_key = InvocationRequestKey::Internal(IdempotencyKey::fresh());
+        let AgentInvocation::AgentMethod {
+            idempotency_key,
+            input: invocation_input,
+            ..
+        } = &mut self.invocation
+        else {
+            unreachable!("the fixture invokes a method")
+        };
+        *idempotency_key = request_key
+            .finalize(
+                self.binding.target.agent_id,
+                self.binding.target_fingerprint,
+                &self.binding.method_name,
+            )
+            .id();
+        *invocation_input = input.try_into().unwrap();
+        self.binding.request_key = request_key;
+        self.binding.payload = self.invocation.clone().into_parts().1.into_stored().1;
+    }
+
+    /// Starts a source call of `input` and commits its binding.
+    async fn bind_call(&mut self, input: SchemaValue) -> OplogIndex {
         use golem_common::model::oplog::{
             DurableFunctionType, HostRequest, HostRequestGolemRpcInvoke,
             host_functions::HostFunctionName,
         };
 
-        let mut fixture =
-            Self::with_epoch(AgentMode::Durable, Some(golem_common::model::ShardEpoch(0))).await;
-        let owner = fixture.binding.target.clone();
-        let fingerprint = fixture.binding.target_fingerprint;
-        fixture.binding.target = fixture.binding.source.owner.clone();
-        fixture.binding.target_fingerprint = fixture.binding.source.fingerprint;
+        self.next_invocation(input.clone());
+        let fixture = self;
         let request = HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
             remote_agent_id: fixture.binding.target.agent_id,
             request_key: fixture.binding.request_key.clone(),
             method_name: fixture.binding.method_name.clone(),
-            input: SchemaValue::Tuple {
-                elements: vec![SchemaValue::U32(17)],
-            },
+            input,
             logical_streaming_origin: None,
             remote_agent_type: None,
             remote_agent_parameters: None,
@@ -219,19 +256,43 @@ impl Fixture {
             })
             .await
             .unwrap();
-        fixture.binding.source = AwaitedRpcSource {
-            owner,
-            fingerprint,
-            start_index,
-        };
+        fixture.binding.source.start_index = start_index;
         fixture.binding.source_request_digest =
             AwaitedRpcBinding::request_digest(&request).unwrap();
-        let bound = fixture
+        fixture
             .actor
             .bind_awaited_rpc(fixture.binding.clone())
             .await
+            .unwrap()
+    }
+
+    /// Records the result of the current source call.
+    async fn end_call(&self) -> OplogIndex {
+        let end = self
+            .oplog
+            .add(OplogEntry::End {
+                timestamp: Timestamp::now_utc(),
+                start_index: self.binding.source.start_index,
+                response: None,
+                forced_commit: false,
+                span_finished: None,
+                span_attributes: None,
+            })
+            .await
             .unwrap();
-        (fixture, bound)
+        self.actor
+            .commit_and_update_state(CommitLevel::Always)
+            .await
+            .unwrap();
+        end
+    }
+
+    /// The awaited RPC state of a status folded from the start of the oplog.
+    async fn cold_state(&self, owner: &OwnedAgentId) -> AwaitedRpcState {
+        calculate_last_known_status_for_existing_worker(&self.deps, owner, self.mode, None)
+            .await
+            .unwrap()
+            .awaited_rpc
     }
 
     async fn drop_source(&self, expected_binding: OplogIndex) -> Result<(), WorkerExecutorError> {
@@ -631,7 +692,7 @@ async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable
         Some(&bound)
     );
     let source = &fixture.binding.source;
-    let fresh = crate::worker::status::read_awaited_rpc_state(
+    let fresh = crate::worker::status::read_awaited_rpc_history(
         &fixture.deps,
         &source.owner,
         source.fingerprint,
@@ -640,7 +701,7 @@ async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable
     .unwrap()
     .unwrap();
     assert_eq!(
-        fresh.pending_cancellations,
+        fresh.state.pending_cancellations,
         published.awaited_rpc.pending_cancellations
     );
     assert!(matches!(
@@ -733,12 +794,21 @@ async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
         drop(acknowledgement);
         drop(guard);
         let status = fixture.actor.repaired_status().await.unwrap();
-        assert!(status.awaited_rpc.pending_cancellations.is_empty());
         assert_eq!(
-            status
-                .awaited_rpc
-                .acknowledgements
-                .get(&pending.proof.cancelled_index),
+            status.awaited_rpc,
+            AwaitedRpcState::default(),
+            "an acknowledged call leaves nothing in the status"
+        );
+        let history = crate::worker::status::read_awaited_rpc_history(
+            &fixture.deps,
+            &pending.proof.source.owner,
+            pending.proof.source.fingerprint,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            history.acknowledgements.get(&pending.proof.cancelled_index),
             Some(&(bound, disposition))
         );
         let committed = fixture.oplog.current_oplog_index().await;
@@ -866,25 +936,150 @@ async fn awaited_rpc_drop_refuses_a_lost_binding_or_recovery_epoch() {
 
 #[test]
 #[timeout("60s")]
-async fn awaited_rpc_drop_does_not_replace_a_recorded_end() {
+async fn reverting_a_recorded_end_restores_the_binding_of_its_call() {
+    use crate::services::oplog::DurableStreamOplogRecord;
+    use golem_common::model::regions::OplogRegion;
+
     let (fixture, bound) = Fixture::source().await;
-    let end = fixture
-        .oplog
-        .add(OplogEntry::End {
-            timestamp: Timestamp::now_utc(),
-            start_index: fixture.binding.source.start_index,
-            response: None,
-            forced_commit: false,
-            span_finished: None,
-            span_attributes: None,
-        })
-        .await
-        .unwrap();
+    let start_index = fixture.binding.source.start_index;
+    let bindings = fixture.actor.status().await.awaited_rpc.bindings.clone();
+    assert_eq!(bindings[&start_index].index, bound);
+    let end = fixture.end_call().await;
+    assert!(fixture.actor.status().await.awaited_rpc.bindings.is_empty());
+
     fixture
         .actor
-        .commit_and_update_state(CommitLevel::Always)
+        .revert(
+            end,
+            vec![DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
+                OplogRegion { start: end, end },
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ))],
+            false,
+        )
         .await
         .unwrap();
+
+    let reverted = fixture.oplog.current_oplog_index().await;
+    assert_eq!(
+        fixture
+            .actor
+            .repaired_status()
+            .await
+            .unwrap()
+            .awaited_rpc
+            .bindings,
+        bindings
+    );
+    assert_eq!(
+        fixture
+            .actor
+            .bind_awaited_rpc(fixture.binding.clone())
+            .await
+            .unwrap(),
+        bound,
+        "a repair of the reopened call reuses its committed binding"
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, reverted);
+    fixture.drop_source(bound).await.unwrap();
+    let pending = fixture
+        .actor
+        .reconcile_dropped_rpcs(golem_common::model::ShardEpoch(0))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].binding, fixture.binding);
+    fixture.close().await;
+}
+
+/// Far larger than everything the status may keep about one call.
+const LARGE_VALUE_BYTES: usize = 64 * 1024;
+const MAX_STATUS_BYTES_PER_CALL: usize = 256;
+
+fn large_value() -> SchemaValue {
+    SchemaValue::Tuple {
+        elements: vec![SchemaValue::String("x".repeat(LARGE_VALUE_BYTES))],
+    }
+}
+
+fn serialized_len(state: &AwaitedRpcState) -> usize {
+    golem_common::serialization::serialize(state).unwrap().len()
+}
+
+#[test]
+#[timeout("60s")]
+async fn finished_source_calls_leave_nothing_in_the_status() {
+    let (mut fixture, _) = Fixture::source().await;
+    fixture.end_call().await;
+    for _ in 0..8 {
+        fixture.bind_call(large_value()).await;
+        let open = fixture.actor.status().await.awaited_rpc.clone();
+        assert_eq!(open.bindings.len(), 1);
+        assert!(
+            serialized_len(&open) < MAX_STATUS_BYTES_PER_CALL,
+            "an open call keeps no input in the status"
+        );
+        fixture.end_call().await;
+        assert_eq!(
+            fixture.actor.status().await.awaited_rpc,
+            AwaitedRpcState::default()
+        );
+    }
+    assert_eq!(
+        fixture.cold_state(&fixture.binding.source.owner).await,
+        AwaitedRpcState::default()
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn target_reservations_keep_no_input_or_output_in_the_status() {
+    const CALLS: usize = 8;
+
+    let mut fixture = Fixture::new().await;
+    let output = AgentInvocationOutput {
+        result: AgentInvocationResult::AgentMethod {
+            output: large_value(),
+        },
+        consumed_fuel: None,
+        invocation_status: None,
+        component_revision: None,
+        agent_id: None,
+        idempotency_key: None,
+        oplog_index: None,
+        agent_fingerprint: None,
+        background_failure: None,
+    };
+    for _ in 0..CALLS {
+        fixture.next_invocation(large_value());
+        let reserved = fixture.reserve().await.unwrap();
+        let admission = fixture.admit(reserved).await.unwrap();
+        fixture
+            .actor
+            .observe_invocation(admission, output.clone())
+            .await
+            .unwrap();
+    }
+    let state = fixture.actor.status().await.awaited_rpc.clone();
+    assert_eq!(state.reservations.len(), CALLS);
+    assert!(
+        state
+            .reservations
+            .values()
+            .all(|reservation| reservation.observation.is_some())
+    );
+    assert!(serialized_len(&state) < CALLS * MAX_STATUS_BYTES_PER_CALL);
+    assert_eq!(fixture.cold_state(&fixture.binding.target).await, state);
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_drop_does_not_replace_a_recorded_end() {
+    let (fixture, bound) = Fixture::source().await;
+    let end = fixture.end_call().await;
     assert!(fixture.drop_source(bound).await.is_err());
     assert_eq!(fixture.oplog.current_oplog_index().await, end);
     assert!(
@@ -1101,10 +1296,8 @@ async fn awaited_rpc_observer_retries_keep_the_first_durable_outcome() {
     assert_eq!(fixture.oplog.current_oplog_index().await, detached);
     let status = fixture.actor.repaired_status().await.unwrap();
     assert_eq!(
-        status.awaited_rpc.reservations[&fixture.binding.invocation_id()]
-            .observation
-            .as_deref(),
-        Some(&output)
+        status.awaited_rpc.reservations[&fixture.binding.invocation_id()].observation,
+        Some(retained)
     );
     assert!(
         status.pending_invocations.is_empty(),

@@ -65,7 +65,7 @@ use crate::services::linear_memory::LinearMemoryTracker;
 use crate::services::oplog::{
     CommitLevel, Oplog, OplogError, OplogFence, OplogOps, OplogRefusal, UnreadableOplog,
 };
-use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc};
+use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc, read_observation};
 use crate::services::worker::DefaultWorkerService;
 use crate::services::{
     All, HasActiveAgents, HasConfig, HasSchedulerService, HasShardService, HasWorkerService,
@@ -118,7 +118,8 @@ impl Drop for InvocationAdmission {
 
 struct ActiveInvocationAdmission {
     invocation_id: InvocationId,
-    evidence: Option<VerifiedAwaitedRpc>,
+    /// The reservation whose binding the admission's awaited RPC proof matched. An entry never
+    /// changes, so an equal index later means the same binding.
     reservation_index: Option<OplogIndex>,
 }
 
@@ -791,6 +792,11 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             let id = invocation.idempotency_key().copied().ok_or_else(|| {
                                 WorkerExecutorError::invalid_request("Invocation has no idempotency key")
                             })?;
+                            let digest = evidence
+                                .as_ref()
+                                .map(|proof| proof.binding.digest())
+                                .transpose()
+                                .map_err(WorkerExecutorError::runtime)?;
                             let status = state.last_known_status.load();
                             match (&evidence, status.awaited_rpc.reservations.get(&id)) {
                                 (None, None) => {}
@@ -798,7 +804,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     if proof.binding.target == state.owned_agent_id
                                         && proof.binding.target_fingerprint == state.fingerprint
                                         && proof.binding.invocation_id() == id
-                                        && reservation.binding == proof.binding
+                                        && Some(reservation.binding_digest) == digest
                                         && (reservation.disposition.is_none() || reservation.observation.is_some()) => {
                                     let payload = invocation.clone().into_parts().1;
                                     let (operation, stored) = payload.into_stored();
@@ -811,7 +817,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             }
                             let reservation_index = status.awaited_rpc.reservations.get(&id).map(|reservation| reservation.index);
                             let token = Uuid::new_v4();
-                            admissions.insert(token, ActiveInvocationAdmission { invocation_id: id, evidence, reservation_index });
+                            admissions.insert(token, ActiveInvocationAdmission { invocation_id: id, reservation_index });
                             Ok(Arc::new(InvocationAdmission { token, invocation_id: id, release }))
                         }.await;
                         let _ = done.send(result);
@@ -837,9 +843,10 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 ));
                             }
                             let id = binding.invocation_id();
+                            let digest = binding.digest().map_err(WorkerExecutorError::runtime)?;
                             let status = state.last_known_status.load();
                             if let Some(reservation) = status.awaited_rpc.reservations.get(&id) {
-                                return if reservation.binding == binding {
+                                return if reservation.binding_digest == digest {
                                     Ok(reservation.index)
                                 } else {
                                     Err(WorkerExecutorError::invalid_request(
@@ -913,9 +920,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     "Awaited RPC cancellation targets another incarnation",
                                 ));
                             }
+                            let digest = evidence
+                                .binding
+                                .digest()
+                                .map_err(WorkerExecutorError::runtime)?;
                             let status = state.last_known_status.load();
                             let reservation = match status.awaited_rpc.reservations.get(&id) {
-                                Some(reservation) if reservation.binding == evidence.binding => {
+                                Some(reservation) if reservation.binding_digest == digest => {
                                     reservation
                                 }
                                 Some(_) => {
@@ -1112,12 +1123,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     "Awaited RPC binding belongs to another source incarnation",
                                 ));
                             }
+                            let digest = binding.digest().map_err(WorkerExecutorError::runtime)?;
                             let status = state.last_known_status.load();
-                            if let Some((index, existing)) =
+                            if let Some(existing) =
                                 status.awaited_rpc.bindings.get(&binding.source.start_index)
                             {
-                                return if existing == &binding {
-                                    Ok(*index)
+                                return if existing.digest == digest {
+                                    Ok(existing.index)
                                 } else {
                                     Err(WorkerExecutorError::invalid_request(
                                         "Conflicting awaited RPC binding",
@@ -1174,22 +1186,21 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 )
                             })?;
                             let id = admission.invocation_id;
-                            if let Some(proof) = &grant.evidence {
+                            if let Some(reserved_at) = grant.reservation_index {
                                 let reservation = status
                                     .awaited_rpc
                                     .reservations
                                     .get(&id)
-                                    .filter(|reservation| {
-                                        Some(reservation.index) == grant.reservation_index
-                                            && reservation.binding == proof.binding
-                                    })
+                                    .filter(|reservation| reservation.index == reserved_at)
                                     .ok_or_else(|| {
                                         WorkerExecutorError::invalid_request(
                                             "Awaited RPC reservation has changed",
                                         )
                                     })?;
-                                if let Some(observed) = &reservation.observation {
-                                    return Ok(InvocationObservation::Observed(observed.clone()));
+                                if let Some(observed_at) = reservation.observation {
+                                    return Ok(InvocationObservation::Observed(
+                                        read_observation(state.oplog.as_ref(), observed_at).await?,
+                                    ));
                                 }
                             }
                             validate_admission(&status, &admissions, &id, Some(&admission))?;
@@ -3058,11 +3069,10 @@ fn validate_admission(
                 .ok_or_else(|| {
                     WorkerExecutorError::invalid_request("Invocation admission has retired")
                 })?;
-            match (&grant.evidence, reservation) {
+            match (grant.reservation_index, reservation) {
                 (None, None) => Ok(()),
-                (Some(proof), Some(reservation))
-                    if Some(reservation.index) == grant.reservation_index
-                        && reservation.binding == proof.binding
+                (Some(reserved_at), Some(reservation))
+                    if reservation.index == reserved_at
                         && reservation.disposition.is_none()
                         && reservation.observation.is_none() =>
                 {

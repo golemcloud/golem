@@ -853,12 +853,12 @@ pub(crate) async fn skipped_regions_at(
     Ok(skipped_regions(&entries))
 }
 
-/// Fresh protocol state from committed history, without a Store or a derived status cache.
-pub async fn read_awaited_rpc_state(
+/// Fresh protocol facts from committed history, without a Store or a derived status cache.
+pub async fn read_awaited_rpc_history(
     this: &(impl HasOplogService + Sync),
     owner: &OwnedAgentId,
     fingerprint: AgentFingerprint,
-) -> Result<Option<golem_common::model::oplog::AwaitedRpcState>, StatusError> {
+) -> Result<Option<golem_common::model::oplog::AwaitedRpcHistory>, StatusError> {
     let service = this.oplog_service();
     let mode = AgentMode::Durable;
     let initial = service
@@ -883,7 +883,7 @@ pub async fn read_awaited_rpc_state(
         .await?
         .ok_or("Missing retained awaited RPC history")?;
     let deleted = deleted_regions(DeletedRegions::new(), &regions);
-    let mut state = golem_common::model::oplog::AwaitedRpcState::default();
+    let mut history = golem_common::model::oplog::AwaitedRpcHistory::default();
     let mut first = retention.start();
     while first <= horizon {
         let count = (horizon.as_u64() - first.as_u64() + 1).min(1024);
@@ -908,7 +908,7 @@ pub async fn read_awaited_rpc_state(
         }
         for (index, entry) in entries {
             if !deleted.is_in_deleted_region(index) {
-                state.apply_entry(index, &entry)?;
+                history.apply_entry(index, &entry)?;
             }
         }
         first = OplogIndex::from_u64(first.as_u64() + count);
@@ -923,7 +923,7 @@ pub async fn read_awaited_rpc_state(
     if service.retention(owner, mode).await?.start() != retention.start() {
         return Err("Awaited RPC retention changed during recovery".into());
     }
-    Ok(Some(state))
+    Ok(Some(history))
 }
 
 /// Reads selected entries from one committed prefix of an exact durable incarnation.

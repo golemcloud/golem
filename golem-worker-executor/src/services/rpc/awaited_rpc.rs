@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::services::oplog::OplogServiceOps;
+use crate::services::oplog::{Oplog, OplogOps, OplogServiceOps};
 use crate::services::{HasOplogService, HasShardManagerService, HasShardService};
 use crate::worker::status::read_retained_oplog_evidence;
+use golem_common::model::AgentInvocationOutput;
 use golem_common::model::OplogIndex;
 use golem_common::model::ShardId;
 use golem_common::model::agent::AgentMode;
@@ -26,6 +27,47 @@ use golem_common::model::oplog::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
+
+/// The binding in the committed `Bound` entry at `index` of the source's own oplog.
+pub async fn read_binding(
+    oplog: &dyn Oplog,
+    index: OplogIndex,
+) -> Result<Box<AwaitedRpcBinding>, WorkerExecutorError> {
+    match read_record(oplog, index).await? {
+        AwaitedRpcRecord::Bound { binding } => Ok(binding),
+        _ => Err(WorkerExecutorError::runtime(format!(
+            "oplog entry {index} is not an awaited RPC binding"
+        ))),
+    }
+}
+
+/// The output in the committed `Observed` entry at `index` of the target's own oplog.
+pub async fn read_observation(
+    oplog: &dyn Oplog,
+    index: OplogIndex,
+) -> Result<Box<AgentInvocationOutput>, WorkerExecutorError> {
+    match read_record(oplog, index).await? {
+        AwaitedRpcRecord::Observed { output, .. } => Ok(output),
+        _ => Err(WorkerExecutorError::runtime(format!(
+            "oplog entry {index} is not an awaited RPC observation"
+        ))),
+    }
+}
+
+async fn read_record(
+    oplog: &dyn Oplog,
+    index: OplogIndex,
+) -> Result<AwaitedRpcRecord, WorkerExecutorError> {
+    let OplogEntry::AwaitedRpc { record, .. } = oplog.read(index).await? else {
+        return Err(WorkerExecutorError::runtime(format!(
+            "oplog entry {index} is not an awaited RPC record"
+        )));
+    };
+    oplog
+        .download_payload(record)
+        .await
+        .map_err(WorkerExecutorError::runtime)
+}
 
 pub fn relay_target(
     request: &golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,

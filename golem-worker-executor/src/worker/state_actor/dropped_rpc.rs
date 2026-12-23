@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::rpc::awaited_rpc::validate_retained_binding;
-use crate::worker::status::{read_awaited_rpc_state, read_retained_oplog_evidence};
-use golem_common::model::oplog::DroppedRpcCancelProof;
+use crate::services::rpc::awaited_rpc::{read_binding, validate_retained_binding};
+use crate::worker::status::{read_awaited_rpc_history, read_retained_oplog_evidence};
+use golem_common::model::oplog::{AwaitedRpcSource, DroppedRpcCancelProof};
 use golem_common::model::{ShardEpoch, ShardId};
 
 #[derive(Clone)]
@@ -73,11 +73,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
             guard
                 .remove_if(async {
                     self.cancellation_epoch()?;
-                    Ok(
-                        read_awaited_rpc_state(&self.deps, &self.owned_agent_id, self.fingerprint)
-                            .await?
-                            .is_none_or(|state| state.pending_cancellations.is_empty()),
-                    )
+                    self.has_no_pending_cancellation().await
                 })
                 .await?;
         }
@@ -86,6 +82,14 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
             index.notify();
         }
         Ok(())
+    }
+
+    async fn has_no_pending_cancellation(&self) -> Result<bool, WorkerExecutorError> {
+        Ok(
+            read_awaited_rpc_history(&self.deps, &self.owned_agent_id, self.fingerprint)
+                .await?
+                .is_none_or(|history| history.state.pending_cancellations.is_empty()),
+        )
     }
 
     fn cancellation_epoch(&self) -> Result<(ShardId, ShardEpoch), WorkerExecutorError> {
@@ -125,43 +129,41 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         index.claim(shard, epoch).await?;
         self.commit_and_update_state(CommitLevel::Always, None)
             .await?;
-        let state = read_awaited_rpc_state(&self.deps, &self.owned_agent_id, self.fingerprint)
+        let history = read_awaited_rpc_history(&self.deps, &self.owned_agent_id, self.fingerprint)
             .await?
             .ok_or_else(|| WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id))?;
-        if state.source_terminals.contains_key(&start_index) {
+        if history.source_terminals.contains_key(&start_index) {
             return Err(WorkerExecutorError::invalid_request(
                 "Awaited RPC already has a committed terminal",
             ));
         }
-        let binding = state.bindings.get(&start_index);
-        if expected_binding
-            .is_some_and(|expected| !binding.is_some_and(|(actual, _)| *actual == expected))
-        {
+        let binding_index = history
+            .state
+            .bindings
+            .get(&start_index)
+            .map(|binding| binding.index);
+        if expected_binding.is_some() && binding_index != expected_binding {
             return Err(WorkerExecutorError::invalid_request(
                 "RPC drop lost its dispatch binding",
             ));
         }
-        if let Some((binding_index, binding)) = binding {
+        if let Some(binding_index) = binding_index {
             let evidence = read_retained_oplog_evidence(
                 &self.deps,
                 &self.owned_agent_id,
                 self.fingerprint,
-                &[start_index, *binding_index],
+                &[start_index, binding_index],
             )
             .await?
             .ok_or_else(|| {
                 WorkerExecutorError::invalid_request("RPC drop binding is not retained")
             })?;
-            let verified =
-                validate_retained_binding(&self.deps, &binding.source, *binding_index, &evidence)
-                    .await?;
-            if verified.source.owner != self.owned_agent_id
-                || verified.source.fingerprint != self.fingerprint
-            {
-                return Err(WorkerExecutorError::invalid_request(
-                    "RPC drop binding belongs to another incarnation",
-                ));
-            }
+            let source = AwaitedRpcSource {
+                owner: self.owned_agent_id.clone(),
+                fingerprint: self.fingerprint,
+                start_index,
+            };
+            validate_retained_binding(&self.deps, &source, binding_index, &evidence).await?;
             self.cancellation_epoch()?;
             guard.register().await?;
             let OplogEntry::Cancelled {
@@ -171,7 +173,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
             else {
                 unreachable!()
             };
-            *awaited_rpc_binding = Some(*binding_index);
+            *awaited_rpc_binding = Some(binding_index);
         }
         self.oplog
             .add(entry)
@@ -181,7 +183,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
             .await?;
         // The member and published intent outlive this receipt. No source lock crosses the relay.
         drop(guard);
-        if binding.is_some() {
+        if binding_index.is_some() {
             index.notify();
         }
         Ok(())
@@ -202,18 +204,13 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         index.claim(shard, epoch).await?;
         self.commit_and_update_state(CommitLevel::Always, None)
             .await?;
-        let state = read_awaited_rpc_state(&self.deps, &self.owned_agent_id, self.fingerprint)
+        let state = read_awaited_rpc_history(&self.deps, &self.owned_agent_id, self.fingerprint)
             .await?
-            .ok_or_else(|| WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id))?;
+            .ok_or_else(|| WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id))?
+            .state;
         let mut pending = Vec::new();
         for (cancelled_index, binding_index) in &state.pending_cancellations {
-            let (_, binding) = state
-                .bindings
-                .values()
-                .find(|(index, _)| index == binding_index)
-                .ok_or_else(|| {
-                    WorkerExecutorError::invalid_request("RPC intent lost its binding")
-                })?;
+            let binding = read_binding(self.oplog.as_ref(), *binding_index).await?;
             if binding.source.owner != self.owned_agent_id
                 || binding.source.fingerprint != self.fingerprint
             {
@@ -228,7 +225,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
                     source_epoch: epoch,
                 },
                 binding_index: *binding_index,
-                binding: binding.clone(),
+                binding,
             });
         }
         if pending.is_empty() {
@@ -261,26 +258,34 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         index.claim(shard, epoch).await?;
         self.commit_and_update_state(CommitLevel::Always, None)
             .await?;
-        let state = read_awaited_rpc_state(&self.deps, &self.owned_agent_id, self.fingerprint)
+        let history = read_awaited_rpc_history(&self.deps, &self.owned_agent_id, self.fingerprint)
             .await?
             .ok_or_else(|| WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id))?;
         let cancelled_index = pending.proof.cancelled_index;
         let binding_index = pending.binding_index;
-        if state.bindings.get(&pending.proof.source.start_index)
-            != Some(&(binding_index, pending.binding.clone()))
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "RPC acknowledgement binding changed",
-            ));
-        }
-        if let Some(acknowledged) = state.acknowledgements.get(&cancelled_index) {
+        // An acknowledged call no longer has a binding in the state, so check for a repeat first.
+        if let Some(acknowledged) = history.acknowledgements.get(&cancelled_index) {
             if acknowledged != &(binding_index, disposition) {
                 return Err(WorkerExecutorError::invalid_request(
                     "RPC acknowledgement conflicts",
                 ));
             }
         } else {
-            if state.pending_cancellations.get(&cancelled_index) != Some(&binding_index) {
+            let digest = pending
+                .binding
+                .digest()
+                .map_err(WorkerExecutorError::runtime)?;
+            if !history
+                .state
+                .bindings
+                .get(&pending.proof.source.start_index)
+                .is_some_and(|binding| binding.index == binding_index && binding.digest == digest)
+            {
+                return Err(WorkerExecutorError::invalid_request(
+                    "RPC acknowledgement binding changed",
+                ));
+            }
+            if history.state.pending_cancellations.get(&cancelled_index) != Some(&binding_index) {
                 return Err(WorkerExecutorError::invalid_request(
                     "RPC intent is no longer retained",
                 ));
@@ -306,11 +311,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         guard
             .remove_if(async {
                 self.cancellation_epoch()?;
-                Ok(
-                    read_awaited_rpc_state(&self.deps, &self.owned_agent_id, self.fingerprint)
-                        .await?
-                        .is_none_or(|state| state.pending_cancellations.is_empty()),
-                )
+                self.has_no_pending_cancellation().await
             })
             .await?;
         Ok(())

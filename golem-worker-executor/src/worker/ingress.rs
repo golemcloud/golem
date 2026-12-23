@@ -716,14 +716,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let id = Self::require_idempotency_key(&invocation)?;
         let status = self.get_repaired_status().await?;
-        if let Some(output) = status
+        if let Some(observed_at) = status
             .awaited_rpc
             .reservations
             .get(&id)
-            .and_then(|reservation| reservation.observation.as_ref())
+            .and_then(|reservation| reservation.observation)
+            && let output =
+                crate::services::rpc::awaited_rpc::read_observation(&*self.oplog, observed_at)
+                    .await?
             && let InvocationObservation::Observed(output) = self
                 .state_actor
-                .observe_invocation(invocation_admission.clone(), output.as_ref().clone())
+                .observe_invocation(invocation_admission.clone(), *output)
                 .await?
         {
             if let Some(admission) = admission {

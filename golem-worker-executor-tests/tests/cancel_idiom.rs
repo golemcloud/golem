@@ -2402,8 +2402,6 @@ async fn reverting_only_the_source_ack_rediscovers_the_same_cancellation(
     let before = executor
         .attached_agent_status(&dropped.caller.agent_id)
         .await?;
-    let (&cancelled, &(binding, disposition)) =
-        before.awaited_rpc.acknowledgements.iter().next().unwrap();
     let old_ack = before.oplog_idx;
     let OplogEntry::AwaitedRpc { record, .. } = executor
         .stored_oplog(&dropped.caller.agent_id)
@@ -2413,10 +2411,13 @@ async fn reverting_only_the_source_ack_rediscovers_the_same_cancellation(
     else {
         panic!("the acknowledgement must be the source tail");
     };
-    assert!(
-        matches!(executor.stored_payload(&dropped.caller.agent_id, record).await?,
-        AwaitedRpcRecord::Acknowledged { cancelled_index, .. } if cancelled_index == cancelled)
-    );
+    let acknowledged = executor
+        .stored_payload(&dropped.caller.agent_id, record)
+        .await?;
+    assert!(matches!(
+        acknowledged,
+        AwaitedRpcRecord::Acknowledged { .. }
+    ));
     executor
         .revert(
             &dropped.caller,
@@ -2426,7 +2427,7 @@ async fn reverting_only_the_source_ack_rediscovers_the_same_cancellation(
         )
         .await?;
     tokio::time::timeout(OUTCOME_TIMEOUT, async {
-        while cancel_ack_count(&executor, &dropped.caller).await.unwrap() != 2 {
+        while cancel_acks(&executor, &dropped.caller).await.unwrap().len() != 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2435,11 +2436,13 @@ async fn reverting_only_the_source_ack_rediscovers_the_same_cancellation(
         .attached_agent_status(&dropped.caller.agent_id)
         .await?;
     assert!(after.awaited_rpc.pending_cancellations.is_empty());
-    let &(repeated_binding, repeated_disposition) = &after.awaited_rpc.acknowledgements[&cancelled];
+    assert!(after.awaited_rpc.bindings.is_empty());
     assert!(after.oplog_idx > old_ack);
-    assert_eq!(repeated_binding, binding);
-    assert_eq!(repeated_disposition, disposition);
-    assert_eq!(after.awaited_rpc.acknowledgements.len(), 1);
+    assert_eq!(
+        cancel_acks(&executor, &dropped.caller).await?,
+        vec![acknowledged.clone(), acknowledged],
+        "the repeated acknowledgement records the same cancellation, binding and outcome"
+    );
     assert_eq!(
         cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
         1
@@ -2952,18 +2955,24 @@ async fn cancel_ack_count(
     executor: &TestWorkerExecutor,
     source: &OwnedAgentId,
 ) -> anyhow::Result<usize> {
-    let mut count = 0;
+    Ok(cancel_acks(executor, source).await?.len())
+}
+
+/// Every acknowledgement the source recorded, reverted ones included.
+async fn cancel_acks(
+    executor: &TestWorkerExecutor,
+    source: &OwnedAgentId,
+) -> anyhow::Result<Vec<AwaitedRpcRecord>> {
+    let mut acks = Vec::new();
     for entry in executor.stored_oplog(&source.agent_id).await {
-        if let OplogEntry::AwaitedRpc { record, .. } = entry
-            && matches!(
-                executor.stored_payload(&source.agent_id, record).await?,
-                AwaitedRpcRecord::Acknowledged { .. }
-            )
-        {
-            count += 1;
+        if let OplogEntry::AwaitedRpc { record, .. } = entry {
+            let record = executor.stored_payload(&source.agent_id, record).await?;
+            if matches!(record, AwaitedRpcRecord::Acknowledged { .. }) {
+                acks.push(record);
+            }
         }
     }
-    Ok(count)
+    Ok(acks)
 }
 
 fn holding_cancels(held: &HeldCancels) -> TestExecutorOverrides {

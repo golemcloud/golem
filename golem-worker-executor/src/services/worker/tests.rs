@@ -42,7 +42,10 @@ use golem_common::model::card::{
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
-use golem_common::model::oplog::{OplogPayload, PayloadId, RawOplogPayload};
+use golem_common::model::oplog::{
+    AwaitedRpcBindingRef, AwaitedRpcReservation, DroppedRpcCancelDisposition, OplogPayload,
+    PayloadId, RawOplogPayload,
+};
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use golem_common::model::{
     AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
@@ -1049,6 +1052,27 @@ fn sample_status() -> AgentStatusRecord {
             ..Default::default()
         },
     );
+    status.awaited_rpc.reservations.insert(
+        InvocationId(uuid::Uuid::from_u128(1000)),
+        AwaitedRpcReservation {
+            index: OplogIndex::from_u64(32),
+            binding_digest: [1; 32],
+            disposition: Some(DroppedRpcCancelDisposition::ObserverDetached),
+            observation: None,
+        },
+    );
+    status.awaited_rpc.bindings.insert(
+        OplogIndex::from_u64(33),
+        AwaitedRpcBindingRef {
+            index: OplogIndex::from_u64(34),
+            digest: [2; 32],
+            invocation_id: InvocationId(uuid::Uuid::from_u128(1001)),
+        },
+    );
+    status
+        .awaited_rpc
+        .pending_cancellations
+        .insert(OplogIndex::from_u64(36), OplogIndex::from_u64(34));
     status.skipped_regions = DeletedRegions::from_regions([OplogRegion::from_index_range(
         OplogIndex::from_u64(2)..=OplogIndex::from_u64(5),
     )]);
@@ -1274,6 +1298,71 @@ fn webhook_and_promise_records_stay_out_of_the_core() {
     );
 }
 
+/// A target keeps every awaited RPC reservation, so each one has a field of its own: the core does
+/// not grow with them, and a change writes only the reservations it touches.
+#[test]
+fn awaited_rpc_reservations_stay_out_of_the_core() {
+    let id = |number: u128| InvocationId(uuid::Uuid::from_u128(number));
+    let reservation = |index: u64| AwaitedRpcReservation {
+        index: OplogIndex::from_u64(index),
+        binding_digest: [7; 32],
+        disposition: None,
+        observation: Some(OplogIndex::from_u64(index + 1)),
+    };
+    let empty = sample_status();
+    let mut previous = empty.clone();
+    for number in 1..=200 {
+        previous
+            .awaited_rpc
+            .reservations
+            .insert(id(number), reservation(number as u64));
+    }
+    assert_eq!(
+        serialize(&status_core(&previous)).unwrap(),
+        serialize(&status_core(&empty)).unwrap()
+    );
+
+    let mut store = HashMap::new();
+    let mut core = previous.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&previous)
+    );
+
+    let mut new = previous.clone();
+    new.awaited_rpc.reservations[&id(3)].disposition =
+        Some(DroppedRpcCancelDisposition::ObserverDetached);
+    new.awaited_rpc.reservations.remove(&id(5));
+    new.awaited_rpc
+        .reservations
+        .insert(id(201), reservation(201));
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.clone())
+            .collect::<HashSet<_>>(),
+        HashSet::from([
+            STATUS_CORE_FIELD.to_string(),
+            format!("ar:{}", id(3)),
+            format!("ar:{}", id(201)),
+        ])
+    );
+    assert_eq!(dels, vec![format!("ar:{}", id(5))]);
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&new)
+    );
+
+    let stale = format!("ar:{}", id(999));
+    let (_, dels) =
+        compute_status_field_writes(None, std::slice::from_ref(&stale), &core, &parts).unwrap();
+    assert_eq!(dels, vec![stale], "a rebuild removes stale reservations");
+}
+
 /// Applies a computed `(sets, dels)` to a field map simulating the per-worker hash, then
 /// reassembles the cached status from it.
 fn apply_and_reassemble(
@@ -1312,6 +1401,31 @@ fn split_status_round_trips_through_fields() {
 
     // `agent_mode` is transient and defaults to `Durable`; `full` uses the default.
     assert_eq!(reassembled, full);
+}
+
+#[test]
+async fn a_written_status_is_a_complete_baseline_for_the_next_write() {
+    let service = DefaultWorkerService::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        Arc::new(ShardServiceDefault::new()),
+        Arc::new(IndexTestOplogService::new(BTreeMap::new())),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 4));
+    let namespace =
+        DefaultWorkerService::status_namespace(&owned_agent_id, AgentFingerprint::new());
+    let status = sample_status();
+
+    let written = service
+        .write_split_status(&owned_agent_id, namespace, None, status.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        written, status,
+        "a part missing from the baseline is written again on every flush"
+    );
 }
 
 #[test]

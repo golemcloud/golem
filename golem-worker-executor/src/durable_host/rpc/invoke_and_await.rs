@@ -36,8 +36,9 @@ use crate::durable_host::durable_session::{StreamSession, strip_streams};
 use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::{InvocationResultWithMetadata, RpcError};
-use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
+use crate::services::rpc::awaited_rpc::read_binding;
+use crate::services::{HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::worker::{
     AwaitedRpcRelayRequest, awaited_rpc_relay_request, awaited_rpc_relay_response,
@@ -208,14 +209,23 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
     streaming_origin: Option<StreamInvocationId>,
 ) -> anyhow::Result<CallOutcome> {
     let worker = with_import_access(accessor, |mut access| access.get().public_state.worker());
-    let existing = worker
+    let bound_at = worker
         .get_repaired_status()
         .await
         .map_err(|error| handle.trap(error))?
         .awaited_rpc
         .bindings
         .get(&handle.start_index())
-        .cloned();
+        .map(|binding| binding.index);
+    let existing = match bound_at {
+        Some(index) => Some((
+            index,
+            read_binding(worker.oplog().as_ref(), index)
+                .await
+                .map_err(|error| handle.trap(error))?,
+        )),
+        None => None,
+    };
     let request = handle
         .recorded_request_access(accessor, accessor.getter())
         .await
