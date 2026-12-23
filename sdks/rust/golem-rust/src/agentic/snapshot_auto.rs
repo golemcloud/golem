@@ -40,3 +40,47 @@ impl<T: serde::Serialize> SaveHelper<'_, T> {
         Ok(super::SnapshotData::Json(data))
     }
 }
+
+/// Save and load dispatch for an agent whose periodic snapshots are runtime images. Its manual
+/// snapshot-based updates still use the JSON codec when `T` implements `Serialize` and
+/// `DeserializeOwned`. For any other `T`, the fallback traits give `None`: the agent has no
+/// snapshot code, and its save and load decline.
+pub struct ImageAgentCodec<'a, T>(pub &'a T);
+
+/// Load dispatch for [`ImageAgentCodec`], without an agent value.
+pub struct ImageAgentLoader<T>(pub std::marker::PhantomData<T>);
+
+pub trait ImageAgentSaveFallback {
+    fn json_snapshot_save(&self) -> Option<Result<super::SnapshotData, String>>;
+}
+
+impl<T> ImageAgentSaveFallback for ImageAgentCodec<'_, T> {
+    fn json_snapshot_save(&self) -> Option<Result<super::SnapshotData, String>> {
+        None
+    }
+}
+
+impl<T: serde::Serialize + serde::de::DeserializeOwned> ImageAgentCodec<'_, T> {
+    pub fn json_snapshot_save(&self) -> Option<Result<super::SnapshotData, String>> {
+        Some(SaveHelper(self.0).snapshot_save())
+    }
+}
+
+pub trait ImageAgentLoadFallback<T> {
+    fn json_snapshot_load(&self, bytes: &[u8]) -> Option<Result<T, String>>;
+}
+
+impl<T> ImageAgentLoadFallback<T> for ImageAgentLoader<T> {
+    fn json_snapshot_load(&self, _bytes: &[u8]) -> Option<Result<T, String>> {
+        None
+    }
+}
+
+impl<T: serde::Serialize + serde::de::DeserializeOwned> ImageAgentLoader<T> {
+    pub fn json_snapshot_load(&self, bytes: &[u8]) -> Option<Result<T, String>> {
+        Some(
+            serde_json::from_slice::<T>(bytes)
+                .map_err(|e| format!("Failed to deserialize agent snapshot: {}", e)),
+        )
+    }
+}

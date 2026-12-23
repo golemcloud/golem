@@ -482,12 +482,16 @@ fn generate_base_agent_impl(
         SnapshotMode::Auto => {
             quote! {
                 async fn save_snapshot_base(&self) -> Result<golem_rust::agentic::SnapshotData, String> {
-                    // A runtime image agent type without snapshot hooks has no state to save.
+                    // A runtime image agent type without snapshot hooks saves its serde state as
+                    // JSON for manual snapshot-based updates, and declines without serde.
                     if <#self_ty as #trait_path>::__golem_runtime_image_snapshots() {
-                        return Err(format!(
-                            "agent type '{}' has no snapshot hooks, so it can only have runtime image snapshots",
-                            #agent_type_name
-                        ));
+                        use golem_rust::agentic::snapshot_auto::ImageAgentSaveFallback;
+                        return golem_rust::agentic::snapshot_auto::ImageAgentCodec(self)
+                            .json_snapshot_save()
+                            .unwrap_or_else(|| Err(format!(
+                                "agent type '{}' has no snapshot hooks, so it can only have runtime image snapshots",
+                                #agent_type_name
+                            )));
                     }
                     use golem_rust::agentic::snapshot_auto::SnapshotSaveFallback;
                     let helper = golem_rust::agentic::snapshot_auto::SaveHelper(self);
@@ -580,7 +584,14 @@ fn generate_initiator_impl(
         SnapshotMode::Auto => {
             quote! {
                 let golem_rust::agentic::SnapshotData::Json(snapshot) = snapshot else { return Err("expected JSON snapshot".to_string()); };
-                <#self_ty as #trait_path>::__golem_auto_load_snapshot(&snapshot)?
+                if <#self_ty as #trait_path>::__golem_runtime_image_snapshots() {
+                    use golem_rust::agentic::snapshot_auto::ImageAgentLoadFallback;
+                    golem_rust::agentic::snapshot_auto::ImageAgentLoader::<#self_ty>(::std::marker::PhantomData)
+                        .json_snapshot_load(&snapshot)
+                        .unwrap_or_else(|| <#self_ty as #trait_path>::__golem_auto_load_snapshot(&snapshot))?
+                } else {
+                    <#self_ty as #trait_path>::__golem_auto_load_snapshot(&snapshot)?
+                }
             }
         }
     };

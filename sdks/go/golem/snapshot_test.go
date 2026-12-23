@@ -22,6 +22,7 @@ import (
 	"time"
 
 	loadExports "github.com/golemcloud/golem/sdks/go/golem/internal/exports/export_golem_api_load_snapshot"
+	saveExports "github.com/golemcloud/golem/sdks/go/golem/internal/exports/export_golem_api_save_snapshot"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
@@ -244,30 +245,45 @@ func TestUndeclaredSnapshotKindFollowsTheStateHooks(t *testing.T) {
 // TestLoadWithoutReadableAgentTypeNamesTheCardGrant — a snapshot load on an
 // instance that cannot read GOLEM_AGENT_TYPE fails with an error that names the
 // card grant the agent needs.
-// A runtime image agent type whose state has no snapshot hooks declines to
-// save; a state with hooks, or an application snapshot kind, saves.
-func TestRuntimeImageWithoutHooksDeclinesSave(t *testing.T) {
+// The kind chooses only what periodic snapshots hold. A runtime image agent
+// type, declared or resolved from a state without hooks, still saves for a
+// manual snapshot-based update: the JSON of its exported fields, or its
+// Snapshotter bytes, which load back into a fresh state.
+func TestRuntimeImageAgentStillSavesForManualUpdates(t *testing.T) {
 	type plain struct{ Count int }
-	image := &agentEntry{name: "Image", snapshot: SnapshotDefault.WithKind(SnapshotRuntimeImage)}
-	application := &agentEntry{name: "App", snapshot: SnapshotDefault.WithKind(SnapshotApplication)}
-	fromState := &agentEntry{name: "FromState", snapshot: SnapshotDefault}
-
-	want := `golem: agent type "Image" has no snapshot hooks, so it can only have runtime image snapshots`
-	if got := noSnapshotHooks(&instance{def: image, state: &plain{}}); got != want {
-		t.Fatalf("hookless runtime image: got %q, want %q", got, want)
-	}
-	// An undeclared kind of a state without hooks is a runtime image too.
-	wantFromState := `golem: agent type "FromState" has no snapshot hooks, so it can only have runtime image snapshots`
-	if got := noSnapshotHooks(&instance{def: fromState, state: &plain{}}); got != wantFromState {
-		t.Fatalf("hookless undeclared kind: got %q, want %q", got, wantFromState)
-	}
+	prevActive := active
+	t.Cleanup(func() { active = prevActive })
 	for name, inst := range map[string]*instance{
-		"runtime image with Snapshotter":          {def: image, state: &snapCustomState{}},
-		"runtime image with MultipartSnapshotter": {def: image, state: &multipartIndex{}},
-		"application without hooks":               {def: application, state: &plain{}},
+		"declared runtime image, JSON": {
+			def:   &agentEntry{name: "Image", snapshot: SnapshotDefault.WithKind(SnapshotRuntimeImage)},
+			state: &plain{Count: 7},
+		},
+		"undeclared kind, JSON": {
+			def:   &agentEntry{name: "FromState", snapshot: SnapshotDefault},
+			state: &plain{Count: 7},
+		},
+		"declared runtime image, Snapshotter": {
+			def:   &agentEntry{name: "Hooks", snapshot: SnapshotDefault.WithKind(SnapshotRuntimeImage)},
+			state: &snapCustomState{},
+		},
 	} {
-		if got := noSnapshotHooks(inst); got != "" {
-			t.Errorf("%s: got %q, want no decline", name, got)
+		if kind := inst.def.snapshotPolicy().kind; kind != SnapshotRuntimeImage {
+			t.Fatalf("%s: kind = %v, want runtime image", name, kind)
+		}
+		active = inst
+		saved := saveExports.Exports.Save()
+		if saved.IsErr() {
+			t.Fatalf("%s: save declined: %s", name, saved.Err())
+		}
+		parts, err := splitSnapshot(saved.Ok())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if p, ok := inst.state.(*plain); ok {
+			restored := &plain{}
+			if err := loadState(restored, parts); err != nil || *restored != *p {
+				t.Fatalf("%s: restored %+v (%v), want %+v", name, *restored, err, *p)
+			}
 		}
 	}
 }

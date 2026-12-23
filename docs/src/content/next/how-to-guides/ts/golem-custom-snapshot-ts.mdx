@@ -52,7 +52,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 snapshotting: { policy: { periodicSeconds: 30 }, kind: 'runtime-image' },
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block; without one, the agent cannot take a manual snapshot-based update. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update uses the save and load that the agent has, generated or custom, whatever its kind, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A `snapshot` block, a `state` schema or the `multipart` hooks still serve manual snapshot-based updates, so to take images and keep custom hooks for updates, add `kind: 'runtime-image'` next to the `snapshot` block. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ## Typed State Snapshotting (recommended)
 
