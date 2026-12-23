@@ -304,6 +304,55 @@ object SnapshottingSpec extends ZIOSpecDefault {
   private lazy val applicationDefn: AgentDefinition[ApplicationSnapshotAgent] =
     AgentImplementation.registerClass[ApplicationSnapshotAgent, ApplicationSnapshotAgentImpl]
 
+  // Runtime image periodic snapshots with byte hooks for manual snapshot-based updates.
+  @agentDefinition("image-hooks-snapshot-agent", snapshotting = "every(2)", snapshotKind = SnapshotKind.runtimeImage)
+  trait ImageHooksSnapshotAgent extends BaseAgent {
+    class Id()
+    def getValue(): Future[Int]
+  }
+
+  @agentImplementation()
+  final class ImageHooksSnapshotAgentImpl() extends ImageHooksSnapshotAgent {
+    private[runtime] var value: Int         = 0
+    def saveSnapshot(): Future[Array[Byte]] = Future.successful(Array(value.toByte))
+    override def getValue(): Future[Int]    = Future.successful(value)
+  }
+
+  object ImageHooksSnapshotAgentImpl {
+    def loadSnapshot(bytes: Array[Byte], context: SnapshotRestoreContext): Future[ImageHooksSnapshotAgentImpl] =
+      Future.successful {
+        val instance = new ImageHooksSnapshotAgentImpl()
+        instance.value = bytes(0).toInt
+        instance
+      }
+  }
+
+  private lazy val imageHooksDefn: AgentDefinition[ImageHooksSnapshotAgent] =
+    AgentImplementation.registerClass[ImageHooksSnapshotAgent, ImageHooksSnapshotAgentImpl]
+
+  // Runtime image periodic snapshots with Snapshotted[S] JSON for manual snapshot-based updates.
+  @agentDefinition("image-snapshotted-agent", snapshotting = "every(2)", snapshotKind = SnapshotKind.runtimeImage)
+  trait ImageSnapshottedAgent extends BaseAgent {
+    class Id()
+  }
+
+  @agentImplementation()
+  final class ImageSnapshottedAgentImpl() extends ImageSnapshottedAgent with Snapshotted[TestState] {
+    var state: TestState = TestState(0, "initial")
+  }
+
+  object ImageSnapshottedAgentImpl {
+    def loadSnapshot(state: TestState, context: SnapshotRestoreContext): Future[ImageSnapshottedAgentImpl] =
+      Future.successful {
+        val instance = new ImageSnapshottedAgentImpl()
+        instance.state = state
+        instance
+      }
+  }
+
+  private lazy val imageSnapshottedDefn: AgentDefinition[ImageSnapshottedAgent] =
+    AgentImplementation.registerClass[ImageSnapshottedAgent, ImageSnapshottedAgentImpl]
+
   // No snapshot hooks and no declared kind: the agent takes runtime images.
   @agentDefinition("undeclared-kind-snapshot-agent", snapshotting = "every(4)")
   trait UndeclaredKindSnapshotAgent extends BaseAgent {
@@ -479,6 +528,31 @@ object SnapshottingSpec extends ZIOSpecDefault {
             v        <- restored.getValue()
             resaved  <- customDefn.snapshotHandlers.get.save(restored).map(_.asInstanceOf[SnapshotPayload])
           } yield assertTrue(v == 42, resaved.bytes.toSeq == payload.bytes.toSeq)
+        }
+      },
+      test("a runtime image agent saves and loads through its byte hooks or Snapshotted[S]") {
+        val hooksKind =
+          imageHooksDefn.agentType.snapshotting.asInstanceOf[JsSnapshottingEnabled].value.kind.getOrElse("<none>")
+        val autoKind =
+          imageSnapshottedDefn.agentType.snapshotting.asInstanceOf[JsSnapshottingEnabled].value.kind.getOrElse("<none>")
+        ZIO.fromFuture { implicit ec =>
+          val hooks = new ImageHooksSnapshotAgentImpl()
+          hooks.value = 7
+          val auto = new ImageSnapshottedAgentImpl()
+          auto.state = TestState(3, "image")
+          for {
+            hooksPayload <- imageHooksDefn.snapshotHandlers.get.save(hooks).map(_.asInstanceOf[SnapshotPayload])
+            hooksBack    <- imageHooksDefn.snapshotHandlers.get.load(hooksPayload, restoreContext)
+            value        <- hooksBack.getValue()
+            autoPayload  <- imageSnapshottedDefn.snapshotHandlers.get.save(auto).map(_.asInstanceOf[SnapshotPayload])
+            autoBack     <- imageSnapshottedDefn.snapshotHandlers.get.load(autoPayload, restoreContext)
+          } yield assertTrue(
+            hooksKind == "runtime-image",
+            autoKind == "runtime-image",
+            value == 7,
+            autoPayload.mimeType == "application/json",
+            autoBack.asInstanceOf[ImageSnapshottedAgentImpl].state == TestState(3, "image")
+          )
         }
       },
       test("restore receives identity and agent ID") {
@@ -784,5 +858,5 @@ object SnapshottingSpec extends ZIOSpecDefault {
         }
       }
     )
-  )
+  ) @@ TestAspect.sequential
 }

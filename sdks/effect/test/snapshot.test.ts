@@ -501,6 +501,51 @@ describe("snapshotting", () => {
     )
   })
 
+  it("saves and restores a runtime image agent through its schema or custom strategy", async () => {
+    defineAgent({
+      name: "RuntimeImageRefAgent",
+      id: {},
+      snapshotting: Snapshot.define({
+        schema: Schema.Struct({ count: Schema.Number }),
+        policy: Snapshot.policy.default,
+        kind: "runtime-image",
+      }),
+      methods: { value: method({ input: {}, success: Schema.Number }) },
+    }).implement({
+      init: () => Ref.make({ count: 4 }),
+      methods: (state) => ({ value: () => Ref.get(state).pipe(Effect.map((s) => s.count)) }),
+      snapshot: Snapshot.ref(),
+    })
+    defineAgent({
+      name: "RuntimeImageCustomAgent",
+      id: {},
+      snapshotting: Snapshot.custom({ policy: Snapshot.policy.default, kind: "runtime-image" }),
+      methods: { value: method({ input: {}, success: Schema.Number }) },
+    }).implement({
+      init: () => Effect.succeed(new Uint8Array([5])),
+      methods: (state) => ({ value: () => Effect.succeed(state[0]!) }),
+      snapshot: {
+        save: (state) => Effect.succeed(state),
+        restore: (saved) => Effect.succeed(new Uint8Array(saved)),
+      },
+    })
+
+    for (const [name, mimeType, value] of [
+      ["RuntimeImageRefAgent", "application/json", 4],
+      ["RuntimeImageCustomAgent", "application/octet-stream", 5],
+    ] as const) {
+      await withCaller(anonymous, () => guest.initialize(name, wire()))
+      const snapshot = await dispatchSaveSnapshot()
+      expect(snapshot.mimeType).toBe(mimeType)
+      await __resetAgents()
+      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", name]])
+      await dispatchLoadSnapshot(snapshot, wire())
+      const out = await withCaller(anonymous, () => guest.invoke("value", wire()))
+      expect(read<number>(out!)).toBe(value)
+      await __resetAgents()
+    }
+  })
+
   // -------------------------------------------------------------------------
   // Auto round-trip
   // -------------------------------------------------------------------------
