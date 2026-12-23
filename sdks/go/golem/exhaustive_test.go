@@ -67,15 +67,15 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// reflection.go canonicalFields: bool and count flags.
 		{"golem_tool_common", "FlagShape", "reflection.go canonicalFields", 2},
 		// toolcall.go toolCallErrorFromWit, outer switch.
-		{"golem_core_types", "RpcError", "toolcall.go toolCallErrorFromWit", 11},
+		{"golem_core_types", "RpcError", "toolcall.go toolCallErrorFromWit", 10},
 		// toolcall.go toolCallErrorFromWit, remote tool error.
-		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 6},
+		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 7},
 		// toolerror.go toolErrorToGo, without the optional tool package.
-		{"golem_core_types", "ToolError", "toolerror.go toolErrorToGo", 6},
+		{"golem_core_types", "ToolError", "toolerror.go toolErrorToGo", 7},
 		// client.go agentErrorToGo.
-		{"golem_core_types", "AgentError", "client.go agentErrorToGo", 5},
+		{"golem_core_types", "AgentError", "client.go agentErrorToGo", 6},
 		// rpc.go rpcErrorToGo.
-		{"golem_core_types", "RpcError", "rpc.go rpcErrorToGo", 11},
+		{"golem_core_types", "RpcError", "rpc.go rpcErrorToGo", 10},
 		// invocation_handle.go invocationStatusFromWit.
 		{"golem_agent_host", "InvocationStatus", "invocation_handle.go invocationStatusFromWit", 10},
 		// caller.go principalFromWit: an unknown principal must never pass as anonymous.

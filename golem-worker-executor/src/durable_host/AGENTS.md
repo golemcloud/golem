@@ -147,8 +147,8 @@ invocation for its wait (`Worker::hold_invocation`), as the creating path of `up
 `reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
 inline, durable-wait or trap choice, on every retry path of invoke-and-await (streaming ones with
-`TaskRetry::AdmissionOnly`) and trigger. Guests see it as `remote-internal-error` only when the
-policy is exhausted.
+`TaskRetry::AdmissionOnly`, which also covers `AwaitedRpcReservationLost`) and trigger. Guests see
+it as `remote-internal-error` only when the policy is exhausted.
 
 An `invoke-and-await` call that lends a scope card records the lend's outcome in its own `Start`.
 Before any `Start`, the call refuses only a handle that is invalid or names no scope card; that

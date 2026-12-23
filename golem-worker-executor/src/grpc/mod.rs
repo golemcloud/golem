@@ -19,8 +19,8 @@ pub(crate) mod stream_slots;
 pub(crate) use invocation::{CanStartWorker, from_proto_invocation_context};
 pub(crate) use invocation_session::{
     InvocationSessionSender, TransportStreamId, admit_external_tool,
-    build_durable_streaming_request, capture_method_input, capture_session_acceptance,
-    resumed_input_schema,
+    build_durable_streaming_request, capture_method_input, capture_rpc_origin,
+    capture_session_acceptance, resumed_input_schema,
 };
 
 use crate::model::event::InternalWorkerEvent;

@@ -28,6 +28,7 @@ message AgentError {
     ReadOnlyViolation read_only_violation = 19;
     PermissionDenied permission_denied = 20;
     ReentrantCall reentrant_call = 21;
+    Cancelled cancelled = 22;
   }
 }
 
@@ -38,6 +39,8 @@ message ReentrantCall {
 }
 
 message StackOverflow { }
+
+message Cancelled { }
 
 message OutOfMemory { }
 

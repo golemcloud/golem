@@ -257,7 +257,6 @@ pub(all) enum RpcError {
   RemoteAgent(@types.AgentError)
   Conflict(String)
   Cancelled(String)
-  CannotCancelRunning(String)
   ReentrantCall(String)
   ResourceExhausted(String)
 }

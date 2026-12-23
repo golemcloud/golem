@@ -24,7 +24,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durability::{
     AsyncRetryDecision, ClassifiedHostError, DurabilityHost, HostFailureKind, InFunctionRetryHost,
-    InFunctionRetryState, TaskRetryContext, is_write_side_effect,
+    InFunctionRetryState, TaskRetryContext, evaluate_host_trap_retry, is_write_side_effect,
     semantic_trap_retry_override_error, try_trigger_host_trap_retry, wait_retry_backoff,
 };
 use crate::durable_host::http::policy::{
@@ -37,6 +37,7 @@ use crate::workerctx::WorkerCtx;
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures::future::{Either, select};
+use golem_common::model::agent::AgentMode;
 use golem_common::model::invocation_context::{AttributeValue, InvocationContextSpan, SpanId};
 use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::HostPayloadPair;
@@ -49,7 +50,9 @@ use golem_common::model::oplog::{
     HostResponseP3HttpClientSendResult, OplogEntry, OplogIndex, SpanFinished, SpanKind,
     SpanStarted,
 };
-use golem_common::model::{NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties};
+use golem_common::model::{
+    InterruptKind, NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties,
+};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::headers::TraceContextHeaders;
 use http::HeaderMap;
@@ -832,10 +835,9 @@ where
         RetryContext::http(&retry_method, &retry_uri),
     )
     .await;
-    // A backoff waits durably only while the request body can become resendable
-    // (`may_replay_after_send_failure`); a body that is still streaming is drained to its terminal
-    // before the wait. Otherwise a delay above the threshold keeps the trap fallback, whose
-    // reconstruction rebuilds the body from its recording.
+    // A backoff waits durably only while the request body can become resendable.
+    // Status retries can continue its live writer; transport retries first try a
+    // bounded body drain. Otherwise a delay above the threshold keeps the trap fallback.
     let send_waits_durably = retry_task_ctx.durable_wait;
 
     let mut send_semantic_override = None;
@@ -871,7 +873,7 @@ where
                         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
                         ctx.state.is_live() && !ctx.state.snapshotting_mode
                     })
-                    && matching_status_retry_policy(
+                    && let Some(policy) = matching_status_retry_policy(
                         store,
                         &mut retry_task_ctx,
                         &retry_method,
@@ -880,12 +882,8 @@ where
                         &serialized_request.method,
                     )
                     .await
-                    .is_some()
                 {
                     let status = response.status().as_u16();
-                    // The rejected response's connection may hold undrained bytes; keep the
-                    // pool from reusing it (same as the inline-retry and p2 status paths).
-                    poison_p3_pooled_connection(&pooled_connection);
                     let properties = http_retry_properties(
                         store,
                         &retry_method,
@@ -894,19 +892,25 @@ where
                         "http-status",
                         &serialized_request.method,
                     );
-                    let for_retry: Result<(), String> = Err(format!(
-                        "HTTP status {status} matched a status-code retry policy in an observational call"
-                    ));
-                    handle
-                        .try_trigger_retry_context(
-                            store,
-                            durable_worker_ctx::<Ctx, U>,
-                            &for_retry,
-                            |_| HostFailureKind::Transient,
-                            properties,
-                        )
-                        .await
-                        .map_err(|err| HttpError::trap(wasmtime::Error::from_anyhow(err)))?;
+                    if let Some(semantic_override) = evaluate_host_trap_retry(
+                        &policy,
+                        &properties,
+                        retry_task_ctx.current_retry_policy_state.as_ref(),
+                        retry_task_ctx.retry_point,
+                    ) {
+                        // The discarded response may hold undrained bytes.
+                        poison_p3_pooled_connection(&pooled_connection);
+                        let error = semantic_trap_retry_override_error(
+                            semantic_override,
+                            HostFailureKind::Transient,
+                            format!(
+                                "HTTP status {status} matched a status-code retry policy in an observational call"
+                            ),
+                        );
+                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                            handle.trap(error),
+                        )));
+                    }
                     // The policy gave up (retry budget exhausted): expose the rejected
                     // response to the guest as-is.
                     break Ok((response, io));
@@ -946,34 +950,31 @@ where
                             poison_p3_pooled_connection(&pooled_connection);
                             drop(response);
                             drop(io);
-                            match drain_retry_body(store, &mut handle, &physical.body).await? {
-                                DurableRequestBodyDrainOutcome::Replayable => {
-                                    if let Err(interrupt_kind) = wait_retry_backoff(
-                                        store,
-                                        durable_worker_ctx::<Ctx, U>,
-                                        delay,
-                                    )
-                                    .await
-                                    {
-                                        handle.abandon_for_trap();
-                                        let error: anyhow::Error = interrupt_kind.into();
-                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
-                                            error,
-                                        )));
-                                    }
-                                    continue;
-                                }
-                                // The body cannot be resent (guest body error
-                                // or a frame-recording failure): the inline
-                                // retry is refused and the failure surfaces
-                                // through the common post-loop handling.
-                                DurableRequestBodyDrainOutcome::NotReplayable => {
-                                    break Err(ErrorCode::InternalError(Some(
-                                        "request body could not be replayed in-function"
-                                            .to_string(),
-                                    )));
-                                }
+                            let replayable = prepare_retry_body(
+                                store,
+                                &mut handle,
+                                &physical.body,
+                                physical.body.prepare_for_status_retry(),
+                            )
+                            .await?;
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
                             }
+                            if !replayable {
+                                break Err(ErrorCode::InternalError(Some(
+                                    "request body could not be replayed in-function".to_string(),
+                                )));
+                            }
+                            if let Err(interrupt_kind) =
+                                wait_retry_backoff(store, durable_worker_ctx::<Ctx, U>, delay).await
+                            {
+                                handle.abandon_for_trap();
+                                let error: anyhow::Error = interrupt_kind.into();
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
+                            }
+                            continue;
                         }
                         AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                             let status = response.status().as_u16();
@@ -991,22 +992,22 @@ where
                                     "HTTP status {status} matched retry policy but exceeded the in-function retry delay threshold"
                                 ),
                             });
-                            let trap = if let Some(payload) = semantic_override {
-                                Some(anyhow::Error::new(
+                            let semantic_override = semantic_override.or_else(|| {
+                                evaluate_host_trap_retry(
+                                    &policy,
+                                    &properties,
+                                    retry_task_ctx.current_retry_policy_state.as_ref(),
+                                    retry_task_ctx.retry_point,
+                                )
+                            });
+                            let trap = semantic_override.map(|payload| {
+                                anyhow::Error::new(
                                     crate::durable_host::durability::SemanticTrapRetryOverrideMarker {
                                         payload,
                                         inner: failure,
                                     },
-                                ))
-                            } else {
-                                try_trigger_host_trap_retry(
-                                    &mut retry_task_ctx,
-                                    failure,
-                                    properties,
                                 )
-                                .await
-                                .err()
-                            };
+                            });
                             if let Some(err) = trap {
                                 poison_p3_pooled_connection(&pooled_connection);
                                 return Err(HttpError::trap(wasmtime::Error::from_anyhow(
@@ -1055,16 +1056,68 @@ where
                     .await
                 {
                     AsyncRetryDecision::RetryAfterDelay(delay) => {
-                        // A retry needs the body terminal even if the transport stopped
-                        // polling after its last data frame. Drain recorded bodies as for
-                        // status retries; this does not require a durable backoff timer.
-                        let replayable = physical.body.can_replay_after_send_failure()
-                            || (physical.body.may_replay_after_send_failure()
-                                && matches!(
-                                    drain_retry_body(store, &mut handle, &physical.body).await?,
-                                    DurableRequestBodyDrainOutcome::Replayable
-                                ));
+                        let mut replayable = physical.body.can_replay_after_send_failure();
+                        if !replayable && physical.body.may_replay_after_send_failure() {
+                            let interrupt = store.with(|mut access| {
+                                durable_worker_ctx::<Ctx, U>(access.data_mut())
+                                    .create_interrupt_signal()
+                            });
+                            physical.body.abandon_active_live_view();
+                            let drained = match select(
+                                Box::pin(physical.body.drain_for_transport_retry()),
+                                interrupt,
+                            )
+                            .await
+                            {
+                                Either::Left((outcome, _)) => outcome,
+                                Either::Right((kind, _)) => {
+                                    handle.abandon_for_trap();
+                                    let error: anyhow::Error = kind.into();
+                                    return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                        error,
+                                    )));
+                                }
+                            };
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
+                            }
+                            match drained {
+                                Ok(outcome) => {
+                                    replayable = matches!(
+                                        outcome,
+                                        DurableRequestBodyDrainOutcome::Replayable
+                                    )
+                                }
+                                Err(_)
+                                    if store.with(|mut access| {
+                                        durable_worker_ctx::<Ctx, U>(access.data_mut()).agent_mode()
+                                            == AgentMode::Durable
+                                    }) =>
+                                {
+                                    // The writer may await the response before closing. Rebuild
+                                    // this incomplete send using the retry already recorded above.
+                                    handle.abandon_for_trap();
+                                    return Err(HttpError::trap(
+                                        WorkerExecutorError::Interrupted {
+                                            kind: InterruptKind::Restart,
+                                        },
+                                    ));
+                                }
+                                Err(_) => {
+                                    // Ephemeral agents cannot reconstruct. The next view
+                                    // replays the settled prefix and keeps the live writer.
+                                    replayable = true;
+                                }
+                            }
+                        }
                         if !replayable {
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
+                            }
                             break Err(error_code);
                         }
                         if let Err(interrupt_kind) =

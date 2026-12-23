@@ -290,6 +290,7 @@ Module._load = function (request) {
     return {
       invocationId: missingHostImport("invocationId"),
       caller: (...args) => (globalThis.__golemScalaTestHost?.caller ?? anonymousCaller)(...args),
+      cancelRequested: () => (globalThis.__golemScalaTestHost?.cancelRequested ?? (() => ({ weak: () => new Promise(() => {}) })))(),
     };
   }
   if (request === "wasm-rquickjs:import-abort") {

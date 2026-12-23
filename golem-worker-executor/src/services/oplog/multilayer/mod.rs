@@ -457,6 +457,8 @@ struct CreateOplogConstructor {
 pub struct MultiLayerOplog {
     owned_agent_id: OwnedAgentId,
     agent_mode: AgentMode,
+    /// The incarnation whose retention record the release moves.
+    fingerprint: AgentFingerprint,
     primary: Arc<dyn Oplog>,
     lower: NEVec<Arc<dyn OplogArchive + Send + Sync>>,
     retired: Arc<AtomicBool>,

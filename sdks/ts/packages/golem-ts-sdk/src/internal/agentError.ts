@@ -54,6 +54,9 @@ export function isAgentError(error: unknown): error is AgentError {
     return false;
   }
   const e = error as Record<string, unknown>;
+  if (e.tag === 'cancelled') {
+    return true;
+  }
   return (
     e.tag !== undefined &&
     e.val !== undefined &&

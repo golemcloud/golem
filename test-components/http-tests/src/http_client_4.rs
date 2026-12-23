@@ -105,6 +105,9 @@ pub trait HttpClient4 {
     /// Sends a raw wasip3 POST whose bounded body is terminal before send.
     async fn p3_terminal_post(&self) -> String;
 
+    /// Sends the terminal POST inside a custom durable operation.
+    async fn p3_terminal_post_in_custom_operation(&self) -> String;
+
     /// Sends a GET request and drops the response without reading its body,
     /// returning only the status code.
     async fn get_and_drop_response(&self) -> String;
@@ -227,6 +230,9 @@ pub trait EphemeralHttpClient4 {
 
     /// Reads an arbitrary HTTP response without a guest timeout.
     async fn get_for_quota_wait(&self, url: String) -> Result<String, String>;
+
+    /// Keeps the request writer open until the response body is read.
+    async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String;
 }
 
 struct EphemeralHttpClient4Impl;
@@ -239,6 +245,10 @@ impl EphemeralHttpClient4 for EphemeralHttpClient4Impl {
 
     async fn get_for_quota_wait(&self, url: String) -> Result<String, String> {
         do_get_for_quota_wait(url).await
+    }
+
+    async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String {
+        do_put_with_p3_body_open_until_response_read(&port.to_string()).await
     }
 }
 
@@ -542,7 +552,8 @@ impl HttpClient4 for HttpClient4Impl {
     }
 
     async fn put_with_p3_body_open_until_response_read(&self) -> String {
-        do_put_with_p3_body_open_until_response_read().await
+        let port = std::env::var("PORT").unwrap_or("9999".to_string());
+        do_put_with_p3_body_open_until_response_read(&port).await
     }
 
     async fn put_with_p3_declared_small_body_open_until_response(&self) -> String {
@@ -619,6 +630,19 @@ impl HttpClient4 for HttpClient4Impl {
 
     async fn p3_terminal_post(&self) -> String {
         do_p3_terminal_post().await
+    }
+
+    async fn p3_terminal_post_in_custom_operation(&self) -> String {
+        use golem_rust::durability::{Durability, DurableFunctionType};
+
+        Durability::<String, String>::new(
+            "http-tests",
+            "terminal-post",
+            DurableFunctionType::WriteRemote,
+            &(),
+        )
+        .run_infallible_async(do_p3_terminal_post)
+        .await
     }
 
     async fn get_and_drop_response(&self) -> String {
@@ -1934,13 +1958,12 @@ async fn do_put_with_p3_small_body_open_until_response() -> String {
     (send, hold_body_open).race().await
 }
 
-async fn do_put_with_p3_body_open_until_response_read() -> String {
+async fn do_put_with_p3_body_open_until_response_read(port: &str) -> String {
     use futures_concurrency::prelude::*;
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::wit_bindgen::StreamResult;
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let port = std::env::var("PORT").unwrap_or("9999".to_string());
     let headers =
         types::Fields::from_list(&[("x-test".to_string(), b"open-until-response-read".to_vec())])
             .unwrap();

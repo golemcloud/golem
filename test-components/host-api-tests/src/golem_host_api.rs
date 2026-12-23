@@ -179,6 +179,7 @@ pub trait GolemHostApi {
     fn set_simple_count_retry_policy(&self, name: String, priority: u32, max_retries: u32);
     fn remove_named_retry_policy(&self, name: String);
     fn has_retry_policy(&self, name: String) -> bool;
+    async fn retry_resolved_policy(&self, status: Option<u16>) -> Result<u64, String>;
 
     async fn get_all_tools(&self) -> Vec<ToolSummary>;
     async fn get_tool(&self, name: String) -> Option<ToolSummary>;
@@ -397,7 +398,7 @@ pub trait GolemHostApi {
     async fn tool_rpc_cancel_and_collect_stdout(
         &self,
         tool_name: String,
-    ) -> (Result<(), String>, Result<Vec<u8>, String>);
+    ) -> (Result<(), String>, Vec<u8>, Option<String>);
 }
 
 #[agent_definition(mode = "ephemeral")]
@@ -854,6 +855,42 @@ impl GolemHostApi for GolemHostApiImpl {
 
     fn has_retry_policy(&self, name: String) -> bool {
         get_retry_policy_by_name(&name).is_some()
+    }
+
+    async fn retry_resolved_policy(&self, status: Option<u16>) -> Result<u64, String> {
+        use golem_rust::retry::{NamedPolicy, Policy, Predicate, PredicateValue, RetrySchedule};
+
+        let policy = Policy::immediate()
+            .max_retries(2)
+            .only_when(Predicate::eq("status-code", 503_u16))
+            .union(Policy::immediate().max_retries(1));
+        golem_rust::retry::set_named_policy(
+            &NamedPolicy::named("local-parity", policy).priority(u32::MAX),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let properties: Vec<_> = status
+            .map(|value| {
+                (
+                    "status-code".to_string(),
+                    PredicateValue::Integer(value.into()),
+                )
+            })
+            .into_iter()
+            .collect();
+        let raw = golem_rust::retry::resolve_retry_policy("test", "local-parity", &properties)?
+            .ok_or("No retry policy matched")?;
+        let schedule = RetrySchedule::try_from(&raw).map_err(|error| format!("{error:?}"))?;
+        let mut attempts = 0;
+        let _: Result<(), ()> = schedule
+            .retry_with_properties(
+                async || {
+                    attempts += 1;
+                    Err(())
+                },
+                |_| properties.clone(),
+            )
+            .await;
+        Ok(attempts)
     }
 
     async fn get_all_tools(&self) -> Vec<ToolSummary> {
@@ -1775,7 +1812,7 @@ impl GolemHostApi for GolemHostApiImpl {
     async fn tool_rpc_cancel_and_collect_stdout(
         &self,
         tool_name: String,
-    ) -> (Result<(), String>, Result<Vec<u8>, String>) {
+    ) -> (Result<(), String>, Vec<u8>, Option<String>) {
         let (stdout_target, mut stdout) = tool_host::create_output().await;
         let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
@@ -1796,17 +1833,18 @@ impl GolemHostApi for GolemHostApiImpl {
         assert_eq!(response.status().as_u16(), 200);
         let _ = response.into_body().bytes().await;
         result.cancel();
+        let result = result.observe().await;
         let read = async move {
             let mut bytes = Vec::new();
             while let Some(item) = stdout.next().await {
                 match item {
                     Ok(chunk) => bytes.extend(chunk),
-                    Err(error) => return Err(format!("{error:?}")),
+                    Err(error) => return (bytes, Some(format!("{error:?}"))),
                 }
             }
-            Ok(bytes)
+            (bytes, None)
         };
-        let (result, stdout) = (result.observe(), read).join().await;
+        let stdout = read.await;
         // Make the observed stream terminal part of a subsequent durable claim.
         // Returning it alone does not validate what reconstruction recomputes.
         let _ = tool_host::ToolRpc::create(&tool_name)
@@ -1821,7 +1859,8 @@ impl GolemHostApi for GolemHostApiImpl {
             .await;
         (
             result.map(|_| ()).map_err(|error| format!("{error:?}")),
-            stdout,
+            stdout.0,
+            stdout.1,
         )
     }
 }

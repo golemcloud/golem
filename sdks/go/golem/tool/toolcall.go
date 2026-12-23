@@ -81,8 +81,6 @@ const (
 	CallInternalError
 	// CallConflict means the invocation conflicts with existing work.
 	CallConflict
-	// CallCannotCancelRunning means the invocation is already running.
-	CallCannotCancelRunning
 	// CallRemoteAgentError means the remote returned an agent error; see Cause.
 	CallRemoteAgentError
 	// CallReentrantCall means the call would wait for its own ancestor.
@@ -115,8 +113,6 @@ func (k CallErrorKind) String() string {
 		return "internal error"
 	case CallConflict:
 		return "conflict"
-	case CallCannotCancelRunning:
-		return "cannot cancel running"
 	case CallRemoteAgentError:
 		return "remote agent error"
 	case CallReentrantCall:
@@ -229,8 +225,6 @@ func toolCallErrorFromWit(tool string, path []string, e types.RpcError) *CallErr
 		out.Kind, out.Message = CallResourceExhausted, e.ResourceExhausted()
 	case types.RpcErrorConflict:
 		out.Kind, out.Message = CallConflict, e.Conflict()
-	case types.RpcErrorCannotCancelRunning:
-		out.Kind, out.Message = CallCannotCancelRunning, e.CannotCancelRunning()
 	case types.RpcErrorReentrantCall:
 		out.Kind, out.Message = CallReentrantCall, e.ReentrantCall()
 	case types.RpcErrorRemoteAgentError:
@@ -250,6 +244,8 @@ func toolCallErrorFromWit(tool string, path []string, e types.RpcError) *CallErr
 			out.Kind, out.Message = CallConstraintViolation, te.ConstraintViolation()
 		case types.ToolErrorInvalidResult:
 			out.Kind, out.Message = CallInvalidResult, te.InvalidResult()
+		case types.ToolErrorCancelled:
+			out.Kind = CallCancelled
 		case types.ToolErrorCustomError:
 			ce := te.CustomError()
 			out.Kind, out.ErrorName, out.payload = CallDeclaredError, ce.Name, typedValue(ce.Payload)

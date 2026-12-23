@@ -82,7 +82,6 @@ describe('tool invocation handles and native calls', () => {
     'remote-internal-error',
     'conflict',
     'cancelled',
-    'cannot-cancel-running',
     'resource-exhausted',
   ] as const)('dispatches the outer %s terminal through the tool client', async (tag) => {
     const error = { tag, val: 'terminal details' };

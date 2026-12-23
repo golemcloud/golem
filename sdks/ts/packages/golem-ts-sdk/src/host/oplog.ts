@@ -143,6 +143,9 @@ export type PeriodicSnapshotRejectionsParameters = OplogTypes.PeriodicSnapshotRe
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
 export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type RpcWaitersWokenParameters = OplogTypes.RpcWaitersWokenParameters;
+export type InvocationCancelRequestedParameters = OplogTypes.InvocationCancelRequestedParameters;
+export type InvocationCancelDeliveredParameters = OplogTypes.InvocationCancelDeliveredParameters;
+export type AwaitedRpcParameters = OplogTypes.AwaitedRpcParameters;
 export type Timestamp = OplogTypes.Timestamp;
 export type PublicAgentEntityKind = OplogTypes.PublicAgentEntityKind;
 export type PublicAgentEntity = OplogTypes.PublicAgentEntity;
@@ -283,7 +286,10 @@ export type PublicOplogEntry =
   | { tag: 'webhook-gate'; val: WebhookGateParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
   | { tag: 'simulated-crash'; val: SimulatedCrashParameters }
-  | { tag: 'resume-requested'; val: ResumeRequestedParameters };
+  | { tag: 'resume-requested'; val: ResumeRequestedParameters }
+  | { tag: 'invocation-cancel-requested'; val: InvocationCancelRequestedParameters }
+  | { tag: 'invocation-cancel-delivered'; val: InvocationCancelDeliveredParameters }
+  | { tag: 'awaited-rpc'; val: AwaitedRpcParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
 export type AttributedPublicOplogEntry = {

@@ -63,8 +63,9 @@ use super::{
 use crate::services::agent_filesystem_snapshots::ConfirmOutcome;
 use crate::services::linear_memory::LinearMemoryTracker;
 use crate::services::oplog::{
-    CommitLevel, Oplog, OplogError, OplogFence, OplogRefusal, UnreadableOplog,
+    CommitLevel, Oplog, OplogError, OplogFence, OplogOps, OplogRefusal, UnreadableOplog,
 };
+use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc, read_observation};
 use crate::services::worker::DefaultWorkerService;
 use crate::services::{
     All, HasActiveAgents, HasConfig, HasSchedulerService, HasShardService, HasWorkerService,
@@ -79,10 +80,12 @@ use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, FinishedTarget, WebhookState};
 use golem_common::model::oplog::{
-    DurableStreamEventSummary, FilesystemSnapshotName, OplogEntry, OplogIndex,
+    AwaitedRpcBinding, AwaitedRpcRecord, DroppedRpcCancelDisposition, DurableStreamEventSummary,
+    FilesystemSnapshotName, OplogEntry, OplogIndex,
 };
 use golem_common::model::{
-    AgentFingerprint, AgentStatus, AgentStatusRecord, OwnedAgentId, ScheduledAction, Timestamp,
+    AgentFingerprint, AgentInvocation, AgentInvocationOutput, AgentStatus, AgentStatusRecord,
+    OwnedAgentId, ScheduledAction, Timestamp,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::any::Any;
@@ -92,6 +95,39 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
 use tracing::{debug, warn};
+use uuid::Uuid;
+
+mod dropped_rpc;
+pub use dropped_rpc::PendingRpcCancellation;
+
+/// The last owner releases actor accounting, including when a detached admission task ends.
+/// Its sender addresses only the actor generation that issued the grant.
+pub struct InvocationAdmission {
+    token: Uuid,
+    invocation_id: InvocationId,
+    release: mpsc::UnboundedSender<StatusJob>,
+}
+
+impl Drop for InvocationAdmission {
+    fn drop(&mut self) {
+        let _ = self
+            .release
+            .send(StatusJob::ReleaseInvocationAdmission { token: self.token });
+    }
+}
+
+struct ActiveInvocationAdmission {
+    invocation_id: InvocationId,
+    /// The reservation whose binding the admission's awaited RPC proof matched. An entry never
+    /// changes, so an equal index later means the same binding.
+    reservation_index: Option<OplogIndex>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum InvocationObservation {
+    Observed(Box<AgentInvocationOutput>),
+    UseOwnInvocation,
+}
 
 /// Handle to the worker-state actor's two job queues. Dropping it requests ordered shutdown.
 pub(super) struct WorkerStateActor<Ctx: WorkerCtx> {
@@ -218,7 +254,7 @@ impl CommitReceipt {
 }
 
 /// What the commit of an appended entry stored.
-pub(super) enum StoredAppend {
+pub enum StoredAppend {
     /// The commit stored the entry at this index, and the status after the commit was read.
     Reported(OplogIndex),
     /// The commit stored the entry, but the status after the commit did not read.
@@ -389,12 +425,75 @@ pub(super) fn send_starts_tracking(status: &AgentStatusRecord, target: &SendTarg
     }
 }
 
+/// Whether a cancel request makes the recovery index track the owner, when its `status` does not.
+/// A request counts as work to recover only after a `Suspend` entry.
+pub fn cancel_request_starts_tracking(status: &AgentStatusRecord) -> bool {
+    status.suspend_index.is_some()
+        && !status.never_live
+        && !DefaultWorkerService::should_track_for_assignment_recovery(status)
+}
+
 /// A request processed by the status task, which exclusively owns the commit + status-fold
 /// transaction. Jobs are processed strictly in enqueue order, giving the same serialization the
 /// former `update_state_lock` mutex provided — without lock-ownership handoff to potentially
 /// unpollable callers.
 enum StatusJob {
     Stop,
+    BeginInvocationAdmission {
+        invocation: Box<AgentInvocation>,
+        evidence: Option<VerifiedAwaitedRpc>,
+        release: mpsc::UnboundedSender<StatusJob>,
+        done: oneshot::Sender<Result<Arc<InvocationAdmission>, WorkerExecutorError>>,
+    },
+    ReleaseInvocationAdmission {
+        token: Uuid,
+    },
+    ValidateInvocationAdmission {
+        admission: Arc<InvocationAdmission>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    ReserveAwaitedRpc {
+        binding: Box<AwaitedRpcBinding>,
+        _instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+        done: oneshot::Sender<Result<OplogIndex, WorkerExecutorError>>,
+    },
+    BindAwaitedRpc {
+        binding: Box<AwaitedRpcBinding>,
+        done: oneshot::Sender<Result<OplogIndex, WorkerExecutorError>>,
+    },
+    RecordDroppedRpc {
+        entry: Box<OplogEntry>,
+        expected_binding: Option<OplogIndex>,
+        _worker_keepalive: Arc<dyn Any + Send + Sync>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    ReconcileDroppedRpcs {
+        epoch: golem_common::model::ShardEpoch,
+        done: oneshot::Sender<Result<Vec<PendingRpcCancellation>, WorkerExecutorError>>,
+    },
+    AcknowledgeDroppedRpc {
+        pending: PendingRpcCancellation,
+        disposition: DroppedRpcCancelDisposition,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    Revert {
+        expected_tail: OplogIndex,
+        entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
+        pending_cancellation: bool,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    CancelAwaitedRpc {
+        evidence: VerifiedDroppedRpc,
+        _instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+        done: oneshot::Sender<
+            Result<(DroppedRpcCancelDisposition, Vec<InvocationId>), WorkerExecutorError>,
+        >,
+    },
+    ObserveInvocation {
+        admission: Arc<InvocationAdmission>,
+        output: Box<AgentInvocationOutput>,
+        done: oneshot::Sender<Result<InvocationObservation, WorkerExecutorError>>,
+    },
     /// Commits the oplog and folds the newly committed entries into the published status.
     /// Replies with the current oplog index after the commit, or with the refusal when the oplog
     /// refused the commit.
@@ -420,11 +519,12 @@ enum StatusJob {
     },
     AppendInvocationIfVersion {
         entry: Box<OplogEntry>,
+        admission: Option<Arc<InvocationAdmission>>,
         attachment: Option<Box<golem_common::model::durable_stream::StreamSessionAttachedRecord>>,
         idempotency_key: InvocationId,
         expected_result_generation: u64,
         expected_revert_generation: u64,
-        admission: Option<Box<AppendAdmission>>,
+        append_admission: Option<Box<AppendAdmission>>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         done: oneshot::Sender<Result<InvocationAppendOutcome, WorkerExecutorError>>,
     },
@@ -464,6 +564,11 @@ enum StatusJob {
     },
     RecordPeriodicSnapshotRejections {
         rejected: HashSet<OplogIndex>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    RequestEntityCancel {
+        scope: golem_common::model::InvocationCancelScope,
+        requests: Arc<super::cancel_requests::CancelRequests>,
         done: oneshot::Sender<Result<(), WorkerExecutorError>>,
     },
     /// Writes the confirmation record of a filesystem snapshot when the last automatic snapshot
@@ -653,9 +758,470 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         let status_task = tokio::spawn(async move {
             let notify_status =
                 || queue_status_notification(&status_lifecycle_jobs, &status_notification_queued);
+            let mut admissions = BTreeMap::<Uuid, ActiveInvocationAdmission>::new();
             while let Some(job) = status_rx.recv().await {
                 match job {
                     StatusJob::Stop => break,
+                    StatusJob::ReleaseInvocationAdmission { token } => {
+                        admissions.remove(&token);
+                    }
+                    StatusJob::ValidateInvocationAdmission { admission, done } => {
+                        let result = async {
+                            if state.detached.load(Ordering::Acquire) {
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                            }
+                            state
+                                .deps
+                                .shard_service()
+                                .check_admission(&state.owned_agent_id.agent_id)?;
+                            validate_admission(
+                                &state.last_known_status.load(),
+                                &admissions,
+                                &admission.invocation_id,
+                                Some(&admission),
+                            )
+                        }
+                        .await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::BeginInvocationAdmission {
+                        invocation,
+                        evidence,
+                        release,
+                        done,
+                    } => {
+                        let result = async {
+                            if state.detached.load(Ordering::Acquire) {
+                                state.commit_and_update_state(CommitLevel::Always, None).await?;
+                            }
+                            state.deps.shard_service().check_admission(&state.owned_agent_id.agent_id)?;
+                            let id = invocation.idempotency_key().copied().ok_or_else(|| {
+                                WorkerExecutorError::invalid_request("Invocation has no idempotency key")
+                            })?;
+                            let digest = evidence
+                                .as_ref()
+                                .map(|proof| proof.binding.digest())
+                                .transpose()
+                                .map_err(WorkerExecutorError::runtime)?;
+                            let status = state.last_known_status.load();
+                            match (&evidence, status.awaited_rpc.reservations.get(&id)) {
+                                (None, None) => {}
+                                (Some(proof), Some(reservation))
+                                    if proof.binding.target == state.owned_agent_id
+                                        && proof.binding.target_fingerprint == state.fingerprint
+                                        && proof.binding.invocation_id() == id
+                                        && Some(reservation.binding_digest) == digest
+                                        && (reservation.disposition.is_none() || reservation.observation.is_some()) => {
+                                    let payload = invocation.clone().into_parts().1;
+                                    let (operation, stored) = payload.into_stored();
+                                    if !matches!(&operation, golem_common::model::InvocationRequestOperation::AgentMethod { method_name } if *method_name == proof.binding.method_name)
+                                        || stored != proof.binding.payload {
+                                        return Err(WorkerExecutorError::invalid_request("Awaited RPC dispatch differs from its reservation"));
+                                    }
+                                }
+                                // A revert of this agent removed the reservation after the
+                                // source made it. The source's retry reserves again.
+                                (Some(_), None) => return Err(WorkerExecutorError::AwaitedRpcReservationLost {
+                                    agent_id: state.owned_agent_id.agent_id,
+                                }),
+                                // The source dropped this exact call. It dispatches the call again
+                                // when a revert of the source removed the record of that drop.
+                                (Some(proof), Some(reservation))
+                                    if proof.binding.target == state.owned_agent_id
+                                        && proof.binding.target_fingerprint == state.fingerprint
+                                        && proof.binding.invocation_id() == id
+                                        && Some(reservation.binding_digest) == digest => {
+                                    return Err(WorkerExecutorError::InvocationCancelled);
+                                }
+                                _ => return Err(WorkerExecutorError::invalid_request("Invocation identity is protected by an awaited RPC reservation")),
+                            }
+                            let reservation_index = status.awaited_rpc.reservations.get(&id).map(|reservation| reservation.index);
+                            let token = Uuid::new_v4();
+                            admissions.insert(token, ActiveInvocationAdmission { invocation_id: id, reservation_index });
+                            Ok(Arc::new(InvocationAdmission { token, invocation_id: id, release }))
+                        }.await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::ReserveAwaitedRpc {
+                        binding,
+                        _instance_guard,
+                        done,
+                    } => {
+                        let result = async {
+                            state
+                                .commit_and_update_state(CommitLevel::Always, None)
+                                .await?;
+                            state
+                                .deps
+                                .shard_service()
+                                .check_admission(&state.owned_agent_id.agent_id)?;
+                            if binding.target != state.owned_agent_id
+                                || binding.target_fingerprint != state.fingerprint
+                            {
+                                return Err(WorkerExecutorError::invalid_request(
+                                    "Awaited RPC reservation targets another incarnation",
+                                ));
+                            }
+                            let id = binding.invocation_id();
+                            let digest = binding.digest().map_err(WorkerExecutorError::runtime)?;
+                            let status = state.last_known_status.load();
+                            if let Some(reservation) = status.awaited_rpc.reservations.get(&id) {
+                                return if reservation.binding_digest == digest {
+                                    Ok(reservation.index)
+                                } else {
+                                    Err(WorkerExecutorError::invalid_request(
+                                        "Conflicting awaited RPC reservation",
+                                    ))
+                                };
+                            }
+                            if admissions
+                                .values()
+                                .any(|admission| admission.invocation_id == id)
+                                || state.has_recorded_result(&status, &id).await?
+                                || status.is_executing(&id)
+                                || status
+                                    .pending_invocations
+                                    .iter()
+                                    .any(|pending| pending.has_idempotency_key(&id))
+                            {
+                                return Err(WorkerExecutorError::invalid_request(
+                                    "Cannot reserve an invocation that was already admitted",
+                                ));
+                            }
+                            drop(status);
+                            state
+                                .deps
+                                .worker_service()
+                                .protect_awaited_rpc_history(
+                                    &state.owned_agent_id,
+                                    state.agent_mode,
+                                    state.fingerprint,
+                                )
+                                .await?;
+                            let record = state
+                                .oplog
+                                .upload_payload_owned(AwaitedRpcRecord::Reserved {
+                                    binding,
+                                    fenced: false,
+                                })
+                                .await
+                                .map_err(WorkerExecutorError::runtime)?;
+                            let index = state
+                                .oplog
+                                .add(OplogEntry::awaited_rpc(record))
+                                .await
+                                .inspect_err(|error| state.retire_if_fenced(error))?;
+                            state
+                                .commit_and_update_state(CommitLevel::Always, None)
+                                .await?;
+                            Ok(index)
+                        }
+                        .await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::CancelAwaitedRpc {
+                        evidence,
+                        _instance_guard,
+                        done,
+                    } => {
+                        let result = async {
+                            state
+                                .commit_and_update_state(CommitLevel::Always, None)
+                                .await?;
+                            state
+                                .deps
+                                .shard_service()
+                                .check_admission(&state.owned_agent_id.agent_id)?;
+                            let id = evidence.binding.invocation_id();
+                            if evidence.binding.target != state.owned_agent_id
+                                || evidence.binding.target_fingerprint != state.fingerprint
+                            {
+                                return Err(WorkerExecutorError::invalid_request(
+                                    "Awaited RPC cancellation targets another incarnation",
+                                ));
+                            }
+                            let digest = evidence
+                                .binding
+                                .digest()
+                                .map_err(WorkerExecutorError::runtime)?;
+                            let status = state.last_known_status.load();
+                            let reservation = match status.awaited_rpc.reservations.get(&id) {
+                                Some(reservation) if reservation.binding_digest == digest => {
+                                    reservation
+                                }
+                                Some(_) => {
+                                    return Err(WorkerExecutorError::invalid_request(
+                                        "Awaited RPC cancellation conflicts with its reservation",
+                                    ));
+                                }
+                                None => {
+                                    if admissions
+                                        .values()
+                                        .any(|admission| admission.invocation_id == id)
+                                        || state.has_recorded_result(&status, &id).await?
+                                        || status.is_executing(&id)
+                                        || status
+                                            .pending_invocations
+                                            .iter()
+                                            .any(|pending| pending.has_idempotency_key(&id))
+                                    {
+                                        return Err(WorkerExecutorError::invalid_request(
+                                            "Cannot cancel an unrelated admitted invocation",
+                                        ));
+                                    }
+                                    drop(status);
+                                    state
+                                        .deps
+                                        .worker_service()
+                                        .protect_awaited_rpc_history(
+                                            &state.owned_agent_id,
+                                            state.agent_mode,
+                                            state.fingerprint,
+                                        )
+                                        .await?;
+                                    let record = state
+                                        .oplog
+                                        .upload_payload_owned(AwaitedRpcRecord::Reserved {
+                                            binding: evidence.binding,
+                                            fenced: true,
+                                        })
+                                        .await
+                                        .map_err(WorkerExecutorError::runtime)?;
+                                    state
+                                        .oplog
+                                        .add(OplogEntry::awaited_rpc(record))
+                                        .await
+                                        .inspect_err(|error| state.retire_if_fenced(error))?;
+                                    state
+                                        .commit_and_update_state(CommitLevel::Always, None)
+                                        .await?;
+                                    return Ok((DroppedRpcCancelDisposition::Fenced, Vec::new()));
+                                }
+                            };
+                            if let Some(disposition) = reservation.disposition {
+                                return Ok((disposition, Vec::new()));
+                            }
+                            let cancellation = if reservation.observation.is_some() {
+                                None
+                            } else {
+                                cancel_unfinished_invocation(
+                                    &status,
+                                    state.agent_mode,
+                                    state.fingerprint,
+                                    id,
+                                )
+                            };
+                            let disposition = if let Some(cancellation) = &cancellation {
+                                cancellation.disposition
+                            } else if reservation.observation.is_some() {
+                                DroppedRpcCancelDisposition::ObserverDetached
+                            } else if state.has_recorded_result(&status, &id).await? {
+                                DroppedRpcCancelDisposition::Finished
+                            } else if status.is_executing(&id) {
+                                return Err(WorkerExecutorError::recovery_required(
+                                    "Cannot establish the final state of the awaited RPC",
+                                ));
+                            } else {
+                                DroppedRpcCancelDisposition::Fenced
+                            };
+                            let reservation_index = reservation.index;
+                            drop(status);
+                            let record = state
+                                .oplog
+                                .upload_payload_owned(AwaitedRpcRecord::Disposition {
+                                    invocation_id: id,
+                                    reservation_index,
+                                    disposition,
+                                })
+                                .await
+                                .map_err(WorkerExecutorError::runtime)?;
+                            let receipt = OplogEntry::awaited_rpc(record);
+                            let (withdrawn, mut entries) = cancellation
+                                .map(|cancellation| (cancellation.withdrawn, cancellation.entries))
+                                .unwrap_or_default();
+                            entries.push(receipt);
+                            state
+                                .oplog
+                                .add_atomic_batch(entries)
+                                .await
+                                .inspect_err(|error| state.retire_if_fenced(error))?;
+                            state
+                                .commit_and_update_state(CommitLevel::Always, None)
+                                .await?;
+                            Ok((disposition, withdrawn))
+                        }
+                        .await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::RecordDroppedRpc {
+                        entry,
+                        expected_binding,
+                        _worker_keepalive,
+                        done,
+                    } => {
+                        let result = state.record_dropped_rpc(*entry, expected_binding).await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::ReconcileDroppedRpcs { epoch, done } => {
+                        let _ = done.send(state.reconcile_dropped_rpcs(epoch).await);
+                    }
+                    StatusJob::AcknowledgeDroppedRpc {
+                        pending,
+                        disposition,
+                        done,
+                    } => {
+                        let _ =
+                            done.send(state.acknowledge_dropped_rpc(pending, disposition).await);
+                    }
+                    StatusJob::Revert {
+                        expected_tail,
+                        entries,
+                        pending_cancellation,
+                        done,
+                    } => {
+                        let result = state
+                            .revert(expected_tail, entries, pending_cancellation)
+                            .await;
+                        queue_status_notification(
+                            &status_lifecycle_jobs,
+                            &status_notification_queued,
+                        );
+                        let _ = done.send(result);
+                    }
+                    StatusJob::BindAwaitedRpc { binding, done } => {
+                        let result = async {
+                            state
+                                .commit_and_update_state(CommitLevel::Always, None)
+                                .await?;
+                            state
+                                .deps
+                                .shard_service()
+                                .check_admission(&state.owned_agent_id.agent_id)?;
+                            if binding.source.owner != state.owned_agent_id
+                                || binding.source.fingerprint != state.fingerprint
+                            {
+                                return Err(WorkerExecutorError::invalid_request(
+                                    "Awaited RPC binding belongs to another source incarnation",
+                                ));
+                            }
+                            let digest = binding.digest().map_err(WorkerExecutorError::runtime)?;
+                            let status = state.last_known_status.load();
+                            if let Some(existing) =
+                                status.awaited_rpc.bindings.get(&binding.source.start_index)
+                            {
+                                return if existing.digest == digest {
+                                    Ok(existing.index)
+                                } else {
+                                    Err(WorkerExecutorError::invalid_request(
+                                        "Conflicting awaited RPC binding",
+                                    ))
+                                };
+                            }
+                            drop(status);
+                            state
+                                .deps
+                                .worker_service()
+                                .protect_awaited_rpc_history(
+                                    &state.owned_agent_id,
+                                    state.agent_mode,
+                                    state.fingerprint,
+                                )
+                                .await?;
+                            let record = state
+                                .oplog
+                                .upload_payload_owned(AwaitedRpcRecord::Bound { binding })
+                                .await
+                                .map_err(WorkerExecutorError::runtime)?;
+                            let index = state
+                                .oplog
+                                .add(OplogEntry::awaited_rpc(record))
+                                .await
+                                .inspect_err(|error| state.retire_if_fenced(error))?;
+                            state
+                                .commit_and_update_state(CommitLevel::Always, None)
+                                .await?;
+                            Ok(index)
+                        }
+                        .await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::ObserveInvocation {
+                        admission,
+                        output,
+                        done,
+                    } => {
+                        let result = async {
+                            if state.detached.load(Ordering::Acquire) {
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                            }
+                            state
+                                .deps
+                                .shard_service()
+                                .check_admission(&state.owned_agent_id.agent_id)?;
+                            let status = state.last_known_status.load();
+                            let grant = admissions.get(&admission.token).ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "Invocation admission has retired",
+                                )
+                            })?;
+                            let id = admission.invocation_id;
+                            if let Some(reserved_at) = grant.reservation_index {
+                                let reservation = status
+                                    .awaited_rpc
+                                    .reservations
+                                    .get(&id)
+                                    .filter(|reservation| reservation.index == reserved_at)
+                                    .ok_or_else(|| {
+                                        WorkerExecutorError::invalid_request(
+                                            "Awaited RPC reservation has changed",
+                                        )
+                                    })?;
+                                if let Some(observed_at) = reservation.observation {
+                                    return Ok(InvocationObservation::Observed(
+                                        read_observation(state.oplog.as_ref(), observed_at).await?,
+                                    ));
+                                }
+                            }
+                            validate_admission(&status, &admissions, &id, Some(&admission))?;
+                            let has_own_record = state.has_recorded_result(&status, &id).await?
+                                || status.is_executing(&id)
+                                || status
+                                    .pending_invocations
+                                    .iter()
+                                    .any(|pending| pending.has_idempotency_key(&id));
+                            if has_own_record {
+                                return Ok(InvocationObservation::UseOwnInvocation);
+                            }
+                            let reservation_index = grant.reservation_index;
+                            drop(status);
+                            if let Some(reservation_index) = reservation_index {
+                                let record = state
+                                    .oplog
+                                    .upload_payload_owned(AwaitedRpcRecord::Observed {
+                                        invocation_id: id,
+                                        reservation_index,
+                                        output: output.clone(),
+                                    })
+                                    .await
+                                    .map_err(WorkerExecutorError::runtime)?;
+                                state
+                                    .oplog
+                                    .add(OplogEntry::awaited_rpc(record))
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                            }
+                            Ok(InvocationObservation::Observed(output))
+                        }
+                        .await;
+                        let _ = done.send(result);
+                    }
                     StatusJob::CommitAndUpdateState {
                         level,
                         committed,
@@ -722,11 +1288,12 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     }
                     StatusJob::AppendInvocationIfVersion {
                         entry,
+                        admission,
                         attachment,
                         idempotency_key,
                         expected_result_generation,
                         expected_revert_generation,
-                        admission,
+                        append_admission,
                         instance_guard,
                         done,
                     } => {
@@ -735,6 +1302,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 // The key is checked only against a repaired status.
                                 state.repair_detached_status().await?;
                                 let status = state.last_known_status.load();
+                                validate_admission(&status, &admissions, &idempotency_key, admission.as_deref())?;
                                 if !can_append_invocation(
                                     &status,
                                     &idempotency_key,
@@ -753,14 +1321,14 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     &status,
                                 )
                                 .await?;
-                                if let Some(admission) = admission {
+                                if let Some(append_admission) = append_admission {
                                     // The policy belongs to the revision it was resolved for.
-                                    if admission.policy.as_ref().is_some_and(|(_, revision)| {
+                                    if append_admission.policy.as_ref().is_some_and(|(_, revision)| {
                                         *revision != status.component_revision
                                     }) {
                                         return Ok(InvocationAppendOutcome::Retry);
                                     }
-                                    admission.check(&status, &state.owned_agent_id.agent_id)?;
+                                    append_admission.check(&status, &state.owned_agent_id.agent_id)?;
                                 }
                                 drop(status);
                                 let appended = if let Some(mut attachment) = attachment {
@@ -831,7 +1399,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     if track {
                                         state
                                             .status_flusher
-                                            .track_before_send()
+                                            .track_before_commit()
                                             .await
                                             .map_err(WorkerExecutorError::runtime)?;
                                     }
@@ -942,6 +1510,52 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     }
                     StatusJob::Status { done } => {
                         let _ = done.send(state.last_known_status.load_full());
+                    }
+                    StatusJob::RequestEntityCancel {
+                        scope,
+                        requests,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                                let start = scope.entity_parent_start_index.ok_or_else(|| {
+                                    WorkerExecutorError::invalid_request(
+                                        "Entity cancellation has no entity Start",
+                                    )
+                                })?;
+                                let status = state.last_known_status.load();
+                                if !status.entity_replay_progress.open.contains_key(&start)
+                                    || status.cancel_requests.contains_key(&scope)
+                                {
+                                    return Ok(());
+                                }
+                                drop(status);
+                                state
+                                    .oplog
+                                    .add(OplogEntry::invocation_cancel_requested(
+                                        scope.invocation_id,
+                                        Some(start),
+                                    ))
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                                // Only a committed, still-open request can reach the body. A body
+                                // terminal can have joined the same commit while it was in flight.
+                                let status = state.last_known_status.load();
+                                if status.cancel_requests.contains_key(&scope) {
+                                    requests.request(scope);
+                                }
+                                requests.retain(|key| status.cancel_requests.contains_key(key));
+                                Ok(())
+                            },
+                            done,
+                        )
+                        .await;
                     }
                     StatusJob::RepairedStatus { done } => {
                         complete_status_job(
@@ -1246,21 +1860,23 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     pub(super) async fn append_invocation_if_version(
         &self,
         entry: OplogEntry,
+        admission: Option<Arc<InvocationAdmission>>,
         attachment: Option<golem_common::model::durable_stream::StreamSessionAttachedRecord>,
         idempotency_key: InvocationId,
         expected_result_generation: u64,
         expected_revert_generation: u64,
-        admission: Option<AppendAdmission>,
+        append_admission: Option<AppendAdmission>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
     ) -> Result<InvocationAppendOutcome, WorkerExecutorError> {
         self.commit
             .run_status_job(|done| StatusJob::AppendInvocationIfVersion {
                 entry: Box::new(entry),
+                admission,
                 attachment: attachment.map(Box::new),
                 idempotency_key,
                 expected_result_generation,
                 expected_revert_generation,
-                admission: admission.map(Box::new),
+                append_admission: append_admission.map(Box::new),
                 instance_guard,
                 done,
             })
@@ -1340,9 +1956,159 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .await
     }
 
+    /// Fails when a deletion has stopped the actor: a pinned caller can still hold the worker.
+    pub async fn begin_invocation_admission(
+        &self,
+        invocation: &AgentInvocation,
+        evidence: Option<VerifiedAwaitedRpc>,
+    ) -> Result<Arc<InvocationAdmission>, WorkerExecutorError> {
+        self.commit
+            .try_run_status_job(|done| StatusJob::BeginInvocationAdmission {
+                invocation: Box::new(invocation.clone()),
+                evidence,
+                release: self.commit.status_jobs.clone(),
+                done,
+            })
+            .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Worker state actor stopped"))?
+    }
+
+    pub async fn reserve_awaited_rpc(
+        &self,
+        binding: Box<AwaitedRpcBinding>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<OplogIndex, WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::ReserveAwaitedRpc {
+                binding,
+                _instance_guard: instance_guard,
+                done,
+            })
+            .await
+    }
+
+    pub async fn validate_invocation_admission(
+        &self,
+        admission: Arc<InvocationAdmission>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::ValidateInvocationAdmission { admission, done })
+            .await
+    }
+
+    pub async fn observe_invocation(
+        &self,
+        admission: Arc<InvocationAdmission>,
+        output: AgentInvocationOutput,
+    ) -> Result<InvocationObservation, WorkerExecutorError> {
+        self.commit
+            .try_run_status_job(|done| StatusJob::ObserveInvocation {
+                admission,
+                output: Box::new(output),
+                done,
+            })
+            .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Worker state actor stopped"))?
+    }
+
+    pub async fn cancel_awaited_rpc(
+        &self,
+        evidence: VerifiedDroppedRpc,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<(DroppedRpcCancelDisposition, Vec<InvocationId>), WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::CancelAwaitedRpc {
+                evidence,
+                _instance_guard: instance_guard,
+                done,
+            })
+            .await
+    }
+
+    pub async fn bind_awaited_rpc(
+        &self,
+        binding: Box<AwaitedRpcBinding>,
+    ) -> Result<OplogIndex, WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::BindAwaitedRpc { binding, done })
+            .await
+    }
+
+    pub async fn reconcile_dropped_rpcs(
+        &self,
+        epoch: golem_common::model::ShardEpoch,
+    ) -> Result<Vec<PendingRpcCancellation>, WorkerExecutorError> {
+        self.commit
+            .try_run_status_job(|done| StatusJob::ReconcileDroppedRpcs { epoch, done })
+            .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Source cancellation actor stopped"))?
+    }
+
+    pub async fn acknowledge_dropped_rpc(
+        &self,
+        pending: PendingRpcCancellation,
+        disposition: DroppedRpcCancelDisposition,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .try_run_status_job(|done| StatusJob::AcknowledgeDroppedRpc {
+                pending,
+                disposition,
+                done,
+            })
+            .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Source cancellation actor stopped"))?
+    }
+
+    pub fn enqueue_dropped_rpc(
+        &self,
+        entry: OplogEntry,
+        expected_binding: Option<OplogIndex>,
+        worker: Arc<Worker<Ctx>>,
+    ) -> crate::durable_host::concurrent::CancellationReceipt {
+        let (done, receipt) = oneshot::channel();
+        let queued = self
+            .commit
+            .status_jobs
+            .send(StatusJob::RecordDroppedRpc {
+                entry: Box::new(entry),
+                expected_binding,
+                _worker_keepalive: worker,
+                done,
+            })
+            .is_ok();
+        async move {
+            if !queued {
+                return Err(WorkerExecutorError::runtime(
+                    "Source cancellation actor is stopped",
+                ));
+            }
+            receipt.await.map_err(|_| {
+                WorkerExecutorError::runtime("Source cancellation actor lost its receipt")
+            })?
+        }
+        .boxed()
+        .shared()
+    }
+
     pub async fn status(&self) -> Arc<AgentStatusRecord> {
         self.commit
             .run_status_job(|done| StatusJob::Status { done })
+            .await
+    }
+
+    pub async fn revert(
+        &self,
+        expected_tail: OplogIndex,
+        entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
+        pending_cancellation: bool,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::Revert {
+                expected_tail,
+                entries,
+                pending_cancellation,
+                done,
+            })
             .await
     }
 
@@ -1546,6 +2312,21 @@ impl OwnerCommitController {
     pub(crate) async fn repaired_status(&self) -> Result<Arc<AgentStatusRecord>, OplogRefusal> {
         self.run_status_job(|done| StatusJob::RepairedStatus { done })
             .await
+    }
+
+    /// The caller derives both parts of `scope` from the same accepted entity invocation.
+    /// The actor serializes the open-body check, deduplication and durable publication.
+    pub async fn request_entity_cancel(
+        &self,
+        scope: golem_common::model::InvocationCancelScope,
+        requests: Arc<super::cancel_requests::CancelRequests>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.run_status_job(|done| StatusJob::RequestEntityCancel {
+            scope,
+            requests,
+            done,
+        })
+        .await
     }
 
     /// Sends a job to the status task and waits for its reply. Gives `None` when the task has
@@ -1756,6 +2537,41 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
             .await
             .map_err(|refusal| refused_error(&refusal))?;
         Ok(())
+    }
+
+    async fn has_recorded_result(
+        &self,
+        status: &AgentStatusRecord,
+        id: &InvocationId,
+    ) -> Result<bool, WorkerExecutorError> {
+        if status.invocation_results.contains_key(id) {
+            return Ok(true);
+        }
+        if !status.invocation_results.might_contain(id) {
+            return Ok(false);
+        }
+        let service = self.deps.worker_service();
+        service
+            .catch_up_invocation_result_index(
+                &self.owned_agent_id,
+                self.agent_mode,
+                self.fingerprint,
+                status,
+            )
+            .await?;
+        match service
+            .lookup_invocation_result_index(&self.owned_agent_id, self.fingerprint, status, id)
+            .await
+            .map_err(WorkerExecutorError::recovery_required)?
+        {
+            crate::services::worker::InvocationResultIndexLookup::Found(_) => Ok(true),
+            crate::services::worker::InvocationResultIndexLookup::DefinitiveMiss => Ok(false),
+            crate::services::worker::InvocationResultIndexLookup::Incomplete => {
+                Err(WorkerExecutorError::recovery_required(
+                    "Cannot establish awaited RPC reservation identity",
+                ))
+            }
+        }
     }
 
     /// The confirmation job of a filesystem snapshot. It commits, checks that the status is
@@ -2220,6 +3036,100 @@ impl AppendAdmission {
                 retry_after_seconds: self.pending_bound_retry_after.as_secs(),
             }),
         }
+    }
+}
+
+/// How a target cancels the invocation of a dropped call that has not finished.
+pub struct DroppedInvocationCancellation {
+    pub disposition: DroppedRpcCancelDisposition,
+    /// The pending invocations that `entries` cancel, whose waiters must be woken.
+    pub withdrawn: Vec<InvocationId>,
+    pub entries: Vec<OplogEntry>,
+}
+
+/// Withdraws the invocation `id` when it is pending, or requests the cancellation of one that
+/// started. `None` when it is neither.
+pub fn cancel_unfinished_invocation(
+    status: &AgentStatusRecord,
+    agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
+    id: InvocationId,
+) -> Option<DroppedInvocationCancellation> {
+    let is_pending = |id: &InvocationId| {
+        status
+            .pending_invocations
+            .iter()
+            .any(|pending| pending.has_idempotency_key(id))
+    };
+    let pending = is_pending(&id);
+    let started = (!super::invocations::runs_no_more(status)
+        && status
+            .running
+            .get(&id)
+            .is_some_and(|running| running.accepts_cancel_request()))
+        || (pending && agent_mode == AgentMode::Ephemeral && status.ephemeral_execution_begun);
+    if started {
+        return Some(DroppedInvocationCancellation {
+            disposition: DroppedRpcCancelDisposition::Requested,
+            withdrawn: Vec::new(),
+            entries: (!status.cancel_requests.contains_key(&id.into()))
+                .then(|| OplogEntry::invocation_cancel_requested(id, None))
+                .into_iter()
+                .collect(),
+        });
+    }
+    if !pending {
+        return None;
+    }
+    let constructor = InvocationId::constructor(fingerprint);
+    let mut withdrawn = Vec::new();
+    if agent_mode == AgentMode::Ephemeral && is_pending(&constructor) {
+        withdrawn.push(constructor);
+    }
+    withdrawn.push(id);
+    Some(DroppedInvocationCancellation {
+        disposition: DroppedRpcCancelDisposition::Withdrawn,
+        entries: withdrawn
+            .iter()
+            .map(|id| OplogEntry::cancel_pending_invocation(*id, None, None))
+            .collect(),
+        withdrawn,
+    })
+}
+
+fn validate_admission(
+    status: &AgentStatusRecord,
+    active: &BTreeMap<Uuid, ActiveInvocationAdmission>,
+    id: &InvocationId,
+    admission: Option<&InvocationAdmission>,
+) -> Result<(), WorkerExecutorError> {
+    let reservation = status.awaited_rpc.reservations.get(id);
+    match admission {
+        None if reservation.is_none() => Ok(()),
+        Some(admission) if admission.invocation_id == *id => {
+            let grant = active
+                .get(&admission.token)
+                .filter(|grant| grant.invocation_id == *id)
+                .ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("Invocation admission has retired")
+                })?;
+            match (grant.reservation_index, reservation) {
+                (None, None) => Ok(()),
+                (Some(reserved_at), Some(reservation))
+                    if reservation.index == reserved_at
+                        && reservation.disposition.is_none()
+                        && reservation.observation.is_none() =>
+                {
+                    Ok(())
+                }
+                _ => Err(WorkerExecutorError::invalid_request(
+                    "Awaited RPC admission is no longer permitted",
+                )),
+            }
+        }
+        _ => Err(WorkerExecutorError::invalid_request(
+            "Invocation identity requires its awaited RPC proof",
+        )),
     }
 }
 

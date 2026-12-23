@@ -40,8 +40,8 @@ pub use status::{
     DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, DURABLE_STREAM_SESSION_RECENT_CAPACITY,
     DurableStreamSessionIndex, DurableStreamSessionStatus, EntityReplayBoundary,
     EntityReplayProgress, ExportForkAdmissions, ExportForkReservation, FailedUpdateRecord,
-    FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationEnd, InvocationOperation,
-    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
+    FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationCancelScope, InvocationEnd,
+    InvocationOperation, InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
     InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
     OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
     PromiseRecord, PromiseState, QueuedWebhookDelivery, RpcWaiter, RunningInvocation,
@@ -168,6 +168,8 @@ pub enum AgentError {
     InvalidType(String),
     InvalidAgentId(String),
     CustomError(TypedSchemaValue),
+    /// The invocation ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl Display for AgentError {
@@ -190,6 +192,7 @@ impl Display for AgentError {
                     .unwrap_or_else(|_| "Unprintable error".to_string());
                 write!(f, "{rendered}")
             }
+            AgentError::Cancelled => write!(f, "Cancelled"),
         }
     }
 }
@@ -419,7 +422,9 @@ pub fn constructor_parameter_record(agent_type: &AgentTypeSchema) -> SchemaType 
 }
 
 /// Status of an idempotency key lookup on a worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum, BinaryCodec,
+)]
 #[serde(rename_all = "camelCase")]
 #[oai(rename_all = "camelCase")]
 pub enum InvocationStatus {

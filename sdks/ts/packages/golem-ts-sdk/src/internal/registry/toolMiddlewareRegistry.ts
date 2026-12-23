@@ -69,6 +69,7 @@ export interface RawToolMiddlewareInvocation {
   readonly stdout: ToolOutputWriter | undefined;
   readonly stderr: ToolOutputWriter | undefined;
   readonly caller: Caller;
+  readonly signal: AbortSignal;
   readonly wrapped: Pick<UnderlyingTool, 'invoke'>;
 }
 

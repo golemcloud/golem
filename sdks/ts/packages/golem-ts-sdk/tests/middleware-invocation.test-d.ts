@@ -4,6 +4,7 @@ import * as Middleware from '../dist/middleware.mjs';
 declare const metadata: Root.UniversalToolMiddlewareInvocation['toolMetadata'];
 declare const input: Root.UniversalToolMiddlewareInvocation['input'];
 declare const caller: Root.UniversalToolMiddlewareInvocation['caller'];
+declare const signal: Root.UniversalToolMiddlewareInvocation['signal'];
 declare const context: Root.UniversalToolMiddlewareContext;
 declare const middlewareCaller: Middleware.UniversalToolMiddlewareInvocation['caller'];
 declare const middlewareContext: Middleware.UniversalToolMiddlewareContext;
@@ -14,6 +15,7 @@ const request = {
   commandPath: [],
   input,
   caller,
+  signal,
 };
 const rootRequest: Root.UniversalToolMiddlewareInvocation = request;
 const middlewareRequest: Middleware.UniversalToolMiddlewareInvocation = {

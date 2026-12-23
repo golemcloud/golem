@@ -138,19 +138,19 @@ func init() {
 	fixture.Handle(consumeThenDrop, func(_ *golem.Context[state], in DropIn) []uint32 {
 		return take(in.Input, in.Keep)
 	})
-	fixture.Handle(pipe, func(_ *golem.Context[state], in PipeIn) []uint32 {
+	fixture.Handle(pipe, func(ctx *golem.Context[state], in PipeIn) []uint32 {
 		records := make([]uint32, in.Count)
 		for i := range records {
 			records[i] = record(in.Run, uint32(i)+1)
 		}
 		target := Fixture.Upsert(ID{Name: in.Target})
 		if in.Keep >= in.Count {
-			return consume.MustCall(target, ConsumeIn{Input: golem.StreamOf(records...)})
+			return consume.MustCall(ctx, target, ConsumeIn{Input: golem.StreamOf(records...)})
 		}
-		return consumeThenDrop.MustCall(target, DropIn{Input: golem.StreamOf(records...), Keep: in.Keep})
+		return consumeThenDrop.MustCall(ctx, target, DropIn{Input: golem.StreamOf(records...), Keep: in.Keep})
 	})
-	fixture.Handle(readRemote, func(_ *golem.Context[state], in ReadRemoteIn) []uint32 {
-		output := produce.MustCall(Fixture.Upsert(ID{Name: in.Target}), ProduceIn{
+	fixture.Handle(readRemote, func(ctx *golem.Context[state], in ReadRemoteIn) []uint32 {
+		output := produce.MustCall(ctx, Fixture.Upsert(ID{Name: in.Target}), ProduceIn{
 			Run: in.Run, Count: in.Count, PauseAfter: in.PauseAfter, Gate: in.Gate,
 		})
 		return golem.Must(output.Collect())

@@ -182,6 +182,16 @@ pub trait Rpc: Send + Sync {
         })
     }
 
+    /// Relays a proof of a committed source binding or cancellation to its exact existing target.
+    /// The receiver verifies retained source evidence independently of the routing envelope.
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    >;
+
     /// Observes or cancels an existing accepted invocation in the environment of the caller's
     /// immediate principal. The target answers only its recorded starter, or a caller with the
     /// applicable management permission; any other caller is denied before anything about the
@@ -277,6 +287,7 @@ pub trait Rpc: Send + Sync {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError>;
 
     async fn invoke_and_await_streaming(
@@ -299,6 +310,7 @@ pub trait Rpc: Send + Sync {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
+        _awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
         Err(RpcError::ProtocolError {
             details: "durable streaming invocation is not supported by this RPC implementation"
@@ -462,10 +474,6 @@ pub enum RpcError {
     Cancelled {
         details: String,
     },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
-        details: String,
-    },
     /// The call would wait for an invocation of its target that it descends from.
     ReentrantCall {
         details: String,
@@ -476,6 +484,12 @@ pub enum RpcError {
     PendingBoundFull {
         details: String,
         retry_after: std::time::Duration,
+    },
+    /// The target lost the reservation of the call to a revert before it accepted the call.
+    /// Transient: the caller reserves and sends the call again with the same key. Guests and
+    /// recorded results see it as a remote internal error.
+    ReservationLost {
+        details: String,
     },
 }
 
@@ -495,9 +509,6 @@ impl From<SerializableRpcError> for RpcError {
             }
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
-            SerializableRpcError::CannotCancelRunning { details } => {
-                Self::CannotCancelRunning { details }
-            }
             SerializableRpcError::ReentrantCall { details } => Self::ReentrantCall { details },
         }
     }
@@ -510,7 +521,8 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::Denied { details } => SerializableRpcError::Denied { details },
             RpcError::NotFound { details } => SerializableRpcError::NotFound { details },
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => {
+            | RpcError::PendingBoundFull { details, .. }
+            | RpcError::ReservationLost { details } => {
                 SerializableRpcError::RemoteInternalError { details }
             }
             RpcError::RemoteAgentError { error } => {
@@ -522,9 +534,6 @@ impl From<RpcError> for SerializableRpcError {
             }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
-            RpcError::CannotCancelRunning { details } => {
-                SerializableRpcError::CannotCancelRunning { details }
-            }
             RpcError::ReentrantCall { details } => SerializableRpcError::ReentrantCall { details },
         }
     }
@@ -537,7 +546,8 @@ impl Display for RpcError {
             RpcError::Denied { details } => write!(f, "Denied: {details}"),
             RpcError::NotFound { details } => write!(f, "Not found: {details}"),
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => {
+            | RpcError::PendingBoundFull { details, .. }
+            | RpcError::ReservationLost { details } => {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
@@ -545,9 +555,6 @@ impl Display for RpcError {
             RpcError::ResourceExhausted { details } => write!(f, "Resource exhausted: {details}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
-            RpcError::CannotCancelRunning { details } => {
-                write!(f, "Cannot cancel a running invocation: {details}")
-            }
             RpcError::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
         }
     }
@@ -600,12 +607,12 @@ impl From<WorkerExecutorError> for RpcError {
             error @ WorkerExecutorError::InvocationCancelled => RpcError::Cancelled {
                 details: error.to_string(),
             },
-            error @ WorkerExecutorError::CannotCancelRunningInvocation => {
-                RpcError::CannotCancelRunning {
+            WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
+            error @ WorkerExecutorError::AwaitedRpcReservationLost { .. } => {
+                RpcError::ReservationLost {
                     details: error.to_string(),
                 }
             }
-            WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
             error @ WorkerExecutorError::PendingBoundFull {
                 retry_after_seconds,
                 ..
@@ -681,12 +688,10 @@ impl RpcError {
             RpcError::Denied { details } => WitRpcError::Denied(details),
             RpcError::NotFound { details } => WitRpcError::NotFound(details),
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => {
-                WitRpcError::RemoteInternalError(details)
-            }
+            | RpcError::PendingBoundFull { details, .. }
+            | RpcError::ReservationLost { details } => WitRpcError::RemoteInternalError(details),
             RpcError::Conflict { details } => WitRpcError::Conflict(details),
             RpcError::Cancelled { details } => WitRpcError::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => WitRpcError::CannotCancelRunning(details),
             RpcError::ReentrantCall { details } => WitRpcError::ReentrantCall(details),
             RpcError::ResourceExhausted { details } => WitRpcError::ResourceExhausted(details),
             RpcError::RemoteToolError { error } => crate::durable_host::tool::project_tool_error(
@@ -829,6 +834,7 @@ pub struct DirectWorkerInvocationRpc<Ctx: WorkerCtx> {
     leak_sentinel: Arc<()>,
 }
 
+pub mod awaited_rpc;
 pub mod denials;
 mod dependencies;
 mod direct;

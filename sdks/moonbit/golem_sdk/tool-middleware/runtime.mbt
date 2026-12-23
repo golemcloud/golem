@@ -15,7 +15,6 @@ pub(all) enum ToolInvokeError[E] {
   RemoteAgentError(@types.AgentError)
   Conflict(String)
   Cancelled(String)
-  CannotCancelRunning(String)
   ReentrantCall(String)
   ResourceExhausted(String)
 }
@@ -48,7 +47,6 @@ pub fn[E, M] ToolInvokeError::map_tool(
     RemoteAgentError(error) => RemoteAgentError(error)
     Conflict(message) => Conflict(message)
     Cancelled(message) => Cancelled(message)
-    CannotCancelRunning(message) => CannotCancelRunning(message)
     ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
   }
@@ -96,7 +94,6 @@ fn[E] decode_underlying_rpc_error(
     RemoteToolError(error) => decode_tool(error)
     Conflict(message) => Conflict(message)
     Cancelled(message) => Cancelled(message)
-    CannotCancelRunning(message) => CannotCancelRunning(message)
     ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
   }
@@ -550,6 +547,7 @@ fn[E] decode_tool_error_with_ownership(
     @types.ToolError::ConstraintViolation(message) =>
       ConstraintViolation(message)
     @types.ToolError::InvalidResult(message) => InvalidResult(message)
+    @types.ToolError::Cancelled => Cancelled("tool invocation was cancelled")
     @types.ToolError::CustomError(error) => {
       let decoded = match
         @toolCore.decode_typed_value(error.payload, "tool error") {
@@ -596,9 +594,8 @@ pub fn encode_tool_error(
       @types.ToolError::InvalidResult("internal error: \{message}")
     NotFound(message)
     | Conflict(message)
-    | CannotCancelRunning(message)
-    | ReentrantCall(message)
-    | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
+    | ReentrantCall(message) => @types.ToolError::ConstraintViolation(message)
+    Cancelled(_) => @types.ToolError::Cancelled
     RemoteAgentError(error) => {
       if error is @types.AgentError::CustomError(payload) {
         @model.drop_wit_capabilities(payload.value)
