@@ -139,9 +139,10 @@ const (
 	SnapshotApplication
 	// SnapshotRuntimeImage makes a periodic snapshot an image of the agent's
 	// Wasm state, so periodic snapshots do not save or load the agent's state.
-	// Snapshot-based manual updates still do, and need a state that implements
-	// [Snapshotter] or [MultipartSnapshotter]: without one, the save returns
-	// an error instead of the JSON default.
+	// Snapshot-based manual updates still save and load the state, in the same
+	// way as for [SnapshotApplication]: through [Snapshotter] or
+	// [MultipartSnapshotter] when the state implements one, else as the JSON of
+	// its exported fields.
 	SnapshotRuntimeImage
 )
 
