@@ -1565,6 +1565,85 @@ async fn restores_the_storage_resources(
     Ok(())
 }
 
+/// An agent that keeps a cache vacancy it never filled and one that it filled restarts from its
+/// runtime image. As after replay, only the vacancy it never filled accepts a fill: the fill
+/// stores its value, and the fill of the other vacancy traps, as a second fill does on a live
+/// agent. A restore that made every vacancy available would accept both fills, and one that made
+/// every vacancy filled would refuse both.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_restores_which_kept_cache_vacancies_accept_a_fill(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        let available = format!("available-{}", Uuid::new_v4());
+        let filled = format!("filled-{}", Uuid::new_v4());
+        let mut fixture = HeldResourcesFixture::start(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            &store,
+            "vacancy-restart",
+        )
+        .await?;
+        let held: Result<(), String> = fixture
+            .call(
+                "hold_vacancies",
+                data_value!(available.clone(), filled.clone(), b"before".to_vec()),
+            )
+            .await?;
+        assert_eq!(held, Ok(()));
+        let image = fixture.image_after_last_invocation().await?;
+
+        let mut fixture = fixture.restart_from(image).await?;
+
+        let accepted: Result<(), String> = fixture
+            .call(
+                "fill_held_vacancy",
+                data_value!(available.clone(), b"after".to_vec()),
+            )
+            .await?;
+        assert_eq!(
+            accepted,
+            Ok(()),
+            "the vacancy that was never filled accepts a fill"
+        );
+        let cached: Result<Option<Vec<u8>>, String> =
+            fixture.call("cached", data_value!(available)).await?;
+        assert_eq!(
+            cached,
+            Ok(Some(b"after".to_vec())),
+            "the fill after the restore stores its value"
+        );
+        assert_settled(&fixture.executor, &fixture.worker_id).await?;
+
+        let refused = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent_id,
+                "fill_held_vacancy",
+                data_value!(filled, b"again".to_vec()),
+            )
+            .await
+            .expect_err("the vacancy that was filled refuses a second fill");
+        assert_worker_error!(
+            refused,
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::Unknown(details),
+                ..
+            } if details.contains("vacancy is already filled"),
+            "the restored filled vacancy keeps its claim"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Two lazy values that share a child that no handle holds decline the capture, because a restore
 /// cannot give both of them one entry. Once the guest drops one of them, the next capture gives an
 /// image.
