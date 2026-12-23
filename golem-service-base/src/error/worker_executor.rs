@@ -211,6 +211,11 @@ pub enum WorkerExecutorError {
     ReentrantCall {
         details: String,
     },
+    /// A revert of the target agent removed the reservation of the dispatched awaited call. The
+    /// request was not accepted; the caller may reserve and dispatch it again.
+    AwaitedRpcReservationLost {
+        agent_id: AgentId,
+    },
 }
 
 /// Why the oplog of an agent failed.
@@ -672,6 +677,10 @@ impl Display for WorkerExecutorError {
                  {retry_after_seconds} seconds"
             ),
             Self::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
+            Self::AwaitedRpcReservationLost { agent_id } => write!(
+                f,
+                "Agent {agent_id} has no reservation for the dispatched awaited call"
+            ),
         }
     }
 }
@@ -729,6 +738,7 @@ impl Error for WorkerExecutorError {
             Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
             Self::PendingBoundFull { .. } => "Too many pending invocations",
             Self::ReentrantCall { .. } => "Reentrant call",
+            Self::AwaitedRpcReservationLost { .. } => "Awaited call lost its reservation",
         }
     }
 }
@@ -778,6 +788,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
             Self::PendingBoundFull { .. } => "PendingBoundFull",
             Self::ReentrantCall { .. } => "ReentrantCall",
+            Self::AwaitedRpcReservationLost { .. } => "AwaitedRpcReservationLost",
         }
     }
 
@@ -799,6 +810,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::AgentNeverLive { .. }
             | Self::PendingBoundFull { .. }
             | Self::ReentrantCall { .. }
+            | Self::AwaitedRpcReservationLost { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -888,6 +900,7 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::InvocationCancelled
             | WorkerExecutorError::PendingBoundFull { .. }
             | WorkerExecutorError::ReentrantCall { .. }
+            | WorkerExecutorError::AwaitedRpcReservationLost { .. }
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
@@ -1301,6 +1314,15 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::AwaitedRpcReservationLost { agent_id } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::AwaitedRpcReservationLost(
+                        golem::worker::v1::AwaitedRpcReservationLost {
+                            agent_id: Some(agent_id.into()),
+                        },
+                    ),
+                ),
+            },
             WorkerExecutorError::ReentrantCall { details } => Self {
                 error: Some(
                     golem::worker::v1::worker_execution_error::Error::ReentrantCall(
@@ -1681,6 +1703,11 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     retry_after_seconds: error.retry_after_seconds,
                 })
             }
+            Some(
+                golem::worker::v1::worker_execution_error::Error::AwaitedRpcReservationLost(error),
+            ) => Ok(Self::AwaitedRpcReservationLost {
+                agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+            }),
             Some(golem::worker::v1::worker_execution_error::Error::ReentrantCall(error)) => {
                 Ok(Self::ReentrantCall {
                     details: error.details,

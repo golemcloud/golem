@@ -86,7 +86,8 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::Cancelled { .. }
         | InternalRpcError::ReentrantCall { .. } => HostFailureKind::Permanent,
         InternalRpcError::RemoteInternalError { .. }
-        | InternalRpcError::PendingBoundFull { .. } => HostFailureKind::Transient,
+        | InternalRpcError::PendingBoundFull { .. }
+        | InternalRpcError::ReservationLost { .. } => HostFailureKind::Transient,
     }
 }
 

@@ -332,6 +332,12 @@ fn reentrant_call_and_a_full_pending_bound_keep_their_meaning_across_the_wire() 
         ),
         "a guest and a recorded result see a full pending bound as a remote internal error"
     );
+
+    let lost = reject(&WorkerExecutorError::AwaitedRpcReservationLost { agent_id });
+    assert!(
+        matches!(&lost, RpcError::ReservationLost { .. }),
+        "a lost reservation must stay distinct from an ambiguous internal error: {lost:?}"
+    );
 }
 
 #[test]

@@ -2049,7 +2049,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
         error @ (WorkerExecutorError::InvocationCancelled
         | WorkerExecutorError::PendingBoundFull { .. }
-        | WorkerExecutorError::ReentrantCall { .. }) => error.to_string(),
+        | WorkerExecutorError::ReentrantCall { .. }
+        | WorkerExecutorError::AwaitedRpcReservationLost { .. }) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {
             format!("File system error: {}", reason)
         }

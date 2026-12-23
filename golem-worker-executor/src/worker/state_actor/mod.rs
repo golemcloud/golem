@@ -815,7 +815,9 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 }
                                 // A revert of this agent removed the reservation after the
                                 // source made it. The source's retry reserves again.
-                                (Some(_), None) => return Err(WorkerExecutorError::runtime("Awaited RPC dispatch has no reservation")),
+                                (Some(_), None) => return Err(WorkerExecutorError::AwaitedRpcReservationLost {
+                                    agent_id: state.owned_agent_id.agent_id,
+                                }),
                                 _ => return Err(WorkerExecutorError::invalid_request("Invocation identity is protected by an awaited RPC reservation")),
                             }
                             let reservation_index = status.awaited_rpc.reservations.get(&id).map(|reservation| reservation.index);

@@ -51,8 +51,7 @@ use std::sync::Arc;
 /// it changes.
 ///
 /// Segment reads and attachment control delegate to the wrapped service, so accepted streams
-/// keep their production routing. `invoke_and_await_streaming` is part of the decorator with the
-/// default answer of [`Rpc`], so a decorator that records streaming calls can pass them on.
+/// keep their production routing.
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait RpcDecorator: Send + Sync + 'static {
@@ -257,34 +256,52 @@ pub trait RpcDecorator: Send + Sync + 'static {
             .await
     }
 
-    /// Reports, as [`Rpc`] does by default, that durable streaming invocation is not supported.
     async fn invoke_and_await_streaming(
         &self,
-        _inner: &dyn Rpc,
-        _target: ResolvedTarget,
-        _idempotency_key: IdempotencyKey,
-        _method_name: String,
-        _method_parameters: ProtoSchemaValue,
-        _input_mappings: Vec<DurableStreamMapping>,
-        _expected_callee_fingerprint: AgentFingerprint,
-        _attempt_id: uuid::Uuid,
-        _origin_invocation: StreamInvocationIdentity,
-        _accepted_inputs: tokio::sync::oneshot::Sender<InvocationAccepted>,
-        _self_created_by: AccountId,
-        _self_agent_id: &AgentId,
-        _self_env: &[(String, String)],
-        _self_stack: InvocationContextStack,
-        _caller: &Caller,
-        _ancestors: &InvocationAncestors,
-        _config: Vec<AgentConfigEntryDto>,
-        _auth_ctx: &AuthCtx,
-        _scope_card: Option<ScopeCard>,
-        _awaited_rpc_proof: Option<AwaitedRpcProof>,
+        inner: &dyn Rpc,
+        target: ResolvedTarget,
+        idempotency_key: IdempotencyKey,
+        method_name: String,
+        method_parameters: ProtoSchemaValue,
+        input_mappings: Vec<DurableStreamMapping>,
+        expected_callee_fingerprint: AgentFingerprint,
+        attempt_id: uuid::Uuid,
+        origin_invocation: StreamInvocationIdentity,
+        accepted_inputs: tokio::sync::oneshot::Sender<InvocationAccepted>,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &InvocationAncestors,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
-        Err(RpcError::ProtocolError {
-            details: "durable streaming invocation is not supported by this RPC implementation"
-                .to_string(),
-        })
+        inner
+            .invoke_and_await_streaming(
+                target,
+                idempotency_key,
+                method_name,
+                method_parameters,
+                input_mappings,
+                expected_callee_fingerprint,
+                attempt_id,
+                origin_invocation,
+                accepted_inputs,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                scope_card,
+                awaited_rpc_proof,
+            )
+            .await
     }
 
     async fn invoke(

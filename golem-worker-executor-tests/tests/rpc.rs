@@ -21,10 +21,11 @@ use axum::routing::post;
 use futures::{SinkExt, StreamExt};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
-    InputStreamItem, InvocationAccepted, InvocationContext, InvocationFailureKind,
-    InvocationRequest, InvocationResponse, InvocationStart, LogEvent, ResumeAttach,
-    ResumeOperation, StreamCursor, StreamDirection, StreamEnd, StreamInvocationIdentity,
-    StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response,
+    AwaitedRpcRelayRequest, InputStreamItem, InvocationAccepted, InvocationContext,
+    InvocationFailureKind, InvocationRequest, InvocationResponse, InvocationStart, LogEvent,
+    ResumeAttach, ResumeOperation, StreamCursor, StreamDirection, StreamEnd,
+    StreamInvocationIdentity, StreamTerminalAuthor, awaited_rpc_relay_request,
+    awaited_rpc_relay_response, input_stream_item, invocation_request, invocation_response,
     invocation_session_completion, invocation_session_result, log_event, stream_terminal,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -79,7 +80,7 @@ use golem_worker_executor::services::direct_invocation_auth::{
     DirectInvocationAuthService, EnvironmentOwnerAccountId,
 };
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
-use golem_worker_executor::services::rpc::RpcError;
+use golem_worker_executor::services::rpc::{Rpc, RpcError};
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
     DecoratedRpc, ExecutorTest, LastUniqueId, PrecompiledComponent, RecordingRpc,
@@ -9959,6 +9960,117 @@ async fn check_bound_preparation_reconstruction(
     assert_eq!(
         recovered_bindings,
         vec![AwaitedRpcRecord::Bound { binding: bound }]
+    );
+    Ok(())
+}
+
+/// Holds the reply to the first accepted reservation until the test releases it, so the source
+/// dispatches only then.
+#[derive(Default)]
+struct HeldReservationReply {
+    accepted: AtomicUsize,
+    held: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl RpcDecorator for HeldReservationReply {
+    async fn relay_awaited_rpc(
+        &self,
+        inner: &dyn Rpc,
+        request: AwaitedRpcRelayRequest,
+    ) -> Result<awaited_rpc_relay_response::Result, WorkerExecutorError> {
+        let reservation = matches!(
+            request.operation,
+            Some(awaited_rpc_relay_request::Operation::Reserve(_))
+        );
+        let result = inner.relay_awaited_rpc(request).await;
+        if reservation && result.is_ok() && self.accepted.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.held.notify_one();
+            self.released.notified().await;
+        }
+        result
+    }
+}
+
+/// The target is reverted after it reserved a streaming call and before the call arrives. The
+/// target accepted nothing, so the source reserves and sends the call with its streams again.
+#[test]
+#[timeout("2 minutes")]
+#[tracing::instrument]
+async fn a_streaming_call_whose_reservation_a_revert_removed_is_sent_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let reservations = Arc::new(HeldReservationReply::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_rpc: Some(reservations.clone().wrap_rpc()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let target_key = agent_key!("StreamingRpcTarget", "lost-reservation");
+    let target = executor
+        .start_agent(&component.id, target_key.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &target_key, "scalar_value", data_value!())
+        .await?;
+    let before_reservation = OplogIndex::from_u64(executor.get_oplog_last_index(&target).await?);
+
+    let call = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<Vec<u64>>(
+                    &component,
+                    &agent_key!("StreamingRpcCaller", "lost-reservation"),
+                    "streaming_increment",
+                    data_value!(false),
+                )
+                .await
+        }
+    });
+    within(
+        GATE_TIMEOUT,
+        "the target to reserve the call",
+        reservations.held.notified(),
+    )
+    .await?;
+    executor
+        .revert(
+            &target,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: before_reservation,
+            }),
+        )
+        .await?;
+    reservations.released.notify_one();
+
+    call.await??;
+    assert_eq!(
+        reservations.accepted.load(Ordering::SeqCst),
+        2,
+        "the source must reserve again before it sends the call again"
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &target_key, "scalar_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        1,
+        "the target must run the call once"
     );
     Ok(())
 }

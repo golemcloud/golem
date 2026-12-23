@@ -323,6 +323,10 @@ pub fn error_to_status(error: AgentError) -> Status {
                     "Pending Bound Full: Agent ID = {:?}, Retry After = {}s",
                     err.agent_id, err.retry_after_seconds
                 ),
+                worker_execution_error::Error::AwaitedRpcReservationLost(err) => format!(
+                    "Awaited RPC Reservation Lost: Agent ID = {:?}",
+                    err.agent_id
+                ),
                 worker_execution_error::Error::ReentrantCall(err) => {
                     format!("Reentrant Call: {}", err.details)
                 }

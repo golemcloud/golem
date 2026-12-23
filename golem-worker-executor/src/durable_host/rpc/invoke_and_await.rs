@@ -575,7 +575,8 @@ async fn streaming_task_params<U: Send + 'static, Ctx: WorkerCtx>(
 enum TaskRetry {
     /// Every transient failure.
     Transient,
-    /// Only a target's full pending bound, which refused the call before it accepted anything.
+    /// Only a refusal that proves that the target accepted nothing: its full pending bound, or a
+    /// reservation that its revert removed before the dispatch arrived.
     /// A streaming call has no other retry: its streams may be bound once the target accepted.
     AdmissionOnly,
 }
@@ -604,7 +605,11 @@ async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
         let covered = match retry {
             TaskRetry::Transient => true,
             TaskRetry::AdmissionOnly => {
-                matches!(result, Err(InternalRpcError::PendingBoundFull { .. }))
+                matches!(
+                    result,
+                    Err(InternalRpcError::PendingBoundFull { .. }
+                        | InternalRpcError::ReservationLost { .. })
+                )
             }
         };
         if !covered

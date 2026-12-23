@@ -53,6 +53,7 @@ message WorkerExecutionError {
     NeverLiveEffectRefused never_live_effect_refused = 39;
     PendingBoundFull pending_bound_full = 40;
     ReentrantCall reentrant_call = 41;
+    AwaitedRpcReservationLost awaited_rpc_reservation_lost = 42;
   }
 }
 
@@ -66,6 +67,12 @@ message PendingBoundFull {
 // The call would wait for an invocation of its target that the call itself descends from.
 message ReentrantCall {
   string details = 1;
+}
+
+// A revert of the target agent removed the reservation of the dispatched call before the target
+// accepted it. The caller may reserve and dispatch the call again.
+message AwaitedRpcReservationLost {
+  AgentId agent_id = 1;
 }
 
 message NotAnAgent {

@@ -1702,8 +1702,8 @@ async fn a_dispatch_whose_reservation_was_reverted_is_retryable_and_can_reserve_
         panic!("a dispatch without a reservation must not be admitted");
     };
     assert!(
-        matches!(RpcError::from(error), RpcError::RemoteInternalError { .. }),
-        "the source's retry policy must send the call again"
+        matches!(RpcError::from(error), RpcError::ReservationLost { .. }),
+        "the source must learn that the target accepted nothing, so it can send the call again"
     );
     let reserved_again = fixture.reserve().await.unwrap();
     assert!(reserved_again > reserved);

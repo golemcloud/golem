@@ -485,6 +485,12 @@ pub enum RpcError {
         details: String,
         retry_after: std::time::Duration,
     },
+    /// The target lost the reservation of the call to a revert before it accepted the call.
+    /// Transient: the caller reserves and sends the call again with the same key. Guests and
+    /// recorded results see it as a remote internal error.
+    ReservationLost {
+        details: String,
+    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -515,7 +521,8 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::Denied { details } => SerializableRpcError::Denied { details },
             RpcError::NotFound { details } => SerializableRpcError::NotFound { details },
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => {
+            | RpcError::PendingBoundFull { details, .. }
+            | RpcError::ReservationLost { details } => {
                 SerializableRpcError::RemoteInternalError { details }
             }
             RpcError::RemoteAgentError { error } => {
@@ -539,7 +546,8 @@ impl Display for RpcError {
             RpcError::Denied { details } => write!(f, "Denied: {details}"),
             RpcError::NotFound { details } => write!(f, "Not found: {details}"),
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => {
+            | RpcError::PendingBoundFull { details, .. }
+            | RpcError::ReservationLost { details } => {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
@@ -600,6 +608,11 @@ impl From<WorkerExecutorError> for RpcError {
                 details: error.to_string(),
             },
             WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
+            error @ WorkerExecutorError::AwaitedRpcReservationLost { .. } => {
+                RpcError::ReservationLost {
+                    details: error.to_string(),
+                }
+            }
             error @ WorkerExecutorError::PendingBoundFull {
                 retry_after_seconds,
                 ..
@@ -675,9 +688,8 @@ impl RpcError {
             RpcError::Denied { details } => WitRpcError::Denied(details),
             RpcError::NotFound { details } => WitRpcError::NotFound(details),
             RpcError::RemoteInternalError { details }
-            | RpcError::PendingBoundFull { details, .. } => {
-                WitRpcError::RemoteInternalError(details)
-            }
+            | RpcError::PendingBoundFull { details, .. }
+            | RpcError::ReservationLost { details } => WitRpcError::RemoteInternalError(details),
             RpcError::Conflict { details } => WitRpcError::Conflict(details),
             RpcError::Cancelled { details } => WitRpcError::Cancelled(details),
             RpcError::ReentrantCall { details } => WitRpcError::ReentrantCall(details),
