@@ -71,32 +71,14 @@ async fn revert_last_invocations_hides_target_existence(
         .await?;
     registry.add_card(initial_card(&component, "GolemHostApi")?);
 
-    let mut targets = Vec::new();
-    for state in ["missing", "insufficient-history", "enough-history"] {
-        let target = agent_key!("GolemHostApi", state);
-        let agent_id = executor.start_agent(&component.id, target.clone()).await?;
-        if state == "enough-history" {
-            for _ in 0..6 {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &target,
-                        "get_self_metadata_result",
-                        data_value!(),
-                    )
-                    .await?;
-            }
-        }
-        let oplog_before = settled_oplog(&executor, &agent_id).await?;
-        if state == "missing" {
-            executor.delete_worker(&agent_id).await?;
-        }
-        targets.push(RevertTarget {
-            state,
-            agent_id,
-            oplog_before,
-        });
-    }
+    // The callers revert the last 4 invocations of each target.
+    let missing = executor
+        .start_agent(&component.id, agent_key!("GolemHostApi", "missing"))
+        .await?;
+    executor.delete_worker(&missing).await?;
+    let short_history =
+        RevertTarget::start(&executor, &component, "insufficient-history", 0).await?;
+    let long_history = RevertTarget::start(&executor, &component, "enough-history", 6).await?;
 
     // None of these grants lets the caller revert the target with enough history at its
     // resolved cut. The grant for every verb with an empty resource also covers `revert`, but
@@ -136,14 +118,17 @@ async fn revert_last_invocations_hides_target_existence(
             .start_agent(&caller_component.id, caller.clone())
             .await?;
 
-        for target in &targets {
-            let state = target.state;
+        for (state, target_id) in [
+            ("missing", &missing),
+            (short_history.name, &short_history.agent_id),
+            (long_history.name, &long_history.agent_id),
+        ] {
             let result = executor
                 .invoke_and_await_agent(
                     &caller_component,
                     &caller,
                     "revert_last_invocations_result",
-                    data_value!(target.agent_id.agent_id, 4u64),
+                    data_value!(target_id.agent_id, 4u64),
                 )
                 .await?
                 .into_typed::<Result<(), String>>()?;
@@ -153,21 +138,6 @@ async fn revert_last_invocations_hides_target_existence(
                 Err("AgentOperationError::PermissionDenied".to_string()),
                 "{name} asking about {state}"
             );
-            if state == "missing" {
-                assert!(
-                    executor
-                        .get_worker_metadata_opt(&target.agent_id)
-                        .await?
-                        .is_none()
-                );
-            } else {
-                let target_after = settled_oplog(&executor, &target.agent_id).await?;
-                assert_eq!(
-                    target_after, target.oplog_before,
-                    "a denial to {name} must not change {state}"
-                );
-                OplogShape::of(&target_after).assert_settled();
-            }
             let caller_oplog = settled_oplog(&executor, &caller_id).await?;
             let start = caller_oplog
                 .starts_of("golem::api::revert_worker")
@@ -186,7 +156,7 @@ async fn revert_last_invocations_hides_target_existence(
                         .value(),
                 )?,
                 HostRequestGolemApiRevertAgent {
-                    agent_id: target.agent_id.agent_id,
+                    agent_id: target_id.agent_id,
                     target: RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
                         number_of_invocations: 4,
                     }),
@@ -209,6 +179,20 @@ async fn revert_last_invocations_hides_target_existence(
             );
             OplogShape::of(&caller_oplog).assert_settled();
         }
+
+        assert!(
+            executor.get_worker_metadata_opt(&missing).await?.is_none(),
+            "a denial to {name} must not create the missing target"
+        );
+        for target in [&short_history, &long_history] {
+            let target_after = settled_oplog(&executor, &target.agent_id).await?;
+            assert_eq!(
+                target_after, target.oplog_before,
+                "a denial to {name} must not change {}",
+                target.name
+            );
+            OplogShape::of(&target_after).assert_settled();
+        }
     }
 
     // The default card may revert every agent of the environment at every cutoff. A failed
@@ -219,27 +203,28 @@ async fn revert_last_invocations_hides_target_existence(
     executor
         .start_agent(&component.id, default_caller.clone())
         .await?;
-    for target in &targets[..2] {
+    for (state, target_id) in [
+        ("missing", &missing),
+        (short_history.name, &short_history.agent_id),
+    ] {
         let result = executor
             .invoke_and_await_agent(
                 &component,
                 &default_caller,
                 "revert_last_invocations_result",
-                data_value!(target.agent_id.agent_id, 4u64),
+                data_value!(target_id.agent_id, 4u64),
             )
             .await?
             .into_typed::<Result<(), String>>()?;
         assert_eq!(
             result,
             Err("AgentOperationError::PermissionDenied".to_string()),
-            "a failed resolution of {} must refuse also a caller that may revert every agent",
-            target.state
+            "a failed resolution of {state} must refuse also a caller that may revert every agent"
         );
     }
-    let insufficient = &targets[1];
     assert_eq!(
-        settled_oplog(&executor, &insufficient.agent_id).await?,
-        insufficient.oplog_before,
+        settled_oplog(&executor, &short_history.agent_id).await?,
+        short_history.oplog_before,
         "a failed resolution must not change the target"
     );
     Ok(())
@@ -247,14 +232,43 @@ async fn revert_last_invocations_hides_target_existence(
 
 /// A target of a refused revert, with its oplog before any caller asked about it.
 struct RevertTarget {
-    state: &'static str,
+    name: &'static str,
     agent_id: OwnedAgentId,
     oplog_before: Vec<PublicOplogEntryWithIndex>,
 }
 
+impl RevertTarget {
+    /// Starts the agent `name` and invokes it `invocations` times.
+    async fn start(
+        executor: &TestWorkerExecutor,
+        component: &ComponentDto,
+        name: &'static str,
+        invocations: usize,
+    ) -> anyhow::Result<Self> {
+        let agent = agent_key!("GolemHostApi", name);
+        let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+        for _ in 0..invocations {
+            executor
+                .invoke_and_await_agent(
+                    component,
+                    &agent,
+                    "get_self_metadata_result",
+                    data_value!(),
+                )
+                .await?;
+        }
+        let oplog_before = settled_oplog(executor, &agent_id).await?;
+        Ok(Self {
+            name,
+            agent_id,
+            oplog_before,
+        })
+    }
+}
+
 #[test]
 #[timeout("120s")]
-async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
+async fn replay_tail_revert_authorizes_the_resolved_index(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -262,13 +276,10 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let registry = EmulatedRegistryService::start().await?;
-    let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides::default()
-            .with_registry(&registry)
-            .with_worker_service(&worker_service),
+        TestExecutorOverrides::default().with_registry(&registry),
     )
     .await?;
     let component = executor
@@ -396,18 +407,175 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
         target_before.last().unwrap().oplog_index,
         target_after.last().unwrap().oplog_index
     );
-    let missing_target_id = executor
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn count_revert_admits_only_a_grant_for_the_resolved_index(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let registry = EmulatedRegistryService::start().await?;
+    let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default()
+            .with_registry(&registry)
+            .with_worker_service(&worker_service),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    registry.add_card(initial_card(&component, "GolemHostApi")?);
+    let target = RevertTarget::start(&executor, &component, "revert-index-target", 2).await?;
+    // Reverting the last invocation keeps everything before its start.
+    let retained = target
+        .oplog_before
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .expect("target invocation")
+        .oplog_index
+        .previous();
+    let missing = executor
         .start_agent(
             &component.id,
             agent_key!("GolemHostApi", "revert-index-missing"),
         )
         .await?;
-    executor.delete_worker(&missing_target_id).await?;
+    executor.delete_worker(&missing).await?;
 
-    for (name, granted_index, allowed) in [
-        ("adjacent-index", retained.next(), false),
-        ("exact-index", retained, true),
-    ] {
+    // A grant for the next index does not cover the resolved cut.
+    let adjacent = IndexGrantCaller::start(
+        &executor,
+        &registry,
+        &context,
+        host_api_tests,
+        "adjacent-index",
+        retained.next(),
+    )
+    .await?;
+    let denied = adjacent
+        .revert_last_invocation(&executor, &target.agent_id)
+        .await?;
+    assert_eq!(
+        denied.result,
+        Err("AgentOperationError::PermissionDenied".to_string())
+    );
+    assert_eq!(denied.revert_starts, 1);
+    assert_eq!(
+        denied.resolved_cut, None,
+        "only an admitted request records the resolved cut"
+    );
+    assert_eq!(
+        denied.denial.as_deref(),
+        Some("agent operation permission denied")
+    );
+    assert_eq!(
+        settled_oplog(&executor, &target.agent_id).await?,
+        target.oplog_before,
+        "a denial must not revert"
+    );
+    OplogShape::of(&denied.oplog).assert_settled();
+    assert_eq!(
+        adjacent
+            .revert_last_invocation(&executor, &missing)
+            .await?
+            .result,
+        Err("AgentOperationError::PermissionDenied".to_string()),
+        "a grant for one oplog index must not reveal a resolution error"
+    );
+
+    // A grant for exactly the resolved index admits the call.
+    let exact = IndexGrantCaller::start(
+        &executor,
+        &registry,
+        &context,
+        host_api_tests,
+        "exact-index",
+        retained,
+    )
+    .await?;
+    let admitted = exact
+        .revert_last_invocation(&executor, &target.agent_id)
+        .await?;
+    assert_eq!(admitted.revert_starts, 1);
+    assert_eq!(
+        admitted.resolved_cut,
+        Some(retained),
+        "only an admitted request records the resolved cut"
+    );
+    assert_eq!(
+        admitted.denial, None,
+        "an exact-index grant must admit the call"
+    );
+    assert_eq!(admitted.result, Ok(()), "the admitted revert must succeed");
+    let target_after = settled_oplog(&executor, &target.agent_id).await?;
+    assert_eq!(
+        target_after[..target.oplog_before.len()],
+        target.oplog_before[..],
+        "a revert keeps the earlier history"
+    );
+    let dropped = target_after[target.oplog_before.len()..]
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.start),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        dropped,
+        vec![retained.next()],
+        "the target must drop everything after the authorized index"
+    );
+    OplogShape::of(&admitted.oplog).assert_settled();
+    assert_eq!(
+        exact
+            .revert_last_invocation(&executor, &missing)
+            .await?
+            .result,
+        Err("AgentOperationError::PermissionDenied".to_string()),
+        "a grant for one oplog index must not reveal a resolution error"
+    );
+    Ok(())
+}
+
+/// A caller whose card grants `revert` on every agent at one oplog index only.
+struct IndexGrantCaller {
+    component: ComponentDto,
+    caller: ParsedAgentKey,
+    caller_id: OwnedAgentId,
+}
+
+/// A `revert_last_invocations_result` call of an [`IndexGrantCaller`], with the caller's
+/// oplog after it.
+struct IndexGrantRevert {
+    result: Result<(), String>,
+    /// The number of revert `Start` entries in the caller's oplog.
+    revert_starts: usize,
+    /// The resolved cut in the request of the last revert `Start`.
+    resolved_cut: Option<OplogIndex>,
+    /// The denial of the last revert `Start`.
+    denial: Option<String>,
+    oplog: Vec<PublicOplogEntryWithIndex>,
+}
+
+impl IndexGrantCaller {
+    async fn start(
+        executor: &TestWorkerExecutor,
+        registry: &EmulatedRegistryService,
+        context: &TestContext,
+        host_api_tests: &PrecompiledComponent,
+        name: &'static str,
+        index: OplogIndex,
+    ) -> anyhow::Result<Self> {
         let component = executor
             .component_dep(&context.default_environment_id, host_api_tests)
             .name(name)
@@ -415,7 +583,7 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
             .grant(
                 "GolemHostApi",
                 [parse_polymorphic_permission(&format!(
-                    "agent(?env/*/*) @ * : revert : {granted_index}"
+                    "agent(?env/*/*) @ * : revert : {index}"
                 ))?],
             )
             .store()
@@ -423,84 +591,49 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
         registry.add_card(initial_card(&component, "GolemHostApi")?);
         let caller = agent_key!("GolemHostApi", name);
         let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
+        Ok(Self {
+            component,
+            caller,
+            caller_id,
+        })
+    }
+
+    /// Reverts the last invocation of `target`.
+    async fn revert_last_invocation(
+        &self,
+        executor: &TestWorkerExecutor,
+        target: &OwnedAgentId,
+    ) -> anyhow::Result<IndexGrantRevert> {
         let result = executor
             .invoke_and_await_agent(
-                &component,
-                &caller,
+                &self.component,
+                &self.caller,
                 "revert_last_invocations_result",
-                data_value!(target_id.agent_id, 1u64),
+                data_value!(target.agent_id, 1u64),
             )
             .await?
             .into_typed::<Result<(), String>>()?;
-        let oplog = settled_oplog(&executor, &caller_id).await?;
+        let oplog = settled_oplog(executor, &self.caller_id).await?;
         let starts = oplog.starts_of("golem::api::revert_worker");
-        assert_eq!(starts.len(), 1);
-        let PublicOplogEntry::Start(start) = &starts[0].entry else {
+        let revert_starts = starts.len();
+        let PublicOplogEntry::Start(start) = &starts.last().expect("the call is recorded").entry
+        else {
             unreachable!();
         };
         let request = HostRequestGolemApiRevertAgent::from_value(
             start.request.as_ref().expect("recorded request").value(),
         )?;
-        assert_eq!(
-            request
+        let denial = start.denial.clone();
+        Ok(IndexGrantRevert {
+            result,
+            revert_starts,
+            resolved_cut: request
                 .resolved_revert
                 .map(|resolved| resolved.last_oplog_index),
-            allowed.then_some(retained),
-            "only an admitted request records the resolved cut"
-        );
-        let target_after = settled_oplog(&executor, &target_id).await?;
-        if allowed {
-            assert_eq!(
-                start.denial, None,
-                "an exact-index grant must admit the call"
-            );
-            assert_eq!(result, Ok(()), "the admitted revert must succeed");
-            assert_eq!(
-                target_after[..target_before.len()],
-                target_before[..],
-                "a revert keeps the earlier history"
-            );
-            let dropped = target_after[target_before.len()..]
-                .iter()
-                .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.start),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                dropped,
-                vec![retained.next()],
-                "the target must drop everything after the authorized index"
-            );
-        } else {
-            assert_eq!(
-                result,
-                Err("AgentOperationError::PermissionDenied".to_string())
-            );
-            assert_eq!(
-                start.denial.as_deref(),
-                Some("agent operation permission denied")
-            );
-            assert_eq!(target_after, target_before, "a denial must not revert");
-        }
-        OplogShape::of(&oplog).assert_settled();
-
-        let missing_result = executor
-            .invoke_and_await_agent(
-                &component,
-                &caller,
-                "revert_last_invocations_result",
-                data_value!(missing_target_id.agent_id, 1u64),
-            )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert_eq!(
-            missing_result,
-            Err("AgentOperationError::PermissionDenied".to_string()),
-            "a grant for one oplog index must not reveal a resolution error"
-        );
+            denial,
+            oplog,
+        })
     }
-    Ok(())
 }
 
 #[test]
@@ -824,48 +957,57 @@ async fn recorded_revert_resolution_refusal_survives_reconstruction(
     )
     .await?;
 
-    let mut executor = start_with_overrides(deps, &context, overrides).await?;
-    for completed_replay in [false, true] {
-        if completed_replay {
-            executor = executor.restart(Teardown::Drop).await?;
-        }
-        executor
-            .invoke_and_await_agent(
-                &refusal.caller_component,
-                &refusal.caller,
-                "get_self_metadata_result",
-                data_value!(),
-            )
-            .await?;
-        let mut oplog = settled_oplog(&executor, &refusal.caller_id).await?;
-        // Public history includes the suffix excluded by the operator revert.
-        oplog.retain(|entry| {
-            entry.oplog_index <= refusal.start_index || entry.oplog_index > refusal.discarded_end
-        });
-        let call = oplog.call(refusal.start_index);
-        let PublicOplogEntry::Start(start) = &call.start.expect("retained Start").entry else {
-            unreachable!();
-        };
-        assert_eq!(start.denial.as_ref(), Some(&refusal.denial));
-        assert_eq!(
-            call.end_response::<HostResponseGolemApiUnit>()?.result,
-            Err(refusal.denial.clone())
-        );
-        assert_eq!(
-            revert_guest_results(&oplog)?,
-            vec![Err(format!(
-                "AgentOperationError::BackendError({:?})",
-                refusal.denial
-            ))]
-        );
-        OplogShape::of(&oplog).assert_settled();
-        let target_oplog = settled_oplog(&executor, &refusal.target_id).await?;
-        assert_eq!(
-            target_oplog.last().unwrap().oplog_index,
-            refusal.target_last_index
-        );
-        OplogShape::of(&target_oplog).assert_settled();
-    }
+    // Recovery completes the retained `Start` without `End` from its recorded denial.
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    assert_recorded_refusal_returned(&executor, &refusal).await?;
+    // Replay of the completed call returns the recorded result.
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_recorded_refusal_returned(&executor, &refusal).await?;
+    Ok(())
+}
+
+/// Invokes the caller of `refusal`, and checks that its retained revert call returned the
+/// recorded refusal to the guest without a change to the target.
+async fn assert_recorded_refusal_returned(
+    executor: &TestWorkerExecutor,
+    refusal: &RecordedRevertRefusal,
+) -> anyhow::Result<()> {
+    executor
+        .invoke_and_await_agent(
+            &refusal.caller_component,
+            &refusal.caller,
+            "get_self_metadata_result",
+            data_value!(),
+        )
+        .await?;
+    let mut oplog = settled_oplog(executor, &refusal.caller_id).await?;
+    // Public history includes the suffix excluded by the operator revert.
+    oplog.retain(|entry| {
+        entry.oplog_index <= refusal.start_index || entry.oplog_index > refusal.discarded_end
+    });
+    let call = oplog.call(refusal.start_index);
+    let PublicOplogEntry::Start(start) = &call.start.expect("retained Start").entry else {
+        unreachable!();
+    };
+    assert_eq!(start.denial.as_ref(), Some(&refusal.denial));
+    assert_eq!(
+        call.end_response::<HostResponseGolemApiUnit>()?.result,
+        Err(refusal.denial.clone())
+    );
+    assert_eq!(
+        revert_guest_results(&oplog)?,
+        vec![Err(format!(
+            "AgentOperationError::BackendError({:?})",
+            refusal.denial
+        ))]
+    );
+    OplogShape::of(&oplog).assert_settled();
+    let target_oplog = settled_oplog(executor, &refusal.target_id).await?;
+    assert_eq!(
+        target_oplog.last().unwrap().oplog_index,
+        refusal.target_last_index
+    );
+    OplogShape::of(&target_oplog).assert_settled();
     Ok(())
 }
 

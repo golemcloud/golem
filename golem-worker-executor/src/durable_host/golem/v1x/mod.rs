@@ -1104,7 +1104,13 @@ pub(crate) async fn revert_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
                             // missing target comes from the current implementer of its type, not
                             // from the component that created an existing agent of that type.
                             // So every caller gets the denial that the permission check gives.
-                            Err(_) => {
+                            // A transient backend failure gets the same recorded denial.
+                            Err(error) => {
+                                debug!(
+                                    agent_id = %owned_agent_id,
+                                    error = %error,
+                                    "Refused a guest revert after a failed count resolution"
+                                );
                                 return Ok(Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()));
                             }
                         },
