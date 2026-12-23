@@ -999,22 +999,22 @@ where
                                     "HTTP status {status} matched retry policy but exceeded the in-function retry delay threshold"
                                 ),
                             });
-                            let trap = if let Some(payload) = semantic_override {
-                                Some(anyhow::Error::new(
+                            let semantic_override = semantic_override.or_else(|| {
+                                evaluate_host_trap_retry(
+                                    &policy,
+                                    &properties,
+                                    retry_task_ctx.current_retry_policy_state.as_ref(),
+                                    retry_task_ctx.retry_point,
+                                )
+                            });
+                            let trap = semantic_override.map(|payload| {
+                                anyhow::Error::new(
                                     crate::durable_host::durability::SemanticTrapRetryOverrideMarker {
                                         payload,
                                         inner: failure,
                                     },
-                                ))
-                            } else {
-                                try_trigger_host_trap_retry(
-                                    &mut retry_task_ctx,
-                                    failure,
-                                    properties,
                                 )
-                                .await
-                                .err()
-                            };
+                            });
                             if let Some(err) = trap {
                                 poison_p3_pooled_connection(&pooled_connection);
                                 return Err(HttpError::trap(wasmtime::Error::from_anyhow(

@@ -346,6 +346,26 @@ describe("Retry.toSchedule — combinators", () => {
     }),
   )
 
+  it.effect("discarded decisions do not advance the time-box clock", () =>
+    Effect.gen(function* () {
+      const schedule = yield* Retry.toSchedule(
+        Retry.Policy.immediate().within(Duration.millis(100)),
+      )
+      const step = yield* Schedule.toStep(schedule)
+
+      yield* step(1000, undefined)
+      void step(1200, undefined)
+
+      expect((yield* Effect.exit(step(1050, undefined)))._tag).toBe("Success")
+      const done = yield* Pull.matchEffect(step(1100, undefined), {
+        onSuccess: () => Effect.succeed(false),
+        onFailure: Effect.failCause,
+        onDone: () => Effect.succeed(true),
+      })
+      expect(done).toBe(true)
+    }),
+  )
+
   it.effect("root elapsed time cannot move backward while an outer filter skips", () =>
     Effect.gen(function* () {
       const gated = Retry.Policy.periodic(Duration.millis(10))
