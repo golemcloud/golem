@@ -748,11 +748,7 @@ object OplogApi {
     ) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class InvocationCancelDelivered(
-      ts: ContextApi.DateTime,
-      invocationId: UUID,
-      entityParentStartIndex: Option[BigInt]
-    ) extends OplogEntry {
+    final case class InvocationCancelDelivered(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class AwaitedRpc(ts: ContextApi.DateTime, invocationId: UUID, recordKind: String) extends OplogEntry {
@@ -977,19 +973,15 @@ object OplogApi {
           val ww = v.asInstanceOf[JsRpcWaitersWokenParameters]
           RpcWaitersWoken(ts = parseDateTime(ww.timestamp), invocationId = JsUuid.toUuid(ww.invocationId))
         case "invocation-cancel-requested" =>
-          val ic = v.asInstanceOf[JsInvocationCancelParameters]
+          val ic = v.asInstanceOf[JsInvocationCancelRequestedParameters]
           InvocationCancelRequested(
             ts = parseDateTime(ic.timestamp),
             invocationId = JsUuid.toUuid(ic.invocationId),
             entityParentStartIndex = ic.entityParentStartIndex.toOption.map(index => BigInt(index.toString))
           )
         case "invocation-cancel-delivered" =>
-          val ic = v.asInstanceOf[JsInvocationCancelParameters]
-          InvocationCancelDelivered(
-            ts = parseDateTime(ic.timestamp),
-            invocationId = JsUuid.toUuid(ic.invocationId),
-            entityParentStartIndex = ic.entityParentStartIndex.toOption.map(index => BigInt(index.toString))
-          )
+          val ic = v.asInstanceOf[JsInvocationCancelDeliveredParameters]
+          InvocationCancelDelivered(ts = parseDateTime(ic.timestamp), invocationId = JsUuid.toUuid(ic.invocationId))
         case "awaited-rpc" =>
           val ar = v.asInstanceOf[JsAwaitedRpcParameters]
           AwaitedRpc(

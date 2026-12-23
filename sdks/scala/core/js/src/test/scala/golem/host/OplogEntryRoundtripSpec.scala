@@ -1091,7 +1091,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(timestamp = ts(), invocationId = invocationUuidJs)
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.InvocationCancelDelivered]
-      assertTrue(parsed.invocationId == invocationUuid, parsed.entityParentStartIndex.isEmpty)
+      assertTrue(parsed.invocationId == invocationUuid)
     },
     test("AwaitedRpc from dynamic") {
       val raw = wrapEntry(

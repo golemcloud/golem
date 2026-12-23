@@ -161,7 +161,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case e: OplogEntry.RpcWaiterRegistered              => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
     case e: OplogEntry.RpcWaitersWoken                  => s"rpc-waiters-woken(${e.invocationId})"
     case OplogEntry.InvocationCancelRequested(_, id, _) => s"cancel-requested($id)"
-    case OplogEntry.InvocationCancelDelivered(_, id, _) => s"cancel-delivered($id)"
+    case OplogEntry.InvocationCancelDelivered(_, id)    => s"cancel-delivered($id)"
     case OplogEntry.AwaitedRpc(_, id, kind)             => s"awaited-rpc($id,$kind)"
     case OplogEntry.OplogProcessorCheckpoint(p)         => s"checkpoint(${p.confirmedUpTo})"
   }
@@ -234,7 +234,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
       OplogEntry.InvocationCancelRequested(ts, invocationUuid, Some(BigInt(7))),
-      OplogEntry.InvocationCancelDelivered(ts, invocationUuid, None),
+      OplogEntry.InvocationCancelDelivered(ts, invocationUuid),
       OplogEntry.AwaitedRpc(ts, invocationUuid, "bound"),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)
