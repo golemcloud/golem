@@ -4210,14 +4210,16 @@ reconstruction of its type and adds no behaviour of its own:
   connect's `Start` (kept for live connects too), so its first use follows the reconstruction
   policy; a terminal connection keeps its error. A durable stream reader or writer is its
   recorded request with the selected revision, checked against its resource identity. A tool RPC
-  is remade for the current owner; a finished future invoke result keeps its response.
+  is remade for the current owner and checked against the recorded owner.
 - Tool attachment endpoints, a running tool call, the entity-store-only underlying tool
   resources and schema value stream handles decline.
 - Every host resource enters the table through `PushResource::push_resource` (or
-  `push_child_resource`), which takes only a `HostResource`. A recipe module declares its types
-  with `host_resources!`, a unit test checks them one to one against `recipes()`, and
-  `clippy.toml` forbids `ResourceTable::push` and `push_child`. A new resource type therefore
-  needs a recipe before it can be pushed.
+  `push_child_resource`), which takes only a `HostResource`; an entry that no guest holds a handle
+  of goes through `push_internal`, which takes only an `InternalResource`. The markers are
+  sealed: the one `resource_list!` in `runtime_image/resources.rs` implements them for the listed
+  types and registers the recipe modules, a unit test checks the listed host types one to one
+  against `recipes()`, and `clippy.toml` forbids `ResourceTable::push` and `push_child`. A new
+  resource type therefore needs a recipe before it can be pushed.
 
 A payload holds no representation. A record names the resources it refers to (the socket of a
 stream, the stream of a pollable) only in `depends`, by their capture-time representations, and
