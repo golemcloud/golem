@@ -805,46 +805,54 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
                 }),
             )
             .await?;
-        // Reconstruct the incomplete refusal, then reconstruct its completed result.
-        for _ in 0..2 {
-            executor = executor.restart(Teardown::Drop).await?;
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &caller,
-                    "get_self_metadata_result",
-                    data_value!(),
-                )
-                .await?;
-            let mut recovered = settled_oplog(&executor, &caller_id).await?;
-            // Public history includes both suffixes excluded by the operator reverts.
-            recovered.retain(|entry| {
-                !(entry.oplog_index > invocation
-                    && entry.oplog_index <= before.last().unwrap().oplog_index
-                    || entry.oplog_index > start.oplog_index
-                        && entry.oplog_index <= after.last().unwrap().oplog_index)
-            });
-            let call = recovered.call(start.oplog_index);
-            let PublicOplogEntry::Start(retained_start) =
-                &call.start.expect("retained Start").entry
-            else {
-                unreachable!();
+        // Checks that the retained refusal returns its recorded result after a restart, and that
+        // the target does not change.
+        let assert_reconstructed_refusal =
+            async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+                executor
+                    .invoke_and_await_agent(
+                        &component,
+                        &caller,
+                        "get_self_metadata_result",
+                        data_value!(),
+                    )
+                    .await?;
+                let mut recovered = settled_oplog(executor, &caller_id).await?;
+                // Public history includes both suffixes excluded by the operator reverts.
+                recovered.retain(|entry| {
+                    !(entry.oplog_index > invocation
+                        && entry.oplog_index <= before.last().unwrap().oplog_index
+                        || entry.oplog_index > start.oplog_index
+                            && entry.oplog_index <= after.last().unwrap().oplog_index)
+                });
+                let call = recovered.call(start.oplog_index);
+                let PublicOplogEntry::Start(retained_start) =
+                    &call.start.expect("retained Start").entry
+                else {
+                    unreachable!();
+                };
+                assert_eq!(retained_start.denial.as_ref(), Some(&refusal));
+                assert_eq!(
+                    call.end_response::<HostResponseGolemApiUnit>()?.result,
+                    Err(refusal.clone())
+                );
+                assert_eq!(
+                    revert_guest_results(&recovered)?,
+                    vec![Err(error.clone())],
+                    "recovery must return the refusal to the guest"
+                );
+                OplogShape::of(&recovered).assert_settled();
+                let target_after = settled_oplog(executor, &target_id).await?;
+                assert_eq!(target_after, target_before);
+                OplogShape::of(&target_after).assert_settled();
+                Ok(())
             };
-            assert_eq!(retained_start.denial.as_ref(), Some(&refusal));
-            assert_eq!(
-                call.end_response::<HostResponseGolemApiUnit>()?.result,
-                Err(refusal.clone())
-            );
-            assert_eq!(
-                revert_guest_results(&recovered)?,
-                vec![Err(error.clone())],
-                "recovery must return the refusal to the guest"
-            );
-            OplogShape::of(&recovered).assert_settled();
-            let target_after = settled_oplog(&executor, &target_id).await?;
-            assert_eq!(target_after, target_before);
-            OplogShape::of(&target_after).assert_settled();
-        }
+        // Recovery completes the incomplete refusal from its recorded denial.
+        executor = executor.restart(Teardown::Drop).await?;
+        assert_reconstructed_refusal(&executor).await?;
+        // Replay of the completed refusal returns the recorded result.
+        executor = executor.restart(Teardown::Drop).await?;
+        assert_reconstructed_refusal(&executor).await?;
     }
     Ok(())
 }
