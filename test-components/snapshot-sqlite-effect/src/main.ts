@@ -68,6 +68,7 @@ defineAgent({
     schema,
     databases,
     policy: Snapshot.policy.everyN(2),
+    kind: "application",
   }),
 }).implement<State>({
   init: ({ name }) => open(name, 0, false),

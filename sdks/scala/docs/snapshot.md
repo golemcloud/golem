@@ -58,8 +58,10 @@ trait BatchAgent extends BaseAgent { ... }
 ### Snapshot Kind
 
 `snapshotKind` chooses what a periodic snapshot holds: `"application"` (the state that `Snapshotted[S]` or the
-custom hooks save) or `"runtime-image"` (an image of the agent's WebAssembly state). Without it, the server default
-applies, which is `application`. It needs enabled `snapshotting`.
+custom hooks save) or `"runtime-image"` (an image of the agent's WebAssembly state). Without it, an agent with custom
+byte or multipart snapshot hooks takes `application` snapshots, and every other agent, also one with `Snapshotted[S]`,
+takes runtime images. A snapshot-assisted automatic update needs `application` snapshots. It needs enabled
+`snapshotting`.
 
 ```scala
 import golem.runtime.SnapshotKind

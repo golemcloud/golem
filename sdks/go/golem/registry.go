@@ -47,11 +47,14 @@ type agentEntry struct {
 	mode     common.AgentMode
 	serial   bool
 	mount    *Mount         // HTTP mount, if any
-	snapshot SnapshotPolicy // snapshot cadence
-	configs  []configDecl   // declared config keys + secrets
-	idType   reflect.Type
-	idFields []engine.Field
-	newState func(idVal reflect.Value, caller *InvocationContext) any
+	snapshot SnapshotPolicy // snapshot cadence and declared kind
+	// customSnapshot records that the state implements [Snapshotter] or
+	// [MultipartSnapshotter]; set by Implement.
+	customSnapshot bool
+	configs        []configDecl // declared config keys + secrets
+	idType         reflect.Type
+	idFields       []engine.Field
+	newState       func(idVal reflect.Value, caller *InvocationContext) any
 	// zeroState returns a fresh zero state for a snapshot restore to load into:
 	// a restore does not run the constructor.
 	zeroState func() any
@@ -307,6 +310,7 @@ func implementInto[Id any, S any, Cfg any](
 	if multipart && plain {
 		d.RecordErr(def.name, "", "the state implements both Snapshotter and MultipartSnapshotter; implement one")
 	}
+	e.customSnapshot = multipart || plain
 	return &AgentImpl[Id, S, Cfg]{d: d, e: e}
 }
 

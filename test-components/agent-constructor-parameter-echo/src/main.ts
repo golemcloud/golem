@@ -60,6 +60,8 @@ export const SnapshotCounterAgent = defineAgent({
     id: { id: z.string() },
     snapshotting: {
         policy: { everyNInvocations: 1 },
+        // The tests read the schema-derived snapshot, so periodic snapshots stay application snapshots.
+        kind: 'application',
         state: z.object({ count: z.number() }),
     },
     methods: {
@@ -89,6 +91,8 @@ export const CreatorSnapshotAgent = defineAgent({
     id: { id: z.string() },
     snapshotting: {
         policy: { everyNInvocations: 1 },
+        // The tests read the schema-derived snapshot, so periodic snapshots stay application snapshots.
+        kind: 'application',
         state: z.object({ creator: s.option(s.principalRef()) }),
     },
     methods: {
@@ -118,6 +122,8 @@ export const SqliteSnapshotAgent = defineAgent({
     id: { id: z.string() },
     snapshotting: {
         policy: { everyNInvocations: 2 },
+        // The tests read the schema-derived snapshot, so periodic snapshots stay application snapshots.
+        kind: 'application',
         state: z.object({ label: z.string() }),
     },
     methods: {
