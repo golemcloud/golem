@@ -90,7 +90,7 @@ export const demo = {
 export const model = {
   label: "The programming model",
   title: "A whole app from two building blocks.",
-  intro: "Each actor and each function call runs in its own WebAssembly sandbox.",
+  intro: "Each actor and each function call runs in its own durable WebAssembly sandbox.",
   policy: "Golem enforces the permissions you set for both.",
   permissions: `${learn}/concepts/permissions`,
   wait: {
@@ -101,7 +101,7 @@ export const model = {
     {
       kind: "actor",
       title: "Stateful actors",
-      copy: "An actor is an object with methods, private memory and its own filesystem. Its fields keep their values between calls, even on a different server.",
+      copy: "An actor is an object with methods, private memory and its own filesystem. It keeps its state between calls, even when it scales to zero.",
       caption: "Three calls, one actor",
       link: "Explore actors",
       href: `${learn}/concepts/agents`,
