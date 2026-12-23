@@ -29,7 +29,7 @@ import (
 	coreHTTP "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_http"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // The vcs tool below exercises every surface: globals on two levels, a group,
@@ -208,7 +208,7 @@ func loopback(t *testing.T, r *toolRegistry, d *definitions, caller golem.Caller
 		calls = append(calls, input)
 		e, ok := r.get(tool)
 		if !ok {
-			return toolCall{}, toolCallErrorFromWit(tool, path, types.MakeToolRpcErrorNotFound(tool))
+			return toolCall{}, toolCallErrorFromWit(tool, path, types.MakeRpcErrorNotFound(tool))
 		}
 		return localCall(d, e, path, input, stdin, streams, caller), nil
 	}
@@ -251,9 +251,9 @@ func localCall(
 	return toolCall{
 		stdout: replay(streams.Stdout, stdout),
 		stderr: replay(streams.Stderr, stderr),
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			if res.Tag() == witTypes.ResultErr {
-				e := types.MakeToolRpcErrorRemoteToolError(res.Err())
+				e := types.MakeRpcErrorRemoteToolError(res.Err())
 				return witTypes.None[types.TypedSchemaValue](), &e
 			}
 			return res.Ok().Result, nil

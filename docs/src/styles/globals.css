@@ -124,6 +124,10 @@ body .nextra-border,
 .dark .golem-logo {
   filter: invert(1);
 }
+/* Closing a large search menu with a transition can stall Chromium during navigation. */
+.nextra-search-results {
+  transition: none !important;
+}
 .nextra-search input,
 .version-selector > button,
 .version-selector ul {
@@ -353,7 +357,8 @@ main :not(pre) > code.nextra-code {
     float: inline-start;
     margin-block: 0.4rem 0.75rem;
   }
-  .nextra-breadcrumb > span:only-child {
+  .nextra-breadcrumb > a:first-child:nth-last-child(3),
+  .nextra-breadcrumb > span:last-child {
     white-space: normal;
     overflow-wrap: anywhere;
   }

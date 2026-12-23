@@ -166,11 +166,22 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
             }),
         )
         .await?;
-    executor.resume(&caller_id, true).await?;
+    // The revert itself continues the retained invocation; the oplog reads do not start it.
+    let reverted_at = before.last().unwrap().oplog_index;
     executor
-        .wait_for_status(&caller_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .wait_for_oplog(
+            &caller_id,
+            SETTLE_TIMEOUT,
+            "the retained invocation to finish after the revert",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > reverted_at
+                        && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                })
+            },
+        )
         .await?;
-    let after = executor.get_oplog(&caller_id, OplogIndex::INITIAL).await?;
+    let after = settled_oplog(&executor, &caller_id).await?;
     let start = after
         .iter()
         .rev()

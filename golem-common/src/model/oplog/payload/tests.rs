@@ -14,6 +14,84 @@
 
 use test_r::test;
 
+#[test]
+fn invocation_handle_terminals_roundtrip_without_losing_tool_schemas() {
+    use super::types::{
+        SerializableCustomToolError, SerializableInvocationOutput, SerializableRpcError,
+        SerializableToolError, SerializableToolInvocationResult,
+    };
+    use crate::schema::{
+        FromSchema, IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+    };
+
+    for result in [
+        Ok(SerializableInvocationOutput::Agent(SchemaValue::String(
+            "agent-value".into(),
+        ))),
+        Ok(SerializableInvocationOutput::Agent(SchemaValue::Tuple {
+            elements: vec![],
+        })),
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult { result: None },
+        )),
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult {
+                result: Some(Box::new(
+                    ("tool-value".to_string(), 71_u32)
+                        .into_typed_schema_value()
+                        .unwrap(),
+                )),
+            },
+        )),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "missing-record".into(),
+                    payload: (29_u64, "reason".to_string())
+                        .into_typed_schema_value()
+                        .unwrap(),
+                },
+            ))),
+        }),
+        Err(SerializableRpcError::ResourceExhausted {
+            details: "attachment limit".into(),
+        }),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "secret-error".into(),
+                    payload: TypedSchemaValue::new(
+                        SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+                        SchemaValue::Secret(crate::schema::schema_value::SecretValuePayload {
+                            secret_id: uuid::Uuid::from_u128(71),
+                            environment_id: uuid::Uuid::from_u128(29).into(),
+                            owner: crate::schema::schema_value::SecretOwner::Environment,
+                            config_key: Some(vec!["credential".into()]),
+                            resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                            category: None,
+                        }),
+                    ),
+                },
+            ))),
+        }),
+    ] {
+        let response = super::HostResponseGolemRpcInvocationAwait { result };
+        let bytes =
+            desert_rust::serialize_to_byte_vec(&super::HostResponse::from(response.clone()))
+                .unwrap();
+        let decoded: super::HostResponse = desert_rust::deserialize(&bytes).unwrap();
+        assert_eq!(
+            super::HostResponseGolemRpcInvocationAwait::try_from(decoded).unwrap(),
+            response
+        );
+        let typed = response.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            super::HostResponseGolemRpcInvocationAwait::from_value(typed.value()).unwrap(),
+            response
+        );
+    }
+}
+
 fn substitution_fixture() -> Vec<super::types::SecretSubstitution> {
     use super::types::{SecretSubstitution, SecretSubstitutionAuth, SecretSubstitutionLocation};
     use crate::schema::schema_value::SecretOwner;
@@ -896,8 +974,7 @@ use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::invocation_context::{AttributeValue, SpanId};
 use crate::model::oplog::host_functions::{
-    GolemPermissionsDerivePersist, GolemPermissionsInstallChildPersist,
-    GolemPermissionsInstallTransfer, HostFunctionName,
+    GolemPermissionsDerivePersist, GolemPermissionsInstallTransfer, HostFunctionName,
 };
 use crate::model::oplog::payload::types::{
     SerializableDiscoveredTools, SerializableMcpImportDiscovery, SerializableToolDiscoverySnapshot,
@@ -906,15 +983,15 @@ use crate::model::oplog::raw_types::SpanData;
 use crate::model::oplog::types::{
     SerializableCustomToolError, SerializableDateTime, SerializableEntityBodyExecution,
     SerializableFileKind, SerializableFileStat, SerializableHttpErrorCode, SerializableHttpMethod,
-    SerializableIpAddress, SerializableIpAddresses, SerializableP3FileSystemError,
-    SerializableP3FsErrorCode, SerializableP3HttpBodyChunk, SerializableP3HttpClientSend,
-    SerializableP3HttpClientSendResult, SerializableP3HttpConsumeBodyResult,
-    SerializableP3HttpRequestBodyFrame, SerializableP3HttpRequestOptions, SerializableP3HttpScheme,
-    SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3TcpChunk,
-    SerializableP3UdpDatagram, SerializableP3UdpEndpoint, SerializableResponseHeaders,
-    SerializableRpcError, SerializableToolAdmissionRefusal, SerializableToolError,
-    SerializableToolInvocationResult, SerializableToolOperationTerminal,
-    SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
+    SerializableIpAddress, SerializableP3FileSystemError, SerializableP3FsErrorCode,
+    SerializableP3HttpBodyChunk, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
+    SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestBodyFrame,
+    SerializableP3HttpRequestOptions, SerializableP3HttpScheme, SerializableP3IpSocketAddress,
+    SerializableP3SocketErrorCode, SerializableP3TcpChunk, SerializableP3UdpDatagram,
+    SerializableP3UdpEndpoint, SerializableResponseHeaders, SerializableRpcError,
+    SerializableToolAdmissionRefusal, SerializableToolError, SerializableToolInvocationResult,
+    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
+    SerializableToolStructuredResult,
 };
 use crate::model::oplog::{
     HostPayloadPair, HostRequest, HostRequestCliEnvironmentGetEnvironment,
@@ -927,24 +1004,23 @@ use crate::model::oplog::{
     HostRequestMonotonicClockDuration, HostRequestMonotonicClockTimestamp, HostRequestNoInput,
     HostRequestP3HttpClientRequestBodyFrame, HostRequestP3HttpClientSend,
     HostRequestP3SocketsConnect, HostRequestP3SocketsUdpSend, HostRequestRandomBytes,
-    HostRequestSocketsTcpConnectPermissionCheck, HostResponse,
+    HostRequestSocketsTcpConnectPermissionCheck, HostResponse, HostResponseCacheAdmissionUnit,
     HostResponseCliEnvironmentGetEnvironment, HostResponseEntityInvocation,
     HostResponseGolemAgentAgentType, HostResponseGolemApiOplogChunk,
     HostResponseGolemApiOplogEntries, HostResponseGolemApiUnit,
     HostResponseGolemRpcInvocationAccepted, HostResponseGolemToolInvokeResult,
     HostResponseGolemToolResponseSecretHoldAdmission, HostResponseGolemToolTool,
-    HostResponseGolemToolTools, HostResponseGolemToolUnitOrFailure, HostResponseKVDelete,
-    HostResponseKVGet, HostResponseKVUnit, HostResponseMonotonicClockTimestamp,
-    HostResponseP3BlobstoreIncomingValueStream, HostResponseP3FileSystemStat,
-    HostResponseP3FileSystemWriteAdmission, HostResponseP3HttpClientConsumeBodyChunk,
-    HostResponseP3HttpClientConsumeBodyResult, HostResponseP3HttpClientRequestBodyTransmission,
-    HostResponseP3HttpClientSendResult, HostResponseP3KeyvalueIncomingValueStream,
-    HostResponseP3MonotonicClockUnit, HostResponseP3SocketsTcpAcquire,
-    HostResponseP3SocketsTcpReceive, HostResponseP3SocketsTcpReceiveChunk,
-    HostResponseP3SocketsTcpSend, HostResponseP3SocketsTcpSendChunk,
-    HostResponseP3SocketsUdpReceive, HostResponseP3SocketsUdpSend, HostResponsePermissionCheck,
-    HostResponseRandomBytes, HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock,
-    host_functions,
+    HostResponseGolemToolTools, HostResponseKVDelete, HostResponseKVGet, HostResponseKVUnit,
+    HostResponseMonotonicClockTimestamp, HostResponseP3BlobstoreIncomingValueStream,
+    HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
+    HostResponseP3HttpClientConsumeBodyChunk, HostResponseP3HttpClientConsumeBodyResult,
+    HostResponseP3HttpClientRequestBodyTransmission, HostResponseP3HttpClientSendResult,
+    HostResponseP3KeyvalueIncomingValueStream, HostResponseP3MonotonicClockUnit,
+    HostResponseP3SocketsTcpAcquire, HostResponseP3SocketsTcpReceive,
+    HostResponseP3SocketsTcpReceiveChunk, HostResponseP3SocketsTcpSend,
+    HostResponseP3SocketsTcpSendChunk, HostResponseP3SocketsUdpReceive,
+    HostResponseP3SocketsUdpSend, HostResponsePermissionCheck, HostResponseRandomBytes,
+    HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock, host_functions,
 };
 use crate::model::{AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OplogIndex};
 use crate::model::{ScanCursor, Timestamp};
@@ -956,37 +1032,10 @@ use iso8601_timestamp as iso_ts;
 use proptest::collection::vec;
 use proptest::option::of;
 use proptest::prelude::*;
-use proptest::strategy::LazyJust;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Add;
 use std::time::{Duration, SystemTime};
-use wasmtime_wasi::StreamError;
-use wasmtime_wasi::p2::bindings::sockets::network::IpAddress;
-use wasmtime_wasi_http::p2::bindings::http::types::{
-    DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
-};
-
-#[test]
-fn installed_child_persistence_has_a_distinct_host_function_name() {
-    let function_name = HostFunctionName::GolemPermissionsInstallChildPersist;
-    assert_eq!(
-        GolemPermissionsInstallChildPersist::FQFN,
-        "golem::permissions::wallet::persist-installed-child-card"
-    );
-    assert_ne!(
-        GolemPermissionsInstallChildPersist::FQFN,
-        GolemPermissionsDerivePersist::FQFN
-    );
-    assert_eq!(
-        HostFunctionName::from(GolemPermissionsInstallChildPersist::FQFN),
-        function_name
-    );
-    let bytes = desert_rust::serialize_to_byte_vec(&function_name).unwrap();
-    let decoded: HostFunctionName = desert_rust::deserialize(&bytes).unwrap();
-    assert_eq!(decoded, function_name);
-}
-
 #[test]
 fn http_request_write_acknowledgements_roundtrip() {
     use super::types::SerializableP3HttpWriteOutcome;
@@ -1064,7 +1113,7 @@ fn card_transfer_has_a_distinct_host_function_name() {
     );
     assert_ne!(
         GolemPermissionsInstallTransfer::FQFN,
-        GolemPermissionsInstallChildPersist::FQFN
+        GolemPermissionsDerivePersist::FQFN
     );
     assert_eq!(
         HostFunctionName::from(GolemPermissionsInstallTransfer::FQFN),
@@ -1157,16 +1206,6 @@ fn accepted_invocation_round_trips_its_final_id_and_its_refusal() {
     }
 }
 
-fn datetime_strat()
--> impl Strategy<Value = wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime> {
-    (0..(u64::MAX / 1_000_000_000), 0..1_000_000_000u32).prop_map(|(seconds, nanoseconds)| {
-        wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime {
-            seconds,
-            nanoseconds,
-        }
-    })
-}
-
 fn systemtime_strat() -> impl Strategy<Value = SystemTime> {
     // Covers pre-epoch instants too: `seconds` is the floored second offset from
     // the epoch, `nanoseconds` the non-negative offset within that second.
@@ -1182,13 +1221,6 @@ fn systemtime_strat() -> impl Strategy<Value = SystemTime> {
                     + Duration::new(0, nanoseconds)
             }
         })
-}
-
-fn ipaddress_strat() -> impl Strategy<Value = IpAddress> {
-    prop_oneof! {
-        (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(a, b, c, d)| IpAddress::Ipv4((a, b, c, d))),
-        (any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>()).prop_map(|(a, b, c, d, e, f, g, h)| IpAddress::Ipv6((a, b, c, d, e, f, g, h))),
-    }
 }
 
 fn span_data_strat() -> impl Strategy<Value = SpanData> {
@@ -1222,53 +1254,12 @@ fn span_data_strat() -> impl Strategy<Value = SpanData> {
 
 proptest! {
     #[test]
-    fn roundtrip_wall_clock_datetime(value in datetime_strat()) {
-        let serialized: SerializableDateTime = value.into();
-        let result: wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime = serialized.into();
-        prop_assert_eq!(value.seconds, result.seconds);
-        prop_assert_eq!(value.nanoseconds, result.nanoseconds);
-    }
-
-    #[test]
     fn roundtrip_systemtime(value in systemtime_strat()) {
         let serialized: SerializableDateTime = value.into();
         let result: SystemTime = serialized.into();
         prop_assert_eq!(value, result);
     }
 
-    #[test]
-    fn roundtrip_ipaddress(value in ipaddress_strat()) {
-        let serialized: SerializableIpAddress = value.into();
-        let result: IpAddress = serialized.into();
-
-        match (value, result) {
-            (IpAddress::Ipv4(value), IpAddress::Ipv4(result)) => {
-                prop_assert_eq!(value, result);
-            },
-            (IpAddress::Ipv6(value), IpAddress::Ipv6(result)) => {
-                prop_assert_eq!(value, result);
-            },
-            _ => prop_assert!(false),
-        }
-    }
-
-    #[test]
-    fn roundtrip_ipaddresses(value in vec(ipaddress_strat(), 0..100)) {
-        let serialized: SerializableIpAddresses = value.clone().into();
-        let result: Vec<IpAddress> = serialized.into();
-
-        for (value, result) in value.into_iter().zip(result.into_iter()) {
-            match (value, result) {
-                (IpAddress::Ipv4(value), IpAddress::Ipv4(result)) => {
-                    prop_assert_eq!(value, result);
-                },
-                (IpAddress::Ipv6(value), IpAddress::Ipv6(result)) => {
-                    prop_assert_eq!(value, result);
-                },
-                _ => prop_assert!(false),
-            }
-        }
-    }
 }
 
 #[test]
@@ -1380,31 +1371,6 @@ fn extreme_serializable_datetime_to_datetime_utc_clamps_to_jiff_bounds() {
     };
     let result: jiff::Timestamp = max.into();
     assert_eq!(result, jiff::Timestamp::MAX);
-}
-
-#[test]
-fn pre_epoch_serializable_datetime_to_p2_datetime_clamps_to_epoch() {
-    let value = SerializableDateTime {
-        seconds: -3,
-        nanoseconds: 250_000_000,
-    };
-    let result: wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime = value.into();
-    assert_eq!(result.seconds, 0);
-    assert_eq!(result.nanoseconds, 0);
-}
-
-#[test]
-fn pre_epoch_serializable_datetime_to_p3_instant_is_lossless() {
-    let value = SerializableDateTime {
-        seconds: -3,
-        nanoseconds: 250_000_000,
-    };
-    let instant: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant = value.clone().into();
-    assert_eq!(instant.seconds, -3);
-    assert_eq!(instant.nanoseconds, 250_000_000);
-
-    let result: SerializableDateTime = instant.into();
-    assert_eq!(result, value);
 }
 
 #[test]
@@ -1989,6 +1955,26 @@ fn p3_http_request_body_frame_host_request_roundtrips() {
 
 #[test]
 fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetAdmission>(
+        HostRequestKVCacheKey {
+            key: "cache-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheExistsAdmission>(
+        HostRequestKVCacheKey {
+            key: "exists-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheSetAdmission>(
+        HostRequestKVCacheKeyValueAndTtl {
+            key: "set-admission-key".to_string(),
+            length: 17,
+            ttl_ms: Some(73001),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueTypesIncomingValueConsumeAsync>(
         HostRequestNoInput {},
         HostResponseP3KeyvalueIncomingValueStream {
@@ -2023,17 +2009,36 @@ fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
         },
         HostResponseKVUnit { result: Ok(()) },
     );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetOrSetAdmission>(
+        HostRequestKVCacheKey {
+            key: "get-or-set-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetOrSet>(
         HostRequestKVCacheKey {
             key: "cache-key".to_string(),
         },
         HostResponseKVGet { result: Ok(None) },
     );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheDeleteAdmission>(
+        HostRequestKVCacheKey {
+            key: "delete-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheDelete>(
         HostRequestKVCacheKey {
             key: "cache-key".to_string(),
         },
         HostResponseKVUnit { result: Ok(()) },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyFillAdmission>(
+        HostRequestKVCacheKeyAndTtl {
+            key: "fill-admission-key".to_string(),
+            ttl_ms: Some(73_001),
+        },
+        HostResponseCacheAdmissionUnit {},
     );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyFill>(
         HostRequestKVCacheKeyAndTtl {
@@ -2107,7 +2112,7 @@ fn p3_filesystem_host_payload_pairs_roundtrip() {
 #[test]
 fn p2_tcp_socket_host_payload_pairs_roundtrip() {
     use crate::model::oplog::types::SerializableSocketError;
-    use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
+    use crate::model::oplog::types::SerializableSocketErrorCode as ErrorCode;
     let local = SerializableP3IpSocketAddress {
         address: SerializableIpAddress::IPv4 {
             address: [127, 0, 0, 1],
@@ -2133,9 +2138,9 @@ fn p2_tcp_socket_host_payload_pairs_roundtrip() {
             remote_address: remote.clone(),
         },
         super::HostResponseSocketsTcpStartConnect {
-            result: Err(SerializableSocketError::from_result(Ok(
+            result: Err(SerializableSocketError::ErrorCode(
                 ErrorCode::ConcurrencyConflict,
-            ))),
+            )),
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::SocketsTcpFinishConnect>(
@@ -2147,9 +2152,7 @@ fn p2_tcp_socket_host_payload_pairs_roundtrip() {
     assert_host_payload_pair_roundtrip::<host_functions::SocketsTcpFinishConnect>(
         HostRequestNoInput {},
         super::HostResponseSocketsTcpFinishConnect {
-            result: Err(SerializableSocketError::from_result(Ok(
-                ErrorCode::WouldBlock,
-            ))),
+            result: Err(SerializableSocketError::ErrorCode(ErrorCode::WouldBlock)),
         },
     );
 }
@@ -2157,7 +2160,7 @@ fn p2_tcp_socket_host_payload_pairs_roundtrip() {
 #[test]
 fn p2_udp_socket_host_payload_pairs_roundtrip() {
     use crate::model::oplog::types::SerializableSocketError;
-    use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
+    use crate::model::oplog::types::SerializableSocketErrorCode as ErrorCode;
     let local = SerializableP3IpSocketAddress {
         address: SerializableIpAddress::IPv4 {
             address: [127, 0, 0, 1],
@@ -2170,7 +2173,7 @@ fn p2_udp_socket_host_payload_pairs_roundtrip() {
         port: 5353,
         ..local.clone()
     };
-    let reset = || SerializableSocketError::from_result(Ok(ErrorCode::ConnectionReset));
+    let reset = || SerializableSocketError::ErrorCode(ErrorCode::ConnectionReset);
     assert_host_payload_pair_roundtrip::<host_functions::SocketsUdpStartBind>(
         super::HostRequestSocketsUdpBind {
             local_address: local.clone(),
@@ -2386,7 +2389,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     use super::external_durable_stream::*;
     use super::{
         HostRequestDurableStreamAppend, HostRequestDurableStreamRead,
-        HostRequestDurableStreamReaderNew, HostRequestDurableStreamWriterNew,
+        HostRequestDurableStreamReaderOpen, HostRequestDurableStreamWriterOpen,
         HostResponseDurableStreamAppend, HostResponseDurableStreamRead,
         HostResponseDurableStreamResource,
     };
@@ -2403,7 +2406,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         },
         revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
     });
-    let reader = HostRequestDurableStreamReaderNew {
+    let reader = HostRequestDurableStreamReaderOpen {
         options: DurableStreamReaderOptions {
             url: "https://streams.example/data".to_string(),
             mode: DurableStreamMode::Bytes,
@@ -2412,7 +2415,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         auth: auth.clone(),
     };
     let reader_id = reader.options.resource_id(reader.auth.as_ref()).unwrap();
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderOpen>(
         reader.clone(),
         HostResponseDurableStreamResource {
             resource_id: reader_id.clone(),
@@ -2433,7 +2436,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         .resource_id(refused_reader.auth.as_ref())
         .unwrap();
     assert_ne!(refused_id, reader_id);
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderOpen>(
         refused_reader,
         HostResponseDurableStreamResource {
             resource_id: refused_id,
@@ -2471,7 +2474,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         read, response,
     );
 
-    let writer = HostRequestDurableStreamWriterNew {
+    let writer = HostRequestDurableStreamWriterOpen {
         options: DurableStreamWriterOptions {
             url: "https://streams.example/data".to_string(),
             content_type: "application/json".to_string(),
@@ -2482,7 +2485,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         auth,
     };
     let writer_id = writer.options.resource_id(writer.auth.as_ref()).unwrap();
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamWriterNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamWriterOpen>(
         writer.clone(),
         HostResponseDurableStreamResource {
             resource_id: writer_id.clone(),
@@ -2839,6 +2842,7 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
         args: vec!["--ignore-case".to_string(), "needle".to_string()],
         input: input.clone(),
         has_stdin: true,
+        ancestors: Default::default(),
     };
     let response = HostResponseGolemToolInvokeResult {
         result: Ok(SerializableToolInvocationResult {
@@ -2847,6 +2851,47 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
             )),
         }),
     };
+    let scheduled = super::HostRequestGolemToolSchedule {
+        invocation: HostRequestGolemToolInvoke {
+            has_stdin: false,
+            ..request.clone()
+        },
+        scheduled_time: SerializableDateTime {
+            seconds: 123,
+            nanoseconds: 456,
+        },
+    };
+    let accepted = super::HostResponseGolemToolInvocationAccepted {
+        result: Err(super::SerializableRpcError::ReentrantCall {
+            details: "the caller occupies the target".to_string(),
+        }),
+    };
+    let mut triggered = request.clone();
+    triggered.ancestors = [
+        (
+            AgentId::from_parts(7, 3),
+            crate::base_model::AncestorInvocation::Invocation(crate::model::InvocationId(
+                uuid::Uuid::from_u128(4),
+            )),
+        ),
+        (
+            AgentId::from_parts(7, 3),
+            crate::base_model::AncestorInvocation::AgentWork,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcTrigger>(
+        triggered,
+        accepted.clone(),
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcSchedule>(
+        scheduled.clone(),
+        accepted.clone(),
+    );
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcSchedule>(
+        scheduled, accepted,
+    );
 
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcInvokeAndAwait>(
         request.clone(),
@@ -2856,7 +2901,7 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
         request.clone(),
         response,
     );
-    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcAsyncInvokeAndAwait>(
+    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcInvokeAndAwait>(
         request.clone(),
         HostResponseGolemToolInvokeResult {
             result: Err(SerializableToolRpcError::RemoteToolError(Box::new(
@@ -2864,23 +2909,11 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
             ))),
         },
     );
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcAsyncInvokeAndAwait>(
-        request.clone(),
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcInvokeAndAwait>(
+        request,
         HostResponseGolemToolInvokeResult {
             result: Err(SerializableToolRpcError::Denied(
                 "tool invocation denied".to_string(),
-            )),
-        },
-    );
-    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcInvoke>(
-        request.clone(),
-        HostResponseGolemToolUnitOrFailure { result: Ok(()) },
-    );
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcInvoke>(
-        request,
-        HostResponseGolemToolUnitOrFailure {
-            result: Err(SerializableToolRpcError::RemoteInternalError(
-                "tool task failed".to_string(),
             )),
         },
     );
@@ -3211,148 +3244,7 @@ fn p3_http_payload_additions_p3_filesystem_stat_function_name_roundtrips_from_st
     );
 }
 
-fn field_size_payload_strat() -> impl Strategy<Value = FieldSizePayload> {
-    (of(".*"), of(any::<u32>())).prop_map(|(field_name, field_size)| FieldSizePayload {
-        field_name,
-        field_size,
-    })
-}
-
-fn error_code_strat() -> impl Strategy<Value = ErrorCode> {
-    prop_oneof! {
-        LazyJust::new(|| ErrorCode::DnsTimeout),
-        (of(".*"), of(any::<u16>())).prop_map(|(rcode, info_code)| ErrorCode::DnsError(DnsErrorPayload { rcode, info_code } )),
-        LazyJust::new(|| ErrorCode::DestinationNotFound),
-        LazyJust::new(|| ErrorCode::DestinationUnavailable),
-        LazyJust::new(|| ErrorCode::DestinationIpProhibited),
-        LazyJust::new(|| ErrorCode::DestinationIpUnroutable),
-        LazyJust::new(|| ErrorCode::ConnectionRefused),
-        LazyJust::new(|| ErrorCode::ConnectionTerminated),
-        LazyJust::new(|| ErrorCode::ConnectionTimeout),
-        LazyJust::new(|| ErrorCode::ConnectionReadTimeout),
-        LazyJust::new(|| ErrorCode::ConnectionWriteTimeout),
-        LazyJust::new(|| ErrorCode::ConnectionLimitReached),
-        LazyJust::new(|| ErrorCode::TlsProtocolError),
-        LazyJust::new(|| ErrorCode::TlsCertificateError),
-        (of(any::<u8>()), of(".*")).prop_map(|(alert_id, alert_message)| ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload { alert_id, alert_message })),
-        LazyJust::new(|| ErrorCode::HttpRequestDenied),
-        LazyJust::new(|| ErrorCode::HttpRequestLengthRequired),
-        of(any::<u64>()).prop_map(ErrorCode::HttpRequestBodySize),
-        LazyJust::new(|| ErrorCode::HttpRequestMethodInvalid),
-        LazyJust::new(|| ErrorCode::HttpRequestUriInvalid),
-        LazyJust::new(|| ErrorCode::HttpRequestUriTooLong),
-        of(any::<u32>()).prop_map(ErrorCode::HttpRequestHeaderSectionSize),
-        of(field_size_payload_strat()).prop_map(ErrorCode::HttpRequestHeaderSize),
-        of(any::<u32>()).prop_map(ErrorCode::HttpRequestTrailerSectionSize),
-        field_size_payload_strat().prop_map(ErrorCode::HttpRequestTrailerSize),
-        LazyJust::new(|| ErrorCode::HttpResponseIncomplete),
-        of(any::<u32>()).prop_map(ErrorCode::HttpResponseHeaderSectionSize),
-        field_size_payload_strat().prop_map(ErrorCode::HttpResponseHeaderSize),
-        of(any::<u64>()).prop_map(ErrorCode::HttpResponseBodySize),
-        of(any::<u32>()).prop_map(ErrorCode::HttpResponseTrailerSectionSize),
-        field_size_payload_strat().prop_map(ErrorCode::HttpResponseTrailerSize),
-        of(".*").prop_map(ErrorCode::HttpResponseTransferCoding),
-        of(".*").prop_map(ErrorCode::HttpResponseContentCoding),
-        LazyJust::new(|| ErrorCode::HttpResponseTimeout),
-        LazyJust::new(|| ErrorCode::HttpUpgradeFailed),
-        LazyJust::new(|| ErrorCode::HttpProtocolError),
-        LazyJust::new(|| ErrorCode::LoopDetected),
-        LazyJust::new(|| ErrorCode::ConfigurationError),
-        of(".*").prop_map(ErrorCode::InternalError),
-    }
-}
-
 proptest! {
-    #[test]
-    fn test_error_code_roundtrip(error_code in error_code_strat()) {
-        let serialized: SerializableHttpErrorCode = (&error_code).into();
-        let deserialized: ErrorCode = serialized.into();
-        match (error_code, deserialized) {
-            (ErrorCode::DnsTimeout, ErrorCode::DnsTimeout) => {}
-            (ErrorCode::DnsError(a) , ErrorCode::DnsError(b) ) => {
-                prop_assert_eq!(a.rcode, b.rcode);
-                prop_assert_eq!(a.info_code, b.info_code);
-            }
-            (ErrorCode::DestinationNotFound, ErrorCode::DestinationNotFound) => {}
-            (ErrorCode::DestinationUnavailable, ErrorCode::DestinationUnavailable) => {}
-            (ErrorCode::DestinationIpProhibited, ErrorCode::DestinationIpProhibited) => {}
-            (ErrorCode::DestinationIpUnroutable, ErrorCode::DestinationIpUnroutable) => {}
-            (ErrorCode::ConnectionRefused, ErrorCode::ConnectionRefused) => {}
-            (ErrorCode::ConnectionTerminated, ErrorCode::ConnectionTerminated) => {}
-            (ErrorCode::ConnectionTimeout, ErrorCode::ConnectionTimeout) => {}
-            (ErrorCode::ConnectionReadTimeout, ErrorCode::ConnectionReadTimeout) => {}
-            (ErrorCode::ConnectionWriteTimeout, ErrorCode::ConnectionWriteTimeout) => {}
-            (ErrorCode::ConnectionLimitReached, ErrorCode::ConnectionLimitReached) => {}
-            (ErrorCode::TlsProtocolError, ErrorCode::TlsProtocolError) => {}
-            (ErrorCode::TlsCertificateError, ErrorCode::TlsCertificateError) => {}
-            (ErrorCode::TlsAlertReceived(a), ErrorCode::TlsAlertReceived(b)) => {
-                prop_assert_eq!(a.alert_id, b.alert_id);
-                prop_assert_eq!(a.alert_message, b.alert_message);
-            }
-            (ErrorCode::HttpRequestDenied, ErrorCode::HttpRequestDenied) => {}
-            (ErrorCode::HttpRequestLengthRequired, ErrorCode::HttpRequestLengthRequired) => {}
-            (ErrorCode::HttpRequestBodySize(a), ErrorCode::HttpRequestBodySize(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpRequestMethodInvalid, ErrorCode::HttpRequestMethodInvalid) => {}
-            (ErrorCode::HttpRequestUriInvalid, ErrorCode::HttpRequestUriInvalid) => {}
-            (ErrorCode::HttpRequestUriTooLong, ErrorCode::HttpRequestUriTooLong) => {}
-            (ErrorCode::HttpRequestHeaderSectionSize(a), ErrorCode::HttpRequestHeaderSectionSize(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpRequestHeaderSize(a), ErrorCode::HttpRequestHeaderSize(b)) => {
-                match (a, b) {
-                    (Some(a), Some(b)) => {
-                        prop_assert_eq!(a.field_name, b.field_name);
-                        prop_assert_eq!(a.field_size, b.field_size);
-                    }
-                    (None, None) => {}
-                    _ => prop_assert!(false)
-                }
-            }
-            (ErrorCode::HttpRequestTrailerSectionSize(a), ErrorCode::HttpRequestTrailerSectionSize(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpRequestTrailerSize(a), ErrorCode::HttpRequestTrailerSize(b)) => {
-                prop_assert_eq!(a.field_name, b.field_name);
-                prop_assert_eq!(a.field_size, b.field_size);
-            }
-            (ErrorCode::HttpResponseIncomplete, ErrorCode::HttpResponseIncomplete) => {}
-            (ErrorCode::HttpResponseHeaderSectionSize(a), ErrorCode::HttpResponseHeaderSectionSize(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpResponseHeaderSize(a), ErrorCode::HttpResponseHeaderSize(b)) => {
-                prop_assert_eq!(a.field_name, b.field_name);
-                prop_assert_eq!(a.field_size, b.field_size);
-            }
-            (ErrorCode::HttpResponseBodySize(a), ErrorCode::HttpResponseBodySize(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpResponseTrailerSectionSize(a), ErrorCode::HttpResponseTrailerSectionSize(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpResponseTrailerSize(a), ErrorCode::HttpResponseTrailerSize(b)) => {
-                prop_assert_eq!(a.field_name, b.field_name);
-                prop_assert_eq!(a.field_size, b.field_size);
-            }
-            (ErrorCode::HttpResponseTransferCoding(a), ErrorCode::HttpResponseTransferCoding(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpResponseContentCoding(a), ErrorCode::HttpResponseContentCoding(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            (ErrorCode::HttpResponseTimeout, ErrorCode::HttpResponseTimeout) => {}
-            (ErrorCode::HttpUpgradeFailed, ErrorCode::HttpUpgradeFailed) => {}
-            (ErrorCode::HttpProtocolError, ErrorCode::HttpProtocolError) => {}
-            (ErrorCode::LoopDetected, ErrorCode::LoopDetected) => {}
-            (ErrorCode::ConfigurationError, ErrorCode::ConfigurationError) => {}
-            (ErrorCode::InternalError(a), ErrorCode::InternalError(b)) => {
-                prop_assert_eq!(a, b);
-            }
-            _ => prop_assert!(false)
-        }
-    }
-
     #[test]
     fn roundtrip_span_data(value in vec(span_data_strat(), 0..10)) {
         let encoded = super::types::encode_span_data(&value);
@@ -3361,7 +3253,7 @@ proptest! {
     }
 
     #[test]
-    fn roundtrip_ip_address_binary_serialization(value in ipaddress_strat()) {
+    fn roundtrip_ip_address_binary_serialization(value in any::<std::net::IpAddr>()) {
         let serialized: SerializableIpAddress = value.into();
         let bytes = desert_rust::serialize_to_byte_vec(&serialized).unwrap();
         let deserialized: SerializableIpAddress = desert_rust::deserialize(&bytes).unwrap();
@@ -3389,84 +3281,6 @@ proptest! {
         assert_eq!(decoded, attributes);
     }
 
-}
-
-#[test]
-fn p2_tcp_stream_error_keeps_its_errno_and_kind_through_the_oplog() {
-    use crate::model::oplog::types::SerializableTcpStreamError;
-
-    fn replayed(error: StreamError) -> std::io::Error {
-        let recorded = SerializableTcpStreamError::from_stream_error(error).unwrap();
-        let bytes = desert_rust::serialize_to_byte_vec(&recorded).unwrap();
-        let decoded: SerializableTcpStreamError = desert_rust::deserialize(&bytes).unwrap();
-        assert_eq!(decoded, recorded);
-        match StreamError::from(decoded) {
-            StreamError::LastOperationFailed(error) => error.downcast::<std::io::Error>().unwrap(),
-            other => panic!("expected last-operation-failed, got {other:?}"),
-        }
-    }
-
-    let os = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
-        std::io::Error::from_raw_os_error(32),
-    )));
-    assert_eq!(os.raw_os_error(), Some(32));
-    assert_eq!(os.kind(), std::io::ErrorKind::BrokenPipe);
-
-    let kind = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
-        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
-    )));
-    assert_eq!(kind.raw_os_error(), None);
-    assert_eq!(kind.kind(), std::io::ErrorKind::ConnectionReset);
-
-    // The native P2 TCP streams fail with a socket error code, not with an I/O error.
-    let native = wasmtime_wasi::p2::bindings::sockets::network::ErrorCode::ConnectionAborted;
-    let code = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
-        native,
-    )));
-    assert_eq!(code.raw_os_error(), None);
-    assert_eq!(code.kind(), std::io::ErrorKind::ConnectionAborted);
-    assert_eq!(code.to_string(), native.to_string(), "the message is kept");
-
-    // The reader fails with the Wasmtime sockets error code instead of the P2 one.
-    let read = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
-        wasmtime_wasi::sockets::ErrorCode::ConnectionReset,
-    )));
-    assert_eq!(
-        wasmtime_wasi::p2::bindings::sockets::network::ErrorCode::from(&read),
-        wasmtime_wasi::p2::bindings::sockets::network::ErrorCode::ConnectionReset
-    );
-
-    // Every code that a native stream can fail with comes back as the guest's
-    // `network-error-code`, which Wasmtime derives from the I/O error.
-    {
-        use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
-        for code in [
-            ErrorCode::AccessDenied,
-            ErrorCode::NotSupported,
-            ErrorCode::InvalidArgument,
-            ErrorCode::OutOfMemory,
-            ErrorCode::Timeout,
-            ErrorCode::ConcurrencyConflict,
-            ErrorCode::InvalidState,
-            ErrorCode::NewSocketLimit,
-            ErrorCode::AddressNotBindable,
-            ErrorCode::AddressInUse,
-            ErrorCode::RemoteUnreachable,
-            ErrorCode::ConnectionRefused,
-            ErrorCode::ConnectionReset,
-            ErrorCode::ConnectionAborted,
-            ErrorCode::DatagramTooLarge,
-        ] {
-            let error = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
-                code,
-            )));
-            assert_eq!(ErrorCode::from(&error), code, "{code:?} through the oplog");
-        }
-    }
-
-    let closed = SerializableTcpStreamError::from_stream_error(StreamError::Closed).unwrap();
-    assert!(matches!(StreamError::from(closed), StreamError::Closed));
-    assert!(SerializableTcpStreamError::from_stream_error(StreamError::trap("trap")).is_err());
 }
 
 #[test]

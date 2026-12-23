@@ -16,6 +16,14 @@ pub use crate::base_model::error::*;
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
 
+pub trait ApiErrorDetails {
+    fn trace_error_kind(&self) -> &'static str;
+
+    fn is_expected(&self) -> bool;
+
+    fn take_cause(&mut self) -> Option<anyhow::Error>;
+}
+
 #[derive(Clone)]
 /// Cloneable erased error
 pub struct SharedError(Arc<anyhow::Error>);

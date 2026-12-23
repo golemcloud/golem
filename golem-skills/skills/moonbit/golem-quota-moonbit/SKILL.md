@@ -1,11 +1,11 @@
 ---
 name: golem-quota-moonbit
-description: "Adding resource quotas to a MoonBit Golem agent. Use when the user asks about rate limiting, resource quotas, quota tokens, QuotaToken, with_reservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between agents."
+description: "Adding resource quotas to a MoonBit Golem actor (agent). Use when the user asks about rate limiting, resource quotas, quota tokens, QuotaToken, with_reservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between actors."
 ---
 
-# Adding Resource Quotas to an Agent (MoonBit)
+# Adding Resource Quotas to an Actor (MoonBit)
 
-Golem provides a distributed resource quota system via the `@quota` module. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all agents in a deployment.
+Golem provides a distributed resource quota system via the `@quota` module. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all actors in a deployment.
 
 ## 1. Define Resources in the Application Manifest
 
@@ -47,13 +47,13 @@ resourceDefaults:
 
 ### Enforcement Actions
 
-- **`reject`** — returns `Err(FailedReservation)`. The agent must handle the error.
-- **`throttle`** — Golem suspends the agent until capacity is available. Fully automatic, no code needed.
-- **`terminate`** — kills the agent with a failure message.
+- **`reject`** — returns `Err(FailedReservation)`. The actor must handle the error.
+- **`throttle`** — Golem suspends the actor until capacity is available. Fully automatic, no code needed.
+- **`terminate`** — kills the actor with a failure message.
 
 ## 2. Acquire a QuotaToken
 
-Acquire a `QuotaToken` once per resource, typically in the agent constructor:
+Acquire a `QuotaToken` once per resource, typically in the actor constructor:
 
 ```moonbit
 let token = @quota.QuotaToken::new("api-calls", 1UL)
@@ -89,6 +89,8 @@ let result = @quota.with_reservation(token, 4000UL, fn(reservation) {
 
 For finer control, use `reserve` and `commit` directly:
 
+Call `reserve`, `commit`, and `with_reservation` from an async function. Reservation and commit yield to other guest tasks while waiting. Token creation, split, and merge remain synchronous.
+
 ```moonbit
 match token.reserve(100UL) {
   Ok(reservation) => {
@@ -99,18 +101,18 @@ match token.reserve(100UL) {
 }
 ```
 
-## 6. Splitting Tokens for Agent-to-Agent RPC
+## 6. Splitting Tokens for Actor-to-Actor RPC
 
-Split a portion of your quota to pass to a child agent:
+Split a portion of your quota to pass to a child actor:
 
 ```moonbit
 let child_token = self.token.split(200UL)
-// A new child agent without a key; `create` is async.
+// A new child actor without a key; `create` is async.
 let child_agent = SummarizerAgentClient::create()
 child_agent.summarize(text, child_token)
 ```
 
-The child agent receives the `QuotaToken` as a method parameter and uses it for its own reservations. Merge returned tokens back:
+The child actor receives the `QuotaToken` as a method parameter and uses it for its own reservations. Merge returned tokens back:
 
 ```moonbit
 token.merge(returned_token)
@@ -118,7 +120,7 @@ token.merge(returned_token)
 
 ## 7. Dynamic Resource Updates via CLI
 
-Modify resource limits at runtime — changes affect running agents immediately:
+Modify resource limits at runtime — changes affect running actors immediately:
 
 ```shell
 golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"minute","max":2000}' --environment prod

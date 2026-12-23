@@ -17,11 +17,11 @@
 use super::peers::TcpPeer;
 use super::{settled_update_outcomes, tip};
 use crate::Tracing;
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{AgentEvent, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;

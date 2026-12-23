@@ -28,7 +28,7 @@ pub fn HandleTarget::value(self : Self) -> Int64 {
 
 ///|
 /// Creates the gate promise and returns its oplog index.
-pub fn HandleTarget::create_gate(self : Self) -> UInt64 {
+pub async fn HandleTarget::create_gate(self : Self) -> UInt64 {
   ignore(self.name)
   let gate = @api.create_promise()
   self.gate = Some(gate)
@@ -98,8 +98,8 @@ fn status_name(status : @rpc.InvocationStatus) -> String {
 /// error and not a message.
 fn rpc_error_name(error : Error) -> String {
   match error {
-    @agentHost.RpcError::Cancelled(_) => "cancelled"
-    @agentHost.RpcError::CannotCancelRunning(_) => "cannot-cancel-running"
+    @types.RpcError::Cancelled(_) => "cancelled"
+    @types.RpcError::CannotCancelRunning(_) => "cannot-cancel-running"
     error => "unexpected:\{error}"
   }
 }

@@ -60,7 +60,7 @@ pub(super) async fn extract_local_component(
     name: &ComponentName,
     package_bytes: Option<&[u8]>,
 ) -> anyhow::Result<(
-    golem_common::model::agent::extraction::ExtractedComponentMetadata,
+    golem_common::model::agent::ExtractedComponentMetadata,
     Agents,
 )> {
     let metadata = match package_bytes {

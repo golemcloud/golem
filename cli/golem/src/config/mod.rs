@@ -35,9 +35,6 @@ use golem_cli::config::{
 };
 use golem_cli::fs;
 use golem_cli::model::app::ResolvedLocalServer;
-use golem_common::config::{
-    DbConfig, DbPostgresConfig, DbSqliteConfig, env_config_provider, server_settings,
-};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::MonthlyPlanAmounts;
 use golem_common::model::auth::{AccountRole, TokenSecret};
@@ -57,6 +54,9 @@ use golem_service_base::config::{
 use golem_service_base::http_server::HttpServerConfig;
 use golem_service_base::service::compiled_component::{
     CompiledComponentServiceConfig, CompiledComponentServiceEnabledConfig,
+};
+use golem_service_support::config::{
+    DbConfig, DbPostgresConfig, DbSqliteConfig, env_config_provider, server_settings,
 };
 use golem_shard_manager::config::ShardManagerConfig;
 use golem_worker_executor::services::golem_config::{
@@ -151,7 +151,7 @@ const LAUNCHER_OWNED_KEYS: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub struct GolemServerConfig {
     pub data_dir: PathBuf,
-    pub logging: golem_common::tracing::TracingConfig,
+    pub logging: golem_service_support::tracing::TracingConfig,
     /// File to write the bound ports to as JSON once the server has started.
     pub ports_file: Option<PathBuf>,
     /// The installation's Golem issuer: an https URL on its own host, or a
@@ -208,7 +208,7 @@ impl GolemServerConfig {
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
-            logging: golem_common::tracing::TracingConfig::local_dev("golem"),
+            logging: golem_service_support::tracing::TracingConfig::local_dev("golem"),
             ports_file: None,
             golem_issuer: None,
             router: RouterConfig {
@@ -1402,7 +1402,7 @@ pub fn dump_config(flag: &str) -> anyhow::Result<bool> {
                 make,
             )?)))
         };
-    Ok(golem_common::config::dump_config(
+    Ok(golem_service_support::config::dump_config(
         flag,
         &figment(GolemServerConfig::for_data_dir)?,
         &[(

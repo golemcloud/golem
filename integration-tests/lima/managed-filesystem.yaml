@@ -29,7 +29,7 @@ provision:
       fi
       . "${HOME}/.cargo/env"
       rustup target add wasm32-wasip1 wasm32-wasip2
-      cargo install --locked cargo-test-r --version 2.2.14
+      cargo install --locked cargo-test-r --version 2.2.15
 
 probes:
   - mode: readiness

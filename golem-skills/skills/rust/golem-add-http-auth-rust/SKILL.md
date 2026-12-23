@@ -7,7 +7,7 @@ description: "Enabling authentication on Rust HTTP endpoints. Use when the user 
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
@@ -75,7 +75,7 @@ pub trait ApiAgent {
 }
 
 struct ApiAgentImpl {
-    // Who created the agent. A PrincipalRef is data: it grants nothing by itself.
+    // Who created the actor. A PrincipalRef is data: it grants nothing by itself.
     owner: Option<PrincipalRef>,
 }
 
@@ -102,7 +102,7 @@ impl ApiAgent for ApiAgentImpl {
 }
 ```
 
-The principal is one of `Principal::User` (a signed-in user; `claims()` parses the claim set), `Principal::Account` (a Golem account, for example the CLI), `Principal::Agent`, `Principal::Tool` and `Principal::Anonymous`. A `Principal` or `Caller` cannot appear in a method, constructor or tool signature or inside a value type: the build fails with a message that points to `ctx.caller()`. Store `principal_ref()` (a `PrincipalRef`) instead.
+The principal is one of `Principal::User` (a signed-in user; `claims()` parses the claim set), `Principal::Account` (a Golem account, for example the CLI), `Principal::Agent`, `Principal::Tool` and `Principal::Anonymous`. A `Principal` or `Caller` cannot appear in a method, constructor or function signature or inside a value type: the build fails with a message that points to `ctx.caller()`. Store `principal_ref()` (a `PrincipalRef`) instead.
 
 ## Deployment Configuration
 

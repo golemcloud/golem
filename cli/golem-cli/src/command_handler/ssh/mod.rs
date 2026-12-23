@@ -14,7 +14,7 @@
 
 //! `golem ssh`: a local command prompt over an agent's bound bash tool.
 //!
-//! Every submitted line is one `run` call, the same call `tool invoke --agent` makes. It is a
+//! Every submitted line is one `run` call, the same call `function invoke --actor` makes. It is a
 //! scalar call, or one through the live session when the tool's `run` can be stopped: Ctrl+C
 //! then stops the command, where otherwise it only stops the wait. The session remembers only
 //! the directory each call ended in and passes it as `--cwd` to the next; no other shell state

@@ -729,6 +729,30 @@ impl SchedulerServiceDefault {
                     }
                 }
             }
+            ScheduledAction::StartPendingWork {
+                owned_agent_id,
+                target_worker_fingerprint,
+            } => {
+                match self
+                    .worker_access
+                    .enqueue_exact_existing(
+                        &owned_agent_id,
+                        target_worker_fingerprint,
+                        ExactExistingDelivery::StartPendingWork,
+                    )
+                    .await
+                {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        info!(agent_id = %owned_agent_id, "Dropping stale scheduled start");
+                        true
+                    }
+                    Err(error) => {
+                        error!(agent_id = %owned_agent_id, error = %error, "Failed to start worker for its pending work");
+                        false
+                    }
+                }
+            }
         }
     }
 }

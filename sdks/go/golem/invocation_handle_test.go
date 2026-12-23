@@ -21,28 +21,28 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 var testInvocationID = InvocationID{AgentID: testAgentID, UUID: testInvocationUUID}
 
 // scriptedInvocation answers each operation of a handle as scripted.
 type scriptedInvocation struct {
-	status    witTypes.Result[host.InvocationStatus, host.RpcError]
-	await     witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError]
-	cancel    witTypes.Result[bool, host.RpcError]
+	status    witTypes.Result[host.InvocationStatus, types.RpcError]
+	await     witTypes.Result[types.InvocationOutput, types.RpcError]
+	cancel    witTypes.Result[bool, types.RpcError]
 	awaitedBy int
 }
 
 func (s *scriptedInvocation) ops() link.InvocationOps {
 	return link.InvocationOps{
 		ID:     invocationIDToWit(testInvocationID),
-		Status: func() witTypes.Result[host.InvocationStatus, host.RpcError] { return s.status },
-		Await: func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError] {
+		Status: func() witTypes.Result[host.InvocationStatus, types.RpcError] { return s.status },
+		Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
 			s.awaitedBy++
 			return s.await
 		},
-		Cancel: func() witTypes.Result[bool, host.RpcError] { return s.cancel },
+		Cancel: func() witTypes.Result[bool, types.RpcError] { return s.cancel },
 	}
 }
 
@@ -75,7 +75,7 @@ func TestAnInvocationIDRoundTripsThroughTheHostForm(t *testing.T) {
 func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 	money := Money{Amount: 7, Currency: "EUR"}
 	script := &scriptedInvocation{
-		await: witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](witTypes.Some(encodeValue(money))),
+		await: witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(witTypes.Some(encodeValue(money)))),
 	}
 	inv := newInvocation(script.ops(), "charge", decodeOutput[Money])
 	if inv.ID() != testInvocationID {
@@ -90,11 +90,15 @@ func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 		t.Fatalf("the host was asked %d times, want 2", script.awaitedBy)
 	}
 
-	script.await = witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](witTypes.None[types.SchemaValueTree]())
+	script.await = witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(witTypes.None[types.SchemaValueTree]()))
 	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteProtocolError {
 		t.Fatalf("a missing result gave %v", err)
 	}
-	script.await = witTypes.Err[witTypes.Option[types.SchemaValueTree]](host.MakeRpcErrorCancelled("withdrawn"))
+	script.await = witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(witTypes.None[types.TypedSchemaValue]()))
+	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteProtocolError {
+		t.Fatalf("a tool result gave %v", err)
+	}
+	script.await = witTypes.Err[types.InvocationOutput](types.MakeRpcErrorCancelled("withdrawn"))
 	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteCancelled {
 		t.Fatalf("a cancelled invocation gave %v", err)
 	}
@@ -103,16 +107,16 @@ func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 // Cancel tells a withdrawn invocation from one that had already ended, and
 // fails for a running one.
 func TestAnInvocationCancelsOnlyBeforeItStarts(t *testing.T) {
-	script := &scriptedInvocation{cancel: witTypes.Ok[bool, host.RpcError](true)}
+	script := &scriptedInvocation{cancel: witTypes.Ok[bool, types.RpcError](true)}
 	inv := newInvocation(script.ops(), "charge", decodeOutput[Unit])
 	if ok, err := inv.Cancel(); !ok || err != nil {
 		t.Fatalf("Cancel() = %v, %v; want true", ok, err)
 	}
-	script.cancel = witTypes.Ok[bool, host.RpcError](false)
+	script.cancel = witTypes.Ok[bool, types.RpcError](false)
 	if ok, err := inv.Cancel(); ok || err != nil {
 		t.Fatalf("a repeated Cancel() = %v, %v; want false", ok, err)
 	}
-	script.cancel = witTypes.Err[bool](host.MakeRpcErrorCannotCancelRunning("running"))
+	script.cancel = witTypes.Err[bool](types.MakeRpcErrorCannotCancelRunning("running"))
 	if ok, err := inv.Cancel(); ok || remoteKind(t, err) != RemoteCannotCancelRunning {
 		t.Fatalf("cancelling a running invocation gave %v, %v", ok, err)
 	}
@@ -134,7 +138,7 @@ func TestAnInvocationReadsEveryStatus(t *testing.T) {
 		host.InvocationStatusCancelled:        InvocationCancelled,
 		host.InvocationStatusBackgroundFailed: InvocationBackgroundFailed,
 	} {
-		script.status = witTypes.Ok[host.InvocationStatus, host.RpcError](wit)
+		script.status = witTypes.Ok[host.InvocationStatus, types.RpcError](wit)
 		if got, err := inv.Status(); got != want || err != nil {
 			t.Errorf("status %d read as %v, %v; want %v", wit, got, err, want)
 		}
@@ -142,7 +146,7 @@ func TestAnInvocationReadsEveryStatus(t *testing.T) {
 			t.Errorf("%d has no name", want)
 		}
 	}
-	script.status = witTypes.Err[host.InvocationStatus](host.MakeRpcErrorNotFound("gone"))
+	script.status = witTypes.Err[host.InvocationStatus](types.MakeRpcErrorNotFound("gone"))
 	if _, err := inv.Status(); remoteKind(t, err) != RemoteNotFound {
 		t.Fatalf("a deleted invocation gave %v", err)
 	}

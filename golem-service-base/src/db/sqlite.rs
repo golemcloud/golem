@@ -14,8 +14,10 @@
 
 use crate::repo::RepoError;
 use async_trait::async_trait;
-use golem_common::config::DbSqliteConfig;
-use golem_common::metrics::db::{record_db_failure, record_db_success, record_db_transaction};
+use golem_service_support::config::DbSqliteConfig;
+use golem_service_support::metrics::db::{
+    record_db_failure, record_db_success, record_db_transaction,
+};
 use sqlx::migrate::MigrationSource;
 use sqlx::query::{Query, QueryAs};
 use sqlx::sqlite::{SqliteArguments, SqlitePoolOptions, SqliteQueryResult, SqliteRow};
@@ -253,7 +255,7 @@ impl super::LabelledPoolTransaction for SqliteLabelledTransaction {
             api_name = api_name,
             "DB transaction rollback",
         );
-        golem_common::metrics::db::record_db_rollback("sqlite", svc_name, api_name);
+        golem_service_support::metrics::db::record_db_rollback("sqlite", svc_name, api_name);
         let result = self.tx.rollback().await;
         record_db_transaction("sqlite", svc_name, api_name, start.elapsed());
         SqliteLabelledApi::record(svc_name, api_name, start, result)

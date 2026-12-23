@@ -61,9 +61,17 @@ fn test_card(card_id: CardId) -> Card {
 
 #[test]
 fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
+    let agent_id = golem_common::model::AgentId::from_parts(7, 0x1234);
     for not_before in [None, Some(Timestamp::from(123_456))] {
         let raw = OplogEntry::PendingAgentInvocation {
-            ancestors: Default::default(),
+            ancestors: Box::new(
+                [(
+                    agent_id,
+                    golem_common::base_model::AncestorInvocation::AgentWork,
+                )]
+                .into_iter()
+                .collect(),
+            ),
             timestamp: Timestamp::from(1_000),
             not_before,
             invocation_id: uuid::Uuid::from_u128(1).into(),
@@ -89,7 +97,11 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
         );
 
         let public = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
-            ancestors: Default::default(),
+            ancestors: vec![golem_common::base_model::oplog::PublicAgentAncestors {
+                agent_id,
+                invocation_ids: vec![],
+                agent_work: true,
+            }],
             timestamp: raw.timestamp(),
             invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
                 caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
@@ -100,6 +112,10 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
         let oplog::PublicOplogEntry::PendingAgentInvocation(params) = encoded else {
             panic!("expected pending invocation")
         };
+        assert_eq!(
+            golem_component_host::agent::decode_agent_id(params.ancestors[0].agent_id),
+            agent_id
+        );
         assert_eq!(
             params.not_before.map(super::timestamp_from_datetime),
             not_before
@@ -239,7 +255,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
         linked_trace_id.to_string()
     );
     let expected_started_at: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant =
-        started_at.into();
+        super::timestamp_to_instant(started_at);
     assert_eq!(
         projected_start.started_at.seconds,
         expected_started_at.seconds
@@ -256,7 +272,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
         finished_span_id.to_string()
     );
     let expected_finished_at: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant =
-        finished_at.into();
+        super::timestamp_to_instant(finished_at);
     assert_eq!(
         end.span_finished.as_ref().unwrap().finished_at.seconds,
         expected_finished_at.seconds
@@ -277,7 +293,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
         cancelled_span_id.to_string()
     );
     let expected_cancelled_at: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant =
-        cancelled_at.into();
+        super::timestamp_to_instant(cancelled_at);
     assert_eq!(
         cancelled
             .span_finished
@@ -648,7 +664,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
             };
             assert_eq!(agent.agent_type, "TestAgent");
             assert_eq!(
-                golem_common::model::AgentId::from(agent.agent_id),
+                golem_component_host::agent::decode_agent_id(agent.agent_id),
                 golem_common::model::AgentId::from_parts(7, 0xc0)
             );
             assert_eq!(agent.pair.issuer, crate::test_callers::TEST_ISSUER);
@@ -872,7 +888,7 @@ fn log_conversions_keep_asymmetric_fields_and_the_raw_writer_anchors() {
 
     let decoded = golem_common::model::oplog::OplogEnrichmentEntry::try_from(
         oplog::OplogEntry::Log(oplog::RawLogParameters {
-            timestamp: Timestamp::from(1_800_000_321_654).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_800_000_321_654)),
             parent_start_index: Some(53),
             invocation: Some(59),
             level: oplog::LogLevel::Debug,
@@ -926,7 +942,7 @@ fn timestamp_payload_conversions_and_trace_validation_keep_their_contract() {
     assert_eq!(
         golem_common::model::oplog::OplogEnrichmentEntry::try_from(oplog::OplogEntry::Suspend(
             oplog::Timestamp {
-                timestamp: Timestamp::from(1_800_000_321_654).into(),
+                timestamp: super::timestamp_to_instant(Timestamp::from(1_800_000_321_654)),
             }
         ))
         .unwrap(),
@@ -938,7 +954,7 @@ fn timestamp_payload_conversions_and_trace_validation_keep_their_contract() {
 
     let error = golem_common::model::oplog::OplogEnrichmentEntry::try_from(oplog::OplogEntry::Log(
         oplog::RawLogParameters {
-            timestamp: timestamp.into(),
+            timestamp: super::timestamp_to_instant(timestamp),
             parent_start_index: None,
             invocation: None,
             level: oplog::LogLevel::Info,
@@ -1012,11 +1028,11 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         assert_eq!(encoded.timestamp.seconds, 1_700_000_123);
         assert_eq!(encoded.timestamp.nanoseconds, 456_000_000);
         assert_eq!(
-            golem_common::model::AgentId::from(encoded.agent_id),
+            golem_component_host::agent::decode_agent_id(encoded.agent_id),
             agent_id
         );
         assert_eq!(
-            golem_common::model::AgentId::from(encoded.parent.unwrap()),
+            golem_component_host::agent::decode_agent_id(encoded.parent.unwrap()),
             parent
         );
         assert!(matches!(
@@ -1168,7 +1184,7 @@ fn attachment_observation_rejection_drops_owned_secret() {
     let secret = dropper.table.push(SecretHandleRep::new(())).unwrap();
     let probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
     let entry = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::from(1_000).into(),
+        timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
         entity_parent_start_index: None,
         observation: raw_typed_value(vec![
             wire::SchemaValueNode::BoolValue(false),
@@ -1202,13 +1218,13 @@ fn attachment_rejection_still_drains_transition_and_later_entries() {
     let secret_probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
     let entry =
         oplog::OplogEntry::ToolAttachmentControl(oplog::RawToolAttachmentControlParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
             entity_parent_start_index: None,
             attachment: raw_typed_value(vec![wire::SchemaValueNode::PermissionCardHandle(card)]),
             transition: raw_typed_value(vec![wire::SchemaValueNode::QuotaTokenHandle(quota)]),
         });
     let later = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::from(1_000).into(),
+        timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
         entity_parent_start_index: None,
         observation: raw_typed_value(vec![wire::SchemaValueNode::SecretValue(secret)]),
         payload: None,
@@ -1242,7 +1258,7 @@ fn attachment_transition_rejection_drops_owned_stream() {
     let probe = Resource::<SchemaValueStreamHandleRep>::new_borrow(stream.rep());
     let entry =
         oplog::OplogEntry::ToolAttachmentControl(oplog::RawToolAttachmentControlParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
             entity_parent_start_index: None,
             attachment: raw_typed_value(vec![wire::SchemaValueNode::BoolValue(false)]),
             transition: raw_typed_value(vec![wire::SchemaValueNode::StreamValue(stream)]),
@@ -1348,7 +1364,7 @@ fn failed_update_divergence_requests_drop_their_owned_handles() {
     };
     let failed_update = |expected, actual| {
         oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
             target_revision: 2,
             details: None,
             snapshot_assisted_details: None,
@@ -1587,7 +1603,10 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
         panic!("expected rpc-waiter-registered");
     };
     assert_eq!(Uuid::from(registered.invocation_id), invocation_id.0);
-    assert_eq!(AgentId::from(registered.waiter_agent_id), waiter_agent_id);
+    assert_eq!(
+        golem_component_host::agent::decode_agent_id(registered.waiter_agent_id),
+        waiter_agent_id
+    );
     assert_eq!(
         Uuid::from_u64_pair(
             registered.waiter_environment_id.uuid.high_bits,
@@ -1610,6 +1629,57 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
         panic!("expected rpc-waiters-woken");
     };
     assert_eq!(Uuid::from(woken.invocation_id), invocation_id.0);
+}
+
+#[test]
+fn public_tool_failures_use_shared_rpc_errors() {
+    use golem_common::model::oplog::public_oplog_entry::ExternalToolResultParameters;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
+    };
+    use golem_common::model::oplog::{PublicAgentInvocationResult, PublicExternalToolResult};
+    use golem_common::schema::IntoTypedSchemaValue;
+    use golem_schema::schema::wit::{decode_typed, wire};
+
+    let payload = (21_u32, "missing-record".to_string())
+        .into_typed_schema_value()
+        .unwrap();
+    for error in [
+        SerializableToolRpcError::Cancelled,
+        SerializableToolRpcError::NotFound("missing tool".into()),
+        SerializableToolRpcError::RemoteToolError(Box::new(SerializableToolError::CustomError(
+            Box::new(SerializableCustomToolError {
+                name: "lookup-failed".into(),
+                payload: payload.clone(),
+            }),
+        ))),
+    ] {
+        let result = PublicAgentInvocationResult::ExternalTool(ExternalToolResultParameters {
+            result: PublicExternalToolResult::Failure(error.clone()),
+        });
+        let oplog::AgentInvocationResult::ExternalTool(result) = result.try_into().unwrap() else {
+            panic!("expected an external tool result");
+        };
+        match (error, result.result) {
+            (SerializableToolRpcError::Cancelled, Err(wire::RpcError::Cancelled(details))) => {
+                assert_eq!(details, "tool invocation was cancelled");
+            }
+            (
+                SerializableToolRpcError::NotFound(expected),
+                Err(wire::RpcError::NotFound(details)),
+            ) => {
+                assert_eq!(details, expected);
+            }
+            (
+                SerializableToolRpcError::RemoteToolError(_),
+                Err(wire::RpcError::RemoteToolError(wire::ToolError::CustomError(error))),
+            ) => {
+                assert_eq!(error.name, "lookup-failed");
+                assert_eq!(decode_typed(&error.payload).unwrap(), payload);
+            }
+            other => panic!("the public projection changed the error category: {other:?}"),
+        }
+    }
 }
 
 /// The raw WIT forms of the records of a control's effect carry their requester as the oplog's

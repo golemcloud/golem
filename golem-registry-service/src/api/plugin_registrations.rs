@@ -20,10 +20,10 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::plugin_registration::{
     PluginRegistrationCreation, PluginRegistrationDto, PluginRegistrationId,
 };
-use golem_common::recorded_http_api_request;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::GolemSecurityScheme;
+use golem_service_support::recorded_http_api_request;
 use poem_openapi::OpenApi;
 use poem_openapi::param::Path;
 use poem_openapi::payload::Json;

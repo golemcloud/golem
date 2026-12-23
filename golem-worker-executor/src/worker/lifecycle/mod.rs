@@ -33,6 +33,10 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+/// How long the scheduled resume of a revert waits before it retries the start that the revert
+/// runs at once.
+const REVERT_START_RETRY_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateMode {
     Automatic,
@@ -689,6 +693,65 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         worker
             .revert_internal(target, resolved_revert, requester)
             .await
+    }
+
+    /// Called by a revert after it retired this generation, when the status after the revert
+    /// leaves work that only a start runs (`AgentStatusRecord::needs_start`). Only the invocation
+    /// loop runs durable pending work, so the generation that replaces this one must start.
+    ///
+    /// A `ScheduledAction::StartPendingWork` of this incarnation is committed first. It retries
+    /// the start when the start request fails, for example when the successor cannot be loaded,
+    /// when a later revert retires the successor before it starts, or when the executor stops
+    /// before the start. The start itself runs in the background, so the revert does not wait for
+    /// a cold load. Both starts check `needs_start` again under the startup instance lock
+    /// (`Worker::start_for_pending_work`), so neither resumes an agent that was interrupted
+    /// meanwhile. The task cancels the scheduled start once its start request is decided.
+    async fn start_after_revert(self: &Arc<Self>) {
+        let scheduler = self.deps.scheduler_service();
+        let retry = scheduler
+            .schedule(
+                jiff::Timestamp::now() + REVERT_START_RETRY_DELAY,
+                golem_common::model::ScheduledAction::StartPendingWork {
+                    owned_agent_id: self.owned_agent_id.clone(),
+                    target_worker_fingerprint: self.initial_worker_metadata.fingerprint,
+                },
+            )
+            .await;
+        let retired = self.clone();
+        tokio::spawn(async move {
+            let mut successor = None;
+            let started = async {
+                let worker = retired.clone().unretired_generation().await?;
+                successor = Some(worker.clone());
+                Self::start_for_pending_work(worker).await
+            }
+            .await;
+            let Err(error) = started else {
+                scheduler.cancel(retry).await;
+                return;
+            };
+            // A deletion or a lost shard decides the start instead. A later revert that retired
+            // the successor may have rejected its cut without a start of its own, so the
+            // scheduled start stays to start the generation after it.
+            let decided_elsewhere = match &successor {
+                _ if matches!(error, WorkerExecutorError::AgentNotFound { .. }) => true,
+                Some(worker) => {
+                    worker.retired_for_lost_shard() || worker.deletion_owns_retirement().await
+                }
+                None => retired.retired_for_lost_shard(),
+            };
+            if decided_elsewhere {
+                debug!(%error, "A later lifecycle change decides the start after the revert");
+                scheduler.cancel(retry).await;
+            } else if successor
+                .as_ref()
+                .is_some_and(|worker| worker.owner_retirement_requested.is_cancelled())
+            {
+                debug!(%error, "The successor retired before the start after the revert; the scheduled start retries it");
+            } else {
+                warn!(%error, "Failed to start a reverted worker; the scheduled start retries it");
+            }
+        });
     }
 
     pub async fn resolve_revert_last_invocations<T>(
@@ -1646,7 +1709,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             {
                 return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
             }
+            // A rejected cut restores execution only when this revert stopped it. The instance
+            // lock covers the cancel, so no start can begin between the check and the cancel.
+            let instance_guard = worker.lock_non_stopping_worker().await;
+            let stopped_execution = !matches!(
+                instance_guard.state(),
+                WorkerInstance::Unloaded { .. }
+                    | WorkerInstance::Inactive(_)
+                    | WorkerInstance::CleanupFailed(_)
+            );
             worker.owner_retirement_requested.cancel();
+            drop(instance_guard);
             worker.set_interrupting(InterruptKind::Restart).await?;
             worker.durable_stream_producer.fence();
             let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
@@ -1688,6 +1761,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .append_revert(last_oplog_index, number_of_invocations, requester)
                 .await;
             drop(instance_guard);
+            let needs_start = worker.agent_mode() == AgentMode::Durable
+                && (result.is_ok() || stopped_execution)
+                && match worker.state_actor.try_status().await {
+                    Ok(status) => status.needs_start(Timestamp::now_utc()),
+                    Err(error) => {
+                        debug!(%error, "No status to decide the start after the revert");
+                        false
+                    }
+                };
 
             // Even rejected cuts retire this shell. A subsequent request reconstructs its
             // producer and status, while the open oplog generation remains reusable.
@@ -1695,7 +1777,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             worker.status_checkpointer.begin_delete().await;
             worker.remove_from_active_agents().await;
             *cleanup = OwnerCleanupState::Retired;
-            result.map(|reverted| revert_hold.delete_snapshots(reverted))
+            let result = result.map(|reverted| revert_hold.delete_snapshots(reverted));
+            drop(cleanup);
+            if needs_start {
+                worker.start_after_revert().await;
+            }
+            result
         })
         .await
         .map_err(|error| WorkerExecutorError::runtime(format!("Worker revert failed: {error}")))?
@@ -1710,7 +1797,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// stale. Entries appended after the resolution that neither start nor drop an invocation keep
     /// the cut, such as the settlement of the last invocation; the revert then applies. When the
     /// last `Revert` of the stopped oplog already drops everything after `last_oplog_index` and no
-    /// invocation started after it, a revert to the same cut already applied, such as an earlier
+    /// invocation that was queued after it has started, a revert to the same cut already applied
+    /// (an invocation that the revert left pending may have started since), such as an earlier
     /// dispatch of the same resolution (a repaired guest call or a retried request): it succeeds
     /// without writing, and returns the snapshot names that the applied revert made unused, in
     /// case that dispatch stopped before it deleted them.
@@ -1732,6 +1820,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .read_exact(OplogIndex::INITIAL, region_end.as_u64())
             .await?;
         if let Some(number_of_invocations) = number_of_invocations {
+            // An invocation that the revert left pending and that started after it is progress
+            // of the applied revert, not a new request: only an invocation whose
+            // `PendingAgentInvocation` follows the `Revert` makes the resolution stale.
+            let mut started_after = std::collections::HashSet::new();
             let applied_region = entries
                 .values()
                 .rev()
@@ -1740,7 +1832,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         (dropped_region.start == last_oplog_index.next())
                             .then(|| dropped_region.clone()),
                     ),
-                    OplogEntry::AgentInvocationStarted { .. } => Some(None),
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        started_after.insert(*invocation_id);
+                        None
+                    }
+                    OplogEntry::PendingAgentInvocation { invocation_id, .. }
+                        if started_after.contains(invocation_id) =>
+                    {
+                        Some(None)
+                    }
                     _ => None,
                 })
                 .flatten();

@@ -64,12 +64,18 @@ pub enum EncodeError {
     /// already been transferred out by an earlier encode. An owned
     /// `quota-token` can only be lowered once.
     QuotaTokenAlreadyConsumed,
+    /// (Guest) A quota-token was sent while an asynchronous borrow was active.
+    QuotaTokenBorrowed,
     /// (Guest) A secret value was encoded after its owned handle had already
     /// been transferred out by an earlier encode.
     SecretAlreadyConsumed,
+    /// (Guest) A secret was sent while an asynchronous borrow was active.
+    SecretBorrowed,
     /// (Guest) A permission-card value was encoded after its owned handle had
     /// already been transferred out by an earlier encode.
     PermissionCardAlreadyConsumed,
+    /// (Guest) A permission card was sent while an asynchronous borrow was active.
+    PermissionCardBorrowed,
     /// (Guest) The same owned quota-token handle appeared more than once in a
     /// single value tree. An owned `quota-token` cannot be lowered twice; split
     /// the token first if two independent capabilities are required.
@@ -123,14 +129,19 @@ impl Display for EncodeError {
                 f,
                 "quota-token handle was already transferred; an owned quota-token can only be sent once"
             ),
+            EncodeError::QuotaTokenBorrowed => write!(f, "quota-token handle is still borrowed"),
             EncodeError::SecretAlreadyConsumed => write!(
                 f,
                 "secret handle was already transferred; an owned secret can only be sent once"
             ),
+            EncodeError::SecretBorrowed => write!(f, "secret handle is still borrowed"),
             EncodeError::PermissionCardAlreadyConsumed => write!(
                 f,
                 "permission-card handle was already transferred; an owned permission-card can only be sent once"
             ),
+            EncodeError::PermissionCardBorrowed => {
+                write!(f, "permission-card handle is still borrowed")
+            }
             EncodeError::AliasedQuotaTokenHandle => write!(
                 f,
                 "the same quota-token handle appeared more than once in one value tree"
@@ -187,7 +198,7 @@ pub fn encode_graph(graph: &SchemaGraph) -> Result<wire::SchemaGraph, EncodeErro
 /// Used by the agent-layer conversions, where one agent type carries a single
 /// `schema-graph` whose `defs` are shared and whose constructor / method /
 /// config schema roots are `type-node-index` values into that same graph (see
-/// [`crate::schema::agent::wit`]).
+/// `golem_component_host::agent`).
 ///
 /// Seed the builder with the agent's named definitions via [`GraphEncoder::new`],
 /// then call [`GraphEncoder::encode_type`] for each inline root type (collecting
@@ -319,6 +330,9 @@ fn preflight_guest_handles(value: &SchemaValue) -> Result<(), EncodeError> {
     ) -> Result<(), EncodeError> {
         match value {
             SchemaValue::QuotaToken(handle) => {
+                if handle.is_borrowed() {
+                    return Err(EncodeError::QuotaTokenBorrowed);
+                }
                 if !handle.is_present() {
                     return Err(EncodeError::QuotaTokenAlreadyConsumed);
                 }
@@ -328,6 +342,9 @@ fn preflight_guest_handles(value: &SchemaValue) -> Result<(), EncodeError> {
                 Ok(())
             }
             SchemaValue::Secret(handle) => {
+                if handle.is_borrowed() {
+                    return Err(EncodeError::SecretBorrowed);
+                }
                 if !handle.is_present() {
                     return Err(EncodeError::SecretAlreadyConsumed);
                 }
@@ -346,6 +363,9 @@ fn preflight_guest_handles(value: &SchemaValue) -> Result<(), EncodeError> {
                 Ok(())
             }
             SchemaValue::PermissionCard(handle) => {
+                if handle.is_borrowed() {
+                    return Err(EncodeError::PermissionCardBorrowed);
+                }
                 if !handle.is_present() {
                     return Err(EncodeError::PermissionCardAlreadyConsumed);
                 }

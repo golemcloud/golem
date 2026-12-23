@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use prometheus::*;
 use std::sync::LazyLock;
 use std::time::Duration;

@@ -330,28 +330,4 @@ declare module 'golem:agent/common@2.0.0' {
     path: string[];
     value: TypedSchemaValue;
   };
-  /**
-   * Agent-level failures
-   */
-  export type AgentError =
-  {
-    tag: 'invalid-input'
-    val: string
-  } |
-  {
-    tag: 'invalid-method'
-    val: string
-  } |
-  {
-    tag: 'invalid-type'
-    val: string
-  } |
-  {
-    tag: 'invalid-agent-id'
-    val: string
-  } |
-  {
-    tag: 'custom-error'
-    val: TypedSchemaValue
-  };
 }

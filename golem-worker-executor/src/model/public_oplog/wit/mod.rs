@@ -24,6 +24,7 @@ mod tracing;
 mod values;
 mod webhooks;
 
+use crate::wasi_oplog::time::timestamp_to_instant;
 use cards::{
     card_id_from_wit, card_id_to_wit, card_install_failure_from_wit, card_install_failure_to_wit,
     invocation_ancestors_from_wit, invocation_ancestors_to_wit, invocation_wallet_pin_from_wit,
@@ -362,7 +363,7 @@ impl From<EnvironmentId> for oplog::EnvironmentId {
 impl From<Timestamp> for oplog::Timestamp {
     fn from(value: Timestamp) -> Self {
         oplog::Timestamp {
-            timestamp: value.into(),
+            timestamp: timestamp_to_instant(value),
         }
     }
 }

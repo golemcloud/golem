@@ -15,16 +15,16 @@
 #[cfg(feature = "kubernetes")]
 use crate::config::HealthCheckMode::K8s;
 use golem_common::SafeDisplay;
-use golem_common::config::{
-    ConfigExample, ConfigLoader, DbPostgresConfig, DbSqliteConfig, HasConfigExamples,
-};
 use golem_common::model::RetryConfig;
 use golem_common::model::base64::Base64;
-use golem_common::tracing::TracingConfig;
 use golem_schema::Empty;
 use golem_service_base::clients::registry::GrpcRegistryServiceConfig;
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
+use golem_service_support::config::{
+    ConfigExample, ConfigLoader, DbPostgresConfig, DbSqliteConfig, HasConfigExamples,
+};
+use golem_service_support::tracing::TracingConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -50,7 +50,7 @@ use golem_common::model::durable_stream::{
     AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, PersistedInvocationTarget,
     PersistedStreamInvocationDescriptor, SessionStreamRole, StartAttemptDescriptor,
     StreamInvocationId, StreamRegistrationCoordinate, StreamRootKind, StreamSessionMapping,
-    StreamSourceKind, StreamValuePathStep, ToolByteStreamRole,
+    StreamSourceKind, ToolByteStreamRole,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::{ToolInvocationInput, ToolInvocationOutput};
@@ -79,6 +79,7 @@ use tonic::{Request, Response, Status};
 use tracing::Instrument;
 
 mod external_tool;
+pub(crate) use external_tool::admit_external_tool;
 
 pub(super) type InvocationSessionStream =
     Pin<Box<dyn Stream<Item = Result<InvocationResponse, Status>> + Send + 'static>>;
@@ -203,7 +204,7 @@ use admission::{AcceptanceRace, publish_acceptance, race_invocation_acceptance};
 mod request;
 pub(crate) use request::{
     build_durable_streaming_request, capture_method_input, capture_session_acceptance,
-    decode_invocation_input, resumed_input_schema, stream_element_schema,
+    decode_invocation_input, resumed_input_schema,
 };
 use request::{
     build_resume_attempt, request_agent_id, request_idempotency_key, route_durable_request,

@@ -44,7 +44,7 @@ steps:
         assistant's reply text.
 
         Install the exactly version-matched `@effect/ai-openai` package. Implement the request
-        through `LanguageModel.generateText` from `effect/unstable/ai`, with
+        through `LanguageModel.generateText` from `effect/ai`, with
         `OpenAiLanguageModel.layer` and `OpenAiClient.layer` from `@effect/ai-openai`. Configure the
         client with API URL `{{openai_mock_url}}/v1` and the redacted API key, configure the language
         model layer with `mock-model`, provide `FetchHttpClient.layer`, send `question` as the prompt

@@ -28,7 +28,6 @@ use golem_common::model::oplog::host_functions::{
     P3MonotonicClockGetResolution, P3MonotonicClockNow, P3MonotonicClockWaitFor,
     P3MonotonicClockWaitUntil, P3SystemClockGetResolution, P3SystemClockNow,
 };
-use golem_common::model::oplog::types::SerializableDateTime;
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequestMonotonicClockDuration, HostRequestMonotonicClockTimestamp,
     HostRequestNoInput, HostResponseMonotonicClockTimestamp, HostResponseP3MonotonicClockUnit,
@@ -54,13 +53,13 @@ impl<Ctx: WorkerCtx> system_clock::Host for DurableP3View<'_, Ctx> {
                     system_clock::Host::now(&mut view.clocks()).await?
                 };
                 Ok(HostResponseWallClock {
-                    time: SerializableDateTime::from(result),
+                    time: crate::wasi_oplog::time::record_instant(result),
                 })
             },
         )
         .await?;
 
-        Ok(result.time.into())
+        Ok(crate::wasi_oplog::time::replay_instant(result.time))
     }
 
     async fn get_resolution(&mut self) -> wasmtime::Result<types::Duration> {

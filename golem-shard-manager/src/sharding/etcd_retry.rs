@@ -23,7 +23,7 @@
 
 use crate::config::EtcdConfig;
 use crate::sharding::error::{ShardManagerError, dropped_before_sending};
-use golem_common::retriable_error::IsRetriableError;
+use golem_service_support::retriable_error::IsRetriableError;
 use std::error::Error as _;
 use std::future::Future;
 use std::time::Duration;

@@ -180,11 +180,11 @@ pub enum OplogExportError {
     #[error("The range ends at {to}, after the last oplog index {last_index} of the agent")]
     RangePastEnd { to: u64, last_index: u64 },
     #[error(
-        "The scan budget of the server ran out before the export read the whole range from {from} to {to}. Narrow `from`/`to`, or use `golem agent oplog --obfuscate`"
+        "The scan budget of the server ran out before the export read the whole range from {from} to {to}. Narrow `from`/`to`, or use `golem actor oplog --obfuscate`"
     )]
     ScanBudgetExceeded { from: u64, to: u64 },
     #[error(
-        "The report is larger than the limit of {limit_bytes} bytes. Narrow `from`/`to`, or use `golem agent oplog --obfuscate`"
+        "The report is larger than the limit of {limit_bytes} bytes. Narrow `from`/`to`, or use `golem actor oplog --obfuscate`"
     )]
     OutputTooLarge {
         limit_bytes: usize,

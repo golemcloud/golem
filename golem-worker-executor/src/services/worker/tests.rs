@@ -17,6 +17,7 @@ use golem_common::model::InvocationId;
 
 use super::*;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::Oplog;
 use crate::services::oplog::ScanPage;
@@ -47,7 +48,6 @@ use golem_common::model::{
     AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
     PendingUpdateRef, ScanCursor, ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::model::component::Component;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3054,6 +3054,105 @@ fn does_not_track_idle_workers_without_pending_work() {
     };
 
     assert!(!DefaultWorkerService::should_track_for_assignment_recovery(
+        &status
+    ));
+}
+
+#[test]
+fn tracks_unfinished_stream_session_completion_for_assignment_recovery() {
+    use golem_common::model::DurableStreamSessionStatus;
+    use golem_common::model::oplog::OplogErrorKind;
+
+    let key = test_invocation_id("stream-completion".into());
+    for (owner, error_kind, ended, expected) in [
+        (AgentStatus::Idle, None, false, false),
+        (AgentStatus::Idle, None, true, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Invocation),
+            false,
+            true,
+        ),
+        (AgentStatus::Exited, None, false, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Recovery),
+            false,
+            false,
+        ),
+    ] {
+        for never_live in [false, true] {
+            for finished in [None, Some(OplogIndex::from_u64(4))] {
+                let mut status = AgentStatusRecord {
+                    status: owner,
+                    last_error_kind: error_kind,
+                    never_live,
+                    ..Default::default()
+                };
+                status.durable_stream_sessions.insert(
+                    key,
+                    DurableStreamSessionStatus {
+                        session_key: Some(key),
+                        prepared: Some(OplogIndex::from_u64(2)),
+                        invocation_ended: ended,
+                        finished,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    DefaultWorkerService::should_track_for_assignment_recovery(&status),
+                    expected && !never_live && finished.is_none(),
+                    "owner={owner:?}, kind={error_kind:?}, ended={ended}, never_live={never_live}, finished={finished:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_session_completion_survives_recent_invocation_result_eviction() {
+    use golem_common::model::DurableStreamSessionStatus;
+
+    let key = test_invocation_id("cancelled-stream".into());
+    let mut initial = AgentStatusRecord {
+        invocation_results: InvocationResultMembership::new(1, 128, 3),
+        ..Default::default()
+    };
+    initial.durable_stream_sessions.insert(
+        key,
+        DurableStreamSessionStatus {
+            session_key: Some(key),
+            prepared: Some(OplogIndex::INITIAL),
+            ..Default::default()
+        },
+    );
+    let mut entries = BTreeMap::from([
+        (OplogIndex::INITIAL, OplogEntry::recovery_succeeded()),
+        (
+            OplogIndex::from_u64(2),
+            OplogEntry::cancel_pending_invocation(key, None, None),
+        ),
+    ]);
+    invocation_pair(&mut entries, 3, &test_invocation_id("later-one".into()));
+    invocation_pair(&mut entries, 5, &test_invocation_id("later-two".into()));
+    let status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        initial,
+        entries,
+        &golem_common::model::RetryConfig::default(),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(status.status, AgentStatus::Idle);
+    assert!(!status.invocation_results.is_exact_complete());
+    assert!(status.invocation_results.position(&key).is_none());
+    assert!(status.invocation_results.might_contain(&key));
+    let session = status.durable_stream_sessions.get(&key).unwrap();
+    assert!(session.invocation_ended);
+    assert!(session.invocation_result.is_none());
+    assert!(status.has_pending_stream_session_completion());
+    assert!(DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
 }

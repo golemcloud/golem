@@ -185,7 +185,7 @@ steps:
         - `url` (string) — the URL that was fetched
         - `status` (number) — the HTTP status code received
 
-        Execute the GET through `HttpClient` from `effect/unstable/http`, provide
+        Execute the GET through `HttpClient` from `effect/http`, provide
         `FetchHttpClient.layer`, and apply the HTTP Effect inside `Retry.withPolicy`.
         Map a successful response to its status code and recover any remaining typed
         HTTP failure to status 0 using Effect failure handling. Keep this typed failure

@@ -21,6 +21,8 @@ use crate::extended_tool_type::ToolBuildError;
 use golem_schema::schema::schema_value::TextValuePayload;
 use golem_schema::schema::{SchemaGraph, SchemaType, SchemaValue};
 
+pub use ToolLiteral as FunctionLiteral;
+
 /// A literal written in a tool authoring attribute, captured before it is
 /// interpreted against the referenced type node. The macro builds one of these
 /// from the Rust attribute expression; the value type itself determines how it

@@ -14,7 +14,6 @@
 
 use crate::Tracing;
 use crate::repo::{Deps, TestDb};
-use golem_common::config::DbSqliteConfig;
 use golem_registry_service::repo::account::DbAccountRepo;
 use golem_registry_service::repo::account_resource_override::DbAccountResourceOverrideRepo;
 use golem_registry_service::repo::account_tree::{DbAccountTreeRepo, preview_schema};
@@ -41,6 +40,7 @@ use golem_registry_service::repo::tool_release::DbToolReleaseRepo;
 use golem_service_base::db;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::migration::{Migrations, MigrationsDir};
+use golem_service_support::config::DbSqliteConfig;
 use test_r::test;
 use test_r::{inherit_test_dep, test_dep};
 use tracing::info;

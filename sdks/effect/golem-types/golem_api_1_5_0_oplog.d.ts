@@ -17,7 +17,7 @@ declare module 'golem:api/oplog@1.5.0' {
    * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
-  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
+  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): Promise<AttributedPublicOplogEntry[]>;
   export class GetOplog {
     constructor(agentId: AgentId, start: OplogIndex);
     /**
@@ -28,7 +28,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch read.
      * @throws OplogReadError
      */
-    getNext(): AttributedPublicOplogEntry[] | undefined;
+    getNext(): Promise<AttributedPublicOplogEntry[] | undefined>;
   }
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
@@ -37,7 +37,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch of `get-oplog`.
      * @throws OplogReadError
      */
-    getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
+    getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined>;
   }
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;
@@ -45,7 +45,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type SchemaGraph = golemCore200Types.SchemaGraph;
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
-  export type ToolRpcError = golemCore200Types.ToolRpcError;
+  export type RpcError = golemCore200Types.RpcError;
   export type ComponentRevision = golemApi150Host.ComponentRevision;
   export type OplogIndex = golemApi150Host.OplogIndex;
   export type EnvironmentId = golemApi150Host.EnvironmentId;
@@ -675,7 +675,7 @@ declare module 'golem:api/oplog@1.5.0' {
     result?: TypedSchemaValue;
   };
   export type ExternalToolResultParameters = {
-    result: Result<ToolInvocationResult, ToolRpcError>;
+    result: Result<ToolInvocationResult, RpcError>;
   };
   export type AgentInvocationOutputParameters = {
     output: TypedSchemaValue;

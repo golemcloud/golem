@@ -46,7 +46,7 @@ import {
   HttpRouter as Routes,
   HttpServerRequest,
   HttpServerResponse,
-} from "effect/unstable/http"
+} from "effect/http"
 import { Http, HttpRouter } from "@golemcloud/effect-golem"
 
 const routes = Routes.add("POST", "/", Effect.gen(function* () {
@@ -495,6 +495,289 @@ directory, declare two `/assets/*` mappings, first to `/overrides/$1`, then to
   roots and protect private mounts with authentication.
 </Callout>
 
+### Serving a single-page app
+
+A single-page app (SPA) with client-side routes, such as Vue Router in history mode,
+needs its `index.html` for URLs like `/products/42` that match no file. A file mapping
+can't do this: a `/*` source needs a target ending in `/$1`, so mapping `/products/*`
+to `/public/index.html` fails with `target-placeholder`. Return the page from the
+router's handler instead. Golem calls the handler only when no code-first endpoint or
+file matches, so your API and assets keep working:
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+<Tabs.Tab>
+```typescript
+import { defineHttpRouter } from '@golemcloud/golem-ts-sdk';
+import * as fs from 'node:fs';
+
+export const SpaRouter = defineHttpRouter('SpaRouter')
+  .mount('/')
+  .static('/', '/public/index.html')
+  .static('/assets/*', '/public/assets/$1')
+  .implement((request) => {
+    const isPage =
+      ['GET', 'HEAD'].includes(request.method) &&
+      !decodeURIComponent(new URL(request.url).pathname).startsWith('/assets/');
+    if (!isPage) return new Response('Not found', { status: 404 });
+    return new Response(fs.readFileSync('/public/index.html', 'utf8'), {
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache',
+      },
+    });
+  });
+```
+</Tabs.Tab>
+<Tabs.Tab>
+```typescript
+import { Effect } from "effect"
+import { HttpServerResponse } from "effect/http"
+import { Http, HttpRouter } from "@golemcloud/effect-golem"
+import * as fs from "node:fs"
+
+const serve = Effect.gen(function* () {
+  const request = yield* HttpRouter.request
+  const isPage =
+    ["GET", "HEAD"].includes(request.method) &&
+    !decodeURIComponent(request.path).startsWith("/assets/")
+  if (!isPage) return HttpServerResponse.text("Not found", { status: 404 })
+  return HttpServerResponse.text(fs.readFileSync("/public/index.html", "utf8"), {
+    contentType: "text/html; charset=utf-8",
+    headers: { "cache-control": "no-cache" },
+  })
+})
+
+HttpRouter.define("SpaRouter", {
+  mount: Http.mount("/"),
+  static: [
+    { route: "/", path: "/public/index.html" },
+    { route: "/assets/*", path: "/public/assets/$1" },
+  ],
+}).implement(Effect.succeed(serve))
+```
+</Tabs.Tab>
+<Tabs.Tab>
+```rust
+use golem_rust::actor::{
+    AgentStream, Config, Header, HttpRequest, HttpResponse, HttpRouter, spawn_local,
+};
+use golem_rust::http_router;
+use percent_encoding::percent_decode_str;
+
+struct SpaRouter;
+
+#[http_router(name = "SpaRouter", mount = "/", static_files = [
+    ("/", "/public/index.html"),
+    ("/assets/*", "/public/assets/$1"),
+])]
+impl HttpRouter for SpaRouter {
+    type Config = ();
+    fn new(_: Config<()>) -> Self { Self }
+
+    async fn handle(&self, request: HttpRequest) -> HttpResponse {
+        let path = percent_decode_str(&request.path).decode_utf8_lossy();
+        let is_page = matches!(request.method.as_str(), "GET" | "HEAD")
+            && !path.starts_with("/assets/");
+        if !is_page {
+            return respond(404, "text/plain", b"Not found".to_vec());
+        }
+        let page = std::fs::read("/public/index.html").unwrap();
+        respond(200, "text/html; charset=utf-8", page)
+    }
+}
+
+fn respond(status: u16, content_type: &str, bytes: Vec<u8>) -> HttpResponse {
+    let (mut writer, body) = AgentStream::new();
+    spawn_local(async move {
+        let _ = writer.write_one(bytes).await;
+    });
+    HttpResponse {
+        status,
+        headers: vec![
+            Header { name: "content-type".into(), value: content_type.into() },
+            Header { name: "cache-control".into(), value: b"no-cache".to_vec() },
+        ],
+        body,
+    }
+}
+```
+
+Add `percent-encoding = "2"` to the component's dependencies.
+</Tabs.Tab>
+<Tabs.Tab>
+```scala
+import golem.{BaseActor, UShort}
+import golem.runtime.annotations.*
+import golem.runtime.http.*
+import golem.schema.AgentStream
+import zio.blocks.streams.Stream
+import scala.concurrent.Future
+import scala.scalajs.js
+import scala.scalajs.js.annotation.JSImport
+
+@httpRouter(
+  typeName = "SpaRouter",
+  mount = "/",
+  staticBindings = Array(
+    ("/", "/public/index.html"),
+    ("/assets/*", "/public/assets/$1")
+  )
+)
+trait SpaRouter extends BaseActor {
+  @httpHandler def serve(request: HttpRequest): Future[HttpResponse]
+}
+
+@actorImplementation()
+final class SpaRouterImpl extends SpaRouter {
+  def serve(request: HttpRequest): Future[HttpResponse] = {
+    val isPage = Set("GET", "HEAD")(request.method) &&
+      !js.URIUtils.decodeURIComponent(request.path).startsWith("/assets/")
+    Future.successful(
+      if (isPage)
+        respond(200, "text/html; charset=utf-8", SpaFs.readFileSync("/public/index.html", "utf8"))
+      else respond(404, "text/plain", "Not found")
+    )
+  }
+
+  private def respond(status: Int, contentType: String, text: String): HttpResponse =
+    HttpResponse(
+      UShort(status),
+      List(
+        HttpHeader.ascii("content-type", contentType),
+        HttpHeader.ascii("cache-control", "no-cache")
+      ),
+      AgentStream.fromStream(Stream.succeed(text.getBytes("UTF-8")))
+    )
+}
+
+@js.native
+@JSImport("node:fs", JSImport.Namespace)
+private object SpaFs extends js.Object {
+  def readFileSync(path: String, encoding: String): String = js.native
+}
+```
+</Tabs.Tab>
+<Tabs.Tab>
+```moonbit
+///|
+#derive.http_router
+#derive.mount("/")
+#derive.static_file("/", "/public/index.html")
+#derive.static_file("/assets/*", "/public/assets/$1")
+struct SpaRouter {}
+
+///|
+fn SpaRouter::new() -> SpaRouter { SpaRouter::{ } }
+
+///|
+#derive.http_handler
+pub async fn SpaRouter::serve(
+  _self : Self,
+  request : @http.HttpRequest,
+) -> @http.HttpResponse {
+  request.body.drop()
+  let is_page = (request.method == "GET" || request.method == "HEAD") &&
+    !@percent.decode_lossy(request.path).has_prefix("/assets/")
+  if !is_page {
+    return respond(404, "text/plain", @utf8.encode("Not found").to_array())
+  }
+  let page = @fs.read_bytes(@fs.get_root_dir().unwrap(), "public/index.html").unwrap()
+  respond(200, "text/html; charset=utf-8", Array::from_fixed_array(page))
+}
+
+///|
+fn respond(
+  status : UInt16,
+  content_type : String,
+  bytes : Array[Byte],
+) -> @http.HttpResponse {
+  {
+    status,
+    headers: [
+      { name: "content-type", value: @utf8.encode(content_type).to_array() },
+      { name: "cache-control", value: @utf8.encode("no-cache").to_array() },
+    ],
+    body: @schema.AgentStream::produce(async fn(writer) {
+      writer.write_one(bytes) |> ignore
+    }),
+  }
+}
+```
+
+Import `golemcloud/golem_sdk/filesystem` as `@fs`, `golemcloud/golem_sdk/http`,
+`golemcloud/golem_sdk/schema`, `moonbitlang/core/encoding/percent`, and
+`moonbitlang/core/encoding/utf8` in `moon.pkg`.
+</Tabs.Tab>
+<Tabs.Tab>
+```go
+package spa
+
+import (
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/golemcloud/golem/sdks/go/golem"
+)
+
+var SpaRouter = golem.DefineHTTPRouter(golem.RouterSpec{
+	Name:  "SpaRouter",
+	Mount: "/",
+	StaticFiles: []golem.FileMapping{
+		{Route: "/", Path: "/public/index.html"},
+		{Route: "/assets/*", Path: "/public/assets/$1"},
+	},
+})
+
+func init() {
+	SpaRouter.Handle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isPage := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			!strings.HasPrefix(r.URL.Path, "/assets/")
+		if !isPage {
+			http.NotFound(w, r)
+			return
+		}
+		page, err := os.ReadFile("/public/index.html")
+		if err != nil {
+			panic(err)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(page)
+	}))
+}
+```
+
+Blank-import the package from the component's `main.go`.
+</Tabs.Tab>
+</Tabs>
+
+Provision `index.html` and the assets as read-only files under `SpaRouter`, and add
+`SpaRouter: {}` to the HTTP deployment, as in the previous example. Then open a
+client-side route directly:
+
+```shell
+golem deploy -L -Y
+curl -i http://localhost:9006/products/42
+curl -i http://localhost:9006/assets/missing.js
+```
+
+The first request returns `index.html`; the second returns 404. The handler excludes
+`/assets/`, so a missing script is not answered with HTML. It checks the decoded path
+because file mappings also match percent-encoded spellings such as `/%61ssets/app.js`.
+Every other unknown GET or HEAD URL returns the page with status 200, so show a
+"not found" view in the app's own router. To return 404 from Golem instead, check for
+the prefixes that your app uses.
+
+Load assets from absolute URLs such as `/assets/app.js`; relative URLs break on nested
+routes. If you mount the router below `/`, include the mount in the app's base path and
+in the handler's path check.
+
+Each page that the handler returns starts a router instance, so it is slower than a
+static file. It also has no ETag and gets none of the configured file response headers. Map
+frequently opened routes without parameters, such as `/products`, directly to
+`/public/index.html`.
+
 ## Serving live actor files
 
 Use a normal durable actor when files are created or modified at runtime. Bind its
@@ -813,10 +1096,10 @@ that builds the handler. This separate `CatalogRouter` serves `GET /catalog/item
 
 ```typescript
 import { Effect, FileSystem, Layer, Path, Schema } from "effect"
-import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/unstable/http"
+import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/http"
 import {
   HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, OpenApi,
-} from "effect/unstable/httpapi"
+} from "effect/http-api"
 import { Http, HttpRouter } from "@golemcloud/effect-golem"
 
 const Api = HttpApi.make("Catalog").add(

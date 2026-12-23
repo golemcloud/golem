@@ -14,7 +14,8 @@
 
 use crate::model::oplog::payload::HostResponseP3FileSystemWriteAdmission;
 use crate::model::oplog::payload::types::{
-    SerializableP3FileSystemError, SerializableP3FsErrorCode,
+    FileSystemError, SerializableFsErrorCode, SerializableP3FileSystemError,
+    SerializableP3FsErrorCode,
 };
 
 super::denied_with_message! {
@@ -37,11 +38,9 @@ pub fn stat<R>(
     _denial: &str,
 ) -> crate::model::oplog::payload::HostResponseFileSystemStat {
     crate::model::oplog::payload::HostResponseFileSystemStat {
-        result: Err(
-            crate::model::oplog::payload::types::FileSystemError::from_result(Ok(
-                wasmtime_wasi::p2::bindings::filesystem::types::ErrorCode::NotPermitted,
-            )),
-        ),
+        result: Err(FileSystemError::ErrorCode(
+            SerializableFsErrorCode::NotPermitted,
+        )),
     }
 }
 

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::persistent_storage::fresh_postgres_database;
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_common::model::account::AccountId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
@@ -24,6 +23,7 @@ use golem_common::model::{
 use golem_common::serialization::{deserialize, serialize};
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
+use golem_service_support::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_executor::services::golem_config::SchedulerStoragePostgresConfig;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;

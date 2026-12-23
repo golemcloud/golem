@@ -16,13 +16,14 @@
 
 package golem.host
 
-import golem.{AgentId, HostApi}
+import golem.{AgentId, FutureInterop, HostApi}
 import golem.host.js._
 import golem.host.js.schema.JsTypedSchemaValue
 import golem.schema.{SchemaGraph, TypedSchemaValue}
 import golem.schema.wire.SchemaWire
 
 import java.util.UUID
+import scala.concurrent.Future
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 
@@ -34,6 +35,17 @@ import scala.scalajs.js.annotation.JSImport
  * matching the WIT definition.
  */
 object OplogApi {
+
+  type ActorInvocationStartedParameters = AgentInvocationStartedParameters
+  val ActorInvocationStartedParameters: AgentInvocationStartedParameters.type = AgentInvocationStartedParameters
+  type ActorInvocationFinishedParameters = AgentInvocationFinishedParameters
+  val ActorInvocationFinishedParameters: AgentInvocationFinishedParameters.type = AgentInvocationFinishedParameters
+  type ActorMethodInvocationParameters = AgentMethodInvocationParameters
+  val ActorMethodInvocationParameters: AgentMethodInvocationParameters.type = AgentMethodInvocationParameters
+  type ActorInvocation = AgentInvocation
+  val ActorInvocation: AgentInvocation.type = AgentInvocation
+  type PendingActorInvocationParameters = PendingAgentInvocationParameters
+  val PendingActorInvocationParameters: PendingAgentInvocationParameters.type = PendingAgentInvocationParameters
 
   type OplogIndex = BigInt
 
@@ -1683,14 +1695,16 @@ object OplogApi {
 
   final class GetOplog private (private val handle: JsGetOplog) {
 
-    def getNext(): Option[List[AttributedOplogEntry]] = {
-      val batch = handle.getNext()
-      if (js.isUndefined(batch) || batch == null) None
-      else {
-        val arr = batch.asInstanceOf[js.Array[js.Any]]
-        Some(arr.toList.map(AttributedOplogEntry.fromJs))
-      }
-    }
+    def getNext(): Future[Option[List[AttributedOplogEntry]]] =
+      FutureInterop
+        .fromPromise(handle.getNext())
+        .map { batch =>
+          if (js.isUndefined(batch) || batch == null) None
+          else {
+            val arr = batch.asInstanceOf[js.Array[js.Any]]
+            Some(arr.toList.map(AttributedOplogEntry.fromJs))
+          }
+        }(golem.concurrent.Implicits.global)
   }
 
   object GetOplog {
@@ -1707,18 +1721,20 @@ object OplogApi {
 
   final class SearchOplog private (private val handle: JsSearchOplog) {
 
-    def getNext(): Option[List[(OplogIndex, AttributedOplogEntry)]] = {
-      val batch = handle.getNext()
-      if (js.isUndefined(batch) || batch == null) None
-      else {
-        val arr = batch.asInstanceOf[js.Array[js.Tuple2[js.Any, js.Any]]]
-        Some(arr.toList.map { t =>
-          val idx   = BigInt(t._1.toString)
-          val entry = AttributedOplogEntry.fromJs(t._2)
-          (idx, entry)
-        })
-      }
-    }
+    def getNext(): Future[Option[List[(OplogIndex, AttributedOplogEntry)]]] =
+      FutureInterop
+        .fromPromise(handle.getNext())
+        .map { batch =>
+          if (js.isUndefined(batch) || batch == null) None
+          else {
+            val arr = batch.asInstanceOf[js.Array[js.Tuple2[js.Any, js.Any]]]
+            Some(arr.toList.map { t =>
+              val idx   = BigInt(t._1.toString)
+              val entry = AttributedOplogEntry.fromJs(t._2)
+              (idx, entry)
+            })
+          }
+        }(golem.concurrent.Implicits.global)
   }
 
   object SearchOplog {
@@ -1735,12 +1751,12 @@ object OplogApi {
 
   @js.native
   private sealed trait JsGetOplog extends js.Object {
-    def getNext(): js.Any = js.native
+    def getNext(): js.Promise[js.Any] = js.native
   }
 
   @js.native
   private sealed trait JsSearchOplog extends js.Object {
-    def getNext(): js.Any = js.native
+    def getNext(): js.Promise[js.Any] = js.native
   }
 
   @js.native

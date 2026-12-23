@@ -61,11 +61,16 @@ const RPC_HOST_ERROR_MESSAGES = [
   "no agent of the type has the ID",
   "remote failure",
   null,
+  null,
   "the key is current",
+  "invocation was cancelled",
+  "invocation is already running",
+  "resources exhausted",
 ]
 let schemaValueStreamHostMode = 0
 let toolHostMode = 0
 let toolPendingGet = false
+let acceptedToolCancelled = false
 let toolReplyNode = 0
 let toolReplyEmpty = []
 let toolNextOutput = 3001
@@ -212,14 +217,15 @@ function permissionHostErr(retPtr, kind, message) {
 
 const permissionHostImports = {
   "golem:permissions/types@0.1.0": {
-    id(handle, retPtr) {
+    "[async-lower]id"(handle, retPtr) {
       permissionHostWriteCardId(
         new DataView(instance.exports.memory.buffer),
         retPtr,
         handle,
       )
+      return 2
     },
-    parents(handle, retPtr) {
+    "[async-lower]parents"(handle, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       permissionHostWriteList(
         memory,
@@ -228,8 +234,9 @@ const permissionHostImports = {
         permissionHost.parents.get(handle) ?? [],
         (at, parent) => permissionHostWriteCardId(memory, at, parent),
       )
+      return 2
     },
-    "expires-at"(handle, retPtr) {
+    "[async-lower]expires-at"(handle, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       const expiresAt = permissionHost.expiries.get(handle)
       if (expiresAt !== undefined) {
@@ -239,15 +246,16 @@ const permissionHostImports = {
       } else {
         memory.setUint8(retPtr, 0)
       }
+      return 2
     },
   },
   "golem:permissions/inspect@0.1.0": {
-    "inspect-card"(handle, retPtr) {
+    "[async-lower]inspect-card"(handle, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       if (handle !== 11) {
         memory.setUint8(retPtr, 1)
         permissionHostWriteError(memory, retPtr + 4, "not-permitted", "card:inspect is not permitted")
-        return
+        return 2
       }
       memory.setUint8(retPtr, 0)
       const grant = ["card", "alice/*", "*", "inspect", "*"]
@@ -259,34 +267,54 @@ const permissionHostImports = {
       for (const offset of [12, 20, 28]) {
         permissionHostWriteList(memory, retPtr + offset, 40, [], () => {})
       }
+      return 2
     },
   },
   "golem:permissions/derive@0.1.0": {
-    derive(parent, lp, lpn, ln, lnn, up, upn, un, unn, hasLifespan, lifespanPtr, lifespanLen, retPtr) {
+    // The async lowering passes more than four flat parameters as a pointer to
+    // the parameter record.
+    "[async-lower]derive"(paramsPtr, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const parent = memory.getInt32(paramsPtr, true)
+      const hasLifespan = memory.getUint8(paramsPtr + 36)
       permissionHost.lastDeriveParent = parent
       permissionHost.lastLifespan = hasLifespan
-        ? permissionHostReadString(lifespanPtr, lifespanLen)
+        ? permissionHostReadString(
+            memory.getUint32(paramsPtr + 40, true),
+            memory.getUint32(paramsPtr + 44, true),
+          )
         : null
       permissionHostOkPersistentCard(retPtr, permissionHostNewCard(
           [parent],
           hasLifespan !== 0 ? PERMISSION_HOST_DERIVED_EXPIRY : undefined,
         ))
+      return 2
     },
-    "derive-from-wallet"(lp, lpn, ln, lnn, up, upn, un, unn, hasLifespan, lifespanPtr, lifespanLen, retPtr) {
+    "[async-lower]derive-from-wallet"(paramsPtr, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const hasLifespan = memory.getUint8(paramsPtr + 32)
       permissionHost.lastLifespan = hasLifespan
-        ? permissionHostReadString(lifespanPtr, lifespanLen)
+        ? permissionHostReadString(
+            memory.getUint32(paramsPtr + 36, true),
+            memory.getUint32(paramsPtr + 40, true),
+          )
         : null
+      const lp = memory.getUint32(paramsPtr, true)
+      const lpn = memory.getUint32(paramsPtr + 4, true)
       if (permissionHostReadGrantVerb(lp, lpn) === "forbidden") {
         permissionHostErr(retPtr, "not-permitted", "card:derive is not permitted")
-        return
+        return 2
       }
       permissionHostOkPersistentCard(retPtr, permissionHostNewCard(
           [11],
           hasLifespan !== 0 ? PERMISSION_HOST_DERIVED_EXPIRY : undefined,
         ))
+      return 2
     },
-    "derive-scope"(parentsPtr, parentsLen, lp, lpn, ln, lnn, up, upn, un, unn, retPtr) {
+    "[async-lower]derive-scope"(paramsPtr, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
+      const parentsPtr = memory.getUint32(paramsPtr, true)
+      const parentsLen = memory.getUint32(paramsPtr + 4, true)
       const parents = []
       for (let index = 0; index < parentsLen; index++) {
         parents.push(memory.getInt32(parentsPtr + index * 4, true))
@@ -309,10 +337,11 @@ const permissionHostImports = {
       )
       permissionHost.scopeRoots.set(handle, roots)
       permissionHostOkCard(retPtr, handle)
+      return 2
     },
   },
   "golem:permissions/revoke@0.1.0": {
-    "revoke-card"(handle, retPtr) {
+    "[async-lower]revoke-card"(handle, retPtr) {
       permissionHost.revokeCalls++
       permissionHost.lastRevoked = handle
       const memory = new DataView(instance.exports.memory.buffer)
@@ -322,10 +351,11 @@ const permissionHostImports = {
       } else {
         permissionHostErr(retPtr, "card-revoked", "permission card is unknown or revoked")
       }
+      return 2
     },
   },
   "golem:permissions/wallet@0.1.0": {
-    "self-wallet"(retPtr) {
+    "[async-lower]self-wallet"(retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       // `wallet-card` cases: 0 concrete, 1 template, 2 scope.
       const entries = [[0, 11], [1, 12]]
@@ -334,18 +364,21 @@ const permissionHostImports = {
         memory.setUint8(at, tag)
         memory.setInt32(at + 4, handle, true)
       })
+      return 2
     },
-    "self-version"(retPtr) {
+    "[async-lower]self-version"(retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       permissionHostWriteList(memory, retPtr, 1, [...Array(32).keys()], (at, byte) =>
         memory.setUint8(at, byte),
       )
       memory.setBigUint64(retPtr + 8, 9n, true)
+      return 2
     },
-    "install-card"(handle, holderTag, high, low, retPtr) {
+    "[async-lower]install-card"(handle, holderTag, high, low, retPtr) {
       permissionHost.installCalls++
       permissionHost.lastInstalled = handle
       permissionHostErr(retPtr, "install-recipient-mismatch", "card does not cover the recipient")
+      return 2
     },
   },
   "golem:permissions/kernel-introspection@0.1.0": {
@@ -411,8 +444,13 @@ const resourceDrops = {
   "quota-token": 0,
   "permission-card": 0,
   "schema-value-stream": 0,
-  "future-invoke-result": 0,
-  "future-invoke-result-cancel": 0,
+  "native-tool-call": 0,
+  "native-tool-cancel": 0,
+  "native-tool-terminal": 0,
+  "accepted-tool-call": 0,
+  "invocation-rebuild": 0,
+  "invocation-drop": 0,
+  "tool-rpc-drop": 0,
   "tool-output-readable": 0,
   "tool-output-cancel-read": 0,
 }
@@ -431,10 +469,17 @@ const rootImports = new Proxy(
         case "[waitable-set-new]":
           return () => nextWaitableSet++
         case "[subtask-cancel]":
-          return () =>
-            schemaValueStreamHostMode === 3 || schemaValueStreamHostMode === 4
+          return handle => {
+            if (handle === 901 && toolPendingGet) {
+              toolPendingGet = false
+              resourceDrops["native-tool-cancel"]++
+              resourceDrops["native-tool-terminal"]++
+              return toolHostMode === 9 || toolHostMode === 14 ? 4 : 2
+            }
+            return schemaValueStreamHostMode === 3 || schemaValueStreamHostMode === 4
               ? 3
               : 0
+          }
         case "[stream-new-unit]":
           return () => (802n << 32n) | 801n
         case "[async-lower][stream-read-unit]":
@@ -522,20 +567,76 @@ const importObject = {
     },
   },
   "golem:agent/host@2.0.0": {
+    "[method]invocation.id"(handle, ret) {
+      if (handle !== 7001) throw new Error("unknown invocation")
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 40).fill(0)
+      memory.setUint8(ret, 1)
+      permissionHostWriteString(memory, ret + 8, "sample")
+      memory.setBigUint64(ret + 24, 17n, true)
+      memory.setBigUint64(ret + 32, 29n, true)
+    },
+    "[static]invocation.get"(owner, pointer, length, high, low) {
+      if (owner !== 1 || permissionHostReadString(Number(pointer), Number(length)) !== "sample" || high !== 17n || low !== 29n) {
+        throw new Error("invocation ID changed during reconstruction")
+      }
+      resourceDrops["invocation-rebuild"]++
+      return 7001
+    },
+    "[async-lower][method]invocation.await"(_handle, ret) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 52).fill(0)
+      if (acceptedToolCancelled) {
+        memory.setUint8(ret, 1)
+        memory.setUint8(ret + 4, 7)
+        permissionHostWriteString(memory, ret + 8, "invocation was cancelled")
+      } else if (toolHostMode === 15) {
+        memory.setUint8(ret, 1)
+        memory.setUint8(ret + 4, 5) // RpcError::RemoteToolError
+        memory.setUint8(ret + 8, 5) // ToolError::CustomError
+        permissionHostWriteString(memory, ret + 12, "broken")
+        memory.setInt32(ret + 20, toolReplyEmpty[0], true)
+        memory.setInt32(ret + 28, toolReplyEmpty[1], true)
+        memory.setInt32(ret + 40, toolReplyNode, true)
+        memory.setInt32(ret + 44, 1, true)
+      } else {
+        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(None)
+      }
+      return 2
+    },
+    "[async-lower][method]invocation.status"(_handle, ret) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 44).fill(0)
+      memory.setUint8(ret + 4, acceptedToolCancelled ? 8 : toolHostMode === 10 ? 1 : 6)
+      return 2
+    },
+    "[async-lower][method]invocation.cancel"(_handle, ret) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 44).fill(0)
+      const withdrawn = toolHostMode === 10 && !acceptedToolCancelled
+      memory.setUint8(ret + 4, withdrawn ? 1 : 0)
+      acceptedToolCancelled ||= withdrawn
+      return 2
+    },
+    "[resource-drop]invocation"() { resourceDrops["invocation-drop"]++ },
     "get-config-value"() {
       throw new Error("unexpected config read in SDK unit-test host")
     },
-    "[static]wasm-rpc.upsert"(namePtr, nameLen, _nodesPtr, nodesLen, root, retPtr) {
+    "[async-lower][static]wasm-rpc.upsert"(lowerPtr, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
       rpcHost.calls.push(
-        `upsert ${permissionHostReadString(namePtr, nameLen)} nodes=${nodesLen} root=${root}`,
+        `upsert ${permissionHostReadString(memory.getInt32(lowerPtr, true), memory.getInt32(lowerPtr + 4, true))} ` +
+          `nodes=${memory.getInt32(lowerPtr + 12, true)} root=${memory.getInt32(lowerPtr + 16, true)}`,
       )
       rpcHostWriteClientResult(retPtr, 4)
+      return 2
     },
-    "[static]wasm-rpc.get-by-id"(namePtr, nameLen, high, low, retPtr) {
+    "[async-lower][static]wasm-rpc.get-by-id"(namePtr, nameLen, high, low, retPtr) {
       rpcHost.calls.push(
         `get-by-id ${permissionHostReadString(namePtr, nameLen)} ${rpcHostUuid(high, low)}`,
       )
       rpcHostWriteClientResult(retPtr, 4)
+      return 2
     },
     "[async-lower][static]wasm-rpc.create"(lowerPtr, resultPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
@@ -568,19 +669,20 @@ const importObject = {
       if (!rpcHostWriteError(resultPtr, 8)) rpcHostWriteAgentId(resultPtr + 8)
       return 2
     },
-    "[static]wasm-rpc.bind-self"(retPtr) {
+    "[async-lower][static]wasm-rpc.bind-self"(retPtr) {
       rpcHost.calls.push("bind-self")
       new Uint8Array(instance.exports.memory.buffer, retPtr, 48).fill(0)
       if (!rpcHostWriteError(retPtr, 8)) {
         rpcHostWriteAgentId(retPtr + 8)
         new DataView(instance.exports.memory.buffer).setInt32(retPtr + 24, RPC_HOST_HANDLE, true)
       }
+      return 2
     },
-    "get-agent-type-by-agent-id"(high, low, retPtr) {
+    "[async-lower]get-agent-type-by-agent-id"(high, low, retPtr) {
       rpcHost.calls.push(`get-agent-type-by-agent-id ${rpcHostUuid(high, low)}`)
       const memory = new DataView(instance.exports.memory.buffer)
       new Uint8Array(instance.exports.memory.buffer, retPtr, 248).fill(0)
-      if (rpcHost.selfType === null) return
+      if (rpcHost.selfType === null) return 2
       memory.setUint8(retPtr, 1)
       // Only the type name matters to the SDK. Every string and list of the
       // agent type still needs a guest allocation, because the generated
@@ -590,6 +692,7 @@ const importObject = {
       for (const offset of [12, 20, 60]) permissionHostWriteString(memory, agentType + offset, "")
       for (const offset of [28, 36, 84, 92, 100, 232])
         memory.setInt32(agentType + offset, permissionHostAllocate(1), true)
+      return 2
     },
     "[resource-drop]wasm-rpc"(handle) {
       if (handle !== RPC_HOST_HANDLE) throw new Error("dropped a different RPC resource")
@@ -642,14 +745,24 @@ const importObject = {
           return resourceDrops["permission-card"]
         case 3:
           return resourceDrops["schema-value-stream"]
-        case 4:
-          return resourceDrops["future-invoke-result"]
-        case 5:
-          return resourceDrops["future-invoke-result-cancel"]
         case 6:
           return resourceDrops["tool-output-readable"]
         case 7:
           return resourceDrops["tool-output-cancel-read"]
+        case 8:
+          return resourceDrops["native-tool-call"]
+        case 9:
+          return resourceDrops["native-tool-cancel"]
+        case 10:
+          return resourceDrops["native-tool-terminal"]
+        case 11:
+          return resourceDrops["accepted-tool-call"]
+        case 12:
+          return resourceDrops["invocation-rebuild"]
+        case 13:
+          return resourceDrops["invocation-drop"]
+        case 14:
+          return resourceDrops["tool-rpc-drop"]
         default:
           throw new Error(`unknown resource kind requested by test: ${kind}`)
       }
@@ -701,6 +814,7 @@ const importObject = {
     },
     "set-tool-host-mode"(mode) {
       toolHostMode = mode
+      acceptedToolCancelled = false
       toolNextOutput = 3001
       toolOutputReads.clear()
     },
@@ -711,6 +825,7 @@ const importObject = {
     "settle-tool-result"() {
       if (!toolPendingGet) throw new Error("no active tool result get")
       toolPendingGet = false
+      resourceDrops["native-tool-terminal"]++
       return 901
     },
     "set-websocket-host-error"(errorCase) {
@@ -759,14 +874,17 @@ for (const imported of WebAssembly.Module.imports(module)) {
       )
       const writer = imported.name.includes("durable-stream-writer")
       const kind = writer ? "writer" : "reader"
-      if (imported.name === `[constructor]durable-stream-${kind}`) {
+      if (imported.name === `[async-lower][static]durable-stream-${kind}.open`) {
+        const [options, result] = args
+        const text = at => string(memory.getInt32(at, true), memory.getInt32(at + 4, true))
+        const auth = at => memory.getUint8(at) ? memory.getInt32(at + 4, true) : null
         const descriptor = writer ? {
-          url: string(args[0], args[1]), contentType: string(args[2], args[3]),
-          producerId: string(args[4], args[5]), epoch: args[6], timeout: args[7],
-          auth: args[8] ? args[9] : null,
+          url: text(options), contentType: text(options + 8),
+          producerId: text(options + 16), epoch: memory.getBigUint64(options + 24, true),
+          timeout: memory.getBigUint64(options + 32, true), auth: auth(options + 40),
         } : {
-          url: string(args[0], args[1]), mode: args[2], timeout: args[3],
-          auth: args[4] ? args[5] : null,
+          url: text(options), mode: memory.getUint8(options + 8),
+          timeout: memory.getBigUint64(options + 16, true), auth: auth(options + 24),
         }
         if (durableStreamHostMode !== 0 &&
             (descriptor.url !== "https://example.test/stream" ||
@@ -780,7 +898,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
           kind, descriptor: Object.freeze(descriptor), calls: 0, dropped: false,
           requests: new Map(),
         })
-        return handle
+        memory.setInt32(result, handle, true)
+        return 2
       }
       const dropping = imported.name === `[resource-drop]durable-stream-${kind}`
       const handle = dropping ? args[0] : memory.getInt32(args[0], true)
@@ -921,12 +1040,14 @@ for (const imported of WebAssembly.Module.imports(module)) {
           return
         }
         case "[resource-drop]tool-rpc":
+          if (toolPendingGet) throw new Error("dropped tool RPC with an active native borrow")
+          resourceDrops["tool-rpc-drop"]++
           return
-        case "create-output": {
+        case "[async-lower]create-output": {
           const resultPtr = args[0]
           memory.setInt32(resultPtr, toolNextOutput++, true)
           memory.setInt32(resultPtr + 4, toolNextOutput++, true)
-          return
+          return 2
         }
         case "[async-lower][stream-read-0]create-output": {
           if (toolHostMode === 8 && !toolOutputReads.has(args[0])) {
@@ -946,12 +1067,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
         case "[stream-drop-readable-0]create-output":
           resourceDrops["tool-output-readable"]++
           return
-        case "[method]tool-rpc.async-invoke-and-await":
-          return 2001
-        case "[method]future-invoke-result.cancel":
-          resourceDrops["future-invoke-result-cancel"]++
-          return
-        case "[async-lower][method]future-invoke-result.get": {
+        case "[async-lower][method]tool-rpc.invoke-and-await": {
+          resourceDrops["native-tool-call"]++
           const resultPtr = args[1]
           new Uint8Array(instance.exports.memory.buffer, resultPtr, 56).fill(0)
           if (toolHostMode >= 4 && toolHostMode <= 7) {
@@ -959,7 +1076,7 @@ for (const imported of WebAssembly.Module.imports(module)) {
             const payload = custom ? resultPtr + 20 : resultPtr + 8
             if (custom) {
               memory.setUint8(resultPtr, 1)
-              memory.setUint8(resultPtr + 4, 4)
+              memory.setUint8(resultPtr + 4, 5)
               memory.setUint8(resultPtr + 8, 5)
               memory.setInt32(resultPtr + 12, toolReplyEmpty[2], true)
             } else {
@@ -973,23 +1090,46 @@ for (const imported of WebAssembly.Module.imports(module)) {
               toolPendingGet = true
               return (901 << 4) | 1
             }
+            resourceDrops["native-tool-terminal"]++
             return 2
+          }
+          if (toolHostMode === 9) {
+            toolPendingGet = true
+            return (901 << 4) | 1
           }
           if (toolHostMode === 1) {
             memory.setUint8(resultPtr, 1)
-            memory.setUint8(resultPtr + 4, 5)
+            memory.setUint8(resultPtr + 4, 7)
+            permissionHostWriteString(memory, resultPtr + 8, "invocation was cancelled")
           } else {
             memory.setUint8(resultPtr, 0)
             memory.setUint8(resultPtr + 4, 0)
             memory.setUint8(resultPtr + 40, 0)
             memory.setUint8(resultPtr + 48, 0)
           }
+          resourceDrops["native-tool-terminal"]++
           return 2
         }
-        case "[resource-drop]future-invoke-result":
-          if (toolPendingGet) throw new Error("dropped tool future with an active get borrow")
-          resourceDrops["future-invoke-result"]++
-          return
+        case "[async-lower][method]tool-rpc.trigger":
+        case "[async-lower][method]tool-rpc.schedule": {
+          if (toolHostMode < 10 || toolHostMode > 14) throw new Error("unexpected acceptance")
+          if (imported.name.endsWith("schedule")) {
+            if (memory.getBigInt64(args[0] + 8, true) !== 123n) throw new Error("schedule deadline changed")
+          }
+          resourceDrops["accepted-tool-call"]++
+          new Uint8Array(instance.exports.memory.buffer, args[1], 52).fill(0)
+          memory.setInt32(args[1] + 4, 7001, true)
+          if (toolHostMode === 13) {
+            memory.setUint8(args[1], 1)
+            memory.setUint8(args[1] + 4, 7)
+            permissionHostWriteString(memory, args[1] + 8, "invocation was cancelled")
+          }
+          if (toolHostMode >= 12) {
+            toolPendingGet = true
+            return (901 << 4) | 1
+          }
+          return 2
+        }
         default:
           throw new Error(`unsupported tool test import: ${imported.name}`)
       }
@@ -1094,15 +1234,17 @@ for (const imported of WebAssembly.Module.imports(module)) {
         }
       }
       switch (imported.name) {
-        case "[static]websocket-connection.connect":
-          websocketHost.policies.push(args[5] ? args[6] : -1)
+        case "[async-lower][static]websocket-connection.connect": {
+          const request = args[0]
+          websocketHost.policies.push(memory.getUint8(request + 20) ? memory.getUint8(request + 21) : -1)
           new Uint8Array(instance.exports.memory.buffer, result, 24).fill(0)
           memory.setInt32(result + 4, 500, true)
-          return
-        case "[method]websocket-connection.send":
-        case "[method]websocket-connection.close":
+          return 2
+        }
+        case "[async-lower][method]websocket-connection.send":
+        case "[async-lower][method]websocket-connection.close":
           reply()
-          return
+          return 2
         case "[resource-drop]websocket-connection":
           return
         default:

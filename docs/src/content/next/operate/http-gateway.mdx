@@ -195,11 +195,11 @@ streaming-response deadline.
 
 A request with a nonzero `Content-Length` or a chunked HTTP/1 body also waits at
 most `request_body_idle_timeout` for the invocation to accept it, for example
-while no executor owns the agent's shard or while the agent's instance loads. On
+while no executor owns the actor's shard or while the actor's instance loads. On
 expiry the gateway returns 504 and cancels the request, so a client that
 disconnects in the middle of a body does not hold the request for the whole
 outage. A request without a body keeps waiting for acceptance. Raise the limit
-for agents whose instances take longer than that to load.
+for actors whose instances take longer than that to load.
 
 When the handler drops its input, or after the idle timeout, an HTTP/1 gateway
 keeps reading the rest of the request body and discards it. While part of a
@@ -219,9 +219,9 @@ response. Both timeout settings must be nonzero.
 Recovery resumes the same surviving invocation, with four reattachments allowed
 over the handler session's lifetime; it cannot replace a lost executor invocation.
 
-Use ingress concurrency limits for live-file load. There is no dedicated per-agent
+Use ingress concurrency limits for live-file load. There is no dedicated per-actor
 read queue cap or executor-wide outstanding-read limit. Slow readers can delay an
-agent's other work. `durable_streams.load` does not configure these reads.
+actor's other work. `durable_streams.load` does not configure these reads.
 
 Byte and frame settings bound encoded session buffering, **not total upload size**.
 Input encoding includes schema and frame overhead. Queued output is bounded by

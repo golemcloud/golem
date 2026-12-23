@@ -132,7 +132,7 @@ const nextPromiseIndex = (): OplogIndex => {
   return _oplogIndex
 }
 
-export const oplogCommit = (replicas: number): void => {
+export const oplogCommit = async (replicas: number): Promise<void> => {
   _oplogCommits.push(replicas)
 }
 
@@ -190,14 +190,14 @@ let _selfMetadata: AgentMetadata = {
 
 const _otherMetadata = new Map<string, AgentMetadata>()
 
-export const getSelfMetadata = (): AgentMetadata => _selfMetadata
+export const getSelfMetadata = async (): Promise<AgentMetadata> => _selfMetadata
 export const __setSelfMetadata = (next: AgentMetadata): void => {
   _selfMetadata = next
 }
 
 const agentIdKey = (id: AgentId): string => uuidToString(id.uuid)
 
-export const getAgentMetadata = (id: AgentId): AgentMetadata | undefined =>
+export const getAgentMetadata = async (id: AgentId): Promise<AgentMetadata | undefined> =>
   _otherMetadata.get(agentIdKey(id))
 export const __setAgentMetadata = (id: AgentId, meta: AgentMetadata | undefined): void => {
   if (meta === undefined) _otherMetadata.delete(agentIdKey(id))
@@ -210,11 +210,11 @@ interface UpdateAgentCall {
   mode: UpdateMode
 }
 const _updateCalls: UpdateAgentCall[] = []
-export const updateAgent = (
+export const updateAgent = async (
   agentId: AgentId,
   targetRevision: ComponentRevision,
   mode: UpdateMode,
-): void => {
+): Promise<void> => {
   _updateCalls.push({ agentId, targetRevision, mode })
 }
 export const __getUpdateCalls = (): ReadonlyArray<UpdateAgentCall> => [..._updateCalls]
@@ -225,7 +225,7 @@ interface ForkAgentCall {
 }
 const _forkCalls: ForkAgentCall[] = []
 let _forkedAgentId: AgentId = { uuid: { highBits: 0x1n, lowBits: 0x80000000000000ffn } }
-export const forkAgent = (source: AgentId, oplogIdxCutOff: OplogIndex): AgentId => {
+export const forkAgent = async (source: AgentId, oplogIdxCutOff: OplogIndex): Promise<AgentId> => {
   _forkCalls.push({ source, oplogIdxCutOff })
   return _forkedAgentId
 }
@@ -239,7 +239,7 @@ interface RevertAgentCall {
   target: RevertAgentTarget
 }
 const _revertCalls: RevertAgentCall[] = []
-export const revertAgent = (agentId: AgentId, target: RevertAgentTarget): void => {
+export const revertAgent = async (agentId: AgentId, target: RevertAgentTarget): Promise<void> => {
   _revertCalls.push({ agentId, target })
 }
 export const __getRevertCalls = (): ReadonlyArray<RevertAgentCall> => [..._revertCalls]
@@ -248,15 +248,16 @@ let _forkResult: ForkResult = {
   tag: "original",
   val: { forkedAgentId: { uuid: { highBits: 0n, lowBits: 0n } } },
 }
-export const fork = (): ForkResult => _forkResult
+export const fork = async (): Promise<ForkResult> => _forkResult
 export const __setForkResult = (next: ForkResult): void => {
   _forkResult = next
 }
 
 const _componentIdsByRef = new Map<string, ComponentId>()
 
-export const resolveComponentId = (componentReference: string): ComponentId | undefined =>
-  _componentIdsByRef.get(componentReference)
+export const resolveComponentId = async (
+  componentReference: string,
+): Promise<ComponentId | undefined> => _componentIdsByRef.get(componentReference)
 
 export const __seedComponentId = (ref: string, id: ComponentId): void => {
   _componentIdsByRef.set(ref, id)
@@ -276,7 +277,7 @@ export class GetAgents {
     this.chunks = _agentsByType.get(agentTypeName) ?? []
   }
 
-  getNext(): AgentMetadata[] | undefined {
+  async getNext(): Promise<AgentMetadata[] | undefined> {
     if (this.cursor >= this.chunks.length) return undefined
     const out = [...this.chunks[this.cursor]!]
     this.cursor += 1
@@ -321,7 +322,7 @@ export const __setPromiseGetError = (error: unknown | undefined): void => {
   _promiseGetError = error
 }
 
-export const createPromise = (): PromiseId => {
+export const createPromise = async (): Promise<PromiseId> => {
   const id: PromiseId = {
     agentId: _selfMetadata.agentId,
     fingerprint: _selfFingerprint,
@@ -331,7 +332,7 @@ export const createPromise = (): PromiseId => {
   return id
 }
 
-export const completePromise = (id: PromiseId, payload: Uint8Array): boolean => {
+export const completePromise = async (id: PromiseId, payload: Uint8Array): Promise<boolean> => {
   const entry = _promises.get(promiseKey(id))
   if (entry === undefined) return false
   if (entry.payload !== undefined) return false

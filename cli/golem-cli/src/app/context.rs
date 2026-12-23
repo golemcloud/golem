@@ -41,7 +41,7 @@ use crate::validation::{ValidatedResult, ValidationBuilder};
 use anyhow::{Context, anyhow, bail, ensure};
 use colored::Colorize;
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::component::ComponentName;
 use golem_common::model::deployment::DeploymentPlanAmbientToolEntry;
@@ -1836,13 +1836,12 @@ mod tests {
                     format!("{name}:tool").parse().unwrap(),
                     PackageComponent {
                         wasm,
-                        metadata:
-                            golem_common::model::agent::extraction::ExtractedComponentMetadata {
-                                oplog_processor_config: None,
-                                agent_types: vec![],
-                                tools: vec![],
-                                tool_middlewares: vec![],
-                            },
+                        metadata: golem_common::model::agent::ExtractedComponentMetadata {
+                            oplog_processor_config: None,
+                            agent_types: vec![],
+                            tools: vec![],
+                            tool_middlewares: vec![],
+                        },
                         provision: Default::default(),
                         agents: BTreeMap::new(),
                         tools: tools
@@ -2073,7 +2072,7 @@ mod tests {
             package: PackageIdentity { name: "sample".into(), version: "1.0.0".into(), calls: BTreeSet::new() },
             components: BTreeMap::from([(component_name, PackageComponent {
                 wasm: wasm.clone(),
-                metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata {
+                metadata: golem_common::model::agent::ExtractedComponentMetadata {
                     oplog_processor_config: None,
                     agent_types: vec![AgentTypeSchema {
                         kind: AgentTypeKind::Regular,

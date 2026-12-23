@@ -18,7 +18,7 @@ use crate::app::context::{ApplicationContext, BuildContext, ResolvedEnvironmentT
 use crate::model::app::{ComponentDependency, EnvironmentToolBridgeRequests, SubjectSource};
 use crate::model::cascade::property::tool_bindings::ToolBindingState;
 use anyhow::ensure;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
 use golem_common::model::environment::EnvironmentName;
 use golem_common::model::tool::ToolName;

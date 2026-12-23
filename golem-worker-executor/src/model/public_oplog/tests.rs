@@ -21,6 +21,7 @@ use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 
+use crate::read_only_lock;
 use golem_common::model::component::ComponentName;
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::entity::{
@@ -62,7 +63,6 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocationPayload, AgentMetadata, AgentStatusRecord,
     RetryConfig, Timestamp, TransactionId,
 };
-use golem_common::read_only_lock;
 use golem_common::schema::tool::{CommandTree, Tool};
 use golem_common::schema::{
     IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, SecretValuePayload,
@@ -306,7 +306,7 @@ fn tool_attachment_read_rejects_invalid_observation_schema() {
     };
     assert!(OplogEntry::try_from(raw_proto).is_err());
     let raw = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::now_utc().into(),
+        timestamp: crate::wasi_oplog::time::timestamp_to_instant(Timestamp::now_utc()),
         entity_parent_start_index: None,
         observation: golem_schema::schema::wit::encode_typed(&invalid).unwrap(),
         payload: None,
@@ -3400,6 +3400,60 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
             let _: crate::preview2::golem_api_1_x::oplog::PublicOplogEntry =
                 public_entry.try_into().unwrap();
         }
+    }
+}
+
+#[test]
+fn invocation_handle_public_result_retains_tool_values_and_errors() {
+    use golem_common::model::oplog::payload::HostResponseGolemRpcInvocationAwait;
+    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableRpcError, SerializableToolError,
+        SerializableToolInvocationResult,
+    };
+    use golem_common::schema::FromSchema;
+
+    for result in [
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult {
+                result: Some(Box::new(
+                    ("found".to_string(), 83_u32)
+                        .into_typed_schema_value()
+                        .unwrap(),
+                )),
+            },
+        )),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "missing-record".into(),
+                    payload: (41_u64, "reason".to_string())
+                        .into_typed_schema_value()
+                        .unwrap(),
+                },
+            ))),
+        }),
+    ] {
+        let expected = HostResponseGolemRpcInvocationAwait { result };
+        let public = host_response_to_public_value(expected.clone().into()).unwrap();
+        let restored = HostResponseGolemRpcInvocationAwait::from_value(public.value()).unwrap();
+        assert_eq!(restored, expected);
+        let entry = PublicOplogEntry::End(EndParams {
+            timestamp: Timestamp::now_utc(),
+            start_index: OplogIndex::from_u64(3),
+            response: Some(public),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        });
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            entry.clone().try_into().unwrap();
+        let decoded = golem_api_grpc::proto::golem::worker::OplogEntry::decode(
+            proto.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(PublicOplogEntry::try_from(decoded).unwrap(), entry);
+        let _: crate::preview2::golem_api_1_x::oplog::PublicOplogEntry = entry.try_into().unwrap();
     }
 }
 

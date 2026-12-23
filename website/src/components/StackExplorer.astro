@@ -1,0 +1,215 @@
+---
+import { services } from "../data/stack";
+import { learn } from "../data/site";
+import StackDiagram from "./StackDiagram.astro";
+---
+
+<section id="stack" class="frame pad" aria-labelledby="stack-title">
+  <p class="kicker">Infrastructure</p>
+  <h2 id="stack-title">Add features without adding services.</h2>
+  <p class="lead">Much of what used to be infrastructure can now be ordinary application code.</p>
+  <div class="explorer" role="radiogroup" aria-label="Explore infrastructure by service">
+    {
+      services.map((item, i) => (
+        <>
+          <label>
+            <input
+              type="radio"
+              name="service"
+              value={item.id}
+              checked={i === 0}
+              aria-controls={`stack-${item.id}`}
+              aria-describedby={`stack-${item.id}-title`}
+            />
+            <svg
+              class="symbol"
+              viewBox="0 0 24 24"
+              width="21"
+              height="21"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.65"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d={item.icon} />
+            </svg>
+            <span class="wide">{item.label}</span>
+            <span class="compact-label">{"short" in item ? item.short : item.label}</span>
+            <span class="pointer" aria-hidden="true">
+              →
+            </span>
+          </label>
+          <article id={`stack-${item.id}`} aria-labelledby={`stack-${item.id}-title`}>
+            <div class="scene">
+              <StackDiagram item={item} />
+            </div>
+            <h3 id={`stack-${item.id}-title`}>{item.title}</h3>
+            <p>{item.copy}</p>
+            <a class="more" href={item.href}>
+              {item.link}&nbsp;↗
+            </a>
+          </article>
+        </>
+      ))
+    }
+  </div>
+  <p class="payoff">
+    <strong>Keep the app without keeping it running.</strong>
+    Once all function calls finish and all actors unload, the app uses zero CPU and RAM. Your data stays
+    in storage, including your actors’ SQLite files.
+  </p>
+  <a class="more" href={`${learn}/concepts/agent-lifecycle#active-and-suspended`}
+    >How scale to zero works ↗</a
+  >
+</section>
+<style>
+  #stack {
+    text-align: center;
+    padding-block: clamp(64px, 6vw, 94px);
+  }
+  .kicker {
+    justify-content: center;
+  }
+  #stack .lead {
+    margin: 18px auto 0;
+    max-width: 64ch;
+    text-wrap: balance;
+  }
+  .explorer {
+    display: grid;
+    grid-template-columns: minmax(270px, 30%) 1fr;
+    grid-template-rows: repeat(9, minmax(52px, 1fr));
+    margin-top: 38px;
+    border: 1px solid var(--rule);
+    text-align: left;
+  }
+  label {
+    display: flex;
+    position: relative;
+    cursor: pointer;
+    align-items: center;
+    gap: 14px;
+    padding: 0 clamp(14px, 1.55vw, 26px);
+    border-right: 1px solid var(--rule);
+    font-weight: 500;
+    font-size: clamp(16px, 1.33vw, 19px);
+    letter-spacing: -0.03em;
+  }
+  label ~ label {
+    border-top: 1px solid var(--rule);
+  }
+  input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+  }
+  label:hover {
+    color: var(--ember);
+  }
+  label:has(:checked) {
+    background: #ffeadf;
+    box-shadow: inset 4px 0 var(--orange);
+  }
+  label:has(:focus-visible) {
+    outline: 2px solid var(--ink);
+    outline-offset: -4px;
+  }
+  .pointer {
+    margin-left: auto;
+    visibility: hidden;
+    font-size: 1.2em;
+  }
+  label:has(:checked) .pointer {
+    visibility: visible;
+  }
+  .compact-label {
+    display: none;
+  }
+  article {
+    grid-area: 1 / 2 / -1 / 3;
+    display: flex;
+    flex-direction: column;
+    text-align: center;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 6%;
+    visibility: hidden;
+  }
+  label:has(:checked) + article {
+    visibility: visible;
+  }
+  .scene {
+    width: 100%;
+    background: radial-gradient(#dcdad1 0.8px, transparent 1px) center/15px 15px;
+    margin-bottom: 22px;
+  }
+  article p {
+    max-width: 55ch;
+    text-wrap: balance;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    label:has(:checked) + article .scene {
+      animation: reveal 0.22s ease-out;
+    }
+    @keyframes reveal {
+      from {
+        opacity: 0.2;
+        transform: translateY(4px);
+      }
+    }
+  }
+  @media (max-width: 860px) {
+    .explorer {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-rows: repeat(3, minmax(46px, auto)) auto;
+      margin-top: 28px;
+    }
+    .explorer label {
+      padding: 6px 2px;
+      justify-content: center;
+      border: 0;
+      box-shadow:
+        inset 0 -1px var(--rule),
+        inset -1px 0 var(--rule);
+      font-size: clamp(13px, 3.6vw, 17px);
+      gap: 7px;
+    }
+    .explorer label:has(:checked) {
+      box-shadow: inset 0 -3px var(--orange);
+    }
+    .wide,
+    .pointer {
+      display: none;
+    }
+    .compact-label {
+      display: block;
+    }
+    article {
+      grid-area: 4 / 1 / 5 / -1;
+      padding: 24px 4% 28px;
+    }
+    .scene {
+      margin-bottom: 18px;
+    }
+  }
+  @media (max-width: 560px) {
+    .symbol {
+      display: none;
+    }
+    .scene {
+      width: 105%;
+    }
+    #stack article p {
+      font-size: 16px;
+    }
+  }
+  @media (forced-colors: active) {
+    label:has(:checked) {
+      outline: 2px solid Highlight;
+      text-decoration: underline;
+    }
+  }
+</style>

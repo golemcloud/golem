@@ -374,7 +374,7 @@ async fn injection_configuration_switches_restore_the_original_guest_behavior() 
                 .exists()
                 .then(|| std::fs::metadata(&wasm).unwrap().modified().unwrap());
             assert!(ctx.cli([flag::YES, cmd::BUILD]).await.success_or_dump());
-            let reflected: golem_common::model::agent::extraction::ExtractedComponentMetadata =
+            let reflected: golem_common::model::agent::ExtractedComponentMetadata =
                 serde_json::from_str(&fs::read_to_string(&metadata).unwrap()).unwrap();
             assert_eq!(
                 reflected

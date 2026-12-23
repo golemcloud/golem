@@ -1,11 +1,11 @@
 ---
 name: golem-quota-go
-description: "Adding resource quotas to a Go Golem agent. Use when the user asks about rate limiting, resource quotas, quota tokens, golem.QuotaToken, reservations, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between agents in a Go Golem project."
+description: "Adding resource quotas to a Go Golem actor (agent). Use when the user asks about rate limiting, resource quotas, quota tokens, golem.QuotaToken, reservations, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between actors in a Go Golem project."
 ---
 
-# Adding Resource Quotas to an Agent (Go)
+# Adding Resource Quotas to an Actor (Go)
 
-Golem's quota system shares limited resources — API call rates, storage capacity, connection concurrency — among all agents of a deployment. Resources are declared in the manifest; agents hold a `golem.QuotaToken` per resource and reserve from it before each use.
+Golem's quota system shares limited resources — API call rates, storage capacity, connection concurrency — among all actors of a deployment. Resources are declared in the manifest; actors hold a `golem.QuotaToken` per resource and reserve from it before each use.
 
 ## 1. Define Resources in the Application Manifest
 
@@ -33,11 +33,11 @@ resourceDefaults:
 ```
 
 - **Limits:** `Rate` refills `value` every `period` (second/minute/hour/day), capped at `max`; `Capacity` is a fixed pool, never refilled; `Concurrency` is a pool whose units return when released.
-- **Enforcement:** `reject` makes a reservation fail with a `*golem.FailedReservation`; `throttle` suspends the agent until capacity is available, with no code needed; `terminate` fails the agent.
+- **Enforcement:** `reject` makes a reservation fail with a `*golem.FailedReservation`; `throttle` suspends the actor until capacity is available, with no code needed; `terminate` fails the actor.
 
 ## 2. Acquire a Token and Reserve
 
-Acquire one token per resource, usually in the constructor, and keep it in the agent's state:
+Acquire one token per resource, usually in the constructor, and keep it in the actor's state:
 
 ```go
 type state struct{ calls golem.QuotaToken }
@@ -79,11 +79,13 @@ resp := callLLM(prompt)
 r.Commit(resp.TokensUsed)
 ```
 
+`Reserve` and `Commit` wait through async host imports. They park the calling goroutine, not other guest goroutines.
+
 `FailedReservation.EstimatedWait` says when to retry, when the resource knows.
 
-## 3. Hand a Share to Another Agent
+## 3. Hand a Share to Another Actor
 
-A `golem.QuotaToken` can be a field of a method's input or output. Split a share off for a child agent:
+A `golem.QuotaToken` can be a field of a method's input or output. Split a share off for a child actor:
 
 ```go
 type SummarizeIn struct {
@@ -110,5 +112,5 @@ Sending a token moves it: the copy you sent is unusable afterwards (`golem.ErrQu
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-call-another-agent-go` | Passing a split token to another agent |
-| `golem-add-agent-go` | Agent state and constructors |
+| `golem-call-another-agent-go` | Passing a split token to another actor |
+| `golem-add-agent-go` | Actor state and constructors |

@@ -17,6 +17,7 @@
 package example.integrationtests
 
 import golem.runtime.annotations.agentImplementation
+import golem.concurrent.Implicits.global
 
 import scala.annotation.unused
 import scala.concurrent.Future
@@ -41,11 +42,11 @@ final class WorkerImpl(private val shardName: String, private val shardIndex: In
 final class CoordinatorImpl(@unused id: String) extends Coordinator {
   override def route(shardName: String, shardIndex: Int, input: String): Future[String] = {
     val worker = WorkerClient.upsert(shardName, shardIndex)
-    worker.reverse(input)
+    worker.flatMap(_.reverse(input))
   }
 
   override def routeTyped(shardName: String, shardIndex: Int, payload: TypedPayload): Future[TypedReply] = {
     val worker = WorkerClient.upsert(shardName, shardIndex)
-    worker.handle(payload)
+    worker.flatMap(_.handle(payload))
   }
 }

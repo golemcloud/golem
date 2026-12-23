@@ -1,9 +1,9 @@
 ---
 name: golem-add-postgres-effect
-description: "Using PostgreSQL from an Effect-based Golem agent through @golemcloud/effect-golem/postgres. Use when connecting to PostgreSQL, running SQL, or adding PostgreSQL transactions to an Effect Golem application."
+description: "Using PostgreSQL from an Effect-based Golem actor (agent) through @golemcloud/effect-golem/postgres. Use when connecting to PostgreSQL, running SQL, or adding PostgreSQL transactions to an Effect Golem application."
 ---
 
-# Using PostgreSQL from an Effect Golem Agent
+# Using PostgreSQL from an Effect Golem Actor
 
 Use the Effect SDK's PostgreSQL adapter. It implements Effect's SQL client over the
 `golem:rdbms/postgres@1.5.0` host interface, which works in Golem's WebAssembly runtime.
@@ -49,14 +49,14 @@ schema decoding, request batching, or migrations. They consume the same canonica
 service; do not replace them with PostgreSQL-driver-specific wrappers. Keep `Pg` imports only for
 PostgreSQL-specific rich parameter values or dialect-specific behavior.
 
-Direct `PgClient.make` remains supported for a simple agent implementation that constructs one
+Direct `PgClient.make` remains supported for a simple actor implementation that constructs one
 client and closes over it. Use `.layer` when generic services or repository layers should receive
 the client through Effect context.
 
 ## Open and Reuse a Connection
 
-Create the client once in the agent's `init` Effect and return it as state before `methods`
-constructs the handlers, so the implemented agent instance reuses one host connection:
+Create the client once in the actor's `init` Effect and return it as state before `methods`
+constructs the handlers, so the implemented actor instance reuses one host connection:
 
 ```typescript
 // In the existing .implement({ ... }) object:
@@ -85,10 +85,10 @@ so the new `{ state, sql }` type is inferred (or update the explicit type). Keep
 handler in `methods: ({ state, sql }) => ({ ... })`; do not return handlers from `init`.
 
 `PgClient.make` opens the host-backed connection and can fail with Effect's `SqlError`. The Golem
-agent runtime supplies its host and scope requirements. Do not look for `connect`, `close`,
+actor runtime supplies its host and scope requirements. Do not look for `connect`, `close`,
 `query`, or `execute` methods on `PgClient`; they are not this adapter's API.
 
-## Add a String Method to an Existing Agent
+## Add a String Method to an Existing Actor
 
 Add the method contract to the existing definition's `methods` map:
 
@@ -102,9 +102,9 @@ checkPostgres: method({
 Add a handler with the same TypeScript-cased property name to the object returned by `methods`.
 Keep existing contracts and handlers unchanged unless the task requests otherwise.
 
-The CLI agent type comes from the definition's `name`, not the exported TypeScript constant.
+The CLI actor type comes from the definition's `name`, not the exported TypeScript constant.
 The default Effect template declares `name: "CounterAgent"`, so invoke it as
-`CounterAgent("db-test")`. If you rename an agent, keep the matching agent key in `golem.yaml`
+`CounterAgent("db-test")`. If you rename an actor, keep the matching actor key in `golem.yaml`
 aligned:
 
 ```yaml
@@ -116,7 +116,7 @@ httpApi:
           CounterAgent: {}
 ```
 
-Changing only the exported constant name does not change the registered agent type.
+Changing only the exported constant name does not change the registered actor type.
 
 For a positional query, use the statement's `.values` Effect and explicitly return the requested
 cell:
@@ -137,7 +137,7 @@ checkPostgres: () =>
   }).pipe(Effect.orDie),
 ```
 
-The handler succeeds with a plain `string`; it does not expose a result wrapper in the agent
+The handler succeeds with a plain `string`; it does not expose a result wrapper in the actor
 method contract. Make sure the handler explicitly returns `value`: `.values` yields all positional
 rows, not the first cell. The success-only handler converts unexpected SQL failures to defects
 with `Effect.orDie`. For recoverable failures, declare an `error` schema and map SQL errors to
@@ -175,7 +175,7 @@ if (typeof value !== "string") {
 }
 ```
 
-For an agent method whose contract says `success: Schema.String`, keep that public contract. The
+For an actor method whose contract says `success: Schema.String`, keep that public contract. The
 handler still returns an `Effect`; do not change the success schema to a source-language-style
 `Result` merely because database operations can fail. Apply `Effect.orDie` to the composed handler
 for unexpected SQL failures, or declare an `error` schema and map failures to its domain type.
@@ -253,13 +253,13 @@ Do not manually call `begin`, `commit`, or `rollback`; those are not public meth
 
 ## SQL Permissions and Migrations
 
-Declare the agent's database grants in `golem.yaml` when it uses an explicit `initialCard`.
+Declare the actor's database grants in `golem.yaml` when it uses an explicit `initialCard`.
 Ordinary reads need `query`; writes, table DDL, index creation, and table locks need `mutate`.
 Resources use `database.schema.table`, with `*` allowed per component. An explicit card replaces
 the default card, so it also needs `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and
-`env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`: the SDK reads the agent type when it restores the
-agent from a snapshot, and `golem deploy` warns about a card without both grants. When the agent
-restores a snapshot with an explicit snapshot strategy, the SDK also reads the agent's ID through
+`env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`: the SDK reads the actor type when it restores the
+actor from a snapshot, and `golem deploy` warns about a card without both grants. When the actor
+restores a snapshot with an explicit snapshot strategy, the SDK also reads the actor's ID through
 self metadata, so the card then also needs `agent(?agent) @ ?agent : view : *`. For example:
 
 ```text
@@ -290,12 +290,12 @@ rdbms(?env) @ ?agent : unanalyzed : database(app)
 ```
 
 Only the explicit `unanalyzed` verb with a `database(...)` resource grants this fallback.
-The default agent card, wildcard table grants, and wildcard verbs do not include it;
+The default actor card, wildcard table grants, and wildcard verbs do not include it;
 prefer a concrete database name over the deliberately broad `unanalyzed : database(*)` form.
 Never add it automatically for migrations or to fix an ordinary table-permission denial.
 
 Golem always attempts analysis first. If analysis succeeds, insufficient table permission denies
-the statement even when the agent holds an `unanalyzed` grant. Only unsupported analysis can use
+the statement even when the actor holds an `unanalyzed` grant. Only unsupported analysis can use
 the explicit fallback for the connection's database. Analysis and permission denials surface as
 query-execution failures through the adapter's `SqlError`; inspect the error message before
 changing grants. The database can still reject SQL that Golem permits.
@@ -307,7 +307,7 @@ and reserve unanalyzed SQL for trusted code, not model-generated statements.
 ## Connection Configuration
 
 Hardcode a connection URI only when a test explicitly requires it. For application code, declare a
-redacted agent config field with `defineConfig` and resolve it before creating the client:
+redacted actor config field with `defineConfig` and resolve it before creating the client:
 
 ```typescript
 import { Effect, Redacted, Schema } from "effect";
@@ -323,8 +323,8 @@ const connectionAddress = Redacted.value(yield* config.connectionAddress.get);
 const sql = yield* PgClient.make({ connectionAddress });
 ```
 
-Attach the config class to the agent definition with `config: DatabaseConfig`. Supply secret fields
-through Golem secrets (or `secretDefaults` for local development), not plain agent config. The
+Attach the config class to the actor definition with `config: DatabaseConfig`. Supply secret fields
+through Golem secrets (or `secretDefaults` for local development), not plain actor config. The
 adapter does not read `DATABASE_URL` or another environment variable automatically.
 
 ## Key Constraints
@@ -334,11 +334,11 @@ adapter does not read `DATABASE_URL` or another environment variable automatical
 - Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` with the same adapter
   layer when their schema, batching, or migration behavior is needed.
 - Create and reuse a client in the implementation closure rather than opening one per method call.
-- Declare every added handler in the agent's `methods` map with an Effect Schema.
-- Keep the `defineAgent` name and `golem.yaml` agent key equal to the type used for invocation.
+- Declare every added handler in the actor's `methods` map with an Effect Schema.
+- Keep the `defineAgent` name and `golem.yaml` actor key equal to the type used for invocation.
 - Use `.values` when the result must be read by row and column position.
 - Let host retry policy handle retryable SQL host failures. A returned `SqlError` still needs
   handling or mapping at the method boundary; `Effect.orDie` does not guarantee retry.
-- PostgreSQL is external state and is not included in agent snapshots. Make initialization
+- PostgreSQL is external state and is not included in actor snapshots. Make initialization
   idempotent with patterns such as `CREATE TABLE IF NOT EXISTS` and `ON CONFLICT`.
-- Import the agent implementation from `src/main.ts` with its emitted `.js` suffix as usual.
+- Import the actor implementation from `src/main.ts` with its emitted `.js` suffix as usual.

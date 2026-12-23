@@ -13,13 +13,13 @@
 // limitations under the License.
 
 //! Checks that what the services export is in the metric catalog of
-//! `golem_common::metrics::catalog`. The clippy rules on registration cover the metrics that
+//! `golem_service_support::metrics::catalog`. The clippy rules on registration cover the metrics that
 //! Golem declares; the scrape covers the families that a library adds.
 
 use crate::Tracing;
 use anyhow::Context;
-use golem_common::metrics::catalog;
 use golem_common::{agent_key, data_value};
+use golem_service_support::metrics::catalog;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use test_r::{inherit_test_dep, test, timeout};

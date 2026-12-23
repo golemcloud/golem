@@ -370,6 +370,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 caller,
                 scope_card,
                 env_overlay,
+                InvocationAncestors::default(),
             )
             .await?;
         self.invoke_and_await(invocation).await
@@ -388,6 +389,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        ancestors: InvocationAncestors,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
         let accepted_index = self
             .durable_stream_session_status(&idempotency_key)
@@ -522,7 +524,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             stdout,
             stderr,
             activation,
-            ancestors: Default::default(),
+            ancestors,
             invocation_context,
             caller,
             scope_card,
@@ -542,7 +544,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ///
     /// For cacheable read-only `AgentMethod` invocations, concurrent Await
     /// misses for the same `ReadOnlyCacheKey` are *coalesced* via
-    /// [`golem_common::cache::Cache::get_or_insert_simple`] — only the first
+    /// [`golem_service_support::cache::Cache::get_or_insert_simple`] — only the first
     /// caller runs the underlying invocation and populates the cache; later
     /// concurrent callers receive the same result without re-enqueueing.
     ///

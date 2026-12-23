@@ -93,7 +93,9 @@ where
         D: HasData + ?Sized + 'static,
         Ctx: WorkerCtx,
     {
-        let observational_owner = claim_options.observational_owner;
+        let observational_owner = claim_options
+            .observational_owner
+            .or(claim_options.invocation_id.observational_owner());
         let children_repair_incomplete = matches!(
             claim_options.scope_replay_recovery,
             ScopeReplayRecovery::Reexecute { .. } | ScopeReplayRecovery::CompleteWithLoss

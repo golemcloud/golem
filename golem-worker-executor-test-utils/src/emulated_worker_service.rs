@@ -22,7 +22,8 @@
 //! under test, as the real worker service does when it routes a call to the executor that owns
 //! the agent.
 //!
-//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `RevertWorker` and the invocation session
+//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `InvocationHandle`, `RevertWorker`,
+//! `CompletePromise` and the invocation session
 //! `InvokeAgentSession`. With [`WorkerServiceOptions::component_owner`], it also emulates
 //! `PrepareWorker` and `ForkWorker`, and fills the owner into the start of a session: the calls
 //! that the executor sends through the worker service when the target agent lives on another
@@ -54,8 +55,8 @@ use golem_api_grpc::proto::golem::worker::v1::{
     LaunchNewWorkerResponse, LaunchNewWorkerSuccessResponse, ProcessOplogEntriesRequest,
     ProcessOplogEntriesResponse, ResumeWorkerRequest, ResumeWorkerResponse, RevertWorkerRequest,
     RevertWorkerResponse, UpdateWorkerRequest, UpdateWorkerResponse, WorkerExecutionError,
-    agent_error, deliver_card_transfer_response, fork_worker_response, launch_new_worker_response,
-    resume_worker_response, revert_worker_response,
+    agent_error, complete_promise_response, deliver_card_transfer_response, fork_worker_response,
+    launch_new_worker_response, resume_worker_response, revert_worker_response,
 };
 use golem_api_grpc::proto::golem::worker::{
     InvocationRequest, InvocationResponse, invocation_request, invocation_response,
@@ -72,6 +73,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::GATE_TIMEOUT;
 use golem_worker_executor::services::component::ComponentService;
+use golem_worker_executor::services::environment_state::EnvironmentStateService;
 use golem_worker_executor::services::golem_config::WorkerServiceGrpcConfig;
 use golem_worker_executor::services::rpc::RemoteInvocationRpc;
 use golem_worker_executor::services::shard::ShardService;
@@ -197,6 +199,7 @@ struct State {
     options: WorkerServiceOptions,
     executor: watch::Sender<Option<Attached>>,
     card_transfers: Mutex<Vec<RecordedCardTransfer>>,
+    promise_completions: Mutex<Vec<CompletePromiseRequest>>,
     lost_card_transfer_responses: Mutex<HashSet<uuid::Uuid>>,
     held_resume: Mutex<Option<Arc<Notify>>>,
     lose_resume_response: AtomicBool,
@@ -222,6 +225,7 @@ impl EmulatedWorkerService {
             options,
             executor: watch::Sender::new(None),
             card_transfers: Mutex::default(),
+            promise_completions: Mutex::default(),
             lost_card_transfer_responses: Mutex::default(),
             evidence: Arc::default(),
         });
@@ -267,6 +271,11 @@ impl EmulatedWorkerService {
         self.state.card_transfers.lock().unwrap().clone()
     }
 
+    /// The promise completion requests, including their authority, recorded before forwarding.
+    pub fn promise_completions(&self) -> Vec<CompletePromiseRequest> {
+        self.state.promise_completions.lock().unwrap().clone()
+    }
+
     /// What the invocation sessions through the service carried.
     pub fn session_evidence(&self) -> Arc<RemoteRpcEvidence> {
         self.state.evidence.clone()
@@ -274,13 +283,21 @@ impl EmulatedWorkerService {
 
     /// A remote RPC over a production `RemoteWorkerProxy` that calls this service, as an
     /// executor calls the worker service for a target on another executor.
-    pub fn remote_rpc(&self, shard_service: Arc<dyn ShardService>) -> RemoteInvocationRpc {
+    pub fn remote_rpc(
+        &self,
+        shard_service: Arc<dyn ShardService>,
+        environment_state_service: Arc<dyn EnvironmentStateService>,
+    ) -> RemoteInvocationRpc {
         let config = WorkerServiceGrpcConfig {
             host: "127.0.0.1".to_string(),
             port: self.port,
             ..WorkerServiceGrpcConfig::default()
         };
-        RemoteInvocationRpc::new(Arc::new(RemoteWorkerProxy::new(&config)), shard_service)
+        RemoteInvocationRpc::new(
+            Arc::new(RemoteWorkerProxy::new(&config)),
+            shard_service,
+            environment_state_service,
+        )
     }
 
     /// Sends the calls to `client` from now on. Each start of a test executor that uses the
@@ -681,9 +698,52 @@ impl WorkerService for Handler {
 
     async fn complete_promise(
         &self,
-        _request: Request<CompletePromiseRequest>,
+        request: Request<CompletePromiseRequest>,
     ) -> Result<Response<CompletePromiseResponse>, Status> {
-        unimplemented("CompletePromise")
+        let request = request.into_inner();
+        self.0
+            .promise_completions
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        let result = async {
+            let parameters = request
+                .complete_parameters
+                .ok_or_else(|| bad_request("complete_parameters not found"))?;
+            let response = self
+                .executor()
+                .await?
+                .client
+                .complete_promise(executor::CompletePromiseRequest {
+                    promise_id: Some(golem_api_grpc::proto::golem::worker::PromiseId {
+                        agent_id: request.agent_id,
+                        oplog_idx: parameters.oplog_idx,
+                        fingerprint: parameters.fingerprint,
+                    }),
+                    data: parameters.data,
+                    environment_id: request.environment_id,
+                    auth_ctx: request.auth_ctx,
+                })
+                .await
+                .map_err(transport_error)?
+                .into_inner();
+            match response.result {
+                Some(executor::complete_promise_response::Result::Success(success)) => {
+                    Ok(success.completed)
+                }
+                Some(executor::complete_promise_response::Result::Failure(error)) => {
+                    Err(executor_failure(error))
+                }
+                None => Err(no_result("complete_promise")),
+            }
+        }
+        .await;
+        Ok(Response::new(CompletePromiseResponse {
+            result: Some(match result {
+                Ok(completed) => complete_promise_response::Result::Success(completed),
+                Err(error) => complete_promise_response::Result::Error(error),
+            }),
+        }))
     }
 
     async fn invoke_agent(
@@ -763,9 +823,14 @@ impl WorkerService for Handler {
 
     async fn invocation_handle(
         &self,
-        _request: Request<executor::InvocationHandleRequest>,
+        request: Request<executor::InvocationHandleRequest>,
     ) -> Result<Response<executor::InvocationHandleResponse>, Status> {
-        unimplemented("InvocationHandle")
+        let mut client = self
+            .executor()
+            .await
+            .map_err(|_| Status::internal("emulated worker service: no executor started"))?
+            .client;
+        client.invocation_handle(request.into_inner()).await
     }
 
     async fn control_durable_stream_attachment(

@@ -273,7 +273,7 @@ the real test identities or resource envelope.
 General unit and grouped worker/service/CLI tests use `--retry-failed 2` and
 disable suite-wide `--flaky-run` in this flow. Other direct test commands and
 standalone SDK/APFS/XFS runners keep their own retry/report behavior. Ordinary
-CI keeps its default arguments. test-r 3.0.16 and cargo-test-r 2.2.14 supply the
+CI keeps its default arguments. test-r 3.0.18 and cargo-test-r 2.2.15 supply the
 prebuilt selection, snapshots, lifecycle events and report indexing. Main
 validation explicitly uses `--no-fail-fast`; local tasks keep the runner's
 fail-fast default. Each prebuilt invocation has a 60-minute deadline and a
@@ -418,7 +418,7 @@ service manager; macOS has process-group containment, not Linux orphan adoption.
 ### Native command and event inspection tooling
 
 The Linux setup, APFS, release preparation and Lima tooling pin cargo-test-r
-2.2.14. This release supplies `exec` and `inspect-events`. Provision the same
+2.2.15. This release supplies `exec` and `inspect-events`. Provision the same
 version on the observer host before updating its checkout. No test-r library
 bump is required by these CLI features. Main validation checks native
 capabilities and does not fall back to the removed TypeScript implementations.

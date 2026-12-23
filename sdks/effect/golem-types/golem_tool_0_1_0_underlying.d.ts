@@ -3,7 +3,6 @@
  */
 declare module 'golem:tool/underlying@0.1.0' {
   import * as golemCore200Types from 'golem:core/types@2.0.0';
-  import * as golemTool010Common from 'golem:tool/common@0.1.0';
   import * as golemTool010Streams from 'golem:tool/streams@0.1.0';
   export class UnderlyingTool {
     /**
@@ -16,7 +15,7 @@ declare module 'golem:tool/underlying@0.1.0' {
   export class UnderlyingInvokeResult {
     /**
      * Returns the immutable terminal. Only one get may be outstanding.
-     * @throws UnderlyingError
+     * @throws RpcError
      */
     get(): Promise<TypedSchemaValue | undefined>;
     /**
@@ -25,33 +24,8 @@ declare module 'golem:tool/underlying@0.1.0' {
      */
     cancel(): void;
   }
-  export type ToolError = golemTool010Common.ToolError;
   export type ByteStreamItem = golemTool010Streams.ByteStreamItem;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
-  export type UnderlyingError =
-  {
-    tag: 'tool-error'
-    val: ToolError
-  } |
-  {
-    tag: 'protocol-error'
-    val: string
-  } |
-  {
-    tag: 'denied'
-    val: string
-  } |
-  {
-    tag: 'internal-error'
-    val: string
-  } |
-  /** This call's explicit cancellation won terminal arbitration. */
-  {
-    tag: 'cancelled'
-  } |
-  {
-    tag: 'resource-exhausted'
-    val: string
-  };
+  export type RpcError = golemCore200Types.RpcError;
   export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
 }

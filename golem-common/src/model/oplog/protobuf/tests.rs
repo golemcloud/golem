@@ -714,6 +714,29 @@ mod public_tool_result_proto_tests {
             assert_roundtrip(PublicExternalToolResult::Failure(error));
         }
     }
+
+    #[test]
+    fn public_external_tool_custom_error_protobuf_preserves_secret_payload() {
+        let payload = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+            SchemaValue::Secret(crate::schema::schema_value::SecretValuePayload {
+                secret_id: uuid::Uuid::from_u128(71),
+                environment_id: uuid::Uuid::from_u128(29).into(),
+                owner: crate::schema::schema_value::SecretOwner::Environment,
+                config_key: Some(vec!["credential".into()]),
+                resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                category: None,
+            }),
+        );
+        assert_roundtrip(PublicExternalToolResult::Failure(
+            SerializableToolRpcError::RemoteToolError(Box::new(
+                SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                    name: "secret-error".into(),
+                    payload,
+                })),
+            )),
+        ));
+    }
 }
 
 #[cfg(test)]

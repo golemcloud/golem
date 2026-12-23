@@ -13,9 +13,9 @@
 // limitations under the License.
 
 import { Result } from 'golem:agent/host@2.0.0';
-import { AgentError, AgentType } from 'golem:agent/common@2.0.0';
+import { AgentType } from 'golem:agent/common@2.0.0';
 import type { InvocationContext } from '../caller';
-import { SchemaValueTree } from 'golem:core/types@2.0.0';
+import { AgentError, SchemaValueTree } from 'golem:core/types@2.0.0';
 import type { AgentId } from '../agentId';
 import type { MultipartPart } from './multipart';
 

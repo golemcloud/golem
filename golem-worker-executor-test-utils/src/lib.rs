@@ -78,7 +78,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
-use golem_common::config::{DbSqliteConfig, RedisConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
 use golem_common::model::application::ApplicationId;
@@ -106,6 +105,7 @@ use golem_common::model::oplog::{
     types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
 };
 use golem_common::model::regions::OplogRegion;
+use golem_service_support::config::{DbSqliteConfig, RedisConfig};
 mod oplog_fixture;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};
@@ -114,11 +114,10 @@ use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentInvocationOutput, AgentStatusRecord,
-    IdempotencyKey, OplogIndex, OwnedAgentId, RdbmsPoolKey, RetryConfig, ShardAssignment,
-    ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision, TransactionId,
+    IdempotencyKey, OplogIndex, OwnedAgentId, RdbmsPoolKey, ShardAssignment, ShardDeliveryOutcome,
+    ShardEpoch, ShardId, ShardLeaseRevision, TransactionId,
 };
-use golem_common::resource_runtime::Uri;
-use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
+use golem_common::resource_runtime::ResourceTypeId;
 use golem_common::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_service_base::clients::registry::RegistryService;
 use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
@@ -150,8 +149,9 @@ use golem_worker_executor::native_tool::{
     NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
+    HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
+use golem_worker_executor::resource_runtime::{ResourceStore, Uri};
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::active_agents::memory_probe::{FixedProbe, MemoryProbe};
 use golem_worker_executor::services::active_agents::{ActiveAgents, InvocationLoops};
@@ -299,7 +299,7 @@ impl Debug for TestTempDir {
 #[macro_export]
 macro_rules! test_component {
     ($fn_name:ident, $tag:expr, $wasm_name:expr, $package_name:expr) => {
-        #[test_dep(scope = Shared, tagged_as = $tag)]
+        #[test_dep(scope = Shared, tagged_as = $tag, label("golem.wasm", $wasm_name))]
         pub async fn $fn_name(deps: &WorkerExecutorTestDependencies) -> PrecompiledComponent {
             tracing::info!(
                 "Pre-compiling test component '{}' (package: '{}')",
@@ -1930,6 +1930,31 @@ impl TestWorkerExecutor {
             .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
     }
 
+    /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
+    /// sender also unblocks it.
+    pub fn gate_next_replica_wait(
+        &self,
+        agent_id: &AgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .insert(
+                *agent_id,
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
     /// Pauses one `Oplog::read` or `read_exact` starting at the given index before accessing storage.
     /// Dropping the release sender also unblocks it; `OplogService::read` is not intercepted.
     pub fn gate_next_oplog_read(
@@ -3415,7 +3440,7 @@ pub async fn start(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, None, None, None).await
+    start_with_overrides(deps, context, TestExecutorOverrides::default()).await
 }
 
 pub async fn start_with_snapshot_policy(
@@ -3423,7 +3448,10 @@ pub async fn start_with_snapshot_policy(
     context: &TestContext,
     snapshot_policy: SnapshotPolicy,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, Some(snapshot_policy), None, None).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.oplog.default_snapshotting = snapshot_policy.clone();
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 pub async fn start_with_http_client_config(
@@ -3431,7 +3459,10 @@ pub async fn start_with_http_client_config(
     context: &TestContext,
     http_client: HttpClientConfig,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, None, Some(http_client), None).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.http_client = http_client.clone();
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 pub async fn start_with_oplog_config(
@@ -3439,7 +3470,12 @@ pub async fn start_with_oplog_config(
     context: &TestContext,
     oplog_config_override: Option<OplogConfig>,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, None, None, oplog_config_override).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        if let Some(oplog) = &oplog_config_override {
+            config.oplog = oplog.clone();
+        }
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 pub async fn start_with_redis_cache(
@@ -3724,7 +3760,7 @@ pub fn scheduler_sqlite_storage_config(
 /// its next oplog write is refused: this is the zombie side of a shard move.
 ///
 /// Reaches the storage of executors started with the SQLite storage config (`start`,
-/// `start_with_overrides`, `start_customized`), whose indexed storage lives in its own file next to
+/// `start_with_overrides`), whose indexed storage lives in its own file next to
 /// the key-value one.
 pub async fn take_agent_oplog_over_at_epoch(
     deps: &WorkerExecutorTestDependencies,
@@ -3865,7 +3901,7 @@ async fn remove_key_value_namespace(
 }
 
 /// The indexed storage of executors started with the SQLite storage config (`start`,
-/// `start_with_overrides`, `start_customized`, `start_with_oplog_config`).
+/// `start_with_overrides`, `start_with_oplog_config`).
 async fn sqlite_indexed_storage(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
@@ -4330,46 +4366,6 @@ pub async fn start_with_overrides(
 
     let mut executor = start_executor_with_config(deps, context, config, overrides.clone()).await?;
     executor.started_with = Some(restart::StartedWith::Overrides(Box::new(overrides)));
-    Ok(executor)
-}
-
-pub async fn start_customized(
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    system_memory_override: Option<u64>,
-    retry_override: Option<RetryConfig>,
-    snapshot_policy_override: Option<SnapshotPolicy>,
-    http_client_override: Option<HttpClientConfig>,
-    oplog_config_override: Option<OplogConfig>,
-) -> anyhow::Result<TestWorkerExecutor> {
-    let mut config = make_base_test_config(deps);
-    apply_sqlite_storage_config(&mut config, deps, context);
-    config.memory = MemoryConfig {
-        system_memory_override,
-        ..Default::default()
-    };
-    if let Some(retry) = retry_override.clone() {
-        config.retry = retry;
-    }
-    if let Some(snapshot_policy) = snapshot_policy_override.clone() {
-        config.oplog.default_snapshotting = snapshot_policy;
-    }
-    if let Some(http_client) = http_client_override.clone() {
-        config.http_client = http_client;
-    }
-    if let Some(oplog_config) = oplog_config_override.clone() {
-        config.oplog = oplog_config;
-    }
-
-    let mut executor =
-        start_executor_with_config(deps, context, config, TestExecutorOverrides::default()).await?;
-    executor.started_with = Some(restart::StartedWith::Customized {
-        system_memory_override,
-        retry_override,
-        snapshot_policy_override,
-        http_client_override,
-        oplog_config_override: Box::new(oplog_config_override),
-    });
     Ok(executor)
 }
 
@@ -5904,30 +5900,6 @@ impl ResourceLimiterAsync for TestWorkerCtx {
 }
 
 impl HostWasmRpc for TestWorkerCtx {
-    async fn upsert(
-        &mut self,
-        agent_type_name: String,
-        constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.upsert(agent_type_name, constructor).await
-    }
-
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
-    }
-
-    async fn bind_self(
-        &mut self,
-    ) -> anyhow::Result<
-        Result<(golem_schema::schema::wit::wire::AgentId, Resource<WasmRpc>), RpcError>,
-    > {
-        self.durable_ctx.bind_self().await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }
@@ -7946,6 +7918,16 @@ impl Oplog for TestOplog {
         replicas: u8,
         timeout: Duration,
     ) -> Result<bool, golem_worker_executor::services::oplog::OplogError> {
+        let gate = self
+            .additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .remove(&self.owned_agent_id.agent_id);
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         self.oplog.wait_for_replicas(replicas, timeout).await
     }
 
@@ -8650,6 +8632,7 @@ pub struct AdditionalTestDeps {
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
+    replica_wait_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
@@ -8751,6 +8734,7 @@ impl AdditionalTestDeps {
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            replica_wait_gates: Arc::default(),
             prepared_instance_gates: Arc::default(),
             append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,
@@ -9983,7 +9967,7 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
         }
     }
 
-    fn before_direct_replay_wait(&self, function: &'static str, start_index: OplogIndex) {
+    fn before_replay_wait(&self, function: &'static str, start_index: OplogIndex) {
         if let Some(gate) = self
             .card_audits
             .lock()
@@ -9991,10 +9975,7 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
             .get_mut(&(self.agent_id, start_index))
             && function == "golem::permissions::derive::persist-derived-card"
         {
-            assert!(
-                gate.issuing_task.is_none(),
-                "direct audit Start was claimed twice"
-            );
+            assert!(gate.issuing_task.is_none(), "audit Start was claimed twice");
             gate.issuing_task = Some(tokio::task::id());
         }
         self.fire_direct_replay_wait(function, start_index);
@@ -10426,6 +10407,7 @@ struct FakeOwnershipState {
     /// answers its callers directly, so it is the wrong instrument for a test
     /// aimed at the periodic ownership re-check.
     agent_moved: AtomicBool,
+    remote_once: Mutex<Option<AgentId>>,
     /// Make the next check announce itself, wait, and only then report that the
     /// agent is not ours.
     hold_next_check: AtomicBool,
@@ -10449,6 +10431,24 @@ struct FakeOwnership {
 
 impl ShardService for FakeOwnership {
     fn check_worker(&self, agent_id: &AgentId) -> Result<(), WorkerExecutorError> {
+        let remote_once = {
+            let mut target = self.state.remote_once.lock().unwrap();
+            if target.as_ref() == Some(agent_id) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if remote_once {
+            self.state
+                .agent_moved_reports
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(WorkerExecutorError::invalid_shard_id(
+                ShardId::new(0),
+                HashSet::new(),
+            ));
+        }
         if self.state.assignment_missing.load(Ordering::SeqCst) {
             self.state
                 .assignment_missing_reports
@@ -10597,6 +10597,12 @@ pub struct OwnershipControls {
 }
 
 impl OwnershipControls {
+    /// Routes the next lookup of this agent through the worker service, then reports truth.
+    /// Admission is unchanged, so the emulated service can deliver back to this executor.
+    pub fn report_remote_once(&self, agent_id: AgentId) {
+        *self.state.remote_once.lock().unwrap() = Some(agent_id);
+    }
+
     /// Report every ownership check the way an executor whose shard assignment
     /// has not arrived reports it. Lasts until [`Self::stop_pretending`].
     pub fn pretend_the_assignment_is_missing(&self) {
@@ -10655,6 +10661,7 @@ pub fn fake_ownership() -> (TestExecutorOverrides, OwnershipControls) {
     let state = Arc::new(FakeOwnershipState {
         assignment_missing: AtomicBool::new(false),
         agent_moved: AtomicBool::new(false),
+        remote_once: Mutex::new(None),
         hold_next_check: AtomicBool::new(false),
         assignment_missing_reports: AtomicUsize::new(0),
         agent_moved_reports: AtomicUsize::new(0),

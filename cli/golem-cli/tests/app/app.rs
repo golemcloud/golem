@@ -10,7 +10,7 @@ use golem_cli::fs;
 use golem_cli::model::language::GuestLanguage;
 use golem_cli::sdk_overrides::sdk_overrides;
 use golem_cli::versions;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::schema::SchemaType;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::tool::{
@@ -41,6 +41,47 @@ async fn cli_binary_version_matches_metadata_cache_version(_tracing: &Tracing) {
         output.stdout_text().trim(),
         format!("golem {}", golem_cli::version())
     );
+}
+
+#[test]
+#[timeout("15m")]
+async fn quickjs_generated_wrapper_builds_with_websocket(_tracing: &Tracing) {
+    let ctx = TestContext::new();
+    fs::create_dir_all(ctx.cwd_path_join("wit")).unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("wit/main.wit"),
+        "package test:websocket; world websocket-probe { export run: func() -> string; }",
+    )
+    .unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("probe.js"),
+        r#"export function run() { return typeof WebSocket; }"#,
+    )
+    .unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            manifestVersion: {MANIFEST_VERSION}
+            app: websocket-wrapper
+            environments:
+              local:
+                server: local
+            components:
+              test:websocket:
+                dir: .
+                componentWasm: wrapper/target/wasm32-wasip2/release/websocket_probe.wasm
+                build:
+                  - generateQuickjsCrate: wrapper
+                    wit: wit
+                    jsModules:
+                      main: probe.js
+                  - command: cargo build --manifest-path wrapper/Cargo.toml --target-dir wrapper/target --target wasm32-wasip2 --release --no-default-features --features p3,websocket
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
+    )
+    .unwrap();
+
+    let output = ctx.cli(["build", "--step", "build"]).await;
+    assert!(output.success_or_dump());
 }
 
 #[test]

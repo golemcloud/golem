@@ -1731,7 +1731,7 @@ async fn do_post_inference_streamed(port: &str, get_after_write: bool) -> String
                 body_bytes.extend_from_slice(&buffer[..n]);
                 buffer.clear();
                 if get_after_write {
-                    golem_rust::oplog_commit(0);
+                    golem_rust::oplog_commit(0).await;
                 }
             }
             StreamResult::Dropped => break,
@@ -1807,7 +1807,7 @@ async fn do_read_sse_without_ids() -> String {
                             .map(str::to_string),
                     );
                 }
-                golem_rust::oplog_commit(0);
+                golem_rust::oplog_commit(0).await;
             }
             StreamResult::Dropped => break,
             StreamResult::Cancelled => panic!("event stream read was cancelled"),

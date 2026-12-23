@@ -1,20 +1,20 @@
 ---
 name: golem-parallel-workers-scala
-description: "Fan out work to multiple parallel agents and collect results in a Scala Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child agents for parallel work, forking, or aggregating results from multiple agents."
+description: "Fan out work to multiple parallel actors (agents) and collect results in a Scala Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child actors for parallel work, forking, or aggregating results from multiple actors."
 ---
 
 # Parallel Workers — Fan-Out / Fan-In (Scala)
 
 ## Overview
 
-Golem agents admit invocations **sequentially**. Futures and asynchronous I/O can overlap within one invocation; this is not CPU-thread parallelism. Distribute work across **multiple agent instances** for independently scheduled execution. This skill covers two approaches:
+Golem actors admit invocations **sequentially**. Futures and asynchronous I/O can overlap within one invocation; this is not CPU-thread parallelism. Distribute work across **multiple actor instances** for independently scheduled execution. This skill covers two approaches:
 
-1. **Child agents via codegen-generated `XClient.upsert(id)`** — spawn separate agent instances, dispatch work, and collect results
-2. **`HostApi.fork()`** — clone the current agent at the current execution point for lightweight parallel execution
+1. **Child actors via codegen-generated `XClient.upsert(id)`** — spawn separate actor instances, dispatch work, and collect results
+2. **`HostApi.fork()`** — clone the current actor at the current execution point for lightweight parallel execution
 
-## Approach 1: Child Agent Fan-Out
+## Approach 1: Child Actor Fan-Out
 
-Spawn child agents, dispatch work, and collect results using `Future.sequence` or Golem promises.
+Spawn child actors, dispatch work, and collect results using `Future.sequence` or Golem promises.
 
 ### Basic Pattern with Future.sequence
 
@@ -37,7 +37,7 @@ class CoordinatorImpl() extends Coordinator {
     // Spawn one child per item and call concurrently
     val futures = items.zipWithIndex.map { case (item, i) =>
       val child = WorkerClient.upsert(i)
-      child.process(item)
+      child.flatMap(_.process(item))
     }
 
     // Wait for all children to finish
@@ -96,18 +96,18 @@ trait RegionWorker extends BaseAgent {
 class CoordinatorImpl() extends Coordinator {
   override def dispatchAndCollect(regions: List[String]): Future[List[String]] = {
     // Create one promise per child
-    val promiseIds = regions.map(_ => HostApi.createPromise())
+    Future.traverse(regions)(_ => HostApi.createPromise()).flatMap { promiseIds =>
+      // Fire-and-forget: trigger each child with its promise ID
+      val accepted = regions.zip(promiseIds).map { case (region, pid) =>
+        val child = RegionWorkerClient.upsert(region)
+        child.flatMap(_.runReport.trigger(PromiseRef.fromHost(pid)))
+      }
 
-    // Fire-and-forget: trigger each child with its promise ID
-    val accepted = regions.zip(promiseIds).map { case (region, pid) =>
-      val child = RegionWorkerClient.upsert(region)
-      child.runReport.trigger(PromiseRef.fromHost(pid))
-    }
-
-    // Observe dispatch failures before waiting on promises that may never complete.
-    Future.sequence(accepted).flatMap { _ =>
-      Future.traverse(promiseIds) { pid =>
-        HostApi.awaitPromiseJson[WorkResult](pid).map(_.value)
+      // Observe dispatch failures before waiting on promises that may never complete.
+      Future.sequence(accepted).flatMap { _ =>
+        Future.traverse(promiseIds) { pid =>
+          HostApi.awaitPromiseJson[WorkResult](pid).map(_.value)
+        }
       }
     }
   }
@@ -117,8 +117,7 @@ class CoordinatorImpl() extends Coordinator {
 class RegionWorkerImpl(private val region: String) extends RegionWorker {
   override def runReport(promise: PromiseRef): Future[Unit] = {
     val result = WorkResult(s"Report for $region: OK")
-    HostApi.completePromiseJson(promise.toHost, result)
-    Future.successful(())
+    HostApi.completePromiseJson(promise.toHost, result).map(_ => ())
   }
 }
 ```
@@ -140,7 +139,7 @@ override def fanOutChunked(items: List[String]): Future[List[String]] = {
   chunks.foldLeft(Future.successful(List.empty[String])) { (accFut, chunk) =>
     accFut.flatMap { acc =>
       val futures = chunk.zipWithIndex.map { case (item, i) =>
-        WorkerClient.upsert(i).process(item)
+        WorkerClient.upsert(i).flatMap(_.process(item))
       }
       Future.sequence(futures).map(acc ++ _)
     }
@@ -155,7 +154,7 @@ Use `Future.traverse` with `recover` for partial failure handling:
 ```scala
 override def fanOutWithErrors(items: List[String]): Future[(List[String], List[String])] = {
   val futures = items.zipWithIndex.map { case (item, i) =>
-    WorkerClient.upsert(i).process(item)
+    WorkerClient.upsert(i).flatMap(_.process(item))
       .map(Right(_))
       .recover { case e: Throwable => Left(s"Item $item failed: ${e.getMessage}") }
   }
@@ -170,7 +169,7 @@ override def fanOutWithErrors(items: List[String]): Future[(List[String], List[S
 
 ## Approach 2: `HostApi.fork()`
 
-`HostApi.fork()` clones the current agent at the current execution point, creating a new agent instance with the same state, a new agent ID and no key. Only a durable agent can fork, and the forked agent is durable too. Use Golem promises to synchronize between the original and forked agents.
+`HostApi.fork()` clones the current actor at the current execution point, creating a new actor instance with the same state, a new actor ID and no key. Only a durable actor can fork, and the forked actor is durable too. Use Golem promises to synchronize between the original and forked actors.
 
 ### Basic Fork Pattern
 
@@ -178,12 +177,11 @@ override def fanOutWithErrors(items: List[String]): Future[(List[String], List[S
 import golem.HostApi
 import golem.HostApi.{ForkResult, PromiseId}
 
-override def parallelCompute(): Future[String] = {
-  val promiseId = HostApi.createPromise()
+override def parallelCompute(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
 
-  HostApi.fork() match {
+  HostApi.fork().flatMap {
     case ForkResult.Original(_) =>
-      // Wait for the forked agent to complete the promise
+      // Wait for the forked actor to complete the promise
       HostApi.awaitPromise(promiseId).map { bytes =>
         val forkedResult = new String(bytes, "UTF-8")
         s"Combined: original + $forkedResult"
@@ -192,8 +190,7 @@ override def parallelCompute(): Future[String] = {
     case ForkResult.Forked(_) =>
       // Do work in the forked copy
       val result = "forked-result"
-      HostApi.completePromise(promiseId, result.getBytes("UTF-8"))
-      Future.successful("forked done") // Only seen by the forked agent
+      HostApi.completePromise(promiseId, result.getBytes("UTF-8")).map(_ => "forked done") // Only seen by the forked actor
   }
 }
 ```
@@ -204,43 +201,38 @@ Fork multiple times for N-way parallelism:
 
 ```scala
 override def multiFork(n: Int): Future[List[String]] = {
-  val promiseIds = (0 until n).map(_ => HostApi.createPromise()).toList
-
-  for (i <- 0 until n) {
-    HostApi.fork() match {
-      case ForkResult.Original(_) =>
-        // Continue to next fork
-
-      case ForkResult.Forked(_) =>
-        // Each forked agent does its slice of work
-        val output = s"result-from-fork-$i"
-        HostApi.completePromise(promiseIds(i), output.getBytes("UTF-8"))
-        return Future.successful(Nil) // Forked agent exits here
+  Future.traverse((0 until n).toList)(_ => HostApi.createPromise()).flatMap { promiseIds =>
+    def runFork(i: Int): Future[List[String]] = {
+      if (i == n) {
+        Future.traverse(promiseIds) { pid =>
+          HostApi.awaitPromise(pid).map(bytes => new String(bytes, "UTF-8"))
+        }
+      } else HostApi.fork().flatMap {
+        case ForkResult.Original(_) => runFork(i + 1)
+        case ForkResult.Forked(_) =>
+          val output = s"result-from-fork-$i"
+          HostApi.completePromise(promiseIds(i), output.getBytes("UTF-8")).map(_ => Nil)
+      }
     }
+    runFork(0)
   }
-
-  // Original agent collects all results
-  val futures = promiseIds.map { pid =>
-    HostApi.awaitPromise(pid).map(bytes => new String(bytes, "UTF-8"))
-  }
-  Future.sequence(futures)
 }
 ```
 
 ## When to Use Which Approach
 
-| Criteria | Child Agents | `HostApi.fork()` |
+| Criteria | Child Actors | `HostApi.fork()` |
 |----------|-------------|------------------|
 | Work is **independent** and stateless | ✅ Best fit | Works but overkill |
 | Need to **share current state** with workers | ❌ Must pass via args | ✅ Forked copy inherits state |
-| Workers need **persistent identity** | ✅ Each has own ID | ❌ Each forked agent gets a new agent ID and no key |
+| Workers need **persistent identity** | ✅ Each has own ID | ❌ Each forked actor gets a new actor ID and no key |
 | Number of parallel tasks is **dynamic** | ✅ Spawn as many as needed | ✅ Fork in a loop |
-| Need **simple error isolation** | ✅ Child failure doesn't crash parent | ⚠️ Forked agent shares oplog lineage |
+| Need **simple error isolation** | ✅ Child failure doesn't crash parent | ⚠️ Forked actor shares oplog lineage |
 
 ## Key Points
 
-- **No threads**: Golem is single-threaded per agent — parallelism is achieved by distributing across agent instances
+- **No threads**: Golem is single-threaded per actor — parallelism is achieved by distributing across actor instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Call cycles**: Two agents awaiting each other get a `reentrant-call` RPC error for the call back — use `.trigger` for it
-- **Cleanup**: Child agents persist after the coordinator finishes; delete them explicitly if they hold unwanted state
+- **Call cycles**: Two actors awaiting each other get a `reentrant-call` RPC error for the call back — use `.trigger` for it
+- **Cleanup**: Child actors persist after the coordinator finishes; delete them explicitly if they hold unwanted state
 - **Aggregation**: Use `Future.sequence` to collect results from multiple `Future`s, or iterate over promise IDs with `HostApi.awaitPromise`/`awaitPromiseJson`

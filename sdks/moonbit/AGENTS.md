@@ -55,7 +55,7 @@ sdks/moonbit/
 │   ├── interface/                     # WIT-generated MoonBit types and host-import bindings
 │   │   └── golem/
 │   │       ├── core/types/            # The schema model WIT types (golem:core/types@2.0.0)
-│   │       ├── agent/common/          # AgentType, AgentError, Caller, Principal, HTTP details, etc.
+│   │       ├── agent/common/          # AgentType, Caller, Principal, HTTP details, etc.
 │   │       ├── agent/host/            # Host import: get_all_agent_types
 │   │       ├── api/                   # host, context, oplog, retry bindings
 │   │       ├── durability/durability/ # Durability host imports
@@ -242,7 +242,7 @@ pub(open) trait RawAgent {
     method_name : String,
     input : @types.SchemaValueTree,
     context : InvocationContext,
-  ) -> Result[@types.SchemaValueTree?, @common.AgentError]
+  ) -> Result[@types.SchemaValueTree?, @types.AgentError]
 }
 ```
 
@@ -453,8 +453,8 @@ Read the installation's values with `@config.load_config` inside the batch handl
 uses the type declarations and defaults only; there is no host config read at discovery time.
 Installation config fields must be static, not `Secret` fields.
 
-Each `<Name>Client` connects through `upsert(params)` (the keyed agent, created when missing; the
-only entry point of an ephemeral agent). A durable client also has `get_by_id(agent_id)` (never
+Each `<Name>Client` connects through async `upsert(params)` (the keyed agent, created when missing;
+the only entry point of an ephemeral agent). A durable client also has async `get_by_id(agent_id)` (never
 creates; an unknown or wrong-type ID raises `RpcError::NotFound`), async
 `create(params, keyed?, config?, env?)` (a keyed create of an existing key raises
 `RpcError::Conflict`; `config?` exists only when the agent has overridable config), async
@@ -578,6 +578,14 @@ create one, take or borrow its raw handle, or call any other operation on it.
   revoke, install, persistent derive, schema or wire support. A scope card is valid only during the
   invocation that derived or received it; after it the host retires the handle, so attaching it is denied and
   deriving from it is not permitted, while dropping it stays safe.
+- Every `golem:permissions` import except `kernel-introspection` is `async func`, so every card
+  operation except `drop` and `is_moved`, and `wallet()`, `wallet_version()`,
+  `derive_from_wallet` and `derive_scope`, are `async` and raise `Error`: a refusal is a
+  `PermissionError`. A card's holder counts the pending host calls that borrow its handle
+  (`@card.with_borrowed`, `@card.with_borrowed_scope`); `derive_scope` borrows every parent before
+  the host call. Moving or dropping a card meanwhile aborts the invocation. `revoke` and `install`
+  take the handle when they are called. The fake host in `scripts/run-wasm-test.mjs` implements
+  these imports with the `[async-lower]` ABI.
 - `PermissionError` mirrors the WIT `permission-error`. `permissions/moon.pkg` turns the
   `partial_match` warning into an error, so a new WIT case breaks the build at the exhaustive
   conversion.

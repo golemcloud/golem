@@ -529,7 +529,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
         .expect("the receipt has its invocation ID");
     let key = session["idempotencyKey"].as_str().unwrap();
     uuid::Uuid::parse_str(key).expect("the receipt contains the accepted invocation UUID");
-    assert_eq!(invocation_id, format!("bash.{key}"));
+    assert_eq!(invocation_id, format!("tool:bash.{key}"));
     assert_ne!(key, seed);
     for _ in 0..2 {
         let found = lookup_on(&ctx, "", invocation_id).await;
@@ -585,7 +585,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
         .expect("live receipt has its invocation ID");
     let key = live["idempotencyKey"].as_str().unwrap();
     uuid::Uuid::parse_str(key).expect("live receipt contains the accepted invocation UUID");
-    assert_eq!(invocation_id, format!("bash.{key}"));
+    assert_eq!(invocation_id, format!("tool:bash.{key}"));
     assert_ne!(key, "component-tool-live-final-lookup-not-a-uuid");
     let streamed = std::fs::read_to_string(&live_output).unwrap();
     assert!(streamed.contains("execution=2\n"), "{streamed:?}");

@@ -28,6 +28,9 @@ sealed trait ToolBuildError extends Product with Serializable {
 }
 
 object ToolBuildError {
+  type AutoInjectedFunctionParameter = AutoInjectedToolParameter
+  val AutoInjectedFunctionParameter: AutoInjectedToolParameter.type = AutoInjectedToolParameter
+
   private def q(s: String): String = "\"" + s + "\""
 
   case object EmptyCommandTree extends ToolBuildError {

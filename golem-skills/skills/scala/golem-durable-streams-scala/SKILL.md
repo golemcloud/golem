@@ -6,8 +6,8 @@ description: "Exposes and consumes Durable Streams in Scala. Use for stream-bear
 # Durable Streams in Scala
 
 Durable Streams is the resumable HTTP protocol for typed invocation stream slots. It is separate
-from generic agent RPC streaming: `golem.schema.AgentStream[A]` defines the value passed between
-agents, while Durable Streams exposes session and slot URLs to external readers and writers.
+from generic actor RPC streaming: `golem.schema.AgentStream[A]` defines the value passed between
+actors, while Durable Streams exposes session and slot URLs to external readers and writers.
 
 ## Expose a Stream-Bearing Method
 
@@ -36,7 +36,7 @@ Implement lazily with `input.map(_.toUpperCase)`. Slots are top-level stream inp
 one output slot per field. Public names replace canonical URL names. Only direct
 `AgentStream[golem.UByte]` slots may set `contentType`; JSON-shaped streams remain JSON. If a
 method has several endpoints, set matching `endpointMethod` and `endpointPath` selectors on each
-Durable Streams annotation. Add the agent to the application's `httpApi` deployment.
+Durable Streams annotation. Add the actor to the application's `httpApi` deployment.
 
 Paths are `<base>`, `<base>/invocations/<session>`, and
 `<base>/invocations/<session>/streams/<slot>`; fork paths insert `/forks/<fork>`. PUT
@@ -53,7 +53,7 @@ A `<session>` ID is a canonical lowercase UUID; a creating PUT with any other ID
 - Read from `offset=-1`, or use `now` once and continue from the concrete returned offset. A 204
   long-poll or empty/up-to-date response is not EOF. Closure is up-to-date plus
   `Stream-Closed: true`; 404/410/cancellation/decoding/transport are errors.
-- Slot DELETE tombstones; session DELETE cancels open streams but not arbitrary agent execution.
+- Slot DELETE tombstones; session DELETE cancels open streams but not arbitrary actor execution.
   Policy may remove these operations. Reader/append/body/fork limits return 429/413; honor
   `Retry-After` and do not retry impossible sizes unchanged.
 - Fork creation is PUT with `Stream-Forked-From` and optional offset/sub-offset, body, and closure.
@@ -69,17 +69,20 @@ import golem.streams.*
 import scala.concurrent.{ExecutionContext, Future}
 
 def readAll(url: String)(using ec: ExecutionContext): Future[List[String]] =
-  val stream = DurableStreams.json[String](url)
-  def loop(acc: List[String]): Future[List[String]] = stream.pull().flatMap:
-    case Some(value) => loop(value :: acc)
-    case None        => Future.successful(acc.reverse)
-  loop(Nil)
+  DurableStreams.json[String](url).flatMap: stream =>
+    def loop(acc: List[String]): Future[List[String]] = stream.pull().flatMap:
+      case Some(value) => loop(value :: acc)
+      case None        => Future.successful(acc.reverse)
+    loop(Nil)
 
-val writer = DurableStreams.jsonWriter[String](
-  "https://streams.example/target",
-  DurableStreamProducer("orders-v1", epoch = 1)
-)
-val receipt = writer.append(List("one", "two"), close = true)
+def appendAll(using ec: ExecutionContext) =
+  for
+    writer  <- DurableStreams.jsonWriter[String](
+                 "https://streams.example/target",
+                 DurableStreamProducer("orders-v1", epoch = 1)
+               )
+    receipt <- writer.append(List("one", "two"), close = true)
+  yield receipt
 ```
 
 Use `DurableStreams.bytes` and `byteWriter` for byte streams. Byte and transport batch boundaries

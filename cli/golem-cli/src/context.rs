@@ -44,7 +44,6 @@ use crate::model::repl::ReplLanguage;
 use anyhow::{anyhow, bail};
 use colored::control::SHOULD_COLORIZE;
 use golem_client::model::EnvironmentPluginGrantWithDetails;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::auth::TokenSecret;
@@ -53,6 +52,7 @@ use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::http_api_deployment::{
     HttpApiDeployment, HttpApiDeploymentId, HttpApiDeploymentRevision,
 };
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
