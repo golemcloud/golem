@@ -212,6 +212,13 @@ impl OpenUploadRetryServer {
 pub(crate) async fn start_open_upload_retry_http_server(
     statuses: Vec<Option<u16>>,
 ) -> anyhow::Result<OpenUploadRetryServer> {
+    start_open_upload_retry_http_server_with_truncated_response(statuses, None).await
+}
+
+pub(crate) async fn start_open_upload_retry_http_server_with_truncated_response(
+    statuses: Vec<Option<u16>>,
+    truncated_attempt: Option<usize>,
+) -> anyhow::Result<OpenUploadRetryServer> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -269,6 +276,12 @@ pub(crate) async fn start_open_upload_retry_http_server(
                                     request.extend_from_slice(&buffer[..count]);
                                 };
                                 let headers = String::from_utf8_lossy(&request[..header_end]);
+                                let continue_upload = headers.lines().any(|line| {
+                                    line.split_once(':').is_some_and(|(name, value)| {
+                                        name.eq_ignore_ascii_case("x-test")
+                                            && value.trim() == "continue-after-response"
+                                    })
+                                });
                                 anyhow::ensure!(
                                     !request[chunk_start + chunk_len + 2..]
                                         .windows(5)
@@ -290,22 +303,65 @@ pub(crate) async fn start_open_upload_retry_http_server(
                                     });
                                     requests.len()
                                 };
+                                let mut response_pending = continue_upload
+                                    && statuses.get(attempt - 1) == Some(&Some(200));
                                 if let Some(status) =
                                     statuses.get(attempt - 1).expect("unexpected extra attempt")
                                 {
                                     let response = format!(
                                         "HTTP/1.1 {status} Test\r\nContent-Length: 8\r\n\
-                                 Connection: close\r\n\r\nretry-ok"
+                                 Connection: close\r\n\r\n"
                                     );
                                     stream.write_all(response.as_bytes()).await?;
-                                }
-                                events.send(Ok(attempt))?;
-                                // Do not turn an early response into a transport disconnect.
-                                while let Ok(count) = stream.read(&mut buffer).await {
-                                    if count == 0 {
-                                        break;
+                                    if truncated_attempt != Some(attempt) && !response_pending {
+                                        stream.write_all(b"retry-ok").await?;
                                     }
                                 }
+                                events.send(Ok(attempt))?;
+                                if truncated_attempt == Some(attempt) {
+                                    return anyhow::Ok(());
+                                }
+                                let mut next_chunk = chunk_start + chunk_len + 2;
+                                'chunks: loop {
+                                    let (start, length) = loop {
+                                        if let Some(size_end) = request[next_chunk..]
+                                            .windows(2)
+                                            .position(|bytes| bytes == b"\r\n")
+                                        {
+                                            let length = usize::from_str_radix(
+                                                std::str::from_utf8(
+                                                    &request[next_chunk..next_chunk + size_end],
+                                                )?,
+                                                16,
+                                            )?;
+                                            let start = next_chunk + size_end + 2;
+                                            if request.len() >= start + length + 2 {
+                                                break (start, length);
+                                            }
+                                        }
+                                        match stream.read(&mut buffer).await {
+                                            Ok(0) | Err(_) => break 'chunks,
+                                            Ok(count) => {
+                                                request.extend_from_slice(&buffer[..count])
+                                            }
+                                        }
+                                    };
+                                    if length == 0 {
+                                        break;
+                                    }
+                                    requests.lock().unwrap()[attempt - 1]
+                                        .body
+                                        .extend_from_slice(&request[start..start + length]);
+                                    if response_pending {
+                                        stream.write_all(b"retry-ok").await?;
+                                        response_pending = false;
+                                    }
+                                    next_chunk = start + length + 2;
+                                }
+                                anyhow::ensure!(
+                                    !response_pending,
+                                    "upload did not continue after the response head"
+                                );
                                 anyhow::Ok(())
                             }
                             .await;

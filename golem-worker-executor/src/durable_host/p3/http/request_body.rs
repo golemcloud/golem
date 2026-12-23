@@ -303,7 +303,7 @@ impl DurableRequestBody {
 
     /// Settle accepted recordings without waiting for the writer to close. The
     /// next view replays that prefix, then continues the same live writer.
-    pub(super) async fn prepare_for_status_retry(&self) -> bool {
+    pub(super) async fn prepare_for_retry(&self) -> bool {
         self.recovery.settle_recordings().await;
         let state = self.lock_state();
         state.recording_failed.is_none()
@@ -348,7 +348,7 @@ impl DurableRequestBody {
         state.wake_all();
     }
 
-    /// Drain mode for transport retries and response-resend rebuilds that need a
+    /// Drain mode for transport retries that need a
     /// complete recording: pulls the rest of the guest body without an attempt
     /// demanding it, recording every frame, and resolves once the terminal is known.
     pub(super) async fn drain_to_terminal(&self) -> DurableRequestBodyDrainOutcome {
@@ -2077,7 +2077,7 @@ mod tests {
         durable.abandon_active_live_view();
         assert!(rejected.frame().await.unwrap().is_err());
         {
-            let preparation = durable.prepare_for_status_retry();
+            let preparation = durable.prepare_for_retry();
             tokio::pin!(preparation);
             assert!(futures::poll!(&mut preparation).is_pending());
             oplog.release_uploads(1);
@@ -2231,7 +2231,7 @@ mod tests {
             DurableRequestBodyDrainOutcome::NotReplayable
         ));
         wait_for_recordings(&durable).await;
-        assert!(!durable.prepare_for_status_retry().await);
+        assert!(!durable.prepare_for_retry().await);
 
         let frames = oplog.recorded_frames_for(OplogIndex::INITIAL);
         assert_eq!(frames.len(), 2);
@@ -2263,7 +2263,7 @@ mod tests {
 
         assert!(oplog.recorded_frames_for(OplogIndex::INITIAL).is_empty());
         assert!(!durable.can_replay_after_send_failure());
-        assert!(!durable.prepare_for_status_retry().await);
+        assert!(!durable.prepare_for_retry().await);
         assert!(matches!(
             durable.drain_to_terminal().await,
             DurableRequestBodyDrainOutcome::NotReplayable

@@ -844,7 +844,7 @@ where
                                     .create_interrupt_signal()
                             });
                             let replayable = match select(
-                                Box::pin(physical.body.prepare_for_status_retry()),
+                                Box::pin(physical.body.prepare_for_retry()),
                                 interrupt,
                             )
                             .await

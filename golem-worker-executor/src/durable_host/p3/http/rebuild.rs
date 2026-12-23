@@ -14,8 +14,8 @@
 
 use super::replay::ReplayedRequestBodyDrainReadiness;
 use super::request_body::{
-    DurableRequestBody, DurableRequestBodyDrainOutcome, RecordedRequestBodyTerminal,
-    RequestBodyRecovery, recorded_request_body_replay, scan_recorded_request_body_frames,
+    DurableRequestBody, RecordedRequestBodyTerminal, RequestBodyRecovery,
+    recorded_request_body_replay, scan_recorded_request_body_frames,
 };
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
 use crate::workerctx::WorkerCtx;
@@ -44,10 +44,9 @@ pub(crate) struct P3HttpSendRebuild {
     pub(super) recorded_request_body: OplogIndex,
     /// The live send's in-memory request-body recorder, present only in the
     /// session that performed the send (a replayed response carries `None`).
-    /// A resend in the same session drains and replays through this handle,
-    /// which also covers a recording whose terminal frame has not landed in
-    /// the oplog yet; after a restart the body is reconstructed from the
-    /// recorded frames instead.
+    /// A resend in the same session replays the recorded prefix, then continues
+    /// the live writer through this handle; after a restart the body is
+    /// reconstructed from the recorded frames instead.
     pub(super) durable_body: Option<DurableRequestBody>,
     /// Completion of replay's request-body drain when the recorded frame stream was incomplete at
     /// the send terminal. It proves the final reproduced body length and trailer presence after
@@ -330,26 +329,22 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
         .map(|body| body.recovery.clone())
         .unwrap_or_default();
     let body = if let Some(durable_body) = &rebuild.durable_body {
-        // Same-session resend: drain the guest body to its terminal through
-        // the live recorder (completing a recording whose terminal frame has
-        // not landed yet) and stream the replay view. The previous attempt's
-        // live view may still be registered if its connection was torn down
-        // without dropping the body — abandon it so the drain can proceed.
+        // The guest may keep uploading until it reads the response. Settle the
+        // accepted recordings, then replay the prefix and the same live writer
+        // without waiting for upload EOF.
         durable_body.abandon_active_live_view();
-        let drained = durable_body.drain_to_terminal().await;
+        let replayable = durable_body.prepare_for_retry().await;
         if let Some(error) = recovery.error() {
             return ResendOutcome::RecoveryRequired(error);
         }
-        match drained {
-            DurableRequestBodyDrainOutcome::Replayable => durable_body.replayer().boxed_unsync(),
-            DurableRequestBodyDrainOutcome::NotReplayable => {
-                return ResendOutcome::Refused(
-                    "the request body could not be replayed (guest body error or a \
+        if !replayable {
+            return ResendOutcome::Refused(
+                "the request body could not be replayed (guest body error or a \
                      frame-recording failure)"
-                        .to_string(),
-                );
-            }
+                    .to_string(),
+            );
         }
+        durable_body.replayer().boxed_unsync()
     } else {
         let send_start_index = rebuild.recorded_request_body;
         let oplog = accessor.with(|mut access| {

@@ -24,7 +24,7 @@ use golem_common::model::oplog::payload::{HostRequest, HostRequestP3HttpClientRe
 use golem_common::model::oplog::{
     HostStreamKind, OplogErrorKind, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
 };
-use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
+use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId, RetryConfig};
 use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
 use golem_common::schema::FromSchema;
 use golem_common::serialization::deserialize;
@@ -63,9 +63,81 @@ inherit_test_dep!(Tracing);
 use super::count_oplog_errors_containing;
 use super::http_servers::{
     start_gated_partial_response_http_server, start_open_upload_retry_http_server,
-    start_predicate_http_server, start_status_code_retry_http_server,
-    start_withheld_status_retry_http_server,
+    start_open_upload_retry_http_server_with_truncated_response, start_predicate_http_server,
+    start_status_code_retry_http_server, start_withheld_status_retry_http_server,
 };
+
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn p3_response_retry_continues_after_status_retry_with_request_writer_open(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = start_open_upload_retry_http_server_with_truncated_response(
+        vec![Some(503), Some(200), Some(200)],
+        Some(2),
+    )
+    .await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.retry = RetryConfig {
+                    max_attempts: 2,
+                    min_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    multiplier: 1.0,
+                    max_jitter_factor: None,
+                };
+                config.oplog.max_operations_before_commit = 0;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let agent_id = agent_id!("HttpClient4");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), server.port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &agent_id,
+        "put_with_p3_status_retry_body_open_until_response_read",
+        data_value!(0u64),
+    );
+    tokio::pin!(invocation);
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await;
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?,
+        2,
+        "both the status retry and the response-read retry must be selected"
+    );
+    let result = result
+        .expect("response resend waited for upload EOF while the guest awaited the response")?
+        .into_typed::<String>()?;
+    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
+    assert!(requests.iter().all(|request| {
+        request.idempotency_key.as_ref() == Some(key) && request.body == b"hello"
+    }));
+    Ok(())
+}
 
 #[test]
 #[timeout("60s")]
@@ -95,8 +167,8 @@ async fn p3_status_retry_completes_with_request_writer_open_until_response(
     let invocation = executor.invoke_and_await_agent(
         &component,
         &agent_id,
-        "put_with_p3_status_retry_body_open_until_response_read",
-        data_value!(0u64),
+        "put_with_p3_body_continued_after_response_head",
+        data_value!(),
     );
     tokio::pin!(invocation);
     tokio::select! {
@@ -113,7 +185,7 @@ async fn p3_status_retry_completes_with_request_writer_open_until_response(
             )
         })?
         .into_typed::<String>()?;
-    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    assert_eq!(result, "200 retry-ok transmit=Ok(())");
     {
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -122,8 +194,9 @@ async fn p3_status_retry_completes_with_request_writer_open_until_response(
         for request in requests.iter() {
             assert_eq!(request.idempotency_key.as_ref(), Some(key));
             assert_eq!(request.request_line, "PUT /early-response HTTP/1.1");
-            assert_eq!(request.body, b"hello");
         }
+        assert_eq!(requests[0].body, b"hello");
+        assert_eq!(requests[1].body, b"hello-continued");
     }
     assert_eq!(
         count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?,
@@ -153,18 +226,22 @@ async fn p3_status_retry_keeps_ephemeral_request_writer_open(
         .invoke_and_await_agent(
             &component,
             &agent_id,
-            "put_with_p3_status_retry_body_open_until_response_read",
+            "put_with_p3_body_continued_after_response_head",
             data_value!(server.port),
         )
         .await?
         .into_typed::<String>()?;
-    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    assert_eq!(result, "200 retry-ok transmit=Ok(())");
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
-    assert!(requests.iter().all(|request| {
-        request.idempotency_key.as_ref() == Some(key) && request.body == b"hello"
-    }));
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.idempotency_key.as_ref() == Some(key))
+    );
+    assert_eq!(requests[0].body, b"hello");
+    assert_eq!(requests[1].body, b"hello-continued");
     Ok(())
 }
 
