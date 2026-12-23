@@ -144,9 +144,9 @@ pub trait HeldResources {
     fn bumps(&self) -> u32;
     /// Keeps the scope card that the caller lends to this invocation, and gives whether a scope
     /// card derived from it is permitted during this invocation.
-    fn hold_lent_scope_card(&self) -> Result<bool, String>;
+    async fn hold_lent_scope_card(&self) -> Result<bool, String>;
     /// Whether a scope card derived from the kept lent scope card is permitted.
-    fn derive_from_held_scope_card(&self) -> Result<bool, String>;
+    async fn derive_from_held_scope_card(&self) -> Result<bool, String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -363,14 +363,14 @@ impl HeldResources for HeldResourcesImpl {
     }
 
     async fn hold_golem(&self, resource: String, peer: String) -> Result<(), String> {
-        let agent_id = golem_rust::get_self_metadata().map_err(error)?.agent_id;
+        let agent_id = golem_rust::get_self_metadata().await.map_err(error)?.agent_id;
         let read = GetOplog::new((&agent_id).into(), 1);
-        read.get_next().map_err(error)?;
+        read.get_next().await.map_err(error)?;
         let search = SearchOplog::new((&agent_id).into(), "hold");
-        search.get_next().map_err(error)?;
+        search.get_next().await.map_err(error)?;
         let listing = golem_rust::GetAgents::new("HeldResources", None, false);
-        listing.get_next().map_err(error)?;
-        let promise = golem_rust::get_promise(&golem_rust::create_promise());
+        listing.get_next().await.map_err(error)?;
+        let promise = golem_rust::get_promise(&golem_rust::create_promise().await);
         let span = start_span("held");
         span.set_attribute(
             "kept",
@@ -396,14 +396,15 @@ impl HeldResources for HeldResourcesImpl {
             },
         });
         let mut token = QuotaToken::new(&resource, 10);
-        let reservation = token.reserve(3).map_err(error)?;
+        let reservation = token.reserve(3).await.map_err(error)?;
         let rpc = WasmRpc::upsert(
-            "HeldResources",
+            "HeldResources".to_string(),
             golem_rust::encode_schema_value(&SchemaValue::Record {
                 fields: vec![SchemaValue::String(peer)],
             })
             .map_err(error)?,
         )
+        .await
         .map_err(error)?;
         rpc.invoke_and_await(
             "bump".to_string(),
@@ -498,7 +499,7 @@ impl HeldResources for HeldResourcesImpl {
                 _ => None,
             })
             .ok_or("the agent keeps no quota token")?;
-        let _ = token.reserve(1).map_err(error)?;
+        let _ = token.reserve(1).await.map_err(error)?;
         Ok((
             (started_at.seconds, started_at.nanoseconds) == marks.span_started_at,
             context.trace_id() == marks.trace_id && context.span_id() == marks.span_id,
@@ -516,20 +517,24 @@ impl HeldResources for HeldResourcesImpl {
         self.bumps.get()
     }
 
-    fn hold_lent_scope_card(&self) -> Result<bool, String> {
+    async fn hold_lent_scope_card(&self) -> Result<bool, String> {
         let card = wallet::self_wallet()
+            .await
             .into_iter()
             .find_map(|card| match card {
                 types::WalletCard::Scope(card) => Some(card),
                 _ => None,
             })
             .ok_or("the caller lends no scope card")?;
-        let derivable = derive::derive_scope(&[&card], &[], &[], &[], &[]).is_ok();
+        let derivable =
+            derive::derive_scope(vec![&card], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                .await
+                .is_ok();
         self.keep(Held::ScopeCard(card));
         Ok(derivable)
     }
 
-    fn derive_from_held_scope_card(&self) -> Result<bool, String> {
+    async fn derive_from_held_scope_card(&self) -> Result<bool, String> {
         let held = self.held.borrow();
         let card = held
             .iter()
@@ -538,7 +543,11 @@ impl HeldResources for HeldResourcesImpl {
                 _ => None,
             })
             .ok_or("the agent keeps no scope card")?;
-        Ok(derive::derive_scope(&[card], &[], &[], &[], &[]).is_ok())
+        Ok(
+            derive::derive_scope(vec![card], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                .await
+                .is_ok(),
+        )
     }
 
     fn held(&self) -> u32 {
