@@ -95,22 +95,14 @@ impl McpImportsApi {
         auth: AuthCtx,
         refresh: bool,
     ) -> ApiResult<Json<McpImportTools>> {
-        self.resolver
-            .decide_inspection(environment_id, &auth)
-            .await?;
-        let observation = self
-            .resolver
-            .inspect(
-                McpImportSource {
-                    environment_id,
-                    deployment_revision,
-                    import_index,
-                    upstream_tool_name: String::new(),
-                },
-                auth,
-                refresh,
-            )
-            .await?;
+        let source = McpImportSource {
+            environment_id,
+            deployment_revision,
+            import_index,
+            upstream_tool_name: String::new(),
+        };
+        self.resolver.decide_inspection(&source, &auth).await?;
+        let observation = self.resolver.inspect(source, auth, refresh).await?;
         Ok(Json(McpImportTools {
             environment_id,
             deployment_revision,

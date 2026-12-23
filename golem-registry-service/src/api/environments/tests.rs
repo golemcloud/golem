@@ -381,6 +381,7 @@ async fn a_read_of_a_missing_target_writes_no_audit_record() {
             "components/missing",
             "http-api-deployments/missing.example.com",
             "mcp-deployments/missing.example.com",
+            "mcp-imports/0/tools",
         ] {
             paths.push(format!(
                 "/v1/envs/{environment}/deployments/{revision}/{row}"

@@ -208,17 +208,25 @@ impl McpOAuthService {
         http_policy::decide_preview(auth, &environment, &self.decisions).await
     }
 
-    /// Decides an operator's inspection of the MCP imports of `environment_id` for a REST
-    /// request: one decision with its audit record. The inspection's own policy then makes
-    /// today's checks again without a record, as for the worker service and the periodic
-    /// refresh.
+    /// Decides an operator's inspection of the MCP import `source` for a REST request: one
+    /// decision with its audit record. The inspection's own policy then makes today's checks
+    /// again without a record, as for the worker service and the periodic refresh. A missing
+    /// import is "import not found", with no record for a caller that may inspect it (see
+    /// [`Decisions::for_target`]).
     pub(crate) async fn decide_inspection(
         &self,
-        environment_id: EnvironmentId,
+        source: &McpImportSource,
         auth: &AuthCtx,
     ) -> Result<(), McpOAuthError> {
-        let environment = self.environment(environment_id).await?;
-        http_policy::decide_inspection(auth, &environment, &self.decisions).await
+        let environment = self.environment(source.environment_id).await?;
+        let found = self.deployed_import(source).await?.is_some();
+        http_policy::decide_inspection(auth, &environment, &self.decisions.for_target(found))
+            .await?;
+        if found {
+            Ok(())
+        } else {
+            Err(McpOAuthError::ImportNotFound)
+        }
     }
 
     /// The context of one declared import of a preview, under the preview's `policy`, which
@@ -456,19 +464,29 @@ impl McpOAuthService {
         source: &McpImportSource,
         environment: Environment,
     ) -> Result<ResolvedImport, McpOAuthError> {
-        let state = self
+        let import = self
+            .deployed_import(source)
+            .await?
+            .ok_or(McpOAuthError::ImportNotFound)?;
+        self.resolve_declaration(environment, import).await
+    }
+
+    /// The import `source`, when its deployment and its index exist.
+    async fn deployed_import(
+        &self,
+        source: &McpImportSource,
+    ) -> Result<Option<McpImport>, McpOAuthError> {
+        Ok(self
             .deployments
             .get_tool_deployment_state(source.environment_id.0, source.deployment_revision.into())
             .await?
-            .ok_or(McpOAuthError::ImportNotFound)?;
-        let import = state
-            .mcp_imports
-            .into_iter()
-            .find(|entry| entry.import_index == i64::from(source.import_index))
-            .ok_or(McpOAuthError::ImportNotFound)?
-            .import_config
-            .into_value();
-        self.resolve_declaration(environment, import).await
+            .and_then(|state| {
+                state
+                    .mcp_imports
+                    .into_iter()
+                    .find(|entry| entry.import_index == i64::from(source.import_index))
+            })
+            .map(|entry| entry.import_config.into_value()))
     }
 
     async fn resolve_declaration(

@@ -400,17 +400,17 @@ impl McpImportResolver {
         Ok(())
     }
 
-    /// Decides an operator's inspection of the imports of `environment_id` for a REST request,
-    /// before [`Self::inspect`]: one decision with its audit record. The inspection for the
-    /// worker service and the periodic refresh make today's checks without a record.
+    /// Decides an operator's inspection of the import `source` for a REST request, before
+    /// [`Self::inspect`]: one decision with its audit record. The inspection for the worker
+    /// service and the periodic refresh make today's checks without a record.
     pub async fn decide_inspection(
         &self,
-        environment_id: EnvironmentId,
+        source: &McpImportSource,
         auth: &AuthCtx,
     ) -> Result<(), McpImportResolverError> {
         tokio::time::timeout(
             self.inner.config.operation_timeout,
-            self.oauth.decide_inspection(environment_id, auth),
+            self.oauth.decide_inspection(source, auth),
         )
         .await
         .map_err(|_| McpImportResolverError::Timeout)??;
