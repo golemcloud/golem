@@ -60,7 +60,11 @@ Snapshot: golem.SnapshotPeriodic(30 * time.Second)    // at most once per 30s
 
 ## Step 2a: automatic (default) snapshotting
 
-If you set a policy and do nothing else, the SDK JSON-encodes the state's **exported** fields. Because of the default JSON recovery limitation above, use the custom path below for recovery.
+If you set a policy with `WithKind(golem.SnapshotApplication)` and implement no snapshotter, the SDK JSON-encodes the state's **exported** fields. Without the `application` kind, such an agent takes runtime images, and its save declines, so a manual snapshot-based update fails. Because of the default JSON recovery limitation above, use the custom path below for recovery.
+
+```go
+Snapshot: golem.SnapshotEveryN(1).WithKind(golem.SnapshotApplication),
+```
 
 > **Caveat:** Go reflection cannot see **unexported** fields. The idiomatic private state (e.g. an unexported `count`) is invisible to the default snapshot and would be **dropped**. To capture unexported state, implement `golem.Snapshotter` (Step 2b).
 

@@ -347,6 +347,55 @@ describe("snapshotting", () => {
     }),
   )
 
+  it.effect("resolves a schema snapshot with handwritten strategies to application", () =>
+    Effect.gen(function* () {
+      const schemaSnapshot = (kind?: Snapshot.SnapshotKind) =>
+        Snapshot.define({
+          schema: Schema.Struct({ count: Schema.Number }),
+          policy: Snapshot.policy.everyN(3),
+          ...(kind === undefined ? {} : { kind }),
+        })
+      const implementation = {
+        init: () => Effect.succeed({ count: 0 }),
+        methods: () => ({ ping: () => Effect.void }),
+        snapshot: {
+          save: (state: { readonly count: number }) => Effect.succeed({ count: state.count }),
+          restore: (saved: { readonly count: number }) => Effect.succeed({ count: saved.count }),
+        },
+      }
+      defineAgent({
+        name: "HandwrittenDefineAgent",
+        id: {},
+        snapshotting: schemaSnapshot(),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement(implementation)
+      defineAgent({
+        name: "HandwrittenDefineImageAgent",
+        id: {},
+        snapshotting: schemaSnapshot("runtime-image"),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement(implementation)
+      defineAgent({
+        name: "DirectDefineAgent",
+        id: {},
+        snapshotting: schemaSnapshot(),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement({
+        init: () => Effect.succeed({ count: 0 }),
+        methods: () => ({ ping: () => Effect.void }),
+      })
+      const types = yield* Effect.sync(() => guest.discoverAgentTypes())
+      const kindOf = (name: string) => {
+        const snapshotting = types.find((t) => t.typeName === name)!.snapshotting
+        return snapshotting.tag === "enabled" ? snapshotting.val.kind : undefined
+      }
+      expect(kindOf("HandwrittenDefineAgent")).toBe("application")
+      expect(kindOf("HandwrittenDefineImageAgent")).toBe("runtime-image")
+      expect(kindOf("DirectDefineAgent")).toBe("runtime-image")
+      expect(kindOf("AutoSnapshotCounter")).toBe("runtime-image")
+    }),
+  )
+
   it.effect("agents without `snapshot` keep snapshotting=disabled (regression)", () =>
     Effect.gen(function* () {
       const NoSnapAgent = defineAgent({
