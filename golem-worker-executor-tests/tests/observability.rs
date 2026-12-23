@@ -510,8 +510,14 @@ async fn guest_span_reconstructs_completed_and_incomplete_operations(
                     }),
                 )
                 .await?;
+            // The revert starts the agent, which continues the cut invocation after the `Revert`.
             let reverted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            retained = Some((index, reverted.last().unwrap().oplog_index));
+            let revert = reverted
+                .iter()
+                .rfind(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                .expect("the revert is recorded")
+                .oplog_index;
+            retained = Some((index, revert));
         }
         drop(executor);
 
