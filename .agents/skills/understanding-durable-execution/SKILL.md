@@ -3931,7 +3931,8 @@ each memory against the initial bases (full) or the last full image (a link), co
 that pagemap shows written. A link holds every page that changed since its full image, so a restore
 reads at most two images and decodes each once; the next image is full after
 `runtime_image_links_per_full` links, or when the last link's compressed pages are as large as the
-full image's. An image also holds globals, tables, dropped segments, the GC heap as it is (the capture runs no
+full image's. Each link records its ordinal on the full image, so a restored agent keeps
+the count. An image also holds globals, tables, dropped segments, the GC heap as it is (the capture runs no
 collection: one that the oplog does not record would change how the live heap grows afterwards
 compared with a restore or a replay) with its size and the live set that its last collection
 measured, which decide whether a later allocation collects or grows the heap, the handle tables, host-resource records
