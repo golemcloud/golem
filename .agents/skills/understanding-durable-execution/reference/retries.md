@@ -56,8 +56,9 @@ fallback. P3 HTTP sends, response-body resumption, accessor host calls and await
 (`rpc/invoke_and_await.rs`, which re-sends with the same idempotency key) wait durably; streaming
 RPC and DNS lookups do not. A P3 HTTP send waits durably while its request body can become
 resendable (`may_replay_after_send_failure`): nothing was pulled yet, or every pulled frame is
-recorded. Before it waits, the send drains a body that is still streaming to its terminal. A
-transport retry bounds that drain to one second: a guest writer can wait for the response before
+recorded. For a status retry, the send revokes the rejected attempt and settles accepted frame recordings without waiting for request EOF. The next attempt replays the recorded prefix and continues the same live writer, so a guest can keep its upload open until it reads the response. Durable and ephemeral agents retain the selected retry budget and HTTP key. Recording settlement and backoff observe interruption; a durable interrupted send retains its incomplete `Start` for ordinary reconstruction.
+
+Before a transport retry, the send bounds the body drain to one second: a guest writer can wait for the response before
 closing. If the body stays open, the send first settles accepted frame recordings. A durable
 agent then restarts with its `Start` incomplete. Reconstruction resends the recorded prefix and
 resumes the writer; the already-recorded retry pays for that attempt. An ephemeral agent cannot

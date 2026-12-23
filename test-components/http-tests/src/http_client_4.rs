@@ -248,7 +248,7 @@ impl EphemeralHttpClient4 for EphemeralHttpClient4Impl {
     }
 
     async fn put_with_p3_body_open_until_response_read(&self, port: u16) -> String {
-        do_put_with_p3_body_open_until_response_read(port.to_string()).await
+        do_put_with_p3_body_open_until_response_read(&port.to_string()).await
     }
 }
 
@@ -552,10 +552,8 @@ impl HttpClient4 for HttpClient4Impl {
     }
 
     async fn put_with_p3_body_open_until_response_read(&self) -> String {
-        do_put_with_p3_body_open_until_response_read(
-            std::env::var("PORT").unwrap_or("9999".to_string()),
-        )
-        .await
+        let port = std::env::var("PORT").unwrap_or("9999".to_string());
+        do_put_with_p3_body_open_until_response_read(&port).await
     }
 
     async fn put_with_p3_declared_small_body_open_until_response(&self) -> String {
@@ -1960,7 +1958,7 @@ async fn do_put_with_p3_small_body_open_until_response() -> String {
     (send, hold_body_open).race().await
 }
 
-async fn do_put_with_p3_body_open_until_response_read(port: String) -> String {
+async fn do_put_with_p3_body_open_until_response_read(port: &str) -> String {
     use futures_concurrency::prelude::*;
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::wit_bindgen::StreamResult;

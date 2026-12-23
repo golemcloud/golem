@@ -15,7 +15,7 @@
 use super::InlineRetry;
 use super::count_oplog_errors_containing;
 use super::http_servers::{
-    HeldAttemptServer, StatusRetryServer, WithheldRetryServer, read_request,
+    HeldAttemptServer, OpenUploadRetryServer, StatusRetryServer, WithheldRetryServer, read_request,
 };
 use crate::Tracing;
 use golem_common::model::oplog::OplogErrorKind;
@@ -56,6 +56,242 @@ inherit_test_dep!(Tracing);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_UPLOAD_FAILURE: &str = "injected request-body recording outage";
+
+fn open_upload_retry_overrides() -> TestExecutorOverrides {
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    environment.set_retry_policies(vec![NamedRetryPolicy {
+        name: "open-upload-status".into(),
+        priority: 100,
+        predicate: Predicate::PropEq {
+            property: "status-code".into(),
+            value: PredicateValue::Integer(503),
+        },
+        policy: RetryPolicy::CountBox {
+            max_retries: 2,
+            inner: Box::new(RetryPolicy::Immediate),
+        },
+    }]);
+    TestExecutorOverrides {
+        environment_state_service: Some(environment),
+        ..Default::default()
+    }
+}
+
+#[test]
+#[timeout("60s")]
+async fn p3_status_retry_completes_with_request_writer_open_until_response(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut server = OpenUploadRetryServer::start(vec![Some(503), Some(200)]).await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, open_upload_retry_overrides()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.server.env(), Vec::new())
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "put_with_p3_body_open_until_response_read",
+        data_value!(),
+    );
+    tokio::pin!(invocation);
+    tokio::select! {
+        biased;
+        event = server.accepted() => assert_eq!(event?, 1),
+        result = &mut invocation => panic!("invocation completed before the early 503: {result:?}"),
+    };
+    let result = within(
+        Duration::from_secs(10),
+        "status retry while the guest writer awaits the response",
+        &mut invocation,
+    )
+    .await;
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        1
+    );
+    let result = result??.into_typed::<String>()?;
+    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
+    assert!(!key.is_empty());
+    for request in requests.iter() {
+        assert_eq!(request.idempotency_key.as_ref(), Some(key));
+        assert_eq!(request.request_line, "PUT /early-response HTTP/1.1");
+        assert_eq!(request.body, b"hello");
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn p3_status_retry_keeps_ephemeral_request_writer_open(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = OpenUploadRetryServer::start(vec![Some(503), Some(200)]).await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, open_upload_retry_overrides()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("EphemeralHttpClient4");
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &name,
+            "put_with_p3_body_open_until_response_read",
+            data_value!(server.server.port()),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert!(result.starts_with("200 retry-ok transmit="), "{result}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let key = requests[0].idempotency_key.as_ref().expect("HTTP key");
+    assert!(!key.is_empty());
+    assert!(requests.iter().all(|request| {
+        request.idempotency_key.as_ref() == Some(key) && request.body == b"hello"
+    }));
+    Ok(())
+}
+
+#[test]
+#[timeout("60s")]
+async fn p3_status_retry_exhausts_with_request_writer_open(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = OpenUploadRetryServer::start(vec![Some(503); 3]).await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, open_upload_retry_overrides()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.server.env(), Vec::new())
+        .await?;
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &name,
+            "put_with_p3_body_open_until_response_read",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert!(result.starts_with("503 retry-ok transmit="), "{result}");
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("90s")]
+async fn p3_status_retry_preserves_open_writer_budget_after_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut server =
+        OpenUploadRetryServer::start(vec![Some(503), None, Some(503), Some(503)]).await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, open_upload_retry_overrides()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.server.env(), Vec::new())
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let method = "put_with_p3_body_open_until_response_read";
+    let stored_key = executor
+        .external_invocation_key(&worker.agent_id, &key, method)
+        .await?;
+    executor
+        .invoke_agent_with_key(&component, &name, &key, method, data_value!())
+        .await?;
+    assert_eq!(
+        within(SETTLE_TIMEOUT, "first response", server.accepted()).await??,
+        1
+    );
+    assert_eq!(
+        within(SETTLE_TIMEOUT, "in-flight resend", server.accepted()).await??,
+        2
+    );
+    let before_crash = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let retry = before_crash.iter().find(|entry| matches!(
+        &entry.entry, PublicOplogEntry::Error(params) if params.error.contains("in-function retry")
+    )).expect("the resend must follow a recorded retry").clone();
+
+    executor.simulated_crash(&worker).await?;
+    let result = executor
+        .invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!())
+        .await?
+        .into_typed::<String>()?;
+    assert!(result.starts_with("503 retry-ok transmit="), "{result}");
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        2,
+        "repair must neither reset nor charge the first retry again"
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(oplog.contains(&retry));
+    assert_eq!(oplog.iter().filter(|entry| matches!(
+        &entry.entry, PublicOplogEntry::Start(params) if params.function_name == "http::client::send"
+    )).count(), 1);
+    assert_eq!(oplog.iter().filter(|entry| matches!(
+        &entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
+            if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == stored_key)
+    )).count(), 1);
+    spin_until(SETTLE_TIMEOUT, "settled retry history", || async {
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        Ok(OplogShape::of(&oplog)
+            .ensure_settled()
+            .map_err(|error| error.to_string()))
+    })
+    .await?;
+
+    executor.simulated_crash(&worker).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &name, "stored_full_response", data_value!())
+            .await?
+            .into_typed::<String>()?,
+        "none"
+    );
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "completed history must replay offline");
+    let http_key = requests[0].idempotency_key.as_ref().expect("HTTP key");
+    assert!(!http_key.is_empty());
+    assert!(requests.iter().all(|request| {
+        request.idempotency_key.as_ref() == Some(http_key) && request.body == b"hello"
+    }));
+    Ok(())
+}
 
 #[test]
 #[timeout("2m")]
@@ -1391,7 +1627,7 @@ async fn p3_transport_retry_body_drain_observes_guest_cancellation(
 
 #[test]
 #[timeout("2m")]
-async fn p3_status_retry_body_drain_observes_interrupt(
+async fn p3_status_retry_backoff_observes_interrupt(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
@@ -1402,7 +1638,7 @@ async fn p3_status_retry_body_drain_observes_interrupt(
 
 #[test]
 #[timeout("2m")]
-async fn p3_status_retry_body_drain_observes_guest_cancellation(
+async fn p3_status_retry_backoff_observes_guest_cancellation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
@@ -1460,7 +1696,7 @@ async fn stop_open_retry_body(
                 },
                 policy: RetryPolicy::CountBox {
                     max_retries: 2,
-                    inner: Box::new(RetryPolicy::Immediate),
+                    inner: Box::new(RetryPolicy::Periodic(Duration::from_secs(10))),
                 },
             },
             NamedRetryPolicy {
@@ -1534,7 +1770,7 @@ async fn stop_open_retry_body(
             })
             .ok_or_else(|| "no retry decision recorded".to_string()))
     });
-    // Keep driving the guest while the send is waiting for its open request producer.
+    // Keep driving the guest while the transport drain or status backoff waits.
     let send_start = if guest_cancel {
         let result = within(
             SETTLE_TIMEOUT,
@@ -1572,7 +1808,7 @@ async fn stop_open_retry_body(
     assert_eq!(
         attempts.load(Ordering::SeqCst),
         1,
-        "an unfinished producer cannot be resent"
+        "interruption or cancellation must stop the retry before its next attempt"
     );
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert!(entries.iter().any(|entry| entry.oplog_index == send_start
