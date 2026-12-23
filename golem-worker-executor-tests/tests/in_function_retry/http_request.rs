@@ -1250,6 +1250,33 @@ async fn transport_retry_recovers_with_request_writer_open(
 
 #[test]
 #[tracing::instrument]
+async fn transport_retry_fallback_gives_up_when_status_policy_is_missing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_transport_retry_policy(
+        last_unique_id,
+        deps,
+        http_tests,
+        false,
+        0,
+        NamedRetryPolicy {
+            name: "http-busy".into(),
+            priority: 20,
+            predicate: Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            },
+            policy: RetryPolicy::Immediate,
+        },
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
 async fn transport_retry_matches_compound_body_filter(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -2050,7 +2077,7 @@ async fn check_transport_retry_policy(
                 policy,
                 NamedRetryPolicy {
                     name: "transport-fallback".into(),
-                    priority: 0,
+                    priority: 1,
                     predicate: Predicate::True,
                     policy: RetryPolicy::CountBox {
                         max_retries: fallback_retries,
