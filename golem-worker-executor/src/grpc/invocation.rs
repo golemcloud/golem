@@ -19,6 +19,7 @@ use super::{
 };
 use golem_common::base_model::AgentId;
 use golem_common::base_model::agent::Principal;
+use golem_common::model::AgentFingerprint;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -299,9 +300,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await
     }
 
+    /// Acquires the target of a lookup. With `expected_fingerprint`, only that existing
+    /// incarnation is acquired: a missing agent or another incarnation is `AgentNotFound`, and
+    /// nothing is created.
     pub(super) async fn get_or_create_pending_for_lookup<Req: CanStartWorker>(
         &self,
         request: &Req,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<
         Option<(
             Arc<Worker<Ctx>>,
@@ -311,6 +316,27 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     > {
         let agent_id = request.agent_id()?;
         let environment_id = request.environment_id()?;
+        if expected_fingerprint.is_some() {
+            let owned_agent_id = self
+                .canonicalize_owned_agent_id(&OwnedAgentId::new(environment_id, &agent_id))
+                .await?;
+            self.ensure_worker_belongs_to_this_executor(&agent_id)?;
+            let (worker, response_lease) = Worker::get_exact_existing_suspended_for_response(
+                self,
+                &owned_agent_id,
+                request.principal(),
+                expected_fingerprint,
+            )
+            .await?;
+            if worker.agent_mode() != AgentMode::Ephemeral
+                && worker.pending_startup_attempt().is_none()
+            {
+                // The caller has not bound its task scope yet, so a deletion may already have
+                // stopped this generation's state actor.
+                worker.get_pinned_status().await?;
+            }
+            return Ok(Some((worker, response_lease)));
+        }
         if golem_common::model::agent::OwnerKind::is_reserved_instance_name(&agent_id.agent_id) {
             self.ensure_worker_belongs_to_this_executor(&agent_id)?;
             let owner = OwnedAgentId::new(environment_id, &agent_id);
@@ -324,6 +350,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 self,
                 &owner,
                 request.principal(),
+                None,
             )
             .await
             .map(Some);
@@ -375,6 +402,54 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         )
         .await
         .map(Some)
+    }
+
+    /// Acquires the target of an invocation without starting it. With `expected_fingerprint`,
+    /// only that existing incarnation is acquired: a missing agent or another incarnation is
+    /// `AgentNotFound`, and nothing is created. Without one, the target is created when it does
+    /// not exist.
+    pub(super) async fn get_pending_for_invocation<Req: CanStartWorker>(
+        &self,
+        request: &Req,
+        freshness_disposition: InvocationFreshnessDisposition,
+        expected_fingerprint: Option<AgentFingerprint>,
+    ) -> Result<
+        (
+            Arc<Worker<Ctx>>,
+            Option<Arc<crate::worker::EphemeralResponseLease>>,
+        ),
+        WorkerExecutorError,
+    > {
+        let Some(expected_fingerprint) = expected_fingerprint else {
+            return self
+                .get_or_create_pending_with_freshness(request, freshness_disposition)
+                .await;
+        };
+        if freshness_disposition == InvocationFreshnessDisposition::KnownFresh {
+            return Err(WorkerExecutorError::invalid_request(
+                "KnownFresh cannot be used with an expected agent fingerprint",
+            ));
+        }
+        let agent_id = request.agent_id()?;
+        let owned_agent_id = self
+            .canonicalize_owned_agent_id(&OwnedAgentId::new(request.environment_id()?, &agent_id))
+            .await?;
+        self.ensure_worker_belongs_to_this_executor(&agent_id)?;
+        let (worker, response_lease) = Worker::get_exact_existing_suspended_for_response(
+            self,
+            &owned_agent_id,
+            request.principal(),
+            Some(expected_fingerprint),
+        )
+        .await?;
+        if worker.agent_mode() != AgentMode::Ephemeral && worker.pending_startup_attempt().is_none()
+        {
+            // The caller has not bound its task scope yet, so a deletion may already have
+            // stopped this generation's state actor.
+            let status = worker.get_pinned_status().await?;
+            worker.ensure_pinned_not_failed(&status).await?;
+        }
+        Ok((worker, response_lease))
     }
 
     pub(super) async fn get_or_create_pending_with_freshness<Req: CanStartWorker>(

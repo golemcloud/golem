@@ -40,45 +40,6 @@ pub(super) async fn read_persisted_oplog_entries(
 }
 
 impl OplogReader {
-    pub(super) async fn read(&self, oplog_index: OplogIndex) -> OplogEntry {
-        record_oplog_call("read");
-
-        let buffer_start = self.last_committed_idx.next();
-        if oplog_index >= buffer_start {
-            let offset = u64::from(oplog_index).saturating_sub(u64::from(buffer_start));
-            if let Ok(offset) = usize::try_from(offset)
-                && let Some(entry) = self.buffer.get(offset)
-            {
-                return entry.clone();
-            }
-        }
-
-        let entries: Vec<(u64, OplogEntry)> = {
-            let is = self.indexed_storage.clone();
-            let namespace = self.namespace.clone();
-            let key = self.key.clone();
-            let idx: u64 = oplog_index.into();
-            retry_storage_op(&self.retry_config, "read", &key, || {
-                let is = is.clone();
-                let ns = namespace.clone();
-                let key = key.clone();
-                async move { read_persisted_oplog_entries(is, ns, key, idx, idx).await }
-            })
-            .await
-        };
-
-        entries
-            .into_iter()
-            .next()
-            .map(|(_, entry)| entry)
-            .unwrap_or_else(|| {
-                panic!(
-                    "Missing oplog entry {oplog_index} for {} in indexed storage",
-                    self.key
-                )
-            })
-    }
-
     pub(super) async fn read_source(
         &self,
         oplog_index: OplogIndex,

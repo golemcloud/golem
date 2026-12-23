@@ -1,4 +1,5 @@
 use super::*;
+use golem_common::model::AgentFingerprint;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -67,6 +68,7 @@ impl Rpc for DispatchThenHangRpc {
         agent: &OwnedAgentId,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
@@ -81,7 +83,18 @@ impl Rpc for DispatchThenHangRpc {
         let result = self
             .inner
             .invoke_and_await(
-                agent, key, freshness, method, input, created_by, caller, env, stack, config, auth,
+                agent,
+                key,
+                freshness,
+                expected_callee_fingerprint,
+                method,
+                input,
+                created_by,
+                caller,
+                env,
+                stack,
+                config,
+                auth,
                 card,
             )
             .await;
@@ -96,6 +109,7 @@ impl Rpc for DispatchThenHangRpc {
         agent: &OwnedAgentId,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
@@ -109,7 +123,18 @@ impl Rpc for DispatchThenHangRpc {
         let result = self
             .inner
             .invoke(
-                agent, key, freshness, method, input, created_by, caller, env, stack, config, auth,
+                agent,
+                key,
+                freshness,
+                expected_callee_fingerprint,
+                method,
+                input,
+                created_by,
+                caller,
+                env,
+                stack,
+                config,
+                auth,
             )
             .await;
         if hang {

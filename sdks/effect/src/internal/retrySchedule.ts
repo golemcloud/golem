@@ -365,7 +365,9 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  * - `jitter(f, inner)` → `Schedule.modifyDelay(inner, scale ∈ [1-f, 1+f))`
  * - `filtered-on(pred, inner)` → check the predicate before stepping `inner`
  * - `and-then(a, b)` → `Schedule.andThen(a, b)`
- * - `policy-union(a, b)` → `Schedule.either(a, b)` (continues if either, MIN delay)
+ * - `policy-union(a, b)` → `union(a, b)`: step both branches on every input.
+ *   Predicate rejection skips a branch for that input only. Use the smallest
+ *   active delay; finish when both branches are done.
  * - `policy-intersect(a, b)` → `Schedule.both(a, b)` (continues if both, MAX delay)
  *
  * **Approximations vs. host execution** (the host is the canonical
@@ -411,11 +413,12 @@ export const toSchedule = <In = unknown>(
         let start: number | undefined
         let elapsed = 0
         const step = yield* Schedule.toStep(buildSchedule<In>(raw, 0, props, () => elapsed))
-        return (now: number, input: In) => {
-          start ??= now
-          elapsed = Math.max(elapsed, now - start)
-          return step(now, input)
-        }
+        return (now: number, input: In) =>
+          Effect.suspend(() => {
+            start ??= now
+            elapsed = Math.max(elapsed, now - start)
+            return step(now, input)
+          })
       }),
     )
   })

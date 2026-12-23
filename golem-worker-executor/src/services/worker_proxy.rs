@@ -128,6 +128,7 @@ pub trait WorkerProxy: Send + Sync {
         schedule_at: Option<DateTime<Utc>>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller_agent_id: AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
@@ -498,6 +499,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         schedule_at: Option<DateTime<Utc>>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller_agent_id: AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
@@ -568,6 +570,8 @@ impl WorkerProxy for RemoteWorkerProxy {
                     freshness_disposition: proto_freshness_disposition,
                     config: config.clone().into_iter().map(Into::into).collect(),
                     scope_card: proto_scope_card.clone(),
+                    expected_callee_fingerprint: expected_callee_fingerprint
+                        .map(|fingerprint| fingerprint.0.into()),
                 }))
             })
             .await?
@@ -1047,6 +1051,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                         as i32,
                     config: Vec::new(),
                     scope_card: None,
+                    expected_callee_fingerprint: None,
                 }))
             })
             .await?
@@ -1904,6 +1909,7 @@ mod tests {
                 None,
                 None,
                 InvocationFreshnessDisposition::KnownFresh,
+                None,
                 agent_id.clone(),
                 HashMap::new(),
                 InvocationContextStack::fresh(),
