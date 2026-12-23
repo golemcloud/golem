@@ -17,14 +17,15 @@
 //!
 //! A full image is encoded against the memories right after the core initializer. The initializer
 //! replays the same recorded inputs on every start of the agent, so a restore finds the same
-//! bytes there. A link is encoded against the image before it. Both compare only the pages that
-//! the guest wrote since the instance was created, and a restore writes only the pages that the
-//! chain stores (see [`super::memory`]).
+//! bytes there. A link is encoded against the last full image, so a restore reads at most two
+//! images: the full image and the last link. A link holds every page that changed since the full
+//! image, so links grow; once a link holds as many bytes as its full image, the next image is
+//! full. Both kinds compare only the pages that the guest wrote since the instance was created,
+//! and a restore writes only the pages that the chain stores (see [`super::memory`]).
 
 use super::codec::Decline;
 use super::codec::{
-    HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MemoryDelta, PAGE, RuntimeImage,
-    apply_chain,
+    HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE, RuntimeImage, apply_chain,
 };
 use super::memory::{MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
@@ -39,15 +40,19 @@ use wasmtime::{Memory, StoreContextMut};
 pub struct AgentImages {
     /// The memories right after the core initializer: the base of full images.
     initial: MemoryBases,
-    /// The last image written or restored: the base of the next link.
-    last: Option<LastImage>,
+    /// The last full image written or restored: the base of the next link.
+    last: Option<LastFull>,
 }
 
-struct LastImage {
+struct LastFull {
     index: OplogIndex,
+    /// The memories at the full image.
     bases: MemoryBases,
-    /// Links written on top of the last full image.
+    /// Links written on top of the full image.
     links: u32,
+    /// The compressed page bytes of the full image, and of its last link.
+    full_bytes: usize,
+    link_bytes: usize,
 }
 
 /// A captured image whose record is not written yet.
@@ -55,6 +60,12 @@ pub struct PendingImage {
     pub image: RuntimeImage,
     pub host_handles: Vec<HandleInfo>,
     links: u32,
+}
+
+/// The compressed page bytes of `image`, which decide when a link has grown as large as its full
+/// image.
+fn page_bytes(image: &RuntimeImage) -> usize {
+    image.memories.iter().map(|delta| delta.xored.len()).sum()
 }
 
 /// A restore that succeeded: the host handles the instance held before, which the caller
@@ -96,9 +107,9 @@ impl AgentImages {
         }
     }
 
-    /// Captures `instance`, which must be idle. The image is a link on top of the last image
-    /// while fewer than `links_per_full` links follow the last full image, and a full image
-    /// otherwise. `binding` names what the image restores into.
+    /// Captures `instance`, which must be idle. The image is a link on the last full image while
+    /// fewer than `links_per_full` links follow it and its last link holds fewer page bytes than
+    /// it, and a full image otherwise. `binding` names what the image restores into.
     pub async fn capture<T: Send + 'static>(
         &self,
         store: &mut StoreContextMut<'_, T>,
@@ -107,12 +118,10 @@ impl AgentImages {
         links_per_full: u32,
     ) -> Result<PendingImage, Decline> {
         let captured = state::capture(store, instance).await?;
-        // A restore reads at most `MAX_CHAIN_LEN` images: the full image and its links.
-        let links_per_full = links_per_full.min(MAX_CHAIN_LEN as u32 - 1);
         let link = self
             .last
             .as_ref()
-            .filter(|last| last.links < links_per_full);
+            .filter(|last| last.links < links_per_full && last.link_bytes < last.full_bytes);
         let bases = link.map_or(&self.initial, |last| &last.bases);
         let mut memories = Vec::with_capacity(captured.memories.len());
         for (position, index, memory) in &captured.memories {
@@ -154,8 +163,9 @@ impl AgentImages {
         })
     }
 
-    /// Makes the image of `pending`, whose record is written at `index`, the base of the next
-    /// link. The instance must not have run since the capture.
+    /// Records that the image of `pending` is written at `index`: a full image becomes the base
+    /// of the next link, and a link counts towards the next full image. The instance must not
+    /// have run since the capture.
     pub fn adopt<T: Send + 'static>(
         &mut self,
         store: &mut StoreContextMut<'_, T>,
@@ -163,28 +173,37 @@ impl AgentImages {
         pending: PendingImage,
         index: OplogIndex,
     ) {
-        let mut bases = match pending.image.base {
-            ImageBase::Full => self.initial.clone(),
-            ImageBase::Link { base } => match self.last.take() {
-                Some(last) if last.index == base => last.bases,
-                _ => return,
-            },
-        };
-        for (position, memory_index, memory) in memories(store, instance) {
-            let delta = pending
-                .image
-                .memories
-                .iter()
-                .find(|delta| (delta.instance, delta.index) == (position, memory_index));
-            if let (Some(delta), Some(base)) = (delta, bases.get_mut(position, memory_index)) {
-                base.update(memory.data(&*store), &delta.pages);
+        let bytes = page_bytes(&pending.image);
+        match pending.image.base {
+            ImageBase::Full => {
+                let mut bases = self.initial.clone();
+                for (position, memory_index, memory) in memories(store, instance) {
+                    let delta =
+                        pending.image.memories.iter().find(|delta| {
+                            (delta.instance, delta.index) == (position, memory_index)
+                        });
+                    if let (Some(delta), Some(base)) =
+                        (delta, bases.get_mut(position, memory_index))
+                    {
+                        base.update(memory.data(&*store), &delta.pages);
+                    }
+                }
+                self.last = Some(LastFull {
+                    index,
+                    bases,
+                    links: 0,
+                    full_bytes: bytes,
+                    link_bytes: 0,
+                });
             }
+            ImageBase::Link { base } => match &mut self.last {
+                Some(last) if last.index == base => {
+                    last.links = pending.links;
+                    last.link_bytes = bytes;
+                }
+                _ => self.last = None,
+            },
         }
-        self.last = Some(LastImage {
-            index,
-            bases,
-            links: pending.links,
-        });
     }
 
     /// Restores `chain`, a full image and the links on top of it with the oplog index of each,
@@ -202,8 +221,9 @@ impl AgentImages {
         max_bytes: u64,
     ) -> Result<Result<Restored, BrokenRestore>, ImageMiss> {
         let started = Instant::now();
-        let (last_index, last) = chain
-            .last()
+        let ((full_index, full), (_, last)) = chain
+            .first()
+            .zip(chain.last())
             .ok_or_else(|| ImageMiss::Shape("the image chain is empty".to_string()))?;
         let restored = apply_chain(
             chain,
@@ -225,21 +245,29 @@ impl AgentImages {
         let result = async {
             let started = Instant::now();
             for (position, index, memory) in &live {
-                let (_, written) = restored
+                let (_, restored) = restored
                     .iter()
                     .find(|(key, _)| *key == (*position, *index))
                     .ok_or_else(|| {
                         format!("the image has no memory {index} of core instance {position}")
                     })?;
-                grow_to(store, memory, written.byte_len).await?;
+                grow_to(store, memory, restored.last.byte_len).await?;
                 let data = memory.data_mut(&mut *store);
-                for (page, bytes) in &written.pages {
+                for (page, bytes) in &restored.last.pages {
                     let start = *page as usize * PAGE;
                     data[start..start + PAGE].copy_from_slice(&bytes[..]);
                 }
-                let pages: Vec<u32> = written.pages.keys().copied().collect();
                 if let Some(base) = bases.get_mut(*position, *index) {
-                    base.update(memory.data(&*store), &pages);
+                    // The next link is encoded against the full image. Every page in which the
+                    // full image differs from the fresh memory was written above.
+                    base.insert(
+                        restored.full.byte_len,
+                        restored
+                            .full
+                            .pages
+                            .iter()
+                            .map(|(page, bytes)| (*page, bytes.clone())),
+                    );
                 }
             }
             let write = started.elapsed();
@@ -262,10 +290,12 @@ impl AgentImages {
         .await;
         Ok(match result {
             Ok((dropped, write, state)) => {
-                self.last = Some(LastImage {
-                    index: *last_index,
+                self.last = Some(LastFull {
+                    index: *full_index,
                     bases,
                     links: (chain.len() - 1) as u32,
+                    full_bytes: page_bytes(full),
+                    link_bytes: if chain.len() > 1 { page_bytes(last) } else { 0 },
                 });
                 Ok(Restored {
                     dropped,

@@ -98,6 +98,13 @@ impl MemoryBase {
         }
     }
 
+    /// Makes this base hold `pages`, the bytes at those pages of a memory of `byte_len` bytes,
+    /// whose length it takes. Each other page must already hold the bytes of that memory.
+    pub fn insert(&mut self, byte_len: usize, pages: impl IntoIterator<Item = (u32, Arc<Page>)>) {
+        self.byte_len = byte_len;
+        self.pages.extend(pages);
+    }
+
     /// The pages of `current`, the live memory this base was made from, that may differ from this
     /// base, or `None` for every page.
     pub fn candidates(&self, current: &[u8]) -> Option<Vec<u32>> {

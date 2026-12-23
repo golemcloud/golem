@@ -3843,9 +3843,11 @@ creation holds the image's bytes (zeros outside the image) in the live memory an
 the agent; a memory that Wasmtime initialized by writes instead lists those pages as written. Where pagemap cannot be read, a base is a
 copy of the whole memory and a capture compares every page.
 `take_guest_snapshot` captures the idle instance in place of the save hook: XORed page deltas of
-each memory against the initial bases (full) or the previous image (a link, at most
-`runtime_image_links_per_full` in a row and never more than 255), comparing only pages that pagemap
-shows written, plus globals, tables, dropped segments, the GC heap as it is (the capture runs no
+each memory against the initial bases (full) or the last full image (a link), comparing only pages
+that pagemap shows written. A link holds every page that changed since its full image, so a restore
+reads at most two images and decodes each once; the next image is full after
+`runtime_image_links_per_full` links, or when the last link's compressed pages are as large as the
+full image's. An image also holds globals, tables, dropped segments, the GC heap as it is (the capture runs no
 collection: one that the oplog does not record would change how the live heap grows afterwards
 compared with a restore or a replay) with its size and the live set that its last collection
 measured, which decide whether a later allocation collects or grows the heap, the handle tables, host-resource records
@@ -3857,9 +3859,10 @@ successful restore writes it back). Other agent-wide state needs no field: secre
 resolved names, wallet cards and revoked cards come from the status or the `Snapshot` entry, and
 the scope identities are host-internal. A new host call that sets agent-wide state without such a
 source must add a field. A
-declined capture takes no snapshot this interval. The image becomes the base of the next link only
-after its record commits; the base then copies the image's changed pages. A start that selects an
-image record reads the chain back to its full image (at most 256 entries), checks each payload
+declined capture takes no snapshot this interval. A full image becomes the base of the next links
+only after its record commits; the base then copies the image's changed pages. A start that selects an
+image record reads the entry chain back to its full image (the reader accepts at most 256 entries),
+downloads the payloads concurrently, checks each payload
 against its own entry's digest and the binding, and restores it in place of `load-snapshot`: it
 writes only the final bytes of each page that an image of the chain stores, so its cost follows
 the stored pages, not the memory's size. A transient oplog read or a payload store failure
