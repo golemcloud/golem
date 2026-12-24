@@ -190,8 +190,9 @@ pub enum EvaluationError {
 /// own cards (its wallet, its initial card and its creation cards), then the presented tokens
 /// and the courtesy cards, then the invocation wallet. Every card of that group that covers the
 /// part supports it, so a card of a later group never restricts what an issued card inherits
-/// for a part that an earlier group covers. The invocation wallet is observed only when a part
-/// needs it. An error in any step denies.
+/// for a part that an earlier group covers. The own cards and the presented cards are matched
+/// for every part, so that an error in either group denies. The invocation wallet is observed
+/// only when a part needs it. An error in any step denies.
 pub fn evaluate<'a>(
     check: &Check<'a>,
     directory: &dyn Directory,
@@ -251,8 +252,8 @@ fn try_evaluate<'a>(
         let part = &check.parts[index];
         let request = request_grant(part, recipient.clone())?;
         let withheld = check.principal.is_none() && withheld_from_anonymous(part.verb);
-        let mut cover = |candidates: &[Candidate<'a>]| -> Result<bool, EvaluationError> {
-            let mut covered = false;
+        let cover = |candidates: &[Candidate<'a>]| -> Result<Vec<Support<'a>>, EvaluationError> {
+            let mut covering = Vec::new();
             for candidate in candidates {
                 if withheld && candidate.provenance == Provenance::Courtesy {
                     continue;
@@ -265,27 +266,35 @@ fn try_evaluate<'a>(
                     directory,
                     observations,
                 )? {
-                    covered = true;
-                    let support = Support {
+                    covering.push(Support {
                         card: candidate.card,
                         token: match candidate.provenance {
                             Provenance::Token(token) => Some(token),
                             _ => None,
                         },
-                    };
-                    if !supports.contains(&support) {
-                        supports.push(support);
-                    }
+                    });
                 }
             }
-            Ok(covered)
+            Ok(covering)
         };
-        let covered = cover(&own)? || cover(&presented)? || {
+        let by_own = cover(&own)?;
+        let by_presented = cover(&presented)?;
+        let covering = if !by_own.is_empty() {
+            by_own
+        } else if !by_presented.is_empty() {
+            by_presented
+        } else {
             if lent.is_none() {
                 lent = Some(usable_lent(check, observations)?);
             }
             cover(lent.as_deref().unwrap_or_default())?
         };
+        let covered = !covering.is_empty();
+        for support in covering {
+            if !supports.contains(&support) {
+                supports.push(support);
+            }
+        }
         let mut capped = true;
         for limit in check.limits {
             capped &= allowed_by(

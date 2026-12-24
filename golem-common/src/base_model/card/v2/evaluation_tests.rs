@@ -1824,6 +1824,52 @@ fn own_cards_support_a_part_before_presented_tokens_and_courtesy_cards() {
     };
     assert_eq!(issue_on(&candidates), Ok(vec![]));
     assert_eq!(issue_on(&presented), Err(CreationError::SessionBoundToken));
+
+    // Every presented card is still matched, so an error in its match denies, also where an
+    // own card covers the part.
+    let (named, other) = (
+        CardId::Stored(Uuid::from_u128(600)),
+        CardId::Stored(Uuid::from_u128(601)),
+    );
+    let revoke = |id: &CardId| format!("card(/acme/customer-1) @ * : revoke : {id}");
+    let own_revoker = w.card(4, &[&revoke(&named)], &[]);
+    let shared_revoker = w.card(5, &[&revoke(&other)], &[]);
+    let revoker_token = token_for(&shared_revoker, 2);
+    let candidates = [
+        Candidate {
+            card: &shared_revoker,
+            provenance: Provenance::Token(&revoker_token),
+        },
+        wallet(&own_revoker),
+    ];
+    let revoke_named = [Part {
+        verb: verb(Class::Card, "revoke"),
+        target: PartTarget::Account(customer()),
+        resource: ResourcePattern::Card(named.clone()),
+    }];
+    let revoke_with = |facts: &Facts| {
+        run(
+            &w,
+            facts,
+            Some(&person),
+            &candidates,
+            &[],
+            &revoke_named,
+            request(None),
+        )
+    };
+    assert!(matches!(
+        revoke_with(&facts),
+        Evaluation::Deny(Refusal::Error(EvaluationError::Observation(_)))
+    ));
+    let known = Facts {
+        card_ancestors: vec![(named.clone(), vec![other.clone()])],
+        ..Facts::of(&w)
+    };
+    assert_eq!(
+        support_ids(&revoke_with(&known)),
+        vec![(own_revoker.id.clone(), None)]
+    );
 }
 
 #[test]
