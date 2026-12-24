@@ -8,7 +8,8 @@ let loadCalls = 0;
 
 type State = { value: number };
 
-// A counter that leaves the snapshot policy and the snapshot kind to the server.
+// A counter that leaves the snapshot policy to the server. Its custom hooks would select
+// application snapshots, so it declares the runtime image kind.
 defineAgent({
   name: "EffectImageProbe",
   id: { name: Schema.String },
@@ -19,6 +20,7 @@ defineAgent({
   snapshotting: Snapshot.define({
     schema: Schema.Struct({ value: Schema.Number }),
     policy: Snapshot.policy.default,
+    kind: "runtime-image",
   }),
 }).implement<State>({
   init: () =>

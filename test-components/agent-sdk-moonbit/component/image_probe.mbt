@@ -8,8 +8,9 @@ let image_probe_constructor_calls : Ref[Int32] = { val: 0, }
 let image_probe_load_calls : Ref[Int32] = { val: 0, }
 
 ///|
-/// A counter that leaves the snapshot policy and the snapshot kind to the server.
-#derive.agent(snapshotting="default")
+/// A counter that leaves the snapshot policy to the server. Its custom hooks would select
+/// application snapshots, so it declares the runtime image kind.
+#derive.agent(snapshotting="default", snapshot_kind="runtime-image")
 struct ImageProbe {
   mut value : UInt64
 }

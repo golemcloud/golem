@@ -387,8 +387,7 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
         if let Some(url) = url {
             restored.open_reader(url.clone()).await;
             if url.contains("load_writer=true") {
-                let writer =
-                    writer_of(url.clone(), "snapshot-load", restored.auth.as_ref()).await;
+                let writer = writer_of(url.clone(), "snapshot-load", restored.auth.as_ref()).await;
                 restored
                     .load_observations
                     .push("reader and writer constructed".into());
@@ -435,6 +434,45 @@ async fn read_json_reader(stream: &wire::DurableStreamReader) -> Result<Vec<Stri
         .into_iter()
         .map(|value| value.get().to_string())
         .collect())
+}
+
+/// The reader and the writer of `AuthenticatedDurableStreams` in an agent whose periodic
+/// snapshots are runtime images, so a restart restores them from the image.
+#[agent_definition(serial = true, snapshotting = "enabled", snapshot_kind = "runtime-image")]
+pub trait ImageDurableStreams {
+    fn new(id: String, #[agent_config] config: Config<AuthConfig>) -> Self;
+    async fn open_reader(&mut self, url: String);
+    async fn read_open_reader(&mut self) -> Result<Vec<String>, String>;
+    /// Keeps a writer of `url` with the bearer secret, for repeated appends.
+    async fn keep_writer(&mut self, url: String);
+    /// Appends `item` with the kept writer, at the next sequence of the writer, and gives the
+    /// next offset.
+    async fn append_kept_writer(&mut self, item: String) -> Result<Option<String>, String>;
+}
+
+struct ImageDurableStreamsImpl(AuthenticatedDurableStreamsImpl);
+
+#[agent_implementation]
+impl ImageDurableStreams for ImageDurableStreamsImpl {
+    fn new(id: String, #[agent_config] config: Config<AuthConfig>) -> Self {
+        Self(<AuthenticatedDurableStreamsImpl as AuthenticatedDurableStreams>::new(id, config))
+    }
+
+    async fn open_reader(&mut self, url: String) {
+        AuthenticatedDurableStreams::open_reader(&mut self.0, url).await
+    }
+
+    async fn read_open_reader(&mut self) -> Result<Vec<String>, String> {
+        AuthenticatedDurableStreams::read_open_reader(&mut self.0).await
+    }
+
+    async fn keep_writer(&mut self, url: String) {
+        AuthenticatedDurableStreams::keep_writer(&mut self.0, url).await
+    }
+
+    async fn append_kept_writer(&mut self, item: String) -> Result<Option<String>, String> {
+        AuthenticatedDurableStreams::append_kept_writer(&mut self.0, item).await
+    }
 }
 
 /// A JSON writer of `url` with `auth`, as `producer` at epoch 0.
