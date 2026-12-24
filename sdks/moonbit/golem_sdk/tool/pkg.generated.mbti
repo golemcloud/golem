@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/tool"
 
 import {
@@ -200,9 +200,7 @@ pub impl @schema.IntoSchema for ProcessExitStatus
 pub impl @schema.IntoWire for ProcessExitStatus
 pub impl @schema.WireSchema for ProcessExitStatus
 
-pub struct ProviderOutput {
-  // private fields
-}
+type ProviderOutput
 pub fn ProviderOutput::drop(Self) -> Unit
 pub async fn ProviderOutput::fail(Self, @tool-core.ToolStreamError) -> Unit
 pub async fn ProviderOutput::finish(Self) -> Unit
