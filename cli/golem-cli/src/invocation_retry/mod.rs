@@ -500,11 +500,17 @@ fn method_parameters(function_input: &TypedSchemaValue) -> Result<SchemaValue, U
         PublicMethodInput::PublicJson(raw) => {
             let json: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|error| Unretryable::Request(error.to_string()))?;
-            let streamed = has_stream_reference(&json);
+            let mut found = Found::default();
+            found.visit_json(&json);
             match serde_json::from_value::<ExternalSchemaValue>(json) {
-                Ok(value) => (value.into_inner(), streamed),
-                Err(_) if streamed => return Err(Unretryable::StreamInput),
-                Err(error) => return Err(Unretryable::Request(error.to_string())),
+                Ok(value) => (value.into_inner(), found.streams),
+                // A stream reference fails the decoding before it reaches the other values, so
+                // the refusal comes from the values in the JSON.
+                Err(error) => {
+                    return Err(found
+                        .refusal()
+                        .unwrap_or_else(|| Unretryable::Request(error.to_string())));
+                }
             }
         }
     };
@@ -513,18 +519,6 @@ fn method_parameters(function_input: &TypedSchemaValue) -> Result<SchemaValue, U
         return Err(Unretryable::StreamInput);
     }
     Ok(value)
-}
-
-/// Whether public JSON input refers to a stream, as `{"kind": "stream", ...}`.
-fn has_stream_reference(json: &serde_json::Value) -> bool {
-    match json {
-        serde_json::Value::Object(object) => {
-            object.get("kind").and_then(serde_json::Value::as_str) == Some("stream")
-                || object.values().any(has_stream_reference)
-        }
-        serde_json::Value::Array(values) => values.iter().any(has_stream_reference),
-        _ => false,
-    }
 }
 
 /// Refuses a request with values that its record does not keep. The public oplog keeps a
@@ -536,15 +530,7 @@ fn has_stream_reference(json: &serde_json::Value) -> bool {
 fn check_values(value: &SchemaValue) -> Result<(), Unretryable> {
     let mut found = Found::default();
     found.visit(value);
-    if found.cards {
-        Err(Unretryable::Cards)
-    } else if found.host_values {
-        Err(Unretryable::HostValues)
-    } else if found.streams {
-        Err(Unretryable::StreamInput)
-    } else {
-        Ok(())
-    }
+    found.refusal().map_or(Ok(()), Err)
 }
 
 #[derive(Default)]
@@ -555,10 +541,51 @@ struct Found {
 }
 
 impl Found {
+    fn refusal(&self) -> Option<Unretryable> {
+        if self.cards {
+            Some(Unretryable::Cards)
+        } else if self.host_values {
+            Some(Unretryable::HostValues)
+        } else if self.streams {
+            Some(Unretryable::StreamInput)
+        } else {
+            None
+        }
+    }
+
     fn kind(&mut self, kind: HostManagedKind) {
         match kind {
             HostManagedKind::PermissionCard => self.cards = true,
             HostManagedKind::Secret | HostManagedKind::QuotaToken => self.host_values = true,
+        }
+    }
+
+    fn placeholder(&mut self, text: &str) {
+        for kind in [
+            HostManagedKind::PermissionCard,
+            HostManagedKind::Secret,
+            HostManagedKind::QuotaToken,
+        ] {
+            if text == kind.redacted_placeholder() {
+                self.kind(kind);
+            }
+        }
+    }
+
+    /// Visits public JSON input, which refers to a stream as `{"kind": "stream", ...}`.
+    fn visit_json(&mut self, json: &serde_json::Value) {
+        match json {
+            serde_json::Value::String(text) => self.placeholder(text),
+            serde_json::Value::Object(object) => {
+                if object.get("kind").and_then(serde_json::Value::as_str) == Some("stream") {
+                    self.streams = true;
+                }
+                object.values().for_each(|value| self.visit_json(value));
+            }
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| self.visit_json(value))
+            }
+            _ => {}
         }
     }
 
@@ -568,17 +595,7 @@ impl Found {
             return;
         }
         match value {
-            SchemaValue::String(text) => {
-                for kind in [
-                    HostManagedKind::PermissionCard,
-                    HostManagedKind::Secret,
-                    HostManagedKind::QuotaToken,
-                ] {
-                    if text == kind.redacted_placeholder() {
-                        self.kind(kind);
-                    }
-                }
-            }
+            SchemaValue::String(text) => self.placeholder(text),
             SchemaValue::Stream(_) => self.streams = true,
             SchemaValue::Record { fields } => fields.iter().for_each(|field| self.visit(field)),
             SchemaValue::Tuple { elements }
