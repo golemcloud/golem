@@ -780,9 +780,10 @@ async fn a_request_with_public_json_stream_inputs_needs_stream_input() {
     ));
 }
 
+/// Public JSON with a stream reference does not decode, so the retry finds its card in the JSON.
 #[test]
 async fn cards_come_before_stream_inputs() {
-    let streamed = PublicMethodInput::Native {
+    let native_input = PublicMethodInput::Native {
         value: record(vec![
             SchemaValue::U32(0),
             placeholder(HostManagedKind::PermissionCard),
@@ -792,11 +793,18 @@ async fn cards_come_before_stream_inputs() {
     }
     .into_typed_schema_value()
     .unwrap();
-    let server = Server::with_start(0, streamed);
-    assert!(matches!(
-        server.refusal().await,
-        RetryError::NeedsCards { .. }
+    let json_input = public_json(&format!(
+        r#"{{"kind":"record","value":{{"fields":[{{"kind":"stream","value":{{"provisionalRef":"00000000-0000-4000-8000-000000000011"}}}},{{"kind":"string","value":"{}"}}]}}}}"#,
+        HostManagedKind::PermissionCard.redacted_placeholder()
     ));
+    for (form, streamed) in [("native", native_input), ("public JSON", json_input)] {
+        let server = Server::with_start(0, streamed);
+        let refusal = server.refusal().await;
+        assert!(
+            matches!(refusal, RetryError::NeedsCards { .. }),
+            "{form}: {refusal:?}"
+        );
+    }
 }
 
 #[test]
