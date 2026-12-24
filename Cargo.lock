@@ -4633,6 +4633,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "stacker",
  "test-r",
  "thiserror 2.0.21",
  "url",
