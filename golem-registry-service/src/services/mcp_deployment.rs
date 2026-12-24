@@ -24,13 +24,12 @@ use crate::repo::model::audit::DeletableRevisionAuditFields;
 use crate::repo::model::mcp_deployment::{
     McpDeploymentAuthExtRevisionRecord, McpDeploymentRepoError, McpDeploymentRevisionRecord,
 };
-use crate::services::decision::{
-    Decisions, environment_target, environment_target_of, hide_refusal, refused_check,
-};
+use crate::services::decision::{Decisions, environment_target_of, hide_refusal, refused_check};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::authority::{
-    CatalogOperation, Operation, OperationShapeError, Resource, Target,
+    CatalogOperation, EnvironmentTarget, McpDeploymentTarget, Operation, OperationShapeError,
+    Resource, Target,
 };
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
@@ -103,13 +102,22 @@ pub(super) fn mcp_deployment_check(
     })
 }
 
-/// The environment of the MCP deployment of `record`, as the target of a part.
-fn environment_target_of_record(record: &McpDeploymentAuthExtRevisionRecord) -> Target {
-    environment_target(
-        AccountId(record.owner_account_id),
-        ApplicationId(record.application_id),
-        EnvironmentId(record.deployment.environment_id),
-    )
+/// The target of a part with `resource` on the MCP deployment of `record`. A part on one
+/// revision names the deployment, so that the same revision of two deployments gives two
+/// targets. Every other part names the deployment's domain as its resource, in the environment.
+fn target_of_record(record: &McpDeploymentAuthExtRevisionRecord, resource: &Resource) -> Target {
+    let environment = EnvironmentTarget {
+        account_id: AccountId(record.owner_account_id),
+        application_id: ApplicationId(record.application_id),
+        environment_id: EnvironmentId(record.deployment.environment_id),
+    };
+    match resource {
+        Resource::Revision(_) => Target::McpDeployment(McpDeploymentTarget {
+            environment,
+            domain: Domain(record.deployment.domain.clone()),
+        }),
+        _ => Target::Environment(environment),
+    }
 }
 
 fn environment_owner_from_deployment(
@@ -216,12 +224,9 @@ impl McpDeploymentService {
         let checks = std::iter::once(view.clone())
             .chain(verb.map(|verb| mcp_deployment_check(owner, Some(&domain), verb)))
             .collect();
+        let target = target_of_record(record, &resource);
         self.decisions
-            .decide_checks(
-                auth,
-                Operation::single(operation, resource, environment_target_of_record(record)),
-                checks,
-            )
+            .decide_checks(auth, Operation::single(operation, resource, target), checks)
             .await
             .map_err(|error| {
                 hide_refusal(error, &view, || {

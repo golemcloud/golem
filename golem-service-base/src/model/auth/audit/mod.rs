@@ -984,6 +984,21 @@ impl From<&Target> for AuditTarget {
                 &component.environment,
                 AuditTarget::new(TargetKind::Component, component.component_name.to_string()),
             ),
+            Target::HttpApiDeployment(deployment) => Self::in_environment(
+                &deployment.environment,
+                AuditTarget::new(TargetKind::HttpApiDeployment, deployment.domain.to_string()),
+            ),
+            Target::McpDeployment(deployment) => Self::in_environment(
+                &deployment.environment,
+                AuditTarget::new(TargetKind::McpDeployment, deployment.domain.to_string()),
+            ),
+            Target::ResourceDefinition(definition) => Self::in_environment(
+                &definition.environment,
+                AuditTarget::new(
+                    TargetKind::ResourceDefinition,
+                    definition.resource_name.to_string(),
+                ),
+            ),
         }
     }
 }
@@ -1004,5 +1019,8 @@ fn target_kind_label(kind: TargetKind) -> &'static str {
         TargetKind::Environment => "environment",
         TargetKind::AgentType => "agent-type",
         TargetKind::Component => "component",
+        TargetKind::HttpApiDeployment => "http-api-deployment",
+        TargetKind::McpDeployment => "mcp-deployment",
+        TargetKind::ResourceDefinition => "resource-definition",
     }
 }

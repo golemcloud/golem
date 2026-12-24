@@ -321,7 +321,7 @@ pub(crate) fn test_decisions() -> Decisions {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_target, application_target, component_target, environment_target,
+        account_target, application_target, component_target, environment_of, environment_target,
         environment_target_of,
     };
     use crate::services::{
@@ -334,8 +334,8 @@ mod tests {
     use golem_common::model::application::{ApplicationId, ApplicationName};
     use golem_common::model::auth::TokenId;
     use golem_common::model::authority::{
-        CatalogOperation, Operation, OperationPart, OperationShapeError, Resource, ResourceKind,
-        TargetKind,
+        CatalogOperation, HttpApiDeploymentTarget, McpDeploymentTarget, Operation, OperationPart,
+        OperationShapeError, Resource, ResourceDefinitionTarget, ResourceKind, Target, TargetKind,
     };
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
     use golem_common::model::card::{
@@ -618,6 +618,24 @@ mod tests {
                     TargetKind::Environment => environment_target_of(environment),
                     TargetKind::Component => {
                         component_target(environment, &ComponentName("shop".to_string()))
+                    }
+                    TargetKind::HttpApiDeployment => {
+                        Target::HttpApiDeployment(HttpApiDeploymentTarget {
+                            environment: environment_of(environment),
+                            domain: Domain("api.shop.test".to_string()),
+                        })
+                    }
+                    TargetKind::McpDeployment => Target::McpDeployment(McpDeploymentTarget {
+                        environment: environment_of(environment),
+                        domain: Domain("mcp.shop.test".to_string()),
+                    }),
+                    TargetKind::ResourceDefinition => {
+                        Target::ResourceDefinition(ResourceDefinitionTarget {
+                            environment: environment_of(environment),
+                            resource_name: golem_common::model::quota::ResourceName(
+                                "requests".to_string(),
+                            ),
+                        })
                     }
                     other => panic!("{}: no sample target of kind {other:?}", name.name()),
                 };

@@ -21,12 +21,13 @@ use crate::repo::model::resource_definition::{
     ResourceDefinitionRepoError, ResourceDefinitionRevisionRecord,
 };
 use crate::repo::resource_definition::ResourceDefinitionRepo;
-use crate::services::decision::{
-    Decisions, environment_target, environment_target_of, hide_refusal, refused_check,
-};
+use crate::services::decision::{Decisions, environment_target_of, hide_refusal, refused_check};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationId, ApplicationName};
-use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
+use golem_common::model::authority::{
+    CatalogOperation, EnvironmentTarget, Operation, OperationShapeError, Resource,
+    ResourceDefinitionTarget, Target,
+};
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
     ClassPermissionTarget, EnvironmentResourceDefinitionName,
@@ -505,11 +506,20 @@ impl ResourceDefinitionService {
         let checks = std::iter::once(view.clone())
             .chain(verb.map(|verb| resource_definition_check(owner, Some(&name), verb)))
             .collect();
-        let target = environment_target(
-            AccountId(record.owner_account_id),
-            ApplicationId(record.application_id),
-            EnvironmentId(record.resource_definition.environment_id),
-        );
+        let environment = EnvironmentTarget {
+            account_id: AccountId(record.owner_account_id),
+            application_id: ApplicationId(record.application_id),
+            environment_id: EnvironmentId(record.resource_definition.environment_id),
+        };
+        // A part on one revision names the definition, so that the same revision of two
+        // definitions gives two targets. Every other part names the definition as its resource.
+        let target = match resource {
+            Resource::Revision(_) => Target::ResourceDefinition(ResourceDefinitionTarget {
+                environment,
+                resource_name: name.clone(),
+            }),
+            _ => Target::Environment(environment),
+        };
         self.decisions
             .decide_checks(auth, Operation::single(operation, resource, target), checks)
             .await

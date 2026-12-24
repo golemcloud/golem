@@ -699,8 +699,9 @@ catalog! {
     ViewHttpApiDeployment("view-http-api-deployment") => [
         (Verb::Environment(EnvironmentVerb::ViewDeployment), Name, [Environment]),
     ],
+    /// One revision of an HTTP API deployment; the resource is the revision.
     ViewHttpApiDeploymentRevision("view-http-api-deployment-revision") => [
-        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [Environment]),
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [HttpApiDeployment]),
     ],
     /// Each row decided as `view-http-api-deployment`.
     ListHttpApiDeployments("list-http-api-deployments") => [
@@ -720,8 +721,9 @@ catalog! {
     ViewMcpDeployment("view-mcp-deployment") => [
         (Verb::Environment(EnvironmentVerb::ViewDeployment), Name, [Environment]),
     ],
+    /// One revision of an MCP deployment; the resource is the revision.
     ViewMcpDeploymentRevision("view-mcp-deployment-revision") => [
-        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [Environment]),
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [McpDeployment]),
     ],
     /// Each row decided as `view-mcp-deployment`.
     ListMcpDeployments("list-mcp-deployments") => [
@@ -759,8 +761,9 @@ catalog! {
     ViewResourceDefinition("view-resource-definition") => [
         (Verb::Quota(QuotaVerb::View), Name, [Environment]),
     ],
+    /// One revision of a resource definition; the resource is the revision.
     ViewResourceDefinitionRevision("view-resource-definition-revision") => [
-        (Verb::Quota(QuotaVerb::View), Revision, [Environment]),
+        (Verb::Quota(QuotaVerb::View), Revision, [ResourceDefinition]),
     ],
     /// Each row decided as `view-resource-definition`.
     ListResourceDefinitions("list-resource-definitions") => [

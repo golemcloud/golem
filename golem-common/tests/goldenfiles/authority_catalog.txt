@@ -192,13 +192,13 @@ view-host-registration: environment.domain-registration : view [name] @ environm
 delete-host-registration: environment.domain-registration : delete [name] @ environment
 list-host-registrations: environment.domain-registration : view [all] @ environment ; rows view-host-registration
 view-http-api-deployment: environment : view-deployment [name] @ environment
-view-http-api-deployment-revision: environment : view-deployment [revision] @ environment
+view-http-api-deployment-revision: environment : view-deployment [revision] @ http-api-deployment
 list-http-api-deployments: environment : view-deployment [all] @ environment ; rows view-http-api-deployment
 create-http-api-deployment: environment : deploy [name] @ environment
 update-http-api-deployment: environment : deploy [name] @ environment
 delete-http-api-deployment: environment : deploy [name] @ environment
 view-mcp-deployment: environment : view-deployment [name] @ environment
-view-mcp-deployment-revision: environment : view-deployment [revision] @ environment
+view-mcp-deployment-revision: environment : view-deployment [revision] @ mcp-deployment
 list-mcp-deployments: environment : view-deployment [all] @ environment ; rows view-mcp-deployment
 create-mcp-deployment: environment : deploy [name] @ environment
 update-mcp-deployment: environment : deploy [name] @ environment
@@ -209,7 +209,7 @@ update-permission-share: account.permission-share : update [name] @ account
 delete-permission-share: account.permission-share : delete [name] @ account
 list-permission-shares: account.permission-share : view [all] @ account ; rows view-permission-share
 view-resource-definition: quota : view [name] @ environment
-view-resource-definition-revision: quota : view [revision] @ environment
+view-resource-definition-revision: quota : view [revision] @ resource-definition
 list-resource-definitions: quota : view [all] @ environment ; rows view-resource-definition
 create-resource-definition: quota : create [name] @ environment
 update-resource-definition: quota : update [name] @ environment
