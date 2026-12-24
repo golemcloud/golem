@@ -674,11 +674,11 @@ fn to_registry_invalidation_event(
 /// of frames, so a client that falls behind makes the server wait.
 ///
 /// When a renewal or a heartbeat finds the committed number below the last sent event, the
-/// journal moved back under an open stream, and the server ends the stream with `ABORTED`. The
-/// client then opens again with its cursor, which is beyond the committed number, and reloads.
-/// Event numbers alone cannot show a restore after which the journal committed past the sent
-/// events again, so every subscribing service must restart after a restore of the registry
-/// database.
+/// journal moved back under an open stream. The server then sends `ReloadRequired` and ends the
+/// stream with `ABORTED`. A client that could not apply the reload before the stream ended opens
+/// again without a cursor, so it reloads whatever the numbers are. Event numbers alone cannot
+/// show a restore after which the journal committed past the sent events again, so every
+/// subscribing service must restart after a restore of the registry database.
 pub fn serve_registry_subscription<R>(
     repo: Arc<dyn RegistryChangeRepo>,
     notifier: &dyn RegistryChangeNotifier,
@@ -873,8 +873,8 @@ impl Subscription {
         }
     }
 
-    /// Reads the journal numbers, and ends the stream when the journal moved back behind the
-    /// sent events.
+    /// Reads the journal numbers. When the journal moved back behind the sent events, it requires
+    /// a reload and ends the stream.
     async fn watermark(&self) -> Result<RegistryChangeWatermark, Stop> {
         let watermark = self.repo.get_watermark().await?;
         if watermark.committed < self.sent {
@@ -883,6 +883,12 @@ impl Subscription {
                 committed_event_id = watermark.committed.0,
                 "Registry change journal moved back behind the sent events, ending the subscription"
             );
+            self.send(registry_subscription_response::Frame::ReloadRequired(
+                RegistryReloadRequired {
+                    committed_event_id: watermark.committed.0 as u64,
+                },
+            ))
+            .await?;
             return Err(Stop::Failed(tonic::Status::aborted(
                 "the registry change journal moved back behind the sent events",
             )));
@@ -1660,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    async fn serve_ends_the_stream_when_a_renewal_finds_the_journal_moved_back() {
+    async fn serve_requires_a_reload_when_a_renewal_finds_the_journal_moved_back() {
         let repo = Arc::new(MockRegistryChangeRepo::new());
         for id in 1..=3 {
             repo.push(make_deployment_change_event(id));
@@ -1671,6 +1677,7 @@ mod tests {
         repo.set_latest_event_id_override(ChangeEventId(1));
         server.renew(1, 3);
 
+        assert_eq!(server.frames(1).await, vec!["reload 1"]);
         assert_eq!(
             server.next().await.unwrap_err().code(),
             tonic::Code::Aborted
@@ -1678,7 +1685,7 @@ mod tests {
     }
 
     #[test]
-    async fn serve_ends_the_stream_when_a_heartbeat_finds_the_journal_moved_back() {
+    async fn serve_requires_a_reload_when_a_heartbeat_finds_the_journal_moved_back() {
         let repo = Arc::new(MockRegistryChangeRepo::new());
         for id in 1..=3 {
             repo.push(make_deployment_change_event(id));
@@ -1688,13 +1695,17 @@ mod tests {
 
         repo.set_latest_event_id_override(ChangeEventId(1));
 
-        let status = loop {
-            match server.next().await {
-                Ok(frame) => assert_eq!(describe(frame), "heartbeat 3 fence 0"),
-                Err(status) => break status,
+        let reload = loop {
+            let frame = describe(server.next().await.unwrap());
+            if frame != "heartbeat 3 fence 0" {
+                break frame;
             }
         };
-        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(reload, "reload 1");
+        assert_eq!(
+            server.next().await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
     }
 
     #[test]

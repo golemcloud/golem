@@ -22,8 +22,9 @@
 //!
 //! The loop reconnects with its applied cursor after any gap in the stream, and the registry then
 //! replays the missing events or requires a reload. A handler failure drops the cursor, so the
-//! next connection starts with a reload. A lost connection alone does not close the gate: the
-//! lease still bounds it, and the deadline task closes it at expiry.
+//! next connection starts with a reload. So does a stream that ends while a required reload waits
+//! behind the event in application. A lost connection alone does not close the gate: the lease
+//! still bounds it, and the deadline task closes it at expiry.
 
 use crate::clients::registry::{
     RegistryInvalidationEventSubscriberConfig, RegistryInvalidationHandler, RegistryServiceError,
@@ -251,10 +252,18 @@ impl Session {
             }
         }
 
+        let reload_waits = self
+            .queue
+            .iter()
+            .any(|work| matches!(work, Work::Reload(_)));
         self.queue.clear();
         if let Some(in_flight) = self.in_flight.take() {
             let (through, result) = in_flight.await;
             let _ = self.on_applied(through, result).await;
+        }
+        if reload_waits {
+            // The cursor of the event in application does not cover the required reload.
+            self.applied = None;
         }
         true
     }
@@ -929,5 +938,51 @@ mod tests {
             &format!("event {OPEN_GATE}")
         );
         assert!(harness.connections.try_recv().is_err());
+    }
+
+    #[test]
+    async fn a_stream_that_ends_before_a_required_reload_reloads_on_the_next_connection() {
+        let mut harness = Harness::start();
+        let frames = harness.fresh_at_zero().await;
+        harness
+            .handler
+            .gate
+            .acquire_many(OPEN_GATE)
+            .await
+            .unwrap()
+            .forget();
+        let before = harness.received.load(Ordering::SeqCst);
+
+        // Event 1 waits in its application, and the reload waits behind it.
+        frames.send(Ok(event(1))).unwrap();
+        frames.send(Ok(reload(5))).unwrap();
+        frames
+            .send(Err(RegistryServiceError::internal_client_error(
+                "the registry change journal moved back",
+            )))
+            .unwrap();
+        harness
+            .until(|h| h.received.load(Ordering::SeqCst) - before == 3)
+            .await;
+        assert!(!harness.freshness.is_current());
+        harness.handler.gate.add_permits(1);
+
+        harness.connection().await;
+        let reopened = loop {
+            match harness.request().await {
+                RegistrySubscriptionRequest::Renew { .. } => {}
+                open => break open,
+            }
+        };
+        assert_eq!(
+            reopened,
+            RegistrySubscriptionRequest::Open {
+                last_applied_event_id: None
+            }
+        );
+        assert_eq!(
+            *harness.handler.applied.lock().unwrap(),
+            vec!["reload 0", "event 1"]
+        );
     }
 }
