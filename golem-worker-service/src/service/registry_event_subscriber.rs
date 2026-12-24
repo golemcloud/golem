@@ -260,7 +260,7 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
     async fn on_reload(&self, through_event_id: u64) -> anyhow::Result<()> {
         warn!(
             through_event_id,
-            "Registry requires a reload, flushing all caches"
+            "Registry requires a reload, flushing all caches and closing all agent connections"
         );
         self.component_service.invalidate_current().await;
         self.mcp_capability_lookup.invalidate_all().await;
@@ -268,6 +268,7 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
         self.agent_resolution_cache.clear().await;
         self.agent_types.clear().await;
         self.auth_service.clear_all_caches().await;
+        self.connections.close_all().await;
         Ok(())
     }
 }
@@ -1176,5 +1177,68 @@ mod tests {
                 "{event_name} closed an unrelated connection"
             );
         }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn a_reload_returns_only_after_every_connection_stopped() {
+        use crate::service::connection_registry::tests::current_registry;
+        use golem_common::model::auth::TokenId;
+        use golem_common::model::card::v2::CardId;
+        use uuid::Uuid;
+
+        let mut handler = handler(Arc::new(TestRegistry::new(vec![], None)));
+        let connections = Arc::new(current_registry().await);
+        handler.connections = connections.clone();
+        let handler = Arc::new(handler);
+
+        let by_card = connections
+            .register(
+                connections.generation(),
+                &[CardId::Stored(Uuid::from_u128(1))],
+                &[],
+                None,
+            )
+            .unwrap();
+        let by_token = connections
+            .register(
+                connections.generation(),
+                &[],
+                &[],
+                Some(TokenId(Uuid::from_u128(2))),
+            )
+            .unwrap();
+        let in_authorization = connections.generation();
+
+        let reloaded = tokio::spawn({
+            let handler = handler.clone();
+            async move { handler.on_reload(7).await }
+        });
+        for registration in [&by_card, &by_token] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                registration.cancellation().cancelled(),
+            )
+            .await
+            .expect("the reload closes every connection");
+        }
+        drop(by_card);
+        tokio::task::yield_now().await;
+        assert!(
+            !reloaded.is_finished(),
+            "the reload waits until every connection stopped"
+        );
+        drop(by_token);
+        tokio::time::timeout(Duration::from_secs(5), reloaded)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            connections
+                .register(in_authorization, &[], &[], None)
+                .is_err(),
+            "an authorization from before the reload does not register"
+        );
     }
 }

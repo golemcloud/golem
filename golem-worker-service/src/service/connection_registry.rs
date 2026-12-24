@@ -163,6 +163,24 @@ impl ConnectionRegistry {
         self.close(Admission::AccountToken(token_id)).await
     }
 
+    /// Closes every connection, and returns when all of them stopped serving. A reload calls it,
+    /// because a reload does not show which cards or tokens the registry removed.
+    pub async fn close_all(&self) {
+        let stopped: Vec<_> = {
+            let mut connections = self.connections.lock().unwrap();
+            connections.removals += 1;
+            connections
+                .by_id
+                .values()
+                .map(|connection| {
+                    connection.cancel.cancel();
+                    connection.stopped.clone()
+                })
+                .collect()
+        };
+        join_all(stopped).await;
+    }
+
     /// Cancels every connection that `admission` admitted, and returns when all of them stopped
     /// serving. Two removals that match one connection both wait for its single stop.
     async fn close(&self, admission: Admission) {
