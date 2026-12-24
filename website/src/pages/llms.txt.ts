@@ -15,6 +15,7 @@ These guides target Golem 1.6.5. Use \`golem actor\` and \`golem function\` for 
 
 ## Start here
 
+- [Golem Cloud agent skill](${origin}${urls.skill}): Build for Golem, test locally and deploy to managed Golem Cloud.
 - [How Golem works](${learn}/what-is-golem): Trace a request from a browser to an actor and back.
 - [Quickstart](${urls.quickstart}): Run a counter locally and recover its state after a restart.
 - [Build a spending tracker](${urls.tracker}): Build a TypeScript app, block an upload and update code without losing transactions.

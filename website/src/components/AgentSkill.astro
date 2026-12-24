@@ -1,0 +1,304 @@
+---
+import { Image } from "astro:assets";
+import graduate from "../assets/logo/golem-graduate.png";
+import { urls } from "../data/site";
+---
+
+<a
+  class="teach"
+  href={urls.skill}
+  download="SKILL.md"
+  aria-haspopup="dialog"
+  aria-controls="agent-skill"
+>
+  <Image src={graduate} alt="" width={120} format="webp" quality={95} loading="eager" />
+  <span>Teach your agent<span class="outcome"> to deploy</span></span>
+</a>
+<dialog
+  data-pagefind-ignore
+  id="agent-skill"
+  aria-labelledby="skill-title"
+  aria-describedby="skill-intro"
+>
+  <form method="dialog">
+    <button aria-label="Close" class="close">
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+        <path d="M4 4l12 12M4 16L16 4" fill="none" stroke="currentColor" stroke-width="1.6"></path>
+      </svg>
+    </button>
+  </form>
+  <div class="intro">
+    <p class="label">Agent skill</p>
+    <h2 id="skill-title">Teach your agent to deploy on Golem Cloud.</h2>
+    <p id="skill-intro">
+      Paste this skill into a chat or save it in your project. It shows your coding agent how to
+      build with actors and functions, test locally and deploy.
+    </p>
+  </div>
+  <div class="actions">
+    <button type="button" class="button orange" id="copy-skill" disabled>
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 20 20"
+        aria-hidden="true"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+      >
+        <rect x="7" y="7" width="11" height="11" rx="2"></rect>
+        <path d="M4.5 13H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v.5"></path>
+      </svg>
+      <span>Copy skill</span>
+    </button>
+    <a class="button outline" href={urls.skill} download="SKILL.md">
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 20 20"
+        aria-hidden="true"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+      >
+        <path d="M10 2v11m-5-5 5 5 5-5M2 13v4h16v-4"></path>
+      </svg>
+      Download SKILL.md
+    </a>
+  </div>
+  <p role="status" id="skill-status"></p>
+  <details>
+    <summary>Install in a project</summary>
+    <p>Save the downloaded file at the path for your coding agent.</p>
+    <dl>
+      <dt>Codex</dt>
+      <dd>.agents/skills/deploy-to-golem-cloud/SKILL.md</dd>
+      <dt>Claude Code</dt>
+      <dd>.claude/skills/deploy-to-golem-cloud/SKILL.md</dd>
+    </dl>
+  </details>
+  <details id="skill-preview" hidden>
+    <summary>Read SKILL.md</summary>
+    <pre tabindex="0" aria-label="Skill source"></pre>
+  </details>
+</dialog>
+
+<script>
+  const trigger = document.querySelector<HTMLAnchorElement>(".teach")!;
+  const dialog = document.querySelector<HTMLDialogElement>("#agent-skill")!;
+  const copy = dialog.querySelector<HTMLButtonElement>("#copy-skill")!;
+  const label = copy.querySelector("span")!;
+  const preview = dialog.querySelector<HTMLDetailsElement>("#skill-preview")!;
+  const source = preview.querySelector("pre")!;
+  const status = dialog.querySelector<HTMLElement>("#skill-status")!;
+
+  trigger.addEventListener("click", async (event) => {
+    if (!dialog.showModal || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+      return;
+    event.preventDefault();
+    dialog.showModal();
+    dialog.scrollTop = 0;
+    if (!copy.disabled) return;
+    status.textContent = "Loading skill…";
+    try {
+      const response = await fetch(trigger.href);
+      if (!response.ok) throw new Error();
+      const text = await response.text();
+      if (!text.startsWith("---\nname: deploy-to-golem-cloud")) throw new Error();
+      source.textContent = text;
+      preview.hidden = false;
+      copy.disabled = false;
+      status.textContent = "";
+    } catch {
+      status.textContent = "Couldn’t load the skill. Download SKILL.md instead.";
+    }
+  });
+  dialog.addEventListener("close", () => {
+    label.textContent = "Copy skill";
+    status.textContent = "";
+    dialog.querySelectorAll("details").forEach((row) => (row.open = false));
+  });
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (
+      event.clientX < r.left ||
+      event.clientX > r.right ||
+      event.clientY < r.top ||
+      event.clientY > r.bottom
+    )
+      dialog.close();
+  });
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(source.textContent!);
+      label.textContent = "Copied!";
+      status.textContent = "Paste it into your agent’s chat.";
+    } catch {
+      preview.open = true;
+      source.focus();
+      window.getSelection()?.selectAllChildren(source);
+      status.textContent = "Copy the selected text or download SKILL.md.";
+    }
+  });
+</script>
+
+<style>
+  .teach {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 44px;
+    padding: 0 13px 0 7px;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    font-size: 14px;
+    white-space: nowrap;
+    background: var(--paper);
+  }
+  .teach:hover {
+    border-color: var(--ember);
+  }
+  .teach img {
+    width: 38px;
+    height: auto;
+  }
+  :global(html:has(#agent-skill[open])) {
+    overflow: hidden;
+  }
+  dialog {
+    margin: auto;
+    width: min(540px, 100% - 24px);
+    max-width: none;
+    max-height: calc(100dvh - 32px);
+    overscroll-behavior: contain;
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    border-radius: 12px;
+    font-size: 16px;
+    font-weight: 400;
+    padding: clamp(20px, 5vw, 36px);
+  }
+  dialog::backdrop {
+    background: rgb(33 31 25 / 46%);
+  }
+  .close {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+  }
+  .close:hover,
+  summary:hover {
+    color: var(--ember);
+  }
+  .label {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    color: var(--ink);
+    font: 500 12px/1.5 var(--font-mono);
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+  }
+  .label::before {
+    content: "";
+    width: 10px;
+    height: 10px;
+    background: var(--orange);
+  }
+  h2 {
+    margin: 20px 0 14px;
+    font-size: clamp(30px, 6vw, 42px);
+    line-height: 1.05;
+    letter-spacing: -0.055em;
+    font-weight: 500;
+    text-wrap: balance;
+  }
+  .actions {
+    display: grid;
+    grid-template-columns: 1fr 1.35fr;
+    gap: 10px;
+    margin-top: 24px;
+  }
+  dialog .button {
+    gap: 9px;
+    height: 48px;
+    padding-inline: 10px;
+    font-size: 15px;
+  }
+  dialog .button span {
+    font: inherit;
+  }
+  button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  #skill-status {
+    min-height: 34px;
+    padding-top: 5px;
+    font-size: 14px;
+  }
+  details {
+    border-top: 1px solid var(--rule);
+    font-size: 15px;
+  }
+  summary {
+    padding: 12px 0;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  dt {
+    margin-top: 12px;
+    font-weight: 550;
+  }
+  dd {
+    font: 13px/1.6 var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+  dl {
+    padding-bottom: 20px;
+  }
+  pre {
+    color: var(--paper);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 42dvh;
+    font-size: 13px;
+  }
+  @media (max-width: 1239px) {
+    .outcome {
+      display: none;
+    }
+  }
+  @media (max-width: 500px) {
+    .actions {
+      grid-template-columns: 1fr;
+    }
+    .teach {
+      padding-inline: 3px 8px;
+      gap: 5px;
+      font-size: 13px;
+    }
+    .teach img {
+      width: 34px;
+    }
+    #skill-status {
+      min-height: 28px;
+    }
+  }
+  @media (max-width: 355px) {
+    .teach {
+      padding-inline: 2px 6px;
+      gap: 2px;
+      font-size: 12px;
+    }
+    .teach img {
+      width: 28px;
+    }
+  }
+</style>
