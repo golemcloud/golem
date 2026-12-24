@@ -34,7 +34,7 @@ use golem_common::model::application::ApplicationId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::quota::ResourceDefinitionId;
 use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc};
 
 /// The most events one journal read returns. A reader that receives a full page reads again
 /// after the last event of the page.
@@ -48,13 +48,6 @@ pub trait RegistryChangeNotifier: Send + Sync {
 
     /// Get a new broadcast receiver for subscribing to live events.
     fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent>;
-
-    /// Get a receiver that changes whenever the notifier may have missed events that the journal
-    /// no longer holds. Subscribers that keep state derived from events must reset it. The
-    /// default receiver never changes: its sender is already closed.
-    fn subscribe_resyncs(&self) -> watch::Receiver<u64> {
-        watch::channel(0).1
-    }
 
     /// Start any background tasks needed by this implementation (e.g., PgListener
     /// or local signal processing worker).
@@ -76,10 +69,6 @@ where
 
     fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent> {
         (**self).subscribe()
-    }
-
-    fn subscribe_resyncs(&self) -> watch::Receiver<u64> {
-        (**self).subscribe_resyncs()
     }
 
     fn start_background_tasks(
@@ -225,12 +214,10 @@ impl RegistryChangeNotifier for SqliteRegistryChangeNotifier {
 /// External signal calls are ignored for Postgres.
 ///
 /// Notifications sent while the listener connection is down are lost, so the listener replays
-/// the outbox from its cursor after every reconnect. When the outbox no longer holds every
-/// event after the cursor, the notifier signals a resync before it broadcasts the replayed
-/// events.
+/// the outbox from its cursor after every reconnect. The broadcast only wakes the
+/// subscriptions: each one reads the journal from its own cursor, so it finds a gap itself.
 pub struct PostgresRegistryChangeNotifier {
     sender: broadcast::Sender<RegistryChangeEvent>,
-    resyncs: Arc<watch::Sender<u64>>,
     repo: Arc<dyn RegistryChangeRepo>,
     connect_url: String,
 }
@@ -252,34 +239,24 @@ impl PostgresRegistryChangeNotifier {
         );
         Self {
             sender,
-            resyncs: Arc::new(watch::channel(0).0),
             repo,
             connect_url,
         }
     }
 }
 
-/// Broadcasts the outbox events after `last_processed_event_id` and advances it. Signals a
-/// resync first when the outbox has no event directly after the cursor although newer events
-/// exist. When the first read is empty but the latest event id is past the cursor, it reads the
-/// events again, so events that committed between the two reads are broadcast; the cursor moves
-/// to the latest id without broadcasting only when the outbox no longer holds any event after
-/// the cursor.
+/// Broadcasts the outbox events after `last_processed_event_id` and advances it. When the first
+/// read is empty but the latest event id is past the cursor, it reads the events again, so
+/// events that committed between the two reads are broadcast; the cursor moves to the latest id
+/// without broadcasting only when the outbox no longer holds any event after the cursor.
 ///
 /// Event writers take the next event id from the journal state row in their transaction, so
 /// events commit in event id order and a rollback leaves no gap. A gap therefore means that
-/// retention cleanup removed events the cursor had not seen. A loss that this check does not
-/// detect is bounded by the cache's maximum age.
-///
-/// After a lost connection (`reconnected`), an outbox with no event after the cursor cannot
-/// show that nothing was missed: retention cleanup may have removed the events of the outage,
-/// and with them every newer event id. The notifier then signals a resync too.
+/// retention cleanup removed events the cursor had not seen.
 async fn catch_up(
     repo: &dyn RegistryChangeRepo,
     sender: &broadcast::Sender<RegistryChangeEvent>,
-    resyncs: &watch::Sender<u64>,
     last_processed_event_id: &mut ChangeEventId,
-    reconnected: bool,
 ) -> golem_service_base::repo::RepoResult<()> {
     let mut events = repo
         .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
@@ -308,18 +285,11 @@ async fn catch_up(
         tracing::info!(
             last_processed_event_id = last_processed_event_id.0,
             first_available_event_id = first_available.0,
-            "Registry change journal has a gap after the cursor, signalling resync"
+            "Registry change journal has a gap after the cursor"
         );
-        resyncs.send_modify(|generation| *generation += 1);
         if events.is_empty() {
             *last_processed_event_id = first_available;
         }
-    } else if reconnected && events.is_empty() {
-        tracing::info!(
-            last_processed_event_id = last_processed_event_id.0,
-            "Registry change journal has no event after the cursor after a reconnect, signalling resync"
-        );
-        resyncs.send_modify(|generation| *generation += 1);
     }
     loop {
         let full_page = events.len() == EVENTS_PER_PAGE as usize;
@@ -345,10 +315,6 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
         self.sender.subscribe()
     }
 
-    fn subscribe_resyncs(&self) -> watch::Receiver<u64> {
-        self.resyncs.subscribe()
-    }
-
     fn start_background_tasks(
         &self,
         join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
@@ -356,11 +322,9 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
         let connect_url = self.connect_url.clone();
         let repo = self.repo.clone();
         let sender = self.sender.clone();
-        let resyncs = self.resyncs.clone();
 
         join_set.spawn(async move {
             let mut last_processed_event_id = ChangeEventId(0);
-            let mut connected_before = false;
             let mut backoff = std::time::Duration::from_millis(100);
             let max_backoff = std::time::Duration::from_secs(30);
 
@@ -381,14 +345,8 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
 
                         // Catch up on any events that were written while we were disconnected
                         // or before this listener was started.
-                        if let Err(e) = catch_up(
-                            repo.as_ref(),
-                            &sender,
-                            &resyncs,
-                            &mut last_processed_event_id,
-                            connected_before,
-                        )
-                        .await
+                        if let Err(e) =
+                            catch_up(repo.as_ref(), &sender, &mut last_processed_event_id).await
                         {
                             tracing::warn!(
                                 "Failed to catch up on events after connect: {e}, reconnecting"
@@ -397,7 +355,6 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
                             backoff = (backoff * 2).min(max_backoff);
                             continue;
                         }
-                        connected_before = true;
 
                         loop {
                             // `try_recv` returns `Ok(None)` once it has replaced a lost
@@ -409,9 +366,7 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
                                     if let Err(e) = catch_up(
                                         repo.as_ref(),
                                         &sender,
-                                        &resyncs,
                                         &mut last_processed_event_id,
-                                        false,
                                     )
                                     .await
                                     {
@@ -425,9 +380,7 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
                                     if let Err(e) = catch_up(
                                         repo.as_ref(),
                                         &sender,
-                                        &resyncs,
                                         &mut last_processed_event_id,
-                                        true,
                                     )
                                     .await
                                     {
@@ -1093,12 +1046,9 @@ mod tests {
             make_deployment_change_event(12),
         ];
         let (sender, mut rx) = broadcast::channel(16);
-        let resyncs = watch::channel(0u64).0;
         let mut cursor = ChangeEventId(10);
 
-        catch_up(&repo, &sender, &resyncs, &mut cursor, false)
-            .await
-            .unwrap();
+        catch_up(&repo, &sender, &mut cursor).await.unwrap();
 
         let mut delivered = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -1106,7 +1056,6 @@ mod tests {
         }
         assert_eq!(delivered, vec![11, 12]);
         assert_eq!(cursor, ChangeEventId(12));
-        assert_eq!(*resyncs.borrow(), 0);
     }
 
     #[test]
@@ -1115,16 +1064,12 @@ mod tests {
         // Retention removed everything after the cursor; 12 is the latest id the journal reports.
         repo.set_latest_event_id_override(ChangeEventId(12));
         let (sender, mut rx) = broadcast::channel(16);
-        let resyncs = watch::channel(0u64).0;
         let mut cursor = ChangeEventId(10);
 
-        catch_up(&repo, &sender, &resyncs, &mut cursor, false)
-            .await
-            .unwrap();
+        catch_up(&repo, &sender, &mut cursor).await.unwrap();
 
         assert!(rx.try_recv().is_err());
         assert_eq!(cursor, ChangeEventId(12));
-        assert_eq!(*resyncs.borrow(), 1);
     }
 
     // ── Mock repo ──
