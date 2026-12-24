@@ -132,11 +132,9 @@ pub struct InvocationRetry<'a, I, W, A> {
 
 /// The request that a retry sends again.
 #[derive(Debug, Clone, PartialEq)]
-enum RetryRequest {
-    Method {
-        method: String,
-        parameters: SchemaValue,
-    },
+struct RetryRequest {
+    method: String,
+    parameters: SchemaValue,
 }
 
 /// The incarnation of the agent that owns the original, from its `Create` entry.
@@ -199,21 +197,17 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
             Unretryable::StreamInput => RetryError::NeedsStreamInput { invocation_id },
             Unretryable::HostedTool => RetryError::HostedToolUnsupported { invocation_id },
         })?;
-        match request {
-            RetryRequest::Method { method, parameters } => {
-                self.refuse_original_key(original, agent_id, &method, idempotency_key)
-                    .await?;
-                self.retry_method(
-                    original,
-                    agent_id,
-                    &incarnation,
-                    method,
-                    parameters,
-                    idempotency_key,
-                )
-                .await
-            }
-        }
+        self.refuse_original_key(original, agent_id, &request.method, idempotency_key)
+            .await?;
+        self.retry_method(
+            original,
+            agent_id,
+            &incarnation,
+            request.method,
+            request.parameters,
+            idempotency_key,
+        )
+        .await
     }
 
     async fn retry_method(
@@ -481,7 +475,7 @@ enum Unretryable {
 /// The request that a retry of the recorded invocation sends.
 fn retry_request(recorded: &PublicAgentInvocation) -> Result<RetryRequest, Unretryable> {
     match recorded {
-        PublicAgentInvocation::AgentMethodInvocation(params) => Ok(RetryRequest::Method {
+        PublicAgentInvocation::AgentMethodInvocation(params) => Ok(RetryRequest {
             method: params.method_name.clone(),
             parameters: method_parameters(&params.function_input)?,
         }),
