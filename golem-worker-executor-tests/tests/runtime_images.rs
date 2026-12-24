@@ -809,7 +809,7 @@ async fn an_effect_agent_restarts_from_its_last_runtime_image_and_replays_only_t
 }
 
 /// The scenario of [`a_restart_restores_the_last_runtime_image_and_replays_only_the_tail`] on
-/// the TypeScript SDK's `SnapshotMismatchAgent`. Its `add` returns `approx`, the sum of the
+/// the TypeScript SDK's `ImageSnapshotMismatchAgent`. Its `add` returns `approx`, the sum of the
 /// lengths of the added strings. Its custom `load` sets `approx` to the length of the items'
 /// JSON instead, and its `init` sets it to 0, so `approx` after the restart shows whether
 /// either of them ran.
@@ -823,7 +823,7 @@ async fn a_typescript_agent_restarts_from_its_last_runtime_image_and_replays_onl
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_sdk_image_fixture(deps, last_unique_id, agent_sdk_ts).await?;
-    let agent_id = agent_key!("SnapshotMismatchAgent", "image");
+    let agent_id = agent_key!("ImageSnapshotMismatchAgent", "image");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -859,7 +859,7 @@ async fn a_typescript_agent_restarts_from_its_last_runtime_image_and_replays_onl
 }
 
 /// The scenario of [`a_restart_restores_the_last_runtime_image_and_replays_only_the_tail`] on
-/// the Go SDK's `SnapAgent`. Its constructor sets `origin` to `constructed;`, and its restore
+/// the Go SDK's `ImageSnapAgent`. Its constructor sets `origin` to `constructed;`, and its restore
 /// hook, which the SDK's load-snapshot runs, appends `restored`. A second constructor would
 /// reset the counter.
 #[test]
@@ -872,7 +872,7 @@ async fn a_go_agent_restarts_from_its_last_runtime_image_and_replays_only_the_ta
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_sdk_image_fixture(deps, last_unique_id, agent_sdk_go).await?;
-    let agent_id = agent_key!("SnapAgent", "image");
+    let agent_id = agent_key!("ImageSnapAgent", "image");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -2411,7 +2411,7 @@ async fn restores_the_authenticated_durable_streams(
         .component_dep(&context.default_environment_id, external_durable_streams)
         .store()
         .await?;
-    let agent = agent_key!("AuthenticatedDurableStreams", "image-restart");
+    let agent = agent_key!("ImageDurableStreams", "image-restart");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     executor
         .invoke_and_await_agent(
