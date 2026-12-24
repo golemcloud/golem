@@ -15806,6 +15806,16 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             })
             .collect::<Vec<_>>();
         assert_eq!(snapshot.mcp_imports, expected);
+        for (index, import) in expected.iter().enumerate() {
+            assert_eq!(
+                deps.full_deployment_repo
+                    .get_deployment_mcp_import(environment_id, revision, index as i64)
+                    .await
+                    .unwrap()
+                    .map(|record| record.import_config.into_value()),
+                Some(import.clone())
+            );
+        }
         let serialized = desert_rust::serialize_to_byte_vec(snapshot).unwrap();
         for secret in [b"private-token".as_slice(), b"private-password".as_slice()] {
             assert!(
@@ -15844,6 +15854,19 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         assert!(
             deps.full_deployment_repo
                 .get_deployment_mcp_import_credential(env, revision, index)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for (env, revision, index) in [
+        (environment_id, 1, 12),
+        (environment_id, 999, 0),
+        (new_repo_uuid(), 1, 0),
+    ] {
+        assert!(
+            deps.full_deployment_repo
+                .get_deployment_mcp_import(env, revision, index)
                 .await
                 .unwrap()
                 .is_none()

@@ -106,6 +106,12 @@ pub(crate) enum McpImportAuth {
 }
 
 impl McpImportAuth {
+    fn auth(&self) -> &AuthCtx {
+        match self {
+            Self::Runtime(auth) | Self::Operator(auth) => auth,
+        }
+    }
+
     fn policy(
         &self,
         environment: &Environment,
@@ -208,27 +214,6 @@ impl McpOAuthService {
         http_policy::decide_preview(auth, &environment, &self.decisions).await
     }
 
-    /// Decides an operator's inspection of the MCP import `source` for a REST request: one
-    /// decision with its audit record. The inspection's own policy then makes today's checks
-    /// again without a record, as for the worker service and the periodic refresh. A missing
-    /// import is "import not found", with no record for a caller that may inspect it (see
-    /// [`Decisions::for_target`]).
-    pub(crate) async fn decide_inspection(
-        &self,
-        source: &McpImportSource,
-        auth: &AuthCtx,
-    ) -> Result<(), McpOAuthError> {
-        let environment = self.environment(source.environment_id).await?;
-        let found = self.deployed_import(source).await?.is_some();
-        http_policy::decide_inspection(auth, &environment, &self.decisions.for_target(found))
-            .await?;
-        if found {
-            Ok(())
-        } else {
-            Err(McpOAuthError::ImportNotFound)
-        }
-    }
-
     /// The context of one declared import of a preview, under the preview's `policy`, which
     /// [`Self::preview_policy`] checked once for the whole preview.
     pub(crate) async fn preview_context(
@@ -253,15 +238,38 @@ impl McpOAuthService {
         .await
     }
 
+    /// The context of the deployed import `source`, after today's checks of `auth`. With
+    /// `decide`, for an operator's inspection over REST, the checks are also one decision with
+    /// its audit record: a refusal is decided before the import is looked up, and an allowed
+    /// caller is decided once the import is found, so a missing import is "import not found"
+    /// with no record (see [`Decisions::for_target`]).
     pub(crate) async fn import_context(
         &self,
         source: &McpImportSource,
         auth: McpImportAuth,
         transport_limits: golem_mcp_import::transport::Limits,
+        decide: bool,
     ) -> Result<McpRuntimeContext, McpOAuthError> {
         let environment = self.environment(source.environment_id).await?;
-        let policy = auth.policy(&environment, self.usage.clone())?;
-        self.context(&source.into(), policy, None, transport_limits)
+        let policy = match auth.policy(&environment, self.usage.clone()) {
+            Ok(policy) => policy,
+            Err(refusal) => {
+                if decide {
+                    http_policy::decide_inspection(auth.auth(), &environment, &self.decisions)
+                        .await?;
+                }
+                return Err(refusal);
+            }
+        };
+        let import = self
+            .deployed_import(source)
+            .await?
+            .ok_or(McpOAuthError::ImportNotFound)?;
+        if decide {
+            http_policy::decide_inspection(auth.auth(), &environment, &self.decisions).await?;
+        }
+        let resolved = self.resolve_declaration(environment, import).await?;
+        self.context_of(&source.into(), resolved, policy, None, transport_limits)
             .await
     }
 
@@ -273,6 +281,19 @@ impl McpOAuthService {
         transport_limits: golem_mcp_import::transport::Limits,
     ) -> Result<McpRuntimeContext, McpOAuthError> {
         let resolved = self.resolve_target(target).await?;
+        self.context_of(target, resolved, policy, inline, transport_limits)
+            .await
+    }
+
+    /// The context of `target`, whose first resolution is `resolved`.
+    async fn context_of(
+        &self,
+        target: &McpImportTarget,
+        resolved: ResolvedImport,
+        policy: http_policy::McpHttpPolicy,
+        inline: Option<McpImportCredential>,
+        transport_limits: golem_mcp_import::transport::Limits,
+    ) -> Result<McpRuntimeContext, McpOAuthError> {
         let uri = resolved
             .import
             .url
@@ -478,14 +499,12 @@ impl McpOAuthService {
     ) -> Result<Option<McpImport>, McpOAuthError> {
         Ok(self
             .deployments
-            .get_tool_deployment_state(source.environment_id.0, source.deployment_revision.into())
+            .get_deployment_mcp_import(
+                source.environment_id.0,
+                source.deployment_revision.into(),
+                i64::from(source.import_index),
+            )
             .await?
-            .and_then(|state| {
-                state
-                    .mcp_imports
-                    .into_iter()
-                    .find(|entry| entry.import_index == i64::from(source.import_index))
-            })
             .map(|entry| entry.import_config.into_value()))
     }
 

@@ -101,8 +101,7 @@ impl McpImportsApi {
             import_index,
             upstream_tool_name: String::new(),
         };
-        self.resolver.decide_inspection(&source, &auth).await?;
-        let observation = self.resolver.inspect(source, auth, refresh).await?;
+        let observation = self.resolver.inspect(source, auth, refresh, true).await?;
         Ok(Json(McpImportTools {
             environment_id,
             deployment_revision,

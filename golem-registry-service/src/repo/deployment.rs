@@ -25,8 +25,9 @@ use super::model::deployment::{
     DeploymentAgentToolBindingRecord, DeploymentCompiledRouteRecord,
     DeploymentComponentRevisionRecord, DeploymentHttpApiDeploymentRevisionRecord,
     DeploymentMcpDeploymentRevisionRecord, DeploymentMcpImportIdentityRecord,
-    DeploymentRegisteredAgentTypeRecord, DeploymentRegisteredAgentTypeScopedRecord,
-    DeploymentRegisteredToolRecord, DeploymentToolIdentityRecord, ToolDeploymentStateRecord,
+    DeploymentMcpImportRecord, DeploymentRegisteredAgentTypeRecord,
+    DeploymentRegisteredAgentTypeScopedRecord, DeploymentRegisteredToolRecord,
+    DeploymentToolIdentityRecord, ToolDeploymentStateRecord,
 };
 use super::model::deployment::{
     DeploymentMiddlewareIdentity, DeploymentToolMiddlewareBindingRecord,
@@ -244,6 +245,14 @@ pub trait DeploymentRepo: Send + Sync {
         environment_id: Uuid,
         deployment_revision_id: i64,
     ) -> RepoResult<Option<ToolDeploymentStateRecord>>;
+
+    /// One MCP import of a deployment, when the deployment and the import exist.
+    async fn get_deployment_mcp_import(
+        &self,
+        environment_id: Uuid,
+        deployment_revision_id: i64,
+        import_index: i64,
+    ) -> RepoResult<Option<DeploymentMcpImportRecord>>;
 
     async fn get_deployment_mcp_import_credential(
         &self,
@@ -689,6 +698,21 @@ impl<Repo: DeploymentRepo> DeploymentRepo for LoggedDeploymentRepo<Repo> {
     ) -> RepoResult<Option<ToolDeploymentStateRecord>> {
         self.repo
             .get_tool_deployment_state(environment_id, deployment_revision_id)
+            .instrument(Self::span_env_and_revision(
+                environment_id,
+                deployment_revision_id,
+            ))
+            .await
+    }
+
+    async fn get_deployment_mcp_import(
+        &self,
+        environment_id: Uuid,
+        deployment_revision_id: i64,
+        import_index: i64,
+    ) -> RepoResult<Option<DeploymentMcpImportRecord>> {
+        self.repo
+            .get_deployment_mcp_import(environment_id, deployment_revision_id, import_index)
             .instrument(Self::span_env_and_revision(
                 environment_id,
                 deployment_revision_id,
@@ -2119,6 +2143,28 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                     environment_bindings: middleware.environment_bindings,
                 },
         }))
+    }
+
+    async fn get_deployment_mcp_import(
+        &self,
+        environment_id: Uuid,
+        deployment_revision_id: i64,
+        import_index: i64,
+    ) -> RepoResult<Option<DeploymentMcpImportRecord>> {
+        self.with_ro("get_deployment_mcp_import")
+            .fetch_optional_as(
+                sqlx::query_as(indoc! { r#"
+                    SELECT environment_id, deployment_revision_id, import_index,
+                           import_hash, import_config
+                    FROM deployment_mcp_imports
+                    WHERE environment_id = $1 AND deployment_revision_id = $2
+                        AND import_index = $3
+                "#})
+                .bind(environment_id)
+                .bind(deployment_revision_id)
+                .bind(import_index),
+            )
+            .await
     }
 
     async fn get_deployment_mcp_import_credential(

@@ -378,6 +378,7 @@ impl McpImportResolver {
             true,
             None,
             tokio::time::Instant::now() + self.inner.config.operation_timeout,
+            false,
         )
         .await
         .map(|(_, observation)| observation)
@@ -400,28 +401,16 @@ impl McpImportResolver {
         Ok(())
     }
 
-    /// Decides an operator's inspection of the import `source` for a REST request, before
-    /// [`Self::inspect`]: one decision with its audit record. The inspection for the worker
-    /// service and the periodic refresh make today's checks without a record.
-    pub async fn decide_inspection(
-        &self,
-        source: &McpImportSource,
-        auth: &AuthCtx,
-    ) -> Result<(), McpImportResolverError> {
-        tokio::time::timeout(
-            self.inner.config.operation_timeout,
-            self.oauth.decide_inspection(source, auth),
-        )
-        .await
-        .map_err(|_| McpImportResolverError::Timeout)??;
-        Ok(())
-    }
-
+    /// An operator's inspection of the import `source`. With `decide`, for a REST request,
+    /// today's checks of `auth` are also one decision with its audit record, within the
+    /// inspection's deadline. The inspection for the worker service makes the checks without a
+    /// record.
     pub async fn inspect(
         &self,
         source: McpImportSource,
         auth: AuthCtx,
         refresh: bool,
+        decide: bool,
     ) -> Result<Arc<McpImportObservation>, McpImportResolverError> {
         self.resolve(
             source,
@@ -430,6 +419,7 @@ impl McpImportResolver {
             true,
             None,
             tokio::time::Instant::now() + self.inner.config.operation_timeout,
+            decide,
         )
         .await
         .map(|(_, observation)| observation)
@@ -499,6 +489,7 @@ impl McpImportResolver {
                         false,
                         Some((key.clone(), last_used)),
                         tokio::time::Instant::now() + self.inner.config.operation_timeout,
+                        false,
                     )
                     .await;
                 match &result {
@@ -551,6 +542,7 @@ impl McpImportResolver {
             true,
             None,
             tokio::time::Instant::now() + self.inner.config.operation_timeout,
+            false,
         )
         .await
         .map(|(_, observation)| observation)
@@ -614,6 +606,7 @@ impl McpImportResolver {
         record_demand: bool,
         background_origin: Option<(CacheKey, Instant)>,
         deadline: tokio::time::Instant,
+        decide: bool,
     ) -> Result<(McpCredentialIdentity, Arc<McpImportObservation>), McpImportResolverError> {
         source.upstream_tool_name.clear();
         let context = tokio::time::timeout_at(deadline, async {
@@ -624,7 +617,7 @@ impl McpImportResolver {
                 .await
                 .map_err(|_| McpImportResolverError::Fetch("resolver stopped".into()))?;
             self.oauth
-                .import_context(&source, auth.clone(), self.inner.config.transport)
+                .import_context(&source, auth.clone(), self.inner.config.transport, decide)
                 .await
                 .map_err(McpImportResolverError::from)
         })
@@ -889,6 +882,7 @@ impl McpImportResolver {
                     true,
                     None,
                     deadline,
+                    false,
                 )
                 .await
                 .map(|(_, observation)| observation)
@@ -952,6 +946,7 @@ impl McpImportResolver {
                     true,
                     None,
                     deadline,
+                    false,
                 )
                 .await
                 .map(|(_, observation)| observation)

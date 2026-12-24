@@ -1622,12 +1622,12 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
         vec![EnvironmentVerb::View, EnvironmentVerb::ViewTools],
     ] {
         assert!(matches!(
-            resolver.inspect(fixture.source.clone(), auth(&verbs), false).await,
+            resolver.inspect(fixture.source.clone(), auth(&verbs), false, false).await,
             Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::ImportNotFound)
         ));
     }
     assert!(matches!(
-        resolver.inspect(fixture.source.clone(), auth(&[EnvironmentVerb::View, EnvironmentVerb::ViewDeployment]), false).await,
+        resolver.inspect(fixture.source.clone(), auth(&[EnvironmentVerb::View, EnvironmentVerb::ViewDeployment]), false, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::Unauthorized(_))
     ));
     for verbs in [
@@ -1662,7 +1662,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), operator.clone(), false)
+                .inspect(fixture.source.clone(), operator.clone(), false, false)
                 .await
                 .unwrap()
         ),
@@ -1671,7 +1671,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), operator.clone(), false)
+                .inspect(fixture.source.clone(), operator.clone(), false, false)
                 .await
                 .unwrap()
         ),
@@ -1687,7 +1687,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::OwnerMismatch)
     ));
     assert!(matches!(
-        resolver.inspect(fixture.source.clone(), operator, true).await,
+        resolver.inspect(fixture.source.clone(), operator, true, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::AccountUsage(AccountUsageError::LimitExceeded(_)))
     ));
     assert_eq!(upstream.count(), 1, "quota is checked before dispatch");
@@ -1719,7 +1719,7 @@ async fn only_the_rest_inspection_of_an_import_writes_an_audit_record() {
 
     upstream.reply(200, json!({"tools":[tool("first")]}));
     resolver
-        .inspect(fixture.source.clone(), operator, false)
+        .inspect(fixture.source.clone(), operator, false, false)
         .await
         .unwrap();
     upstream.reply(200, json!({"tools":[tool("refreshed")]}));
@@ -1790,6 +1790,76 @@ async fn a_preview_of_two_imports_writes_one_audit_record() {
         fixture.take_audit_operations().await,
         ["preview-mcp-import"]
     );
+}
+
+/// An inspection over REST makes today's checks before it reads the import, and it reads the
+/// import under the resolver's admission limit. With the table of the deployment's MCP imports
+/// gone, a caller that the checks refuse gets its refusal and its denial record, and an allowed
+/// caller gets the failure of the read. While another resolution holds the only admission, an
+/// allowed caller reads nothing before its deadline.
+#[test]
+#[timeout("30s")]
+async fn an_inspection_checks_the_caller_before_it_reads_the_import_under_the_admission_limit() {
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let mut config = McpImportResolverConfig {
+        operation_timeout: Duration::from_secs(1),
+        fetch_concurrency: 1,
+        ..Default::default()
+    };
+    config.transport.timeout = config.operation_timeout;
+    let resolver = fixture.resolver(config);
+    let refused = environment_operator(&[EnvironmentVerb::View, EnvironmentVerb::ViewDeployment]);
+    let allowed = environment_operator(&[
+        EnvironmentVerb::View,
+        EnvironmentVerb::ViewDeployment,
+        EnvironmentVerb::ViewTools,
+    ]);
+    fixture
+        .pool
+        .with_rw("mcp-resolver-test", "drop")
+        .execute(sqlx::query("DROP TABLE deployment_mcp_imports"))
+        .await
+        .unwrap();
+    fixture.take_audit_operations().await;
+
+    let refusal = resolver
+        .inspect(fixture.source.clone(), refused, false, true)
+        .await;
+    assert!(
+        matches!(&refusal, Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::Unauthorized(_))),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["inspect-mcp-import"]
+    );
+
+    let failure = resolver
+        .inspect(fixture.source.clone(), allowed.clone(), false, true)
+        .await;
+    assert!(
+        matches!(&failure, Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::InternalError(_))),
+        "{failure:?}"
+    );
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    let admission = resolver
+        .inner
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let waiting = resolver
+        .inspect(fixture.source.clone(), allowed, false, true)
+        .await;
+    assert!(
+        matches!(waiting, Err(McpImportResolverError::Timeout)),
+        "{waiting:?}"
+    );
+    drop(admission);
+    assert_eq!(upstream.count(), 0);
 }
 
 /// The discovery of the imports of a deployment is part of the deployment, which writes its own
@@ -1906,13 +1976,13 @@ async fn operator_hidden_import_does_not_reveal_missing_security_scheme() {
     assert!(matches!(
         fixture
             .resolver(Default::default())
-            .inspect(fixture.source.clone(), unauthorized, false)
+            .inspect(fixture.source.clone(), unauthorized, false, false)
             .await,
         Err(McpImportResolverError::OAuth(error))
             if matches!(error.as_ref(), McpOAuthError::ImportNotFound)
     ));
     assert!(matches!(
-        fixture.resolver(Default::default()).inspect(fixture.source.clone(), AuthCtx::System, false).await,
+        fixture.resolver(Default::default()).inspect(fixture.source.clone(), AuthCtx::System, false, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::SchemeNotFound)
     ));
     assert_eq!(upstream.count(), 0);
@@ -2171,7 +2241,7 @@ async fn operator_oauth_inspection_and_runtime_views_are_isolated_and_revocation
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), AuthCtx::System, false)
+                .inspect(fixture.source.clone(), AuthCtx::System, false, false)
                 .await
                 .unwrap()
         ),
@@ -2189,7 +2259,7 @@ async fn operator_oauth_inspection_and_runtime_views_are_isolated_and_revocation
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), AuthCtx::System, false)
+                .inspect(fixture.source.clone(), AuthCtx::System, false, false)
                 .await
                 .unwrap()
         ),
@@ -2207,7 +2277,7 @@ async fn operator_oauth_inspection_and_runtime_views_are_isolated_and_revocation
         .await
         .unwrap();
     assert!(matches!(
-        resolver.inspect(fixture.source.clone(), AuthCtx::System, false).await,
+        resolver.inspect(fixture.source.clone(), AuthCtx::System, false, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::AuthorizationRequired(_))
     ));
     assert_eq!(
@@ -2371,6 +2441,7 @@ async fn stale_periodic_scan_does_not_revive_view_evicted_by_foreground_demand()
             false,
             Some((original_key, inherited_last_used)),
             tokio::time::Instant::now() + resolver.inner.config.operation_timeout,
+            false,
         )
         .await;
     assert!(result.is_err());
@@ -2489,6 +2560,7 @@ async fn background_replacement_preserves_foreground_demand_after_scan() {
             &fixture.source,
             McpImportAuth::Runtime(fixture.auth.clone()),
             config.transport,
+            false,
         )
         .await
         .unwrap();
