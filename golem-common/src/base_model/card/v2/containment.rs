@@ -1536,25 +1536,13 @@ pub(super) fn removes_all(
         && exception_resource_contains(kept, except)
 }
 
-/// Whether the child exception `except` removes every operation that `piece` allows. A network
-/// grant also allows the address lookup of each host that it names, whatever its ports, and an
-/// exception removes a lookup only when it names every port. A host of exactly `*` with ports
-/// allows no lookup.
+/// Whether the child exception `except` removes every operation that `piece` allows. The
+/// evaluator refuses a part that names an address lookup, so a network piece allows no lookup,
+/// and an exception with the same host and ports removes it.
 pub(super) fn removes_piece(except: &Grant, piece: &Grant, directory: &dyn Directory) -> bool {
     piece
         .verb()
         .is_some_and(|verb| removes_all(except, piece, verb, directory))
-        && (piece.class() != Class::Network
-            || star_host_with_ports(piece.resource())
-            || match except.resource() {
-                ResourcePattern::Any | ResourcePattern::Network(NetworkResourcePattern::Any) => {
-                    true
-                }
-                ResourcePattern::Network(NetworkResourcePattern::HostPort { ports, .. }) => {
-                    ports.subsumes(&PortPattern::range(1, u16::MAX))
-                }
-                _ => false,
-            })
 }
 
 /// The principals for which an owner placeholder has a value.
@@ -1646,7 +1634,9 @@ fn lifetimes_kept(kept: &Grant, except: &Grant) -> bool {
 /// Whether the resource of the exception `kept` matches every resource that the resource of
 /// the exception `except` matches. A network host with a wildcard in an exception matches every
 /// address, also one that is not public, so the network class compares the patterns as written,
-/// without the rules of [`resource_contains`] for the addresses that a grant reaches.
+/// without the rules of [`resource_contains`] for the addresses that a grant reaches. In an
+/// exception the port range `0-65535` blocks every port, as a pattern without ports does, so it
+/// is compared as one.
 fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
     use ResourcePattern as R;
     if kept.class() != Class::Network {
@@ -1654,8 +1644,26 @@ fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
     }
     match (kept.resource(), except.resource()) {
         (R::Any | R::Network(NetworkResourcePattern::Any), _) | (R::Empty, R::Empty) => true,
-        (R::Network(kept), R::Network(except)) => Subsumes::subsumes(kept, except),
+        (R::Network(kept), R::Any) => every_port_as_any(kept) == NetworkResourcePattern::Any,
+        (R::Network(kept), R::Network(except)) => {
+            Subsumes::subsumes(&every_port_as_any(kept), &every_port_as_any(except))
+        }
         _ => false,
+    }
+}
+
+/// `pattern` with the port range `0-65535` written as no ports, and `*:0-65535` as `*`.
+fn every_port_as_any(pattern: &NetworkResourcePattern) -> NetworkResourcePattern {
+    let every_port = |ports: &PortPattern| *ports == PortPattern::range(0, u16::MAX);
+    match pattern {
+        NetworkResourcePattern::HostPort { host, ports } if every_port(ports) => {
+            if host == "*" {
+                NetworkResourcePattern::Any
+            } else {
+                NetworkResourcePattern::host(host.clone())
+            }
+        }
+        other => other.clone(),
     }
 }
 

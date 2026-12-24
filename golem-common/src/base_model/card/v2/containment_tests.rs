@@ -1327,13 +1327,25 @@ fn network_exceptions_compare_with_the_rules_that_remove() {
         &all,
         &connect("10.0.0.1:443")
     )));
-    // A pattern without ports also names port 0, which no port range names.
+    // A pattern without ports also names port 0, which the range `1-65535` leaves out.
     assert!(not_kept(check(
         &connect("10.0.0.1"),
         &all,
         &connect("10.0.0.1:1-65535")
     )));
     assert!(check(&connect("10.0.0.1:443"), &all, &connect("10.0.0.1:1-65535")).is_ok());
+    // The range `0-65535` names every port, as a pattern without ports does.
+    for (source_except, child_except) in [
+        ("db.example.com", "db.example.com:0-65535"),
+        ("db.example.com:0-65535", "db.example.com"),
+        ("*", "*:0-65535"),
+        ("*:0-65535", "*"),
+    ] {
+        assert!(
+            check(&connect(source_except), &all, &connect(child_except)).is_ok(),
+            "{source_except} {child_except}"
+        );
+    }
 
     let database = "network(/acme) @ * : * : db.example.com";
     assert!(
@@ -1349,6 +1361,20 @@ fn network_exceptions_compare_with_the_rules_that_remove() {
         "network(/acme) @ * : prove-identity : *.example.com",
         &connect("db.example.com")
     )));
+}
+
+#[test]
+fn a_network_exception_with_the_same_host_and_ports_removes_the_grant() {
+    let w = world();
+    let connect = |host: &str| format!("network(/acme) @ * : connect : {host}");
+    let source = w.card(1, &[], &[]);
+    let grant = connect("db.example.com:443");
+    // The evaluator refuses a part that names an address lookup, so the child allows nothing.
+    assert!(derive(&w, &source, &[&grant], &[&grant]).is_ok());
+    assert!(matches!(
+        derive(&w, &source, &[&grant], &[&connect("db.example.com:80")]),
+        Err(ContainmentError::GrantNotContained(_))
+    ));
 }
 
 #[test]
@@ -2400,7 +2426,9 @@ mod generated {
 /// `resource_allows` for a grant.
 mod exceptions_against_the_evaluator {
     use super::super::containment::{removes_all, removes_piece};
-    use super::super::evaluation::{request_grant, resource_allows, resource_may_match};
+    use super::super::evaluation::{
+        in_checked_form, request_grant, resource_allows, resource_may_match,
+    };
     use super::*;
     use crate::base_model::authority::{SessionRef, Verb};
     use crate::base_model::card::{
@@ -2531,7 +2559,8 @@ mod exceptions_against_the_evaluator {
     }
 
     /// Public, private, this host, an IPv6 address that embeds an IPv4 address, linked host
-    /// names, port 0, and lookups.
+    /// names, port 0, and lookups. The evaluator refuses a lookup part, so `checked` leaves the
+    /// lookups out until the evaluator accepts them.
     fn network_requests() -> Vec<ResourcePattern> {
         let lookup = |host: &str| ResourcePattern::Network(NetworkResourcePattern::lookup(host));
         vec![
@@ -2553,6 +2582,7 @@ mod exceptions_against_the_evaluator {
         "*",
         "*:443",
         "*:1-65535",
+        "*:0-65535",
         "10.0.0.1",
         "10.0.0.1:443",
         "10.0.0.1:80-443",
@@ -2564,6 +2594,7 @@ mod exceptions_against_the_evaluator {
         "[64:ff9b::a00:1]",
         "db.example.com",
         "db.example.com:443",
+        "db.example.com:0-65535",
         "*.example.com",
         "*.example.com:443",
         "192.168.1.1",
@@ -2805,7 +2836,22 @@ mod exceptions_against_the_evaluator {
         grant.reaches(request, w) && resource_allows(grant.resource(), part, &Unobserved).unwrap()
     }
 
-    /// Each request of the class with `verb`, from each caller.
+    /// Whether the evaluator checks `part`. It refuses every other part before it matches any
+    /// grant. Of the requests here, it refuses only the address lookups.
+    fn checked(part: &Part) -> bool {
+        let checked = in_checked_form(part);
+        assert!(
+            checked
+                || matches!(
+                    part.resource,
+                    ResourcePattern::Network(NetworkResourcePattern::Lookup { .. })
+                ),
+            "the evaluator refuses {part:?}"
+        );
+        checked
+    }
+
+    /// Each request of the class with `verb` that the evaluator checks, from each caller.
     fn each_request(w: &World, class: Class, verb: Verb) -> Vec<(Option<Pair>, Part, Grant)> {
         let mut all = Vec::new();
         for caller in callers(w) {
@@ -2815,6 +2861,9 @@ mod exceptions_against_the_evaluator {
                     target,
                     resource,
                 };
+                if !checked(&part) {
+                    continue;
+                }
                 let request = request_grant(&part, recipient_of(caller.as_ref())).unwrap();
                 all.push((caller.clone(), part, request));
             }
@@ -3058,6 +3107,15 @@ mod exceptions_against_the_evaluator {
         ];
         for (class, owner, verb_name, patterns, resources) in cases {
             let verb = verb_named(class, verb_name);
+            let part = |resource: &ResourcePattern| Part {
+                verb,
+                target: PartTarget::Account("/acme".parse().unwrap()),
+                resource: resource.clone(),
+            };
+            let resources: Vec<ResourcePattern> = resources
+                .into_iter()
+                .filter(|resource| checked(&part(resource)))
+                .collect();
             let grant = |resource: &str| {
                 w.grant(&format!(
                     "{}({owner}) @ * : {verb_name} : {resource}",
@@ -3069,11 +3127,7 @@ mod exceptions_against_the_evaluator {
                 for except_text in patterns {
                     let (kept, except) = (grant(kept_text), grant(except_text));
                     let matches = |grant: &Grant, resource: &ResourcePattern| {
-                        let part = Part {
-                            verb,
-                            target: PartTarget::Account("/acme".parse().unwrap()),
-                            resource: resource.clone(),
-                        };
+                        let part = part(resource);
                         (
                             resource_may_match(grant.resource(), &part, &Unobserved).unwrap(),
                             resource_allows(grant.resource(), &part, &Unobserved).unwrap(),
