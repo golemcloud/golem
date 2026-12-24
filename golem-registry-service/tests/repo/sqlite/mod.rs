@@ -133,7 +133,6 @@ async fn deps(db: &SqliteDb) -> Deps {
         plan_storage_repo: std::sync::Arc::new(DbPlanStorageRepo::logged(db.pool.clone())),
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(db.pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(db.pool.clone())),
-        installation_repo: Box::new(DbInstallationRepo::logged(db.pool.clone())),
         audit_staging_repo: Box::new(DbAuditStagingRepo::logged(db.pool.clone())),
         application_repo: Box::new(DbApplicationRepo::logged(db.pool.clone())),
         environment_repo: std::sync::Arc::new(DbEnvironmentRepo::logged(db.pool.clone())),
@@ -191,8 +190,12 @@ async fn test_runtime_card_creation_rejects_system_cards(deps: &Deps) {
 }
 
 #[test]
-async fn test_installation_golem_issuer_is_stored_once(deps: &Deps) {
-    crate::repo::common::test_installation_golem_issuer_is_stored_once(deps).await;
+async fn test_installation_golem_issuer_is_stored_once(_tracing: &Tracing) {
+    let db = SqliteDb::new().await;
+    crate::repo::common::test_installation_golem_issuer_is_stored_once(
+        &DbInstallationRepo::logged(db.pool.clone()),
+    )
+    .await;
 }
 
 #[test]

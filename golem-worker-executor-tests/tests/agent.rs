@@ -450,6 +450,10 @@ macro_rules! method_failure_test {
                 8,
                 "the agent must still accept mutations after the failed invocation"
             );
+            // The agent stays `Running` until the last invocation has recorded its settlement.
+            executor
+                .wait_for_status(&worker, AgentStatus::Idle, GATE_TIMEOUT)
+                .await?;
             let before = executor.get_oplog_last_index(&worker).await?;
             executor = executor.restart(Teardown::Release).await?;
             let error = executor

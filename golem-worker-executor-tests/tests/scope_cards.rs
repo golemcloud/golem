@@ -13027,21 +13027,11 @@ async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
         "the pending mapping is not stored before its commit"
     );
 
-    // Shut the executor down while the mapping commit is held, then restart it.
-    gate.abort();
-    let stopped = fixture
-        .executor
-        .shutdown_and_wait_for_invocation_loops()
-        .await
-        .expect_err("the injected pre-commit storage failure stops the status actor");
-    assert!(
-        stopped
-            .to_string()
-            .contains("test checkpoint abandoned at executor shutdown"),
-        "unexpected shutdown failure: {stopped:#}"
-    );
-    drop(gate);
-    let fixture = fixture.restart().await?;
+    // Crash while the mapping commit is held, then retry the invocation with its key.
+    let fixture = SecretDisguiseFixture {
+        executor: fixture.executor.crash_at_gate(gate).await?,
+        ..fixture
+    };
     let results = fixture
         .executor
         .invoke_and_await_typed_with_key::<Vec<Result<String, String>>>(

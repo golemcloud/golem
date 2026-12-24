@@ -1104,7 +1104,13 @@ async fn a_resume_of_an_agent_waiting_for_a_permit_records_its_requester(
         .await
         .expect("the idle agent is active")
         .primary();
-    assert!(waiter_worker.stop_if_idle().await, "the idle agent unloads");
+    // The status is `Idle` before the invocation loop releases the permit and waits for a command.
+    within(GATE_TIMEOUT, "the idle agent to unload", async {
+        while !waiter_worker.stop_if_idle().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
 
     // The gated /poll server keeps the holder Running with the only permit.
     let poll_server = GatedPollServer::start().await?;

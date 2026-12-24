@@ -138,7 +138,7 @@ use golem_test_framework::components::redis::spawned::SpawnedRedis;
 use golem_test_framework::components::redis_monitor::RedisMonitor;
 use golem_test_framework::components::redis_monitor::spawned::SpawnedRedisMonitor;
 pub use golem_test_framework::dsl::PrecompiledComponent;
-use golem_test_framework::dsl::default_test_agent_initial_permissions;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, default_test_agent_initial_permissions};
 use golem_worker_executor::durable_host::{
     DurableResourceLimiter, DurableWorkerCtx, DurableWorkerCtxView, PublicDurableWorkerState,
     SnapshotBoundaryBlocker,
@@ -797,14 +797,21 @@ impl TestWorkerExecutor {
             .await
     }
 
+    /// Waits for every executor task to exit. The first panic of a test process reads the symbols
+    /// of the whole test binary for its backtrace, so a task that panics can exit late.
     pub async fn shutdown_and_wait_for_invocation_loops(&self) -> anyhow::Result<()> {
         self._run_details.shutdown.cancel();
         tokio::time::timeout(
-            Duration::from_secs(10),
+            SETTLE_TIMEOUT,
             self._run_details.invocation_loops.wait_for_exit(),
         )
         .await
-        .map_err(|_| anyhow!("executor tasks did not retire within 10s"))?
+        .map_err(|_| {
+            anyhow!(
+                "executor tasks did not retire within {SETTLE_TIMEOUT:?}: {}",
+                self._run_details.invocation_loops.describe_pending_exit()
+            )
+        })?
         .map_err(anyhow::Error::msg)?;
         let grace = golem_worker_executor::services::shutdown::SHUTDOWN_GRACE;
         anyhow::ensure!(
@@ -3828,18 +3835,6 @@ pub async fn force_oplog_retained_start(
         .map_err(|err| anyhow!(err))?;
     let retention = OplogRetention::at_boundary(index, ComponentRevision::INITIAL);
     let encoded = golem_common::serialization::serialize(&retention).map_err(|err| anyhow!(err))?;
-    let initial = stored_primary_oplog_entries(
-        deps,
-        context,
-        owned_agent_id,
-        OplogIndex::INITIAL,
-        OplogIndex::INITIAL,
-    )
-    .await?;
-    let Some((_, OplogEntry::Create { parameters, .. })) = initial.first() else {
-        anyhow::bail!("missing primary Create for {owned_agent_id}");
-    };
-    let field = format!("Durable:{}", parameters.instance_id);
     storage
         .set(
             "oplog",
@@ -3848,7 +3843,7 @@ pub async fn force_oplog_retained_start(
             KeyValueStorageNamespace::AgentOplogRetention {
                 owned_agent_id: owned_agent_id.clone(),
             },
-            &field,
+            "Durable",
             &encoded,
         )
         .await?;
@@ -7305,7 +7300,7 @@ impl TestOplog {
         if gate.abort_append.load(Ordering::SeqCst) {
             gate.shutdown.cancelled().await;
             return Err(golem_worker_executor::services::oplog::OplogError::Payload(
-                "test checkpoint abandoned at executor shutdown".into(),
+                restart::ABANDONED_CHECKPOINT.into(),
             ));
         }
         Ok(())

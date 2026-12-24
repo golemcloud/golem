@@ -11798,10 +11798,22 @@ async fn woken_work_of_a_settled_invocation_replays_under_its_anchor(
         Some(left),
         "the woken {action} belongs to leave_worker, not to wake_waiters"
     );
-    let total: u64 = executor
-        .invoke_and_await_typed(&component, &agent, "total", data_value!())
-        .await?;
-    assert_eq!(total, 1);
+    // The woken work adds to the total after it recorded the entry.
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        format!("the woken {action} to add to the total"),
+        || async {
+            let total: u64 = executor
+                .invoke_and_await_typed(&component, &agent, "total", data_value!())
+                .await?;
+            Ok(match total {
+                1 => Ok(()),
+                total => Err(format!("the total is {total}")),
+            })
+        },
+    )
+    .await?;
     assert_eq!(
         requests(),
         http_peer.map(|_| 1),

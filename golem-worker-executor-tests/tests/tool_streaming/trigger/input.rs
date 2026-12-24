@@ -219,7 +219,6 @@ async fn standalone_input(
                 cleanup.requests.lock().unwrap().is_empty(),
                 "no cancellation has left the target before its intent commits"
             );
-            gate.abort();
             Some(gate)
         } else {
             within(
@@ -248,8 +247,10 @@ async fn standalone_input(
             None
         };
         let blocked_attempts = cleanup.requests.lock().unwrap().len();
-        executor = executor.restart(Teardown::Drop).await?;
-        drop(intent_commit);
+        executor = match intent_commit {
+            Some(gate) => executor.crash_at_gate(gate).await?,
+            None => executor.restart(Teardown::Drop).await?,
+        };
         spin_until(
             SETTLE_TIMEOUT,
             "nonempty trigger input control cutoff",
@@ -290,9 +291,6 @@ async fn standalone_input(
         executor
             .complete_promise_at(&call.owned, producer_checkpoint.oplog_index)
             .await?;
-        executor
-            .complete_promise_at(&call.owned, checkpoint.oplog_index)
-            .await?;
         within(
             SETTLE_TIMEOUT,
             "reconstructed stdin starter body",
@@ -300,6 +298,31 @@ async fn standalone_input(
         )
         .await?;
         drop(body);
+        // The return of the starter cuts off its guest tasks. The producer must first end its
+        // promise read, or that call stays open.
+        spin_until(
+            SETTLE_TIMEOUT,
+            "the end of the producer's promise read",
+            || async {
+                executor.commit_oplog(&call.owned.agent_id).await?;
+                let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+                let reads = history.starts_of("golem::api::get_promise_result");
+                let open = reads
+                    .iter()
+                    .filter(|start| history.call(start.oplog_index).ends.is_empty())
+                    .count();
+                // The cutoff promise is not complete, so the ended read is the producer's.
+                Ok(if (reads.len(), open) == (2, 1) {
+                    Ok(())
+                } else {
+                    Err(format!("{open} of {} promise reads are open", reads.len()))
+                })
+            },
+        )
+        .await?;
+        executor
+            .complete_promise_at(&call.owned, checkpoint.oplog_index)
+            .await?;
         Some(before)
     } else {
         None

@@ -1529,12 +1529,21 @@ async fn cancel_body_while_receive_is_open(
 
     let live = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     let body_end = assert_cancelled_open_call_history(&live, body, open_call, false);
-    let caller_receive = live
-        .first_index_of(|entry| is_start_of(entry, WEBSOCKET_RECEIVE_WITH_TIMEOUT_FN))
-        .expect("the caller's receive is recorded");
+    // The caller dropped its call, so its receive does not wait for the body's `End`.
     assert!(
-        open_call < body_end && body_end < caller_receive,
-        "the caller's receive at {caller_receive} follows the body's End at \
+        live.first_index_of(|entry| is_start_of(entry, WEBSOCKET_RECEIVE_WITH_TIMEOUT_FN))
+            .is_some(),
+        "the caller's receive is recorded"
+    );
+    let caller_finished = live
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .map(|entry| entry.oplog_index)
+        .expect("the caller's invocation finished");
+    assert!(
+        open_call < body_end && body_end < caller_finished,
+        "the caller's invocation finishes at {caller_finished} after the body's End at \
          {body_end}, which follows the body's open receive at {open_call}"
     );
     Ok(CancelledOpenReceive {
@@ -3080,7 +3089,7 @@ async fn native_entity_vetoes_owner_suspension_until_cancelled(
     )
     .await??
     .into_typed::<Vec<String>>()?;
-    assert_eq!(result, ["cancel-observed", "20", "settled"]);
+    assert_eq!(result, ["cancelled", "20", "settled"]);
     assert!(executor.instance_load_count(&worker.agent_id) > loads);
     assert_eq!(
         executor.native_test_effect_count(),

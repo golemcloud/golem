@@ -21,6 +21,9 @@ use crate::{
 use anyhow::anyhow;
 use tokio::task::JoinHandle;
 
+/// The failure of an append or commit that a test gate refused.
+pub(crate) const ABANDONED_CHECKPOINT: &str = "test checkpoint abandoned at executor shutdown";
+
 /// How [`TestWorkerExecutor::restart`] tears the old executor down before it starts the new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Teardown {
@@ -132,12 +135,21 @@ impl TestWorkerExecutor {
     /// shuts the executor down (which fences the oplog, so the refusal takes effect), drops the
     /// gate, and starts the new executor. The gate is dropped before the new executor starts, so
     /// the new executor never meets it.
+    ///
+    /// A refused commit, or a refused append that the status actor makes, ends that actor with a
+    /// panic, which the shutdown can report. That failure is the crash itself; any other shutdown
+    /// failure is returned.
     pub async fn crash_at_gate(
         self,
         gate: AgentInitializationEnqueueGateHandle,
     ) -> anyhow::Result<Self> {
+        // The first backtrace of a process reads the symbols of the whole test binary. Doing it
+        // here keeps that out of the timed shutdown, in which tasks panic.
+        let _ = std::backtrace::Backtrace::force_capture().to_string();
         gate.abort();
-        self.shutdown_and_wait_for_invocation_loops().await?;
+        if let Err(error) = self.shutdown_and_wait_for_invocation_loops().await {
+            anyhow::ensure!(format!("{error:#}").contains(ABANDONED_CHECKPOINT), error);
+        }
         drop(gate);
         self.restart(Teardown::Drop).await
     }

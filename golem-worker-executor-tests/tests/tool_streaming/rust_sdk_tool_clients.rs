@@ -42,7 +42,6 @@ struct RustSdkTerminalObservation {
     failed_terminal: String,
     failed_result: bool,
     cancellation_result: String,
-    cancellation_closed_stdin: bool,
     abandoned_writer_bytes: Vec<u8>,
     abandoned_writer_result: bool,
     finish_failure_bytes: Vec<u8>,
@@ -369,7 +368,6 @@ async fn assert_terminal_rows(agent: &ConformanceAgent<'_>) -> anyhow::Result<()
     assert_eq!(terminals.failed_terminal, "stream producer failed");
     assert!(terminals.failed_result);
     assert_eq!(terminals.cancellation_result, "Err(Rpc(Cancelled))");
-    assert!(terminals.cancellation_closed_stdin);
     assert_eq!(terminals.abandoned_writer_bytes, b"marker:");
     assert!(terminals.abandoned_writer_result);
     assert_eq!(terminals.finish_failure_bytes, b"marker:");

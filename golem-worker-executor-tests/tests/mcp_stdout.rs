@@ -458,6 +458,38 @@ async fn cancel_at_checkpoint(
     release
         .send(())
         .expect("cancellation checkpoint disconnected");
+    let (checkpoint, release) = within(
+        SETTLE_TIMEOUT,
+        "the checkpoint before the stdout read",
+        agent.arrived.recv(),
+    )
+    .await?
+    .expect("cancellation checkpoint server stopped");
+    assert_eq!(checkpoint, name);
+    {
+        let worker_id = &agent.worker_id;
+        spin_until(
+            SETTLE_TIMEOUT,
+            "the MCP body to end before its stdout is read",
+            || async move {
+                executor.commit_oplog(&worker_id.agent_id).await?;
+                let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+                let ended = oplog
+                    .starts_of(ENTITY_INVOKE)
+                    .last()
+                    .is_some_and(|body| !oplog.call(body.oplog_index).ends.is_empty());
+                Ok(if ended {
+                    Ok(())
+                } else {
+                    Err(format!("the body of {name} has not ended"))
+                })
+            },
+        )
+        .await?;
+    }
+    release
+        .send(())
+        .expect("stdout read checkpoint disconnected");
     let cancelled = cancelled.await??.into_typed::<CancelledStdout>()?;
     if name == "text" {
         assert_eq!(

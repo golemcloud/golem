@@ -239,7 +239,6 @@ pub struct RustSdkTerminalObservation {
     pub failed_terminal: String,
     pub failed_result: bool,
     pub cancellation_result: String,
-    pub cancellation_closed_stdin: bool,
     pub abandoned_writer_bytes: Vec<u8>,
     pub abandoned_writer_result: bool,
     pub finish_failure_bytes: Vec<u8>,
@@ -1499,6 +1498,20 @@ fn raw_stdin(chunks: Vec<Vec<u8>>) -> tool_host::ToolStdin {
     pump_tool_stdin(input_stream(chunks))
 }
 
+/// Writes to the stdin of a cancelled call until it closes. Stdin stays open until the cancelled
+/// body drops it, at the latest when the body ends, so a write can still be accepted after stdout
+/// has ended as cancelled. The count of accepted writes is not recorded and must not reach the
+/// result.
+async fn write_until_closed(
+    source: &mut wit_bindgen::StreamWriter<Result<Vec<u8>, ByteStreamFailure>>,
+) {
+    while source
+        .write_one(Ok(b"after-cancel".to_vec()))
+        .await
+        .is_none()
+    {}
+}
+
 fn closed_raw_stdin() -> tool_host::ToolStdin {
     let (writer, reader) =
         golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
@@ -2116,6 +2129,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     /// tool result reached the guest before it blocked again.
     async fn yielding_tool_result_observation(&self, yields: u32) -> bool {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+        // A delivery consumes every guest block before it. This wait blocks the guest before its
+        // timer completes, so no earlier block is left for the tool result. The call starts after
+        // the wait, because its pending import could deliver the result at that block.
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
         let invocation = rpc.start_nested(
             &["no-stream".to_string()],
             raw_no_stream_input("ok"),
@@ -2123,9 +2140,6 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             None,
             None,
         );
-        // A delivery consumes every guest block before it. This wait blocks the guest before its
-        // timer completes, so no earlier block is left for the tool result.
-        golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
         let mut result = Box::pin(raw_result(&invocation));
         let mut observed_while_yielding = false;
         for _ in 0..yields {
@@ -2712,10 +2726,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             ),
             "expected cancelled stdout terminal, got {cancellation_terminal:?}"
         );
-        let cancellation_closed_stdin = !cancel_source
-            .write_all(vec![Ok(b"after-cancel".to_vec())])
-            .await
-            .is_empty();
+        write_until_closed(&mut cancel_source).await;
 
         let abandoned_writer = StreamingClient::default()
             .run("writer-abandonment".to_string(), input_stream(Vec::new()))
@@ -2813,7 +2824,6 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             failed_terminal,
             failed_result,
             cancellation_result,
-            cancellation_closed_stdin,
             abandoned_writer_bytes: abandoned_writer
                 .stdout
                 .expect("writer-abandonment stdout finishes")
@@ -4293,11 +4303,14 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         // Poll the result throughout the gate wait, not only after cancellation.
         let (result, (), timer) = (raw_result(&native), cancel, timer).join().await;
         assert!(
-            result.is_ok(),
-            "the native handler preserves its successful return after observing cancellation"
+            matches!(
+                result.as_ref().map_err(|error| error.as_ref()),
+                Err(RpcError::Cancelled(_))
+            ),
+            "the caller that cancels its call gets the cancellation, not the handler's result"
         );
         vec![
-            "cancel-observed".to_string(),
+            "cancelled".to_string(),
             timer.to_string(),
             ClockRaceClient::new()
                 .follow_up()
@@ -4393,9 +4406,13 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"native:started");
         assert_eq!(raw_chunk(&mut cancel_stderr).await, b"diagnostic:started");
         cancelled.cancel();
-        raw_result(&cancelled)
-            .await
-            .expect("native handler returned success after cancellation");
+        assert!(matches!(
+            raw_result(&cancelled)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
+            Err(RpcError::Cancelled(_))
+        ));
 
         let (counter_target, counter_stdout) = tool_host::create_output().await;
         rpc.invoke_and_await(
@@ -5018,13 +5035,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             cancel_stdout.next().await,
             Some(Err(ByteStreamFailure::Cancelled))
         ));
-        assert!(
-            !cancel_source
-                .write_all(vec![Ok(b"after-cancel".to_vec())])
-                .await
-                .is_empty(),
-            "cancellation must close the stdin pump"
-        );
+        write_until_closed(&mut cancel_source).await;
 
         let (detached_target, detached_stdout) = tool_host::create_output().await;
         let detached = rpc.start_nested(
@@ -5534,7 +5545,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         );
         cancelled.cancel();
         assert!(matches!(
-            raw_result(&cancelled).await.as_ref().map_err(|error| error.as_ref()),
+            raw_result(&cancelled)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
             Err(RpcError::Cancelled(_))
         ));
         drop(cancelled_source);
@@ -6048,7 +6062,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
         assert!(matches!(
-            raw_result(&result).await.as_ref().map_err(|error| error.as_ref()),
+            raw_result(&result)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
             Err(RpcError::Cancelled(_))
         ));
         drop(source);

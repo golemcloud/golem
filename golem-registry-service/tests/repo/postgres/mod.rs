@@ -77,6 +77,7 @@ use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, info};
 
 inherit_test_dep!(Tracing);
@@ -275,7 +276,6 @@ async fn make_deps(pool: PostgresPool, routing_test_pool: PostgresPool) -> Deps 
         plan_storage_repo: std::sync::Arc::new(DbPlanStorageRepo::logged(pool.clone())),
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(pool.clone())),
-        installation_repo: Box::new(DbInstallationRepo::logged(pool.clone())),
         audit_staging_repo: Box::new(DbAuditStagingRepo::logged(pool.clone())),
         application_repo: Box::new(DbApplicationRepo::logged(pool.clone())),
         environment_repo: std::sync::Arc::new(DbEnvironmentRepo::logged(pool.clone())),
@@ -418,8 +418,25 @@ async fn test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_keep
 }
 
 #[test]
-async fn test_installation_golem_issuer_is_stored_once(#[dimension(postgres_variant)] deps: &Deps) {
-    crate::repo::common::test_installation_golem_issuer_is_stored_once(deps).await;
+async fn test_installation_golem_issuer_is_stored_once_postgres(db: &PostgresDb) {
+    installation_golem_issuer_is_stored_once(&db.config).await;
+}
+
+#[test]
+async fn test_installation_golem_issuer_is_stored_once_postgres_tls(db: &PostgresTlsDb) {
+    installation_golem_issuer_is_stored_once(&db.config).await;
+}
+
+async fn installation_golem_issuer_is_stored_once(server: &DbPostgresConfig) {
+    let pool = make_pool(&DbPostgresConfig {
+        schema: Some("test_installation".to_string()),
+        ..server.clone()
+    })
+    .await;
+    crate::repo::common::test_installation_golem_issuer_is_stored_once(
+        &DbInstallationRepo::logged(pool),
+    )
+    .await;
 }
 
 #[test]
@@ -1744,12 +1761,20 @@ async fn test_pg_notify_propagates_through_notifier(db: &PostgresDb) {
         .unwrap();
     // The PgListener should pick up the NOTIFY, read the event from the DB,
     // and broadcast it through the sender.
-    let received = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timed out waiting for event via PgListener")
-        .expect("broadcast channel closed");
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(event) if event.event_id() == event_id => break event,
+                // The notifier replays the events of all tests on this database, and the channel
+                // keeps the newest ones.
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => panic!("broadcast channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for event via PgListener");
 
-    assert_eq!(received.event_id(), event_id);
     assert!(matches!(
         received,
         RegistryChangeEvent::DeploymentChanged {

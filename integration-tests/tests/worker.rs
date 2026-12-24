@@ -978,8 +978,9 @@ async fn get_workers(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
         user.invoke_and_await_agent(&component, aid, "list", data_value!())
             .await?;
 
-        let (cursor, values) = user
-            .get_workers_metadata(
+        // A page can end before the listing does, because its scan time is limited.
+        let pages = user
+            .agent_metadata_pages(
                 &component.environment_id,
                 &repository,
                 Some(
@@ -989,18 +990,13 @@ async fn get_workers(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
                         ),
                     ),
                 ),
-                ScanCursor::default(),
                 20,
                 true,
             )
             .await?;
 
-        assert_eq!(values.len(), 1);
-        assert!(cursor.is_none());
-
-        let ids: HashSet<AgentId> = values.into_iter().map(|v| v.agent_id).collect();
-
-        assert!(ids.contains(agent_id));
+        let ids: Vec<AgentId> = pages.into_iter().flatten().map(|v| v.agent_id).collect();
+        assert_eq!(ids, vec![*agent_id]);
     }
 
     let mut found_agent_ids = HashSet::new();
