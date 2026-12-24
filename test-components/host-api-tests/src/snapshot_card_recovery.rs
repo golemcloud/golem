@@ -261,6 +261,14 @@ mod raw {
         }
     }
 
+    /// `ok`, or the kind and the text of the permission error.
+    pub fn outcome_with_text<T>(result: &Result<T, PermissionError>) -> String {
+        match result {
+            Ok(_) => "ok".to_string(),
+            Err(error) => format!("{}: {error:?}", error_kind(error)),
+        }
+    }
+
     pub async fn wallet_card(card_id: &CardId) -> Option<Card> {
         for card in wallet_cards().await {
             if &id(&card).await == card_id {
@@ -469,6 +477,11 @@ pub trait ScopeCardAgent {
     ) -> Vec<String>;
 
     async fn derive_from_wallet_denial(&self) -> Option<String>;
+
+    /// Derives a child of the template card, a card from the wallet and a scope card from the
+    /// template card, each with only a filesystem read grant of `owner` on `path`, and returns
+    /// each outcome: `ok`, or the kind and the text of the permission error.
+    async fn derive_filesystem_reads(&self, owner: String, path: String) -> Vec<String>;
 
     async fn wallet_card_count(&self) -> u32;
 
@@ -1068,6 +1081,49 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         }
         await_promise(&release).await;
         resources
+    }
+
+    async fn derive_filesystem_reads(&self, owner: String, path: String) -> Vec<String> {
+        let grant = raw::PatternGrant {
+            class: "filesystem".to_string(),
+            owner,
+            recipient: "*".to_string(),
+            verb: "read".to_string(),
+            resource_id: path,
+        };
+        let template = raw::template().await;
+        let explicit = raw::derive::derive(
+            &template,
+            vec![grant.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .map(|_| ());
+        let wallet = raw::derive::derive_from_wallet(
+            vec![grant.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .map(|_| ());
+        let scope = raw::derive::derive_scope(
+            vec![&template],
+            vec![grant],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .map(|_| ());
+        [explicit, wallet, scope]
+            .iter()
+            .map(raw::outcome_with_text)
+            .collect()
     }
 
     async fn derive_from_wallet_denial(&self) -> Option<String> {

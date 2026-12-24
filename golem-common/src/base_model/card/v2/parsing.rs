@@ -43,7 +43,7 @@ pub enum ParseError {
     InvalidResource { class: String, resource: String },
     #[error(
         "a filesystem path pattern has more than {} segments",
-        super::grant::MAX_PATH_SEGMENTS
+        crate::base_model::card::MAX_PATH_SEGMENTS
     )]
     PathTooLong,
 }

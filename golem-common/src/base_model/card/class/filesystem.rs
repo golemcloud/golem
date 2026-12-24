@@ -60,11 +60,30 @@ impl FilesystemPathPattern {
     }
 }
 
+/// The most segments that a filesystem path pattern of a new permission card may have. The limit
+/// bounds the work of comparing two path patterns. A stored card and a real file path may have
+/// more, so only the code that makes a new card checks it.
+pub const MAX_PATH_SEGMENTS: usize = 256;
+
 impl FilesystemResourcePattern {
     pub fn any() -> Self {
         Self::Path(FilesystemPathPattern {
             segments: vec![FilesystemPathSegmentPattern::GlobStar],
         })
+    }
+
+    /// Refuses a path pattern with more than [`MAX_PATH_SEGMENTS`] segments. The message gives the
+    /// number of segments and not the path, which can be very long.
+    pub fn check_segment_limit(&self) -> Result<(), CardParseError> {
+        let Self::Path(path) = self;
+        if path.segments.len() > MAX_PATH_SEGMENTS {
+            Err(CardParseError::Malformed(format!(
+                "the path pattern has {} segments; a permission card allows at most {MAX_PATH_SEGMENTS}",
+                path.segments.len()
+            )))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -333,5 +352,125 @@ mod tests {
                 && !filesystem_path_segments_subsume(&parent, &other)
         });
         assert!(answers);
+    }
+
+    const OWNER: &str = "acme/shop/prod/cart/00000007-0000-8000-8000-000000000001";
+    const RECIPIENT: &str = "acme/shop/prod/cart/agent";
+
+    fn deep_path(segments: usize) -> String {
+        "/a".repeat(segments)
+    }
+
+    #[test]
+    fn a_new_card_path_has_at_most_256_segments() {
+        let check = |segments| {
+            FilesystemResourcePattern::parse_resource(&deep_path(segments))
+                .unwrap()
+                .check_segment_limit()
+        };
+        assert_eq!(MAX_PATH_SEGMENTS, 256);
+        assert_eq!(check(1), Ok(()));
+        assert_eq!(check(256), Ok(()));
+        assert_eq!(
+            check(257),
+            Err(CardParseError::Malformed(
+                "the path pattern has 257 segments; a permission card allows at most 256"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn every_grant_form_checks_the_path_limit_but_its_parser_does_not() {
+        use crate::base_model::card::{
+            parse_permission_grant, parse_polymorphic_manifest_permission_grant,
+            parse_polymorphic_permission_grant,
+        };
+        for (segments, allowed) in [(256, true), (257, false), (300, false)] {
+            let path = deep_path(segments);
+            let concrete = parse_permission_grant(&format!(
+                "filesystem({OWNER}) @ {RECIPIENT} : read : {path}"
+            ))
+            .unwrap();
+            let polymorphic = parse_polymorphic_permission_grant(&format!(
+                "filesystem(?agent) @ * : read : {path}"
+            ))
+            .unwrap();
+            let manifest = parse_polymorphic_manifest_permission_grant(&format!(
+                "filesystem(?agent) @ ?agent : read : {path}"
+            ))
+            .unwrap();
+            assert_eq!(
+                concrete[0].check_path_segment_limit().is_ok(),
+                allowed,
+                "{segments}"
+            );
+            assert_eq!(
+                polymorphic[0].check_path_segment_limit().is_ok(),
+                allowed,
+                "{segments}"
+            );
+            assert_eq!(
+                manifest[0].check_path_segment_limit().is_ok(),
+                allowed,
+                "{segments}"
+            );
+        }
+        let other_class = parse_permission_grant(&format!(
+            "secret(acme/shop/prod) @ {RECIPIENT} : reveal : {}",
+            "a.".repeat(300) + "a"
+        ))
+        .unwrap();
+        assert_eq!(other_class[0].check_path_segment_limit(), Ok(()));
+    }
+
+    #[test]
+    fn a_stored_card_with_a_longer_path_stays_readable_and_authorizes_the_file() {
+        use crate::base_model::card::{
+            Card, CardId, ClassPermissionTarget, EffectiveSurface, PermissionTarget,
+        };
+        use crate::model::card::recipient::RecipientPattern;
+
+        let path = deep_path(300);
+        assert_eq!(
+            FilesystemPathPattern::parse(&path).unwrap().segments.len(),
+            300
+        );
+        let owner = FilesystemOwnerPattern::parse(OWNER).unwrap();
+        let holder = RecipientPattern::parse(RECIPIENT).unwrap();
+        let resource = FilesystemResourcePattern::parse_resource(&path).unwrap();
+        let card = Card {
+            card_id: CardId::new(),
+            parent_ids: Vec::new(),
+            lower_positive: vec![PermissionPattern::Filesystem(ClassPermissionPattern {
+                verb: Some(FilesystemVerb::Read),
+                owner: owner.clone(),
+                recipient: holder.clone(),
+                resource: resource.clone(),
+            })],
+            lower_negative: Vec::new(),
+            upper_positive: Vec::new(),
+            upper_negative: Vec::new(),
+            created_at: jiff::Timestamp::now(),
+            expires_at: None,
+            system_card: false,
+            managed_by: None,
+        };
+
+        let from_json: Card = serde_json::from_value(serde_json::to_value(&card).unwrap()).unwrap();
+        assert_eq!(from_json, card);
+        let bytes = crate::serialization::serialize(&card).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<Card>(&bytes).unwrap(),
+            card
+        );
+
+        let surface = EffectiveSurface::from_cards(&[card], &holder).unwrap();
+        let read = PermissionTarget::Filesystem(ClassPermissionTarget {
+            verb: Some(FilesystemVerb::Read),
+            owner,
+            resource,
+        });
+        assert!(surface.authorize(&read).unwrap());
     }
 }

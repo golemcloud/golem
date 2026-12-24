@@ -1342,6 +1342,7 @@ fn mint_initial_card(
 ) -> Result<CardRecord, String> {
     let card = if matches!(auth, AuthCtx::System) {
         let card = permissions.to_polymorphic_card();
+        crate::services::card::check_new_card_path_limit(&card)?;
         golem_common::model::card::permission_card_envelope(
             &card.lower_positive,
             &card.lower_negative,
@@ -1591,5 +1592,36 @@ mod remote_installation_tests {
         .unwrap();
         assert_ne!(next_revision.installation_id, old.installation_id);
         assert_eq!(next_revision.installed_by, deployer);
+    }
+}
+
+#[cfg(test)]
+mod initial_card_tests {
+    use super::*;
+    use golem_common::model::card::parse_polymorphic_permission;
+    use golem_common::model::component::AgentTypeInitialPermissions;
+    use test_r::test;
+
+    fn permissions_with_path(segments: usize) -> AgentTypeInitialPermissions {
+        let grant = parse_polymorphic_permission(&format!(
+            "filesystem(?agent) @ * : read : {}",
+            "/a".repeat(segments)
+        ))
+        .unwrap();
+        AgentTypeInitialPermissions::from_patterns(vec![grant], Vec::new(), Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn a_system_deployment_refuses_a_path_longer_than_a_permission_card_allows() {
+        let action = "create tool declaration initial permission card";
+        assert!(mint_initial_card(&permissions_with_path(256), &AuthCtx::System, action).is_ok());
+        let error =
+            mint_initial_card(&permissions_with_path(257), &AuthCtx::System, action).unwrap_err();
+        assert!(
+            error.contains(
+                "the path pattern has 257 segments; a permission card allows at most 256"
+            ),
+            "{error}"
+        );
     }
 }

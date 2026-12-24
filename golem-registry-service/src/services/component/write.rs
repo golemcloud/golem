@@ -3180,6 +3180,64 @@ mod tests {
         assert_eq!(card.upper_negative, concrete.upper_bound.negative);
     }
 
+    /// Initial permissions with one filesystem grant of `segments` path segments in the bound
+    /// at `bound` (lower positive, lower negative, upper positive, upper negative).
+    fn initial_permissions_with_path(bound: usize, segments: usize) -> AgentTypeInitialPermissions {
+        let grant = parse_polymorphic_permission(&format!(
+            "filesystem(?agent) @ * : read : {}",
+            "/a".repeat(segments)
+        ))
+        .unwrap();
+        let mut bounds = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        bounds[bound].push(grant);
+        let [
+            lower_positive,
+            lower_negative,
+            upper_positive,
+            upper_negative,
+        ] = bounds;
+        AgentTypeInitialPermissions::from_patterns(
+            lower_positive,
+            lower_negative,
+            upper_positive,
+            upper_negative,
+        )
+    }
+
+    #[test]
+    fn initial_card_refuses_a_path_longer_than_a_permission_card_allows() {
+        for bound in 0..4 {
+            let longest = initial_permissions_with_path(bound, 256);
+            assert!(
+                prepare_initial_card_for_minting(&longest, &parent_surface(CardId::new())).is_ok(),
+                "bound {bound}"
+            );
+            let too_long = initial_permissions_with_path(bound, 257);
+            let error = prepare_initial_card_for_minting(&too_long, &parent_surface(CardId::new()))
+                .unwrap_err();
+            assert!(
+                error.contains(
+                    "the path pattern has 257 segments; a permission card allows at most 256"
+                ),
+                "bound {bound}: {error}"
+            );
+            let error = prepare_agent_initial_card_for_minting(
+                &AgentTypeName("Cart".to_string()),
+                &too_long,
+                &parent_surface(CardId::new()),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    ComponentError::InvalidAgentInitialPermissionCard { message, .. }
+                        if message.contains("257 segments")
+                ),
+                "bound {bound}: {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn tool_definitions_reject_duplicate_names() {
         let error =

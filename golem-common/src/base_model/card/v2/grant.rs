@@ -21,8 +21,9 @@ use crate::base_model::caller::Pair;
 use crate::base_model::card::ResourcePattern as _;
 use crate::base_model::card::rendering::RenderFragment;
 use crate::base_model::card::{
-    BlobResourcePattern, FilesystemResourcePattern, KvResourcePattern, NetworkResourcePattern,
-    OplogResourcePattern, RdbmsResourcePattern, SecretResourcePattern, ToolResourcePattern,
+    BlobResourcePattern, FilesystemResourcePattern, KvResourcePattern, MAX_PATH_SEGMENTS,
+    NetworkResourcePattern, OplogResourcePattern, RdbmsResourcePattern, SecretResourcePattern,
+    ToolResourcePattern,
 };
 use crate::base_model::domain_registration::Domain;
 use crate::base_model::{AgentFingerprint, AgentId};
@@ -262,10 +263,6 @@ pub enum ResourcePattern {
     Card(CardId),
     Text(String),
 }
-
-/// The most segments that a filesystem path pattern may have. The limit bounds the work of
-/// comparing two path patterns.
-pub const MAX_PATH_SEGMENTS: usize = 256;
 
 impl ResourcePattern {
     pub fn parse(class: Class, text: &str) -> Result<Self, ParseError> {
