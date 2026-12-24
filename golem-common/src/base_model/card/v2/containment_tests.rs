@@ -1151,8 +1151,13 @@ fn an_exception_that_never_admits_the_one_principal_of_the_child_needs_no_copy()
     assert!(copy(&format!("[{a}, /acme/customer-1/-/shop/staging]"), &k));
     assert!(copy(&format!("[{a}, {k}]"), &k));
 
-    // The proof is for a child with one principal only.
+    // The proof is for a child with one principal only. A list, or a pair with a wildcard, can
+    // name more.
     assert!(copy(&a, &format!("[{k}, {staging}]")));
+    let other_alice = r#"("https://login.other.example","alice")"#;
+    assert!(copy(other_alice, r#"(*,"alice")"#));
+    let other_bob = r#"("https://login.other.example","bob")"#;
+    assert!(copy(other_bob, r#"("https://login.other.example",*)"#));
 
     // The child can name its agent as a pair of the Golem issuer. A Golem pair of an account
     // or a tool proves nothing.
