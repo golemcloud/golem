@@ -702,11 +702,36 @@ async fn same_artifact_adds_missing_middleware_with_complete_metadata_and_is_ret
     let old_release =
         release_coordinate(&services, owner, first.export_name, first.release_version).await;
     let (component_id, old_revision) = component_source(&old_release);
+    let database = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            temp_dir.path().join("registry.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM audit_staging")
+        .execute(&database)
+        .await
+        .unwrap();
 
     let complete = [first, second];
     tokio::join!(
         provision(&services, owner, &complete, &artifacts),
         provision(&services, owner, &complete, &artifacts)
+    );
+    let operations: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_staging")
+        .fetch_all(&database)
+        .await
+        .unwrap();
+    assert!(
+        operations
+            .iter()
+            .any(|operation| operation == "update-component")
+            && !operations
+                .iter()
+                .any(|operation| operation == "create-component"),
+        "a start that finds the staged component updates it and creates nothing: {operations:?}"
     );
     let new_release = middleware_release_coordinate(
         &services,

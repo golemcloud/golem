@@ -642,121 +642,135 @@ async fn upload_component(
             )
         })
         .collect();
-    match writes
-        .create(
-            env,
-            ComponentCreation {
-                package_metadata: None,
-                component_name: name.clone(),
-                component_provision_config: Default::default(),
-                agent_types: vec![],
-                oplog_processor_config: None,
-                agent_type_provision_configs: BTreeMap::new(),
-                tools: tools.clone(),
-                tool_deployment_configs,
-                tool_middlewares: middlewares.clone(),
-                tool_middleware_provision_configs,
-            },
-            wasm_bytes.to_vec(),
-            None,
-            auth,
-        )
+    // A start that resumes after an earlier start staged the component finds it, and creates
+    // nothing, so it writes no create record.
+    let staged = match reads
+        .get_staged_component_by_name(env, &name, &AuthCtx::System)
         .await
     {
-        Ok(value) => Ok(value),
-        Err(ComponentError::ComponentWithNameAlreadyExists(_)) => loop {
-            let existing = reads
-                .get_staged_component_by_name(env, &name, &AuthCtx::System)
-                .await?;
-            let expected = golem_common::model::diff::Hash::new(blake3::hash(wasm_bytes));
-            if existing.wasm_hash == expected
-                && component_has_intended_exports(&existing, &tools, &middlewares)
-            {
-                break Ok(existing);
-            }
-            let tool_deployment_config_updates = tools
-                .iter()
-                .map(|tool| {
-                    let name = ToolName::try_from(
-                        tool.name()
-                            .expect("built-in tool metadata was matched by a valid name"),
-                    )
-                    .expect("built-in tool metadata name was already validated");
-                    (
-                        name.clone(),
-                        ToolDeploymentConfigUpdate {
-                            tool: Some(name),
-                            provision: Some(ToolProvisionConfigUpdate {
-                                config: Some(serde_json::json!({}).into()),
-                                env: Some(BTreeMap::new()),
-                                plugin_updates: Vec::new(),
-                                files_to_add_or_update: BTreeMap::new(),
-                                files_to_remove: Vec::new(),
-                                file_permission_updates: BTreeMap::new(),
-                            }),
-                            binding: Some(ToolBindingInput {
-                                filesystem_access: if tool.requires_filesystem {
-                                    ToolFilesystemAccess::Allowed
-                                } else {
-                                    ToolFilesystemAccess::Unset
-                                },
-                                ..Default::default()
-                            }),
-                            initial_permissions: Some(Default::default()),
-                            components: Some(Default::default()),
-                            agents: Some(Default::default()),
-                        },
-                    )
-                })
-                .collect();
-            let tool_middleware_provision_config_updates = middlewares
-                .iter()
-                .map(|middleware| {
-                    let name = ToolMiddlewareName::try_from(middleware.name.clone())
-                        .expect("built-in middleware metadata name was already validated");
-                    (
-                        name,
-                        ToolProvisionConfigUpdate {
+        Ok(_) => true,
+        Err(ComponentError::ComponentByNameNotFound(_)) => false,
+        Err(error) => return Err(error.into()),
+    };
+    if !staged {
+        match writes
+            .create(
+                env,
+                ComponentCreation {
+                    package_metadata: None,
+                    component_name: name.clone(),
+                    component_provision_config: Default::default(),
+                    agent_types: vec![],
+                    oplog_processor_config: None,
+                    agent_type_provision_configs: BTreeMap::new(),
+                    tools: tools.clone(),
+                    tool_deployment_configs,
+                    tool_middlewares: middlewares.clone(),
+                    tool_middleware_provision_configs,
+                },
+                wasm_bytes.to_vec(),
+                None,
+                auth,
+            )
+            .await
+        {
+            Ok(value) => return Ok(value),
+            // Another start created it first.
+            Err(ComponentError::ComponentWithNameAlreadyExists(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    loop {
+        let existing = reads
+            .get_staged_component_by_name(env, &name, &AuthCtx::System)
+            .await?;
+        let expected = golem_common::model::diff::Hash::new(blake3::hash(wasm_bytes));
+        if existing.wasm_hash == expected
+            && component_has_intended_exports(&existing, &tools, &middlewares)
+        {
+            break Ok(existing);
+        }
+        let tool_deployment_config_updates = tools
+            .iter()
+            .map(|tool| {
+                let name = ToolName::try_from(
+                    tool.name()
+                        .expect("built-in tool metadata was matched by a valid name"),
+                )
+                .expect("built-in tool metadata name was already validated");
+                (
+                    name.clone(),
+                    ToolDeploymentConfigUpdate {
+                        tool: Some(name),
+                        provision: Some(ToolProvisionConfigUpdate {
                             config: Some(serde_json::json!({}).into()),
                             env: Some(BTreeMap::new()),
                             plugin_updates: Vec::new(),
                             files_to_add_or_update: BTreeMap::new(),
                             files_to_remove: Vec::new(),
                             file_permission_updates: BTreeMap::new(),
-                        },
-                    )
-                })
-                .collect();
-            match writes
-                .update(
-                    existing.id,
-                    ComponentUpdate {
-                        package_metadata: None,
-                        current_revision: existing.revision,
-                        component_provision_config: None,
-                        agent_types: None,
-                        oplog_processor_config: None,
-                        agent_type_provision_config_updates: None,
-                        tools: Some(tools.clone()),
-                        tool_deployment_config_updates: Some(tool_deployment_config_updates),
-                        tool_middlewares: Some(middlewares.clone()),
-                        tool_middleware_provision_config_updates: Some(
-                            tool_middleware_provision_config_updates,
-                        ),
-                        allow_incompatible_config: false,
+                        }),
+                        binding: Some(ToolBindingInput {
+                            filesystem_access: if tool.requires_filesystem {
+                                ToolFilesystemAccess::Allowed
+                            } else {
+                                ToolFilesystemAccess::Unset
+                            },
+                            ..Default::default()
+                        }),
+                        initial_permissions: Some(Default::default()),
+                        components: Some(Default::default()),
+                        agents: Some(Default::default()),
                     },
-                    Some(wasm_bytes.to_vec()),
-                    None,
-                    auth,
                 )
-                .await
-            {
-                Ok(component) => break Ok(component),
-                Err(ComponentError::ConcurrentUpdate) => continue,
-                Err(error) => break Err(error.into()),
-            }
-        },
-        Err(error) => Err(error.into()),
+            })
+            .collect();
+        let tool_middleware_provision_config_updates = middlewares
+            .iter()
+            .map(|middleware| {
+                let name = ToolMiddlewareName::try_from(middleware.name.clone())
+                    .expect("built-in middleware metadata name was already validated");
+                (
+                    name,
+                    ToolProvisionConfigUpdate {
+                        config: Some(serde_json::json!({}).into()),
+                        env: Some(BTreeMap::new()),
+                        plugin_updates: Vec::new(),
+                        files_to_add_or_update: BTreeMap::new(),
+                        files_to_remove: Vec::new(),
+                        file_permission_updates: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
+        match writes
+            .update(
+                existing.id,
+                ComponentUpdate {
+                    package_metadata: None,
+                    current_revision: existing.revision,
+                    component_provision_config: None,
+                    agent_types: None,
+                    oplog_processor_config: None,
+                    agent_type_provision_config_updates: None,
+                    tools: Some(tools.clone()),
+                    tool_deployment_config_updates: Some(tool_deployment_config_updates),
+                    tool_middlewares: Some(middlewares.clone()),
+                    tool_middleware_provision_config_updates: Some(
+                        tool_middleware_provision_config_updates,
+                    ),
+                    allow_incompatible_config: false,
+                },
+                Some(wasm_bytes.to_vec()),
+                None,
+                auth,
+            )
+            .await
+        {
+            Ok(component) => break Ok(component),
+            Err(ComponentError::ConcurrentUpdate) => continue,
+            Err(error) => break Err(error.into()),
+        }
     }
 }
 
