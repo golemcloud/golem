@@ -127,7 +127,7 @@ func init() {
 		reader, writer := io.Pipe()
 		defer reader.Close()
 		defer writer.Close()
-		inv := golem.Must(reflection.BindTool("streaming").Start([]string{"run"}, golem.EncodeTypedValue(nativeRunInput{Mode: "stdin-or-clock"}), reader, tool.Streams{Stdout: true}))
+		inv := golem.Must(reflection.BindTool("streaming").Start([]string{"run"}, golem.EncodeTypedValue(nativeRunInput{Mode: "cancelled-echo"}), reader, tool.Streams{Stdout: true}))
 		if in.AfterStart {
 			stdout := inv.Stdout()
 			defer stdout.Close()
@@ -179,7 +179,7 @@ func init() {
 		reader, writer := io.Pipe()
 		defer reader.Close()
 		defer writer.Close()
-		cancelled := golem.Must(client.Start([]string{"run"}, golem.EncodeTypedValue(nativeRunInput{Mode: "stdin-or-clock"}), reader, tool.Streams{Stdout: true}))
+		cancelled := golem.Must(client.Start([]string{"run"}, golem.EncodeTypedValue(nativeRunInput{Mode: "cancelled-echo"}), reader, tool.Streams{Stdout: true}))
 		stdout := cancelled.Stdout()
 		defer stdout.Close()
 		readNativeMarker(stdout)

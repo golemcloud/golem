@@ -78,7 +78,7 @@ pub async fn MoonbitCancellation::normal(
 }
 
 ///|
-pub fn MoonbitCancellation::create_gate(self : Self) -> UInt64 {
+pub async fn MoonbitCancellation::create_gate(self : Self) -> UInt64 {
   ignore(self.name)
   let gate = @api.create_promise()
   self.gate = Some(gate)

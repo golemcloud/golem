@@ -103,7 +103,7 @@ object Blobstore {
       val bytes  = bytesToUint8Array(data)
       val stream = new ByteStream(bytes)
       ov.outgoingValueWriteBody(stream.asInstanceOf[JsByteStream])
-      stream.consumed.flatMap(_ => golem.FutureInterop.fromPromise(underlying.writeData(objectName, ov)))
+      stream.consumed.flatMap(_ => golem.FutureInterop.fromBorrowingPromise(underlying.writeData(objectName, ov), ov))
     }
 
     def listObjects(): Future[List[String]] =

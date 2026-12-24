@@ -41,6 +41,16 @@ object FutureInterop {
     promise.toFuture
 
   /**
+   * Converts the Promise of an async host import that borrows `resources`.
+   *
+   * The import uses the borrowed handles after the JavaScript call returns, and
+   * a handle is dropped with its JavaScript object. The Future therefore
+   * references the resources until the import settles.
+   */
+  private[golem] def fromBorrowingPromise[A](promise: js.Promise[A], resources: js.Any*): Future[A] =
+    promise.toFuture.map(result => (result, resources)).map(_._1)
+
+  /**
    * Converts a Scala Future to a JavaScript Promise.
    *
    * @param future
