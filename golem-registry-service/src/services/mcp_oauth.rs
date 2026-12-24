@@ -193,25 +193,21 @@ impl ResolvedImport {
 }
 
 impl McpOAuthService {
+    /// The policy of a preview of MCP imports before a deployment of `environment_id`, after
+    /// today's checks of `auth`. With `decide`, for an operator's preview over REST, the checks
+    /// are first one decision with its audit record. The policy then makes them again without a
+    /// record, as for the discovery of a deployment.
     pub(crate) async fn preview_policy(
         &self,
         environment_id: EnvironmentId,
         auth: &AuthCtx,
+        decide: bool,
     ) -> Result<http_policy::McpHttpPolicy, McpOAuthError> {
         let environment = self.environment(environment_id).await?;
+        if decide {
+            http_policy::decide_preview(auth, &environment, &self.decisions).await?;
+        }
         http_policy::McpHttpPolicy::preview(auth, &environment, self.usage.clone())
-    }
-
-    /// Decides an operator's preview of MCP imports before a deployment of `environment_id` for
-    /// a REST request: one decision with its audit record. The preview's own policy then makes
-    /// today's checks again without a record, as for the discovery of a deployment.
-    pub(crate) async fn decide_preview(
-        &self,
-        environment_id: EnvironmentId,
-        auth: &AuthCtx,
-    ) -> Result<(), McpOAuthError> {
-        let environment = self.environment(environment_id).await?;
-        http_policy::decide_preview(auth, &environment, &self.decisions).await
     }
 
     /// The context of one declared import of a preview, under the preview's `policy`, which

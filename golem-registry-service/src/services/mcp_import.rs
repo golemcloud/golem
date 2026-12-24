@@ -157,7 +157,7 @@ impl McpImportResolver {
             reserved_names.iter().map(String::as_str),
         );
         match self
-            .preview(environment_id, imports, native_names, auth)
+            .preview(environment_id, imports, native_names, auth, false)
             .await
         {
             Ok(preview) => DeploymentMcpImportDiscovery {
@@ -219,18 +219,25 @@ impl McpImportResolver {
         }
     }
 
+    /// Previews `imports` before a deployment of `environment_id`. With `decide`, for an
+    /// operator's preview over REST, today's checks of `auth` are also one decision with its
+    /// audit record, within the preview's deadline. The discovery of a deployment makes the
+    /// checks without a record.
     pub async fn preview(
         &self,
         environment_id: EnvironmentId,
         imports: Vec<McpImportDeployment>,
         native_names: Vec<String>,
         auth: AuthCtx,
+        decide: bool,
     ) -> Result<McpImportPreview, McpImportResolverError> {
         let deadline = tokio::time::Instant::now() + self.inner.config.operation_timeout;
-        let policy =
-            tokio::time::timeout_at(deadline, self.oauth.preview_policy(environment_id, &auth))
-                .await
-                .map_err(|_| McpImportResolverError::Timeout)??;
+        let policy = tokio::time::timeout_at(
+            deadline,
+            self.oauth.preview_policy(environment_id, &auth, decide),
+        )
+        .await
+        .map_err(|_| McpImportResolverError::Timeout)??;
         if imports.len() > 128
             || native_names.len() > self.inner.config.projection.max_tools
             || serde_json::to_vec(&(&imports, &native_names))
@@ -382,23 +389,6 @@ impl McpImportResolver {
         )
         .await
         .map(|(_, observation)| observation)
-    }
-
-    /// Decides an operator's preview of imports before a deployment of `environment_id` for a
-    /// REST request, before [`Self::preview`]: one decision with its audit record. The discovery
-    /// of a deployment makes today's checks without a record.
-    pub async fn decide_preview(
-        &self,
-        environment_id: EnvironmentId,
-        auth: &AuthCtx,
-    ) -> Result<(), McpImportResolverError> {
-        tokio::time::timeout(
-            self.inner.config.operation_timeout,
-            self.oauth.decide_preview(environment_id, auth),
-        )
-        .await
-        .map_err(|_| McpImportResolverError::Timeout)??;
-        Ok(())
     }
 
     /// An operator's inspection of the import `source`. With `decide`, for a REST request,
