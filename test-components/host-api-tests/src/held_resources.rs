@@ -152,7 +152,8 @@ struct GolemMarks {
     span_id: String,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+// The agent keeps host resources, and only a runtime image holds them.
+#[agent_definition(snapshotting = "enabled", snapshot_kind = "runtime-image")]
 pub trait HeldResources {
     fn new(name: String) -> Self;
 
@@ -1200,18 +1201,6 @@ impl HeldResources for HeldResourcesImpl {
                 _ => None,
             })
             .collect()
-    }
-
-    /// The agent keeps host resources, and only a runtime image holds them.
-    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
-        Err("HeldResources has no application snapshot".to_string())
-    }
-
-    async fn load_snapshot(
-        _bytes: Vec<u8>,
-        _context: golem_rust::agentic::SnapshotRestoreContext,
-    ) -> Result<Self, String> {
-        Err("HeldResources has no application snapshot".to_string())
     }
 }
 

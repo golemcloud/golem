@@ -18,3 +18,18 @@ var (
 	Value  = Agent.Method[golem.Unit, int64]("value", golem.Description("Return the current counter"))
 	Origin = Agent.Method[golem.Unit, string]("origin", golem.Description("Return how the running state was built"))
 )
+
+// ImageAgent is the same agent with runtime image periodic snapshots. Its
+// origin shows whether a restore ran the restore hook.
+var ImageAgent = golem.DefineAgent[Id](golem.Spec{
+	Name:        "ImageSnapAgent",
+	Description: "Exercises the Go SDK custom snapshot hooks with runtime image snapshots",
+	Mode:        golem.Durable,
+	Snapshot:    golem.SnapshotEveryN(2).WithKind(golem.SnapshotRuntimeImage),
+})
+
+var (
+	ImageBump   = ImageAgent.Method[golem.Unit, int64]("bump", golem.Description("Increase the counter and return it"))
+	ImageValue  = ImageAgent.Method[golem.Unit, int64]("value", golem.Description("Return the current counter"))
+	ImageOrigin = ImageAgent.Method[golem.Unit, string]("origin", golem.Description("Return how the running state was built"))
+)

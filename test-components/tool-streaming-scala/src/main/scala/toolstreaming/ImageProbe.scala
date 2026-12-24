@@ -1,13 +1,17 @@
 package toolstreaming
 
 import golem.BaseAgent
+import golem.runtime.SnapshotKind
 import golem.runtime.SnapshotRestoreContext
 import golem.runtime.annotations.*
 
 import scala.concurrent.Future
 
-/** A counter that leaves the snapshot policy and the snapshot kind to the server. */
-@agentDefinition(snapshotting = "enabled")
+/**
+ * A counter that leaves the snapshot policy to the server. Its custom hooks would select application snapshots, so it
+ * declares the runtime image kind.
+ */
+@agentDefinition(snapshotting = "enabled", snapshotKind = SnapshotKind.runtimeImage)
 trait ScalaImageProbe extends BaseAgent {
   class Id(val name: String)
 
