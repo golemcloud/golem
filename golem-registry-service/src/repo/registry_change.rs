@@ -876,10 +876,11 @@ impl NewRegistryChangeEvent {
 /// Database operations for the registry_change_events outbox table.
 #[async_trait]
 pub trait RegistryChangeRepo: Send + Sync {
-    /// Fetch all events with event_id > last_seen, ordered by event_id ASC.
+    /// Fetch at most `limit` events with event_id > last_seen, ordered by event_id ASC.
     async fn get_events_since(
         &self,
         last_seen_event_id: ChangeEventId,
+        limit: u32,
     ) -> RepoResult<Vec<RegistryChangeEvent>>;
 
     /// Get the latest event_id, if any.
@@ -950,6 +951,7 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
     async fn get_events_since(
         &self,
         last_seen_event_id: ChangeEventId,
+        limit: u32,
     ) -> RepoResult<Vec<RegistryChangeEvent>> {
         let rows = self
             .with_ro("get_events_since")
@@ -964,8 +966,10 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
                     FROM registry_change_events
                     WHERE event_id > $1
                     ORDER BY event_id ASC
+                    LIMIT $2
                 "#})
-                .bind(last_seen_event_id.0),
+                .bind(last_seen_event_id.0)
+                .bind(i64::from(limit)),
             )
             .await?;
 
@@ -1088,6 +1092,7 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
     async fn get_events_since(
         &self,
         last_seen_event_id: ChangeEventId,
+        limit: u32,
     ) -> RepoResult<Vec<RegistryChangeEvent>> {
         let rows = self
             .with_ro("get_events_since")
@@ -1102,8 +1107,10 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
                     FROM registry_change_events
                     WHERE event_id > $1
                     ORDER BY event_id ASC
+                    LIMIT $2
                 "#})
-                .bind(last_seen_event_id.0),
+                .bind(last_seen_event_id.0)
+                .bind(i64::from(limit)),
             )
             .await?;
 

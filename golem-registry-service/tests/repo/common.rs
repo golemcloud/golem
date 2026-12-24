@@ -1716,7 +1716,7 @@ pub async fn test_card_dag_revoke_transaction_rolls_back_atomically(deps: &Deps)
     );
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     assert!(events.iter().all(|event| {
@@ -18530,7 +18530,7 @@ pub async fn test_registry_change_record_and_query(deps: &Deps) {
     // get_events_since with baseline cursor returns our 3 events
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     assert!(events.len() >= 3);
@@ -18551,10 +18551,19 @@ pub async fn test_registry_change_record_and_query(deps: &Deps) {
     ));
     assert!(our_events[2].event_id() == id3);
 
+    // get_events_since returns at most the limit, oldest first
+    let events = deps
+        .registry_change_repo
+        .get_events_since(id1, 1)
+        .await
+        .unwrap();
+    assert!(events.len() == 1);
+    assert!(events[0].event_id() == id2);
+
     // get_events_since with cursor at id2 returns only id3
     let events = deps
         .registry_change_repo
-        .get_events_since(id2)
+        .get_events_since(id2, u32::MAX)
         .await
         .unwrap();
     assert!(events.len() == 1);
@@ -18563,7 +18572,7 @@ pub async fn test_registry_change_record_and_query(deps: &Deps) {
     // get_events_since with cursor at latest returns empty
     let events = deps
         .registry_change_repo
-        .get_events_since(id3)
+        .get_events_since(id3, u32::MAX)
         .await
         .unwrap();
     assert!(events.is_empty());
@@ -18583,10 +18592,10 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
         .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(env_id, 20, 20))
         .await;
 
-    // Simulate replay from cursor: get_events_since(id1 - 1) should include id1 and id2
+    // Simulate replay from cursor: get_events_since(id1 - 1, u32::MAX) should include id1 and id2
     let replayed = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(id1.0 - 1))
+        .get_events_since(ChangeEventId(id1.0 - 1), u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = replayed
@@ -18643,7 +18652,7 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     // Verify cursor-based replay from id2 only returns id3
     let replayed_from_id2 = deps
         .registry_change_repo
-        .get_events_since(id2)
+        .get_events_since(id2, u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = replayed_from_id2
@@ -18669,7 +18678,7 @@ pub async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
     // A cursor before the events returns them
     let events = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(id1.0 - 1))
+        .get_events_since(ChangeEventId(id1.0 - 1), u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = events
@@ -18678,10 +18687,10 @@ pub async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
         .collect();
     assert!(!our_events.is_empty());
 
-    // After latest cursor: get_events_since(id2) returns empty for our env
+    // After latest cursor: get_events_since(id2, u32::MAX) returns empty for our env
     let events_after_latest = deps
         .registry_change_repo
-        .get_events_since(id2)
+        .get_events_since(id2, u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = events_after_latest
@@ -18705,7 +18714,7 @@ pub async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
         let old_cursor = ChangeEventId(id1.0 - 2);
         let events = deps
             .registry_change_repo
-            .get_events_since(old_cursor)
+            .get_events_since(old_cursor, u32::MAX)
             .await
             .unwrap();
         assert!(!events.is_empty());
@@ -18731,7 +18740,7 @@ pub async fn test_registry_change_cleanup(deps: &Deps) {
     // Verify our specific event still exists by querying events since id-1
     let events = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(id.0 - 1))
+        .get_events_since(ChangeEventId(id.0 - 1), u32::MAX)
         .await
         .unwrap();
     assert!(
@@ -18804,7 +18813,7 @@ pub async fn test_registry_change_concurrent_writers_take_consecutive_numbers(de
     assert_eq!(ids, expected);
     let stored: Vec<_> = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap()
         .iter()
@@ -18853,7 +18862,7 @@ pub async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(de
 
     assert!(
         deps.registry_change_repo
-            .get_events_since(ChangeEventId(0))
+            .get_events_since(ChangeEventId(0), u32::MAX)
             .await
             .unwrap()
             .is_empty()
@@ -18947,7 +18956,7 @@ pub async fn test_registry_change_card_events_round_trip(deps: &Deps) {
 
     let read = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(ids[0].0 - 1))
+        .get_events_since(ChangeEventId(ids[0].0 - 1), u32::MAX)
         .await
         .unwrap();
     let expected = vec![
@@ -19023,7 +19032,7 @@ async fn card_store_events(
     card_ids: &[&v2::CardId],
 ) -> Vec<String> {
     deps.registry_change_repo
-        .get_events_since(since)
+        .get_events_since(since, u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -19240,7 +19249,7 @@ pub async fn test_registry_change_mixed_event_types(deps: &Deps) {
     // Fetch all events since baseline
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = events.iter().filter(|e| e.event_id() >= id1).collect();

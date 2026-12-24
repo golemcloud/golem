@@ -126,7 +126,7 @@ async fn latest_event_id(deps: &Deps) -> ChangeEventId {
 
 async fn account_events_since(deps: &Deps, since: ChangeEventId) -> Vec<Uuid> {
     deps.registry_change_repo
-        .get_events_since(since)
+        .get_events_since(since, u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -555,7 +555,7 @@ impl AccountTreeRepo for ObservedRepo {
 async fn deliver_events(deps: &Deps, cache: &AccountTreeCache, since: ChangeEventId) {
     for event in deps
         .registry_change_repo
-        .get_events_since(since)
+        .get_events_since(since, u32::MAX)
         .await
         .unwrap()
     {

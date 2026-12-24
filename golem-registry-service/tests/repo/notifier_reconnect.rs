@@ -394,7 +394,7 @@ pub async fn test_notifier_resets_cache_after_journal_gap(db: &PostgresDb) {
     assert!(
         fixture
             .journal
-            .get_events_since(ChangeEventId(lost.0 - 1))
+            .get_events_since(ChangeEventId(lost.0 - 1), u32::MAX)
             .await
             .unwrap()
             .iter()
@@ -444,7 +444,7 @@ pub async fn test_notifier_resets_cache_after_journal_expiry(db: &PostgresDb) {
     assert!(
         fixture
             .journal
-            .get_events_since(ChangeEventId(0))
+            .get_events_since(ChangeEventId(0), u32::MAX)
             .await
             .unwrap()
             .is_empty()

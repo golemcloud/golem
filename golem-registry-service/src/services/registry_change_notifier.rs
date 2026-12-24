@@ -36,6 +36,10 @@ use golem_common::model::quota::ResourceDefinitionId;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
+/// The most events one journal read returns. A reader that receives a full page reads again
+/// after the last event of the page.
+const EVENTS_PER_PAGE: u32 = 1000;
+
 /// Manages registry change event broadcasting. Delivery is at-least-once;
 /// subscribers must deduplicate by event_id.
 pub trait RegistryChangeNotifier: Send + Sync {
@@ -188,15 +192,25 @@ impl RegistryChangeNotifier for SqliteRegistryChangeNotifier {
             while signal_rx.recv().await.is_some() {
                 while signal_rx.try_recv().is_ok() {}
 
-                match repo.get_events_since(last_processed_event_id).await {
-                    Ok(events) => {
-                        for event in events {
-                            last_processed_event_id = event.event_id();
-                            let _ = sender.send(event);
+                loop {
+                    match repo
+                        .get_events_since(last_processed_event_id, EVENTS_PER_PAGE)
+                        .await
+                    {
+                        Ok(events) => {
+                            let full_page = events.len() == EVENTS_PER_PAGE as usize;
+                            for event in events {
+                                last_processed_event_id = event.event_id();
+                                let _ = sender.send(event);
+                            }
+                            if !full_page {
+                                break;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to fetch events after signal: {e}");
+                        Err(e) => {
+                            tracing::warn!("Failed to fetch events after signal: {e}");
+                            break;
+                        }
                     }
                 }
             }
@@ -267,7 +281,9 @@ async fn catch_up(
     last_processed_event_id: &mut ChangeEventId,
     reconnected: bool,
 ) -> golem_service_base::repo::RepoResult<()> {
-    let mut events = repo.get_events_since(*last_processed_event_id).await?;
+    let mut events = repo
+        .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
+        .await?;
     let first_available = match events.first() {
         Some(event) => Some(event.event_id()),
         None => match repo
@@ -279,7 +295,9 @@ async fn catch_up(
             Some(latest) => {
                 // Events may have committed after the first read. Fetch again after reading the
                 // latest id: an event at or below it is then either returned or gone.
-                events = repo.get_events_since(*last_processed_event_id).await?;
+                events = repo
+                    .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
+                    .await?;
                 Some(events.first().map_or(latest, |event| event.event_id()))
             }
         },
@@ -303,11 +321,19 @@ async fn catch_up(
         );
         resyncs.send_modify(|generation| *generation += 1);
     }
-    for event in events {
-        *last_processed_event_id = event.event_id();
-        let _ = sender.send(event);
+    loop {
+        let full_page = events.len() == EVENTS_PER_PAGE as usize;
+        for event in events {
+            *last_processed_event_id = event.event_id();
+            let _ = sender.send(event);
+        }
+        if !full_page {
+            return Ok(());
+        }
+        events = repo
+            .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
+            .await?;
     }
-    Ok(())
 }
 
 impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
@@ -644,6 +670,15 @@ fn to_registry_invalidation_event(
 /// applied every committed event, so a removal that committed after the last heartbeat blocks
 /// the grant. Otherwise it sends the missing events and a heartbeat, and the client renews again.
 /// When the journal no longer holds an event after the cursor, the server sends `ReloadRequired`.
+/// The server reads the journal in pages, and the channel to the client holds a limited number
+/// of frames, so a client that falls behind makes the server wait.
+///
+/// When a renewal or a heartbeat finds the committed number below the last sent event, the
+/// journal moved back under an open stream, and the server ends the stream with `ABORTED`. The
+/// client then opens again with its cursor, which is beyond the committed number, and reloads.
+/// Event numbers alone cannot show a restore after which the journal committed past the sent
+/// events again, so every subscribing service must restart after a restore of the registry
+/// database.
 pub fn serve_registry_subscription<R>(
     repo: Arc<dyn RegistryChangeRepo>,
     notifier: &dyn RegistryChangeNotifier,
@@ -819,7 +854,7 @@ impl Subscription {
         if applied_event_id > self.sent.0 as u64 {
             return Err(invalid("the renewal reports an event that was not sent"));
         }
-        let watermark = self.repo.get_watermark().await?;
+        let watermark = self.watermark().await?;
         if applied_event_id >= watermark.committed.0 as u64 {
             self.send(registry_subscription_response::Frame::LeaseGranted(
                 RegistryLeaseGranted {
@@ -838,35 +873,58 @@ impl Subscription {
         }
     }
 
-    /// Sends every committed event after `sent`, or `ReloadRequired` when the journal lost one,
-    /// and then a heartbeat. The numbers are read before the events, so the events cover them.
-    async fn catch_up(&mut self) -> Result<(), Stop> {
+    /// Reads the journal numbers, and ends the stream when the journal moved back behind the
+    /// sent events.
+    async fn watermark(&self) -> Result<RegistryChangeWatermark, Stop> {
         let watermark = self.repo.get_watermark().await?;
-        let events = self.repo.get_events_since(self.sent).await?;
-        let last = events.last().map_or(self.sent, |event| event.event_id());
-        let complete = last >= watermark.committed
-            && events
-                .iter()
-                .zip(self.sent.0 + 1..)
-                .all(|(event, expected)| event.event_id().0 == expected);
-        if complete {
+        if watermark.committed < self.sent {
+            tracing::warn!(
+                sent_event_id = self.sent.0,
+                committed_event_id = watermark.committed.0,
+                "Registry change journal moved back behind the sent events, ending the subscription"
+            );
+            return Err(Stop::Failed(tonic::Status::aborted(
+                "the registry change journal moved back behind the sent events",
+            )));
+        }
+        Ok(watermark)
+    }
+
+    /// Sends every committed event after `sent` page by page, or `ReloadRequired` when the
+    /// journal lost one, and then a heartbeat. The numbers are read before the events, so the
+    /// events cover them.
+    async fn catch_up(&mut self) -> Result<(), Stop> {
+        let watermark = self.watermark().await?;
+        while self.sent < watermark.committed {
+            let events = self
+                .repo
+                .get_events_since(self.sent, EVENTS_PER_PAGE)
+                .await?;
+            let contiguous = !events.is_empty()
+                && events
+                    .iter()
+                    .zip(self.sent.0 + 1..)
+                    .all(|(event, expected)| event.event_id().0 == expected);
+            if !contiguous {
+                let last = events.last().map_or(self.sent, |event| event.event_id());
+                let through = last.max(watermark.committed);
+                tracing::info!(
+                    sent_event_id = self.sent.0,
+                    through_event_id = through.0,
+                    "Registry change journal no longer holds every event after the cursor, requiring a reload"
+                );
+                self.sent = through;
+                self.send(registry_subscription_response::Frame::ReloadRequired(
+                    RegistryReloadRequired {
+                        committed_event_id: through.0 as u64,
+                    },
+                ))
+                .await?;
+                break;
+            }
             for event in &events {
                 self.forward(event).await?;
             }
-        } else {
-            let through = last.max(watermark.committed);
-            tracing::info!(
-                sent_event_id = self.sent.0,
-                through_event_id = through.0,
-                "Registry change journal no longer holds every event after the cursor, requiring a reload"
-            );
-            self.sent = through;
-            self.send(registry_subscription_response::Frame::ReloadRequired(
-                RegistryReloadRequired {
-                    committed_event_id: through.0 as u64,
-                },
-            ))
-            .await?;
         }
         self.heartbeat(watermark).await
     }
@@ -1149,6 +1207,7 @@ mod tests {
         async fn get_events_since(
             &self,
             last_seen_event_id: ChangeEventId,
+            limit: u32,
         ) -> golem_service_base::repo::RepoResult<Vec<RegistryChangeEvent>> {
             self.get_events_since_call_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1169,6 +1228,7 @@ mod tests {
             Ok(events
                 .iter()
                 .filter(|e| e.event_id() > last_seen_event_id)
+                .take(limit as usize)
                 .cloned()
                 .collect())
         }
@@ -1559,6 +1619,82 @@ mod tests {
             server.next().await.unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    #[test]
+    async fn serve_replays_a_backlog_longer_than_one_page() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        let last = 2 * i64::from(EVENTS_PER_PAGE) + 500;
+        for id in 1..=last {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(0));
+
+        let expected = (1..=last)
+            .map(|id| format!("event {id}"))
+            .chain([format!("heartbeat {last} fence 0")])
+            .collect::<Vec<_>>();
+        assert_eq!(server.frames(expected.len()).await, expected);
+        server.nothing().await;
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_for_a_gap_in_a_later_page() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        let page = i64::from(EVENTS_PER_PAGE);
+        let lost = page + 5;
+        let last = page + 10;
+        for id in (1..=last).filter(|id| *id != lost) {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(0));
+
+        let expected = (1..=page)
+            .map(|id| format!("event {id}"))
+            .chain([
+                format!("reload {last}"),
+                format!("heartbeat {last} fence 0"),
+            ])
+            .collect::<Vec<_>>();
+        assert_eq!(server.frames(expected.len()).await, expected);
+    }
+
+    #[test]
+    async fn serve_ends_the_stream_when_a_renewal_finds_the_journal_moved_back() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        for id in 1..=3 {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo.clone(), SLOW_HEARTBEAT, Some(3));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 3 fence 0"]);
+
+        repo.set_latest_event_id_override(ChangeEventId(1));
+        server.renew(1, 3);
+
+        assert_eq!(
+            server.next().await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+    }
+
+    #[test]
+    async fn serve_ends_the_stream_when_a_heartbeat_finds_the_journal_moved_back() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        for id in 1..=3 {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo.clone(), std::time::Duration::from_millis(50), Some(3));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 3 fence 0"]);
+
+        repo.set_latest_event_id_override(ChangeEventId(1));
+
+        let status = loop {
+            match server.next().await {
+                Ok(frame) => assert_eq!(describe(frame), "heartbeat 3 fence 0"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(status.code(), tonic::Code::Aborted);
     }
 
     #[test]
