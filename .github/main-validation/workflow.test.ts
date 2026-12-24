@@ -158,6 +158,15 @@ const status = (state = "success", context = "Main validation", creator = "githu
   creator: { login: creator }
 })
 
+test("orb setup reads the compiler input default from the checked-in action", () => {
+  const setup = readFileSync(join(root, ".agents/setup"), "utf8")
+  const assignment = setup.split("\n").find((line) => line.startsWith("moonbit_version="))!
+  const result = Bun.spawnSync(["bash", "-e", "-c", `${assignment}\nprintf '%s' "$moonbit_version"`], { cwd: root })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  const action = Bun.YAML.parse(sdkAction) as { inputs: { "moonbit-version": { default: string } } }
+  expect(result.stdout.toString()).toBe(action.inputs["moonbit-version"].default)
+})
+
 test("control setup reads selected RC1 and RC3 pins without executing selected steps", () =>
   fixture((f) => {
     expect(readMoonbitPins).toMatchObject({ id: "moonbit", shell: "bash" })

@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/reflection"
 
 import {
@@ -237,9 +237,7 @@ pub(all) struct ReflectedToolCustomError {
 }
 
 #alias(ReflectedFunctionInvocation)
-pub struct ReflectedToolInvocation {
-  // private fields
-}
+type ReflectedToolInvocation
 pub fn ReflectedToolInvocation::cancel(Self) -> Unit
 pub async fn ReflectedToolInvocation::collect(Self) -> @tool.CollectedToolInvocation[@schema_model.SchemaValue?, ReflectedToolCustomError]
 pub fn ReflectedToolInvocation::drop(Self) -> Unit

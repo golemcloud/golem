@@ -61,9 +61,9 @@ pub(all) struct ToolOutputStreams {
 }
 
 ///|
-pub struct UnderlyingTool {
-  priv ownership : OwnershipContext
-  priv invoke : async (
+struct UnderlyingTool {
+  ownership : OwnershipContext
+  invoke : async (
     Array[String],
     @types.TypedSchemaValue,
     @async-core.Stream[Result[FixedArray[Byte], @toolStreams.ByteStreamFailure]]?,
@@ -103,15 +103,15 @@ fn[E] decode_underlying_rpc_error(
 /// One admitted invocation of the next tool in a middleware chain. Its stdout
 /// can be consumed while `get` is still waiting for the result. Dropping the
 /// observer only releases observation; cancellation is always explicit.
-pub struct UnderlyingInvocation[T, E] {
-  priv get_result : async () -> Result[T, ToolInvokeError[E]]
-  priv stdout_stream : @async-core.Stream[Byte]?
-  priv stderr_stream : @async-core.Stream[Byte]?
-  priv cancel_call : () -> Unit
-  priv drop_observer : () -> Unit
-  priv state : Ref[UnderlyingInvocationState]
-  priv result_lock : @async-core.Mutex
-  priv cached_result : Ref[Result[T, ToolInvokeError[E]]?]
+struct UnderlyingInvocation[T, E] {
+  get_result : async () -> Result[T, ToolInvokeError[E]]
+  stdout_stream : @async-core.Stream[Byte]?
+  stderr_stream : @async-core.Stream[Byte]?
+  cancel_call : () -> Unit
+  drop_observer : () -> Unit
+  state : Ref[UnderlyingInvocationState]
+  result_lock : @async-core.Mutex
+  cached_result : Ref[Result[T, ToolInvokeError[E]]?]
 }
 
 ///|
@@ -592,9 +592,8 @@ pub fn encode_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    NotFound(message)
-    | Conflict(message)
-    | ReentrantCall(message) => @types.ToolError::ConstraintViolation(message)
+    NotFound(message) | Conflict(message) | ReentrantCall(message) =>
+      @types.ToolError::ConstraintViolation(message)
     Cancelled(_) => @types.ToolError::Cancelled
     RemoteAgentError(error) => {
       if error is @types.AgentError::CustomError(payload) {

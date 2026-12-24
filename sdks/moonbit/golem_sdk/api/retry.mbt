@@ -111,8 +111,8 @@ pub fn[T] with_named_policy(
 
 ///|
 /// Guard of an open retry policy scope.
-pub struct RetryPolicyGuard {
-  priv mut scope : @retry_scope.RetryPolicyScope?
+struct RetryPolicyGuard {
+  mut scope : @retry_scope.RetryPolicyScope?
 }
 
 ///|

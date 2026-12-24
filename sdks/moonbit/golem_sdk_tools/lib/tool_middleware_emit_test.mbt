@@ -110,10 +110,9 @@ test "monomorphic emitter generates namespaced descriptors wrappers dispatch and
   assert_true(generated.contains("fn __golem_middleware_tool_def_Echo"))
   assert_false(generated.contains("fn __golem_tool_def_Echo"))
   assert_false(generated.contains("fn __golem_tool_invoke_Echo"))
-  assert_true(generated.contains("pub struct EchoUnderlying"))
-  assert_true(
-    generated.contains("priv underlying : @toolMiddleware.UnderlyingTool"),
-  )
+  assert_true(generated.contains("struct EchoUnderlying"))
+  assert_false(generated.contains("pub struct EchoUnderlying"))
+  assert_true(generated.contains("underlying : @toolMiddleware.UnderlyingTool"))
   assert_true(generated.contains("pub async fn EchoUnderlying::echo"))
   assert_true(generated.contains("pub async fn EchoUnderlying::start_echo"))
   assert_true(generated.contains("@toolMiddleware.UnderlyingInvocation"))
@@ -146,8 +145,8 @@ test "checked-in authoring fixture generates middleware source" {
   let generated = @formatter.impls_to_string(
     @lib.generate_tool_middleware_registration(middlewares, tools),
   )
-  assert_true(generated.contains("pub struct PresentedUnderlying"))
-  assert_true(generated.contains("pub struct StorageUnderlying"))
+  assert_true(generated.contains("struct PresentedUnderlying"))
+  assert_true(generated.contains("struct StorageUnderlying"))
   assert_true(generated.contains("PresentedUnderlying::admin__run"))
   assert_true(generated.contains("StorageUnderlying::fetch"))
   assert_true(generated.contains("[\"admin\", \"run\"]"))

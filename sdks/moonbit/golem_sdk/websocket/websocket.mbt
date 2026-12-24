@@ -54,8 +54,8 @@ pub(all) suberror WebsocketError {
 
 ///|
 /// An open outbound WebSocket connection.
-pub struct WebsocketConnection {
-  priv raw : @client.WebsocketConnection
+struct WebsocketConnection {
+  raw : @client.WebsocketConnection
 }
 
 ///|

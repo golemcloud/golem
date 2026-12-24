@@ -18,9 +18,9 @@ priv struct RawTypedSchemaValueState {
 ///|
 /// Opaque zero-copy owner of one WIT typed-schema-value. Copies share a
 /// take-once state, including when the value contains no resource handles.
-pub struct RawTypedSchemaValue {
-  priv context : OwnershipContext
-  priv state : Ref[RawTypedSchemaValueState]
+struct RawTypedSchemaValue {
+  context : OwnershipContext
+  state : Ref[RawTypedSchemaValueState]
 }
 
 ///|
@@ -223,9 +223,9 @@ priv struct RawInvocationResultState {
 
 ///|
 /// Opaque zero-copy owner of an underlying invocation result and output streams.
-pub struct RawInvocationResult {
-  priv context : OwnershipContext
-  priv state : Ref[RawInvocationResultState]
+struct RawInvocationResult {
+  context : OwnershipContext
+  state : Ref[RawInvocationResultState]
 }
 
 ///|
@@ -319,17 +319,17 @@ pub fn RawInvocationResult::drop(
 ///|
 /// Runtime invocation context passed to universal middleware. Resource-bearing
 /// input and stdin remain opaque take-once owners.
-pub struct RawToolInvocation {
-  priv context : OwnershipContext
-  priv tool_name : String
-  priv tool_metadata : @toolCommon.Tool
-  priv parameters : @model.TypedSchemaValue
-  priv command_path : Array[String]
-  priv input : RawTypedSchemaValue
-  priv stdin : MiddlewareStdin?
-  priv mut stdout : @toolStreams.ToolOutputWriter?
-  priv mut stderr : @toolStreams.ToolOutputWriter?
-  priv invocation_context : @caller.InvocationContext
+struct RawToolInvocation {
+  context : OwnershipContext
+  tool_name : String
+  tool_metadata : @toolCommon.Tool
+  parameters : @model.TypedSchemaValue
+  command_path : Array[String]
+  input : RawTypedSchemaValue
+  stdin : MiddlewareStdin?
+  mut stdout : @toolStreams.ToolOutputWriter?
+  mut stderr : @toolStreams.ToolOutputWriter?
+  invocation_context : @caller.InvocationContext
 }
 
 ///|
@@ -880,9 +880,8 @@ pub fn encode_raw_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    NotFound(message)
-    | Conflict(message)
-    | ReentrantCall(message) => @types.ToolError::ConstraintViolation(message)
+    NotFound(message) | Conflict(message) | ReentrantCall(message) =>
+      @types.ToolError::ConstraintViolation(message)
     Cancelled(_) => @types.ToolError::Cancelled
     RemoteAgentError(error) => {
       if error is @types.AgentError::CustomError(payload) {
