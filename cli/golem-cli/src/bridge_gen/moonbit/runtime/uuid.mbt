@@ -37,9 +37,9 @@ let hex_digits : String = "0123456789abcdef"
 /// A universally unique identifier (RFC 9562), stored as its 128 bits. `Show`
 /// and `Uuid::to_string` print the lowercase hyphenated form.
 #derive(Eq, Compare, Hash)
-pub struct Uuid {
-  priv high_bits : UInt64
-  priv low_bits : UInt64
+struct Uuid {
+  high_bits : UInt64
+  low_bits : UInt64
 }
 
 ///|

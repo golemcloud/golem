@@ -56,12 +56,12 @@ pub fn drop_unless_held(raw : @types.PermissionCard) -> Unit {
 /// resource handle. The guest can hold and transfer the card, but cannot
 /// inspect or forge the runtime-owned authority represented by the raw
 /// resource.
-pub struct GuestPermissionCardHandle {
-  priv mut cell : @types.PermissionCard?
+struct GuestPermissionCardHandle {
+  mut cell : @types.PermissionCard?
   /// The kind of typed card that shares this holder: `Some(true)` for a
   /// template card, `Some(false)` for a concrete card, and `None` until a
   /// typed card claims a holder lifted from a wire tree.
-  priv mut polymorphic : Bool?
+  mut polymorphic : Bool?
 }
 
 ///|
@@ -151,8 +151,8 @@ pub impl Debug for GuestPermissionCardHandle with fn to_repr(self) {
 /// Opaque, affine holder for the handle of an invocation-local scope card. It
 /// has no schema or wire support, so a scope card cannot travel as an agent or
 /// tool value.
-pub struct ScopeCardHandle {
-  priv mut cell : @types.PermissionCard?
+struct ScopeCardHandle {
+  mut cell : @types.PermissionCard?
 }
 
 ///|
