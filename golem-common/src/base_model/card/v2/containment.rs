@@ -1559,7 +1559,9 @@ fn lifetimes_kept(kept: &Grant, except: &Grant) -> bool {
 /// Whether the resource of the exception `kept` matches every resource that the resource of
 /// the exception `except` matches. A network host with a wildcard in an exception matches every
 /// address, also one that is not public, so the network class compares the patterns as written,
-/// without the rules of [`resource_contains`] for the addresses that a grant reaches.
+/// without the rules of [`resource_contains`] for the addresses that a grant reaches. In an
+/// exception the port range `0-65535` blocks every port, as a pattern without ports does, so it
+/// is compared as one.
 fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
     use ResourcePattern as R;
     if kept.class() != Class::Network {
@@ -1567,8 +1569,26 @@ fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
     }
     match (kept.resource(), except.resource()) {
         (R::Any | R::Network(NetworkResourcePattern::Any), _) | (R::Empty, R::Empty) => true,
-        (R::Network(kept), R::Network(except)) => Subsumes::subsumes(kept, except),
+        (R::Network(kept), R::Any) => every_port_as_any(kept) == NetworkResourcePattern::Any,
+        (R::Network(kept), R::Network(except)) => {
+            Subsumes::subsumes(&every_port_as_any(kept), &every_port_as_any(except))
+        }
         _ => false,
+    }
+}
+
+/// `pattern` with the port range `0-65535` written as no ports, and `*:0-65535` as `*`.
+fn every_port_as_any(pattern: &NetworkResourcePattern) -> NetworkResourcePattern {
+    let every_port = |ports: &PortPattern| *ports == PortPattern::range(0, u16::MAX);
+    match pattern {
+        NetworkResourcePattern::HostPort { host, ports } if every_port(ports) => {
+            if host == "*" {
+                NetworkResourcePattern::Any
+            } else {
+                NetworkResourcePattern::host(host.clone())
+            }
+        }
+        other => other.clone(),
     }
 }
 

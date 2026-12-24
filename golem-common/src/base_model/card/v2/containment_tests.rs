@@ -1197,13 +1197,25 @@ fn network_exceptions_compare_with_the_rules_that_remove() {
         &all,
         &connect("10.0.0.1:443")
     )));
-    // A pattern without ports also names port 0, which no port range names.
+    // A pattern without ports also names port 0, which the range `1-65535` leaves out.
     assert!(not_kept(check(
         &connect("10.0.0.1"),
         &all,
         &connect("10.0.0.1:1-65535")
     )));
     assert!(check(&connect("10.0.0.1:443"), &all, &connect("10.0.0.1:1-65535")).is_ok());
+    // The range `0-65535` names every port, as a pattern without ports does.
+    for (source_except, child_except) in [
+        ("db.example.com", "db.example.com:0-65535"),
+        ("db.example.com:0-65535", "db.example.com"),
+        ("*", "*:0-65535"),
+        ("*:0-65535", "*"),
+    ] {
+        assert!(
+            check(&connect(source_except), &all, &connect(child_except)).is_ok(),
+            "{source_except} {child_except}"
+        );
+    }
 
     let database = "network(/acme) @ * : * : db.example.com";
     assert!(
@@ -2414,6 +2426,7 @@ mod exceptions_against_the_evaluator {
         "*",
         "*:443",
         "*:1-65535",
+        "*:0-65535",
         "10.0.0.1",
         "10.0.0.1:443",
         "10.0.0.1:80-443",
@@ -2425,6 +2438,7 @@ mod exceptions_against_the_evaluator {
         "[64:ff9b::a00:1]",
         "db.example.com",
         "db.example.com:443",
+        "db.example.com:0-65535",
         "*.example.com",
         "*.example.com:443",
         "192.168.1.1",
