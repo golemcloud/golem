@@ -506,6 +506,81 @@ async fn a_missing_deployment_is_not_found_before_the_refusal_of_the_read() {
     );
 }
 
+/// The deployment plan and the summary of a deployment take today's checks: the environment's
+/// view and `view-deployment-plan`, without `view-deployment`. A caller with exactly these two
+/// grants reads both, and a caller without `view-deployment-plan` gets a 403 for both.
+#[test]
+#[timeout("120s")]
+async fn the_plan_and_the_summary_take_the_view_and_the_deployment_plan_view() {
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::deployment::DeploymentRevision;
+
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let deployment = DeploymentRevision::new(deployment).unwrap();
+    let caller = |grants: &[&str]| {
+        let email = AccountEmail::new("bob@test.invalid");
+        let grants: Vec<_> = grants
+            .iter()
+            .map(|grant| parse_permission(grant).unwrap())
+            .collect();
+        AuthCtx::agent_with_effective_surface(
+            AccountId::new(),
+            email.clone(),
+            EffectiveSurface::from_grants(
+                &grants,
+                &[],
+                &[],
+                &[],
+                &RecipientPattern::Account { account: email },
+            )
+            .unwrap(),
+        )
+    };
+    let view =
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view : *";
+    let plan_view = "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view-deployment-plan : *";
+    let planner = caller(&[view, plan_view]);
+    let viewer = caller(&[view]);
+    let deployments = &fixture.services.deployment_service;
+
+    deployments
+        .get_current_deployment_plan(fixture.environment_id, &planner)
+        .await
+        .unwrap();
+    deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &planner)
+        .await
+        .unwrap();
+
+    let plan = deployments
+        .get_current_deployment_plan(fixture.environment_id, &viewer)
+        .await;
+    assert!(
+        matches!(
+            plan,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ),
+        "{plan:?}"
+    );
+    let summary = deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &viewer)
+        .await;
+    assert!(
+        matches!(
+            summary,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ),
+        "{summary:?}"
+    );
+}
+
 /// The worker service asks the registry over gRPC whether a caller may view an environment. The
 /// registry answers with today's check and makes no decision: the answer writes no record, and
 /// it does not change when no audit record can be written.

@@ -844,20 +844,12 @@ mod tests {
             (
                 "get a deployment plan",
                 Op::ViewEnvironmentDeploymentPlan,
-                vec![
-                    env_view.clone(),
-                    env(EnvironmentVerb::ViewDeployment),
-                    env(EnvironmentVerb::ViewDeploymentPlan),
-                ],
+                vec![env_view.clone(), env(EnvironmentVerb::ViewDeploymentPlan)],
             ),
             (
                 "get a deployment summary",
                 Op::ViewDeploymentSummary,
-                vec![
-                    env_view.clone(),
-                    env(EnvironmentVerb::ViewDeployment),
-                    env(EnvironmentVerb::ViewDeploymentPlan),
-                ],
+                vec![env_view.clone(), env(EnvironmentVerb::ViewDeploymentPlan)],
             ),
             (
                 "get a deployed agent type",
