@@ -14,7 +14,8 @@
 
 //! The limit on the path segments of a filesystem grant in a card that an agent derives. The
 //! limit is part of each derivation's recorded authorization decision, so a replay keeps the
-//! recorded answer, and it applies only to the grants that the agent requests.
+//! recorded answer, and it applies only to the grants that the agent requests. A stored card with
+//! a longer path keeps working.
 
 use super::*;
 use golem_common::model::InvocationId;
@@ -295,6 +296,74 @@ async fn a_derivation_without_permission_reports_not_permitted_before_the_path_l
         kinds,
         ["not-permitted", "invalid-pattern", "not-permitted"],
         "a grant that does not parse is left to the parse that comes after the decision"
+    );
+    Ok(())
+}
+
+/// A card that was stored before the limit can hold a grant with more segments than a new card
+/// allows. The agent still reads the file that the grant names, and the grant covers no other
+/// file.
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn a_stored_card_with_a_longer_path_lets_the_agent_read_the_file_at_that_depth(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let directory = path_of(299);
+    let granted = format!("{directory}/granted.txt");
+    let other = format!("{directory}/other.txt");
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .unique()
+        .without_default_host_permissions("FileSystem")
+        .add_ro_file("FileSystem", &granted, "initial-file-system/files/foo.txt")?
+        .add_ro_file("FileSystem", &other, "initial-file-system/files/bar.txt")?
+        .grant(
+            "FileSystem",
+            [
+                filesystem_permission("read", &granted),
+                filesystem_permission("stat", &granted),
+            ],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("FileSystem", "path-limit-stored-card-read");
+    start_card_agent(&executor, &authority, &component, &agent).await?;
+
+    let read = executor
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "read_file",
+            data_value!(granted.clone()),
+        )
+        .await?;
+    let refused = executor
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "read_file",
+            data_value!(other.clone()),
+        )
+        .await?;
+
+    assert_eq!(
+        read,
+        Ok("foo\n".to_string()),
+        "the grant of 300 segments names this file"
+    );
+    assert_guest_error(
+        &refused,
+        is_not_permitted,
+        "the grant does not name the file next to the granted file",
     );
     Ok(())
 }
