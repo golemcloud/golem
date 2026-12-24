@@ -21,7 +21,10 @@ var (
 
 // ImageAgent is the same agent with runtime image periodic snapshots. Its
 // origin shows whether a restore ran the restore hook.
-var ImageAgent = golem.DefineAgent[Id](golem.Spec{
+// ImageId is its identity; each agent needs its own Id type.
+type ImageId struct{ Name string }
+
+var ImageAgent = golem.DefineAgent[ImageId](golem.Spec{
 	Name:        "ImageSnapAgent",
 	Description: "Exercises the Go SDK custom snapshot hooks with runtime image snapshots",
 	Mode:        golem.Durable,

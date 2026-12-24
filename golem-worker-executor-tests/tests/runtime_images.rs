@@ -352,6 +352,11 @@ async fn restart_and_start(
     executor: TestWorkerExecutor,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<Restarted> {
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let executor = executor.restart(Teardown::Drop).await?;
     let events = executor.capture_output(worker_id).await?;
     executor.resume(worker_id, false).await?;
@@ -1577,6 +1582,11 @@ pub(crate) async fn restart_and_resume(
     executor: TestWorkerExecutor,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<(TestWorkerExecutor, UnboundedReceiver<LogEvent>)> {
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let executor = executor.restart(Teardown::Drop).await?;
     let events = executor.capture_output(worker_id).await?;
     executor.resume(worker_id, false).await?;
