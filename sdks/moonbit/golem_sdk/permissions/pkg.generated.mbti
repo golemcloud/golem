@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/permissions"
 
 import {
@@ -55,9 +55,7 @@ pub(all) struct Bounds {
 }
 pub fn Bounds::new(lower_positive? : Array[PatternGrant], lower_negative? : Array[PatternGrant], upper_positive? : Array[PatternGrant], upper_negative? : Array[PatternGrant]) -> Self
 
-pub struct CardId {
-  // private fields
-}
+type CardId
 pub impl Eq for CardId
 pub impl Hash for CardId
 pub impl Show for CardId
@@ -86,9 +84,7 @@ pub(all) struct KernelModule {
 }
 
 #derive(Eq, @debug.Debug)
-pub struct Lifespan {
-  // private fields
-}
+type Lifespan
 pub fn Lifespan::from_duration(@schema.Duration) -> Self raise PermissionError
 pub fn Lifespan::iso8601(String) -> Self
 pub fn Lifespan::to_iso8601(Self) -> String
@@ -102,9 +98,7 @@ pub(all) struct PatternGrant {
   resource_id : String
 }
 
-pub struct PermissionCard {
-  // private fields
-}
+type PermissionCard
 pub fn PermissionCard::derive_child(Self, Bounds, lifespan? : Lifespan) -> PersistentCard raise PermissionError
 pub fn PermissionCard::drop(Self) -> Unit
 pub fn PermissionCard::expires_at(Self) -> Timestamp?
@@ -134,9 +128,7 @@ pub fn PersistentCard::is_moved(Self) -> Bool
 pub fn PersistentCard::parents(Self) -> Array[CardId]
 pub fn PersistentCard::revoke(Self) -> UInt32 raise PermissionError
 
-pub struct PolymorphicPermissionCard {
-  // private fields
-}
+type PolymorphicPermissionCard
 pub fn PolymorphicPermissionCard::derive_child(Self, Bounds, lifespan? : Lifespan) -> PersistentCard raise PermissionError
 pub fn PolymorphicPermissionCard::drop(Self) -> Unit
 pub fn PolymorphicPermissionCard::expires_at(Self) -> Timestamp?

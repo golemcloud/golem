@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/internal/permission_card"
 
 import {
@@ -30,16 +30,12 @@ pub fn take_scope(ScopeCardHandle) -> @types.PermissionCard?
 // Errors
 
 // Types and methods
-pub struct GuestPermissionCardHandle {
-  // private fields
-}
+type GuestPermissionCardHandle
 pub fn GuestPermissionCardHandle::is_present(Self) -> Bool
 pub impl Eq for GuestPermissionCardHandle
 pub impl @debug.Debug for GuestPermissionCardHandle
 
-pub struct ScopeCardHandle {
-  // private fields
-}
+type ScopeCardHandle
 pub fn ScopeCardHandle::is_present(Self) -> Bool
 
 // Type aliases

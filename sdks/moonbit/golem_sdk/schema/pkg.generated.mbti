@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/schema"
 
 import {
@@ -152,9 +152,7 @@ pub(all) enum AgentStreamWriteOutcome {
 }
 
 #alias(ActorStreamWriter)
-pub struct AgentStreamWriter[T] {
-  // private fields
-}
+type AgentStreamWriter[T]
 pub async fn[T] AgentStreamWriter::close(Self[T]) -> Unit
 pub async fn[T] AgentStreamWriter::write_all(Self[T], Array[T]) -> AgentStreamWriteOutcome
 pub async fn[T] AgentStreamWriter::write_one(Self[T], T) -> AgentStreamWriteOutcome
@@ -170,9 +168,7 @@ pub(all) struct AnyMimeType {
 pub impl AllowedMimeTypes for AnyMimeType
 
 #derive(Compare, Eq, Hash)
-pub struct Datetime {
-  // private fields
-}
+type Datetime
 pub fn Datetime::from_wit(@types.Datetime) -> Self raise DatetimeError
 pub fn Datetime::nanoseconds(Self) -> UInt32
 pub fn Datetime::new(Int64, UInt32) -> Self raise DatetimeError
@@ -281,9 +277,7 @@ pub impl IntoWire for Url
 pub impl WireSchema for Url
 
 #derive(Compare, Eq, Hash)
-pub struct Uuid {
-  // private fields
-}
+type Uuid
 pub fn Uuid::from_bits(UInt64, UInt64) -> Self
 pub fn Uuid::from_wit(@types.Uuid) -> Self
 pub fn Uuid::high_bits(Self) -> UInt64

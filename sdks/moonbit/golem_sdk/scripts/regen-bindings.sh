@@ -122,6 +122,20 @@ done
 # Close the local producer pipe synchronously so cancellation cannot skip cleanup.
 perl -i -0pe 's/defer \{\s+sink\.close\(\) catch \{\s+_ => \(\)\s+\}\s+\}/defer stream_pipe_close_writer(pipe)/ == 1 or die "expected one stream producer cleanup\n"' async-core/async_trait.mbt
 
+echo "==> Normalizing opaque async runtime structs"
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+# Structs with no public fields have an opaque public interface on RC3.
+for path in Path("async-core").glob("*.mbt"):
+    path.write_text(re.sub(
+        r"^pub struct ([^{\n]+) \{\n((?:  priv [^\n]+\n)+)\}",
+        lambda m: "struct " + m[1] + " {\n" + m[2].replace("  priv ", "  ") + "}",
+        path.read_text(), flags=re.M,
+    ).replace("\nstruct Coroutine {", "\npriv struct Coroutine {"))
+PY
+
 echo "==> Removing generated package descriptors shadowed by hand-maintained moon.pkg files"
 find "${GENERATED_ROOTS[@]}" -name 'moon.pkg.json' -type f -print0 |
   while IFS= read -r -d '' package; do

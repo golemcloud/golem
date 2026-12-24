@@ -31,9 +31,9 @@ priv struct ProviderOutputState {
 }
 
 ///|
-pub struct ProviderOutput {
-  priv state : Ref[ProviderOutputState]
-  priv output : @async-core.Sink[Byte]
+struct ProviderOutput {
+  state : Ref[ProviderOutputState]
+  output : @async-core.Sink[Byte]
 }
 
 ///|
