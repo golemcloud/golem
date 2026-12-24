@@ -581,6 +581,87 @@ async fn the_plan_and_the_summary_take_the_view_and_the_deployment_plan_view() {
     );
 }
 
+/// A read of a deployment loads the deployment's data only after its decision allows the read.
+/// With the table of the deployment's MCP imports gone, so that loading the summary or the tool
+/// state fails, a caller that the checks refuse still gets its refusal, and the owner gets the
+/// failure of the load.
+#[test]
+#[timeout("120s")]
+async fn a_refused_deployment_read_answers_before_the_deployment_data_loads() {
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::deployment::DeploymentRevision;
+
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let deployment = DeploymentRevision::new(deployment).unwrap();
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let owner = fixture
+        .services
+        .auth_service
+        .authenticate_token(root.token.unwrap())
+        .await
+        .unwrap();
+    let email = AccountEmail::new("bob@test.invalid");
+    let grants = [
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view : *",
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view-deployment : *",
+    ]
+    .map(|grant| parse_permission(grant).unwrap());
+    let bob = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email.clone(),
+        EffectiveSurface::from_grants(
+            &grants,
+            &[],
+            &[],
+            &[],
+            &RecipientPattern::Account { account: email },
+        )
+        .unwrap(),
+    );
+    let deployments = &fixture.services.deployment_service;
+    let database = fixture.database().await;
+    sqlx::query("DROP TABLE deployment_mcp_imports")
+        .execute(&database)
+        .await
+        .unwrap();
+    database.close().await;
+
+    fn refused<T>(result: &Result<T, DeploymentError>) -> bool {
+        matches!(
+            result,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        )
+    }
+    let summary = deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &bob)
+        .await;
+    assert!(refused(&summary), "{summary:?}");
+    let middlewares = deployments
+        .list_deployment_registered_tool_middlewares(fixture.environment_id, deployment, &bob)
+        .await;
+    assert!(refused(&middlewares), "{middlewares:?}");
+
+    let summary = deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &owner)
+        .await;
+    assert!(
+        summary.is_err() && !refused(&summary),
+        "the owner's read loads the summary: {summary:?}"
+    );
+    let middlewares = deployments
+        .list_deployment_registered_tool_middlewares(fixture.environment_id, deployment, &owner)
+        .await;
+    assert!(
+        middlewares.is_err() && !refused(&middlewares),
+        "the owner's read loads the tool state: {middlewares:?}"
+    );
+}
+
 /// The worker service asks the registry over gRPC whether a caller may view an environment. The
 /// registry answers with today's check and makes no decision: the answer writes no record, and
 /// it does not change when no audit record can be written.

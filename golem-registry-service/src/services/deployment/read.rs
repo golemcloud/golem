@@ -406,21 +406,27 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<DeploymentSummary, DeploymentError> {
-        let summary = self
+        // The deployment's own row tells whether it exists; its identity loads only after the
+        // decision allows the read.
+        let found = self
             .deployment_repo
-            .get_deployment_identity(environment_id.0, deployment_revision.into())
-            .await?;
+            .get_deployment_revision(environment_id.0, deployment_revision.into())
+            .await?
+            .is_some();
         self.decide_in_environment(
             environment_id,
             auth,
             CatalogOperation::ViewDeploymentSummary,
             Resource::Revision(deployment_revision.get()),
             EnvironmentVerb::ViewDeploymentPlan,
-            summary.is_some(),
+            found,
         )
         .await?;
 
-        let summary: DeploymentSummary = summary
+        let summary: DeploymentSummary = self
+            .deployment_repo
+            .get_deployment_identity(environment_id.0, deployment_revision.into())
+            .await?
             .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?
             .try_into()?;
 
@@ -674,15 +680,11 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<Vec<RegisteredToolMiddleware>, DeploymentError> {
-        let state = self
-            .deployment_repo
-            .get_tool_deployment_state(environment_id.0, deployment_revision.into())
-            .await?;
         self.decide_on_deployment(
             environment_id,
             deployment_revision,
             auth,
-            state.is_some(),
+            true,
             |environment| {
                 Operation::single(
                     CatalogOperation::ListDeployedToolMiddlewares,
@@ -693,7 +695,10 @@ impl DeploymentService {
             |environment| vec![environment_check(environment, EnvironmentVerb::ViewTools)],
         )
         .await?;
-        let state: ToolDeploymentState = state
+        let state: ToolDeploymentState = self
+            .deployment_repo
+            .get_tool_deployment_state(environment_id.0, deployment_revision.into())
+            .await?
             .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?
             .try_into()?;
         Ok(state.registered_tool_middlewares.into_values().collect())
