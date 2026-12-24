@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/caller"
 
 import {
@@ -48,9 +48,7 @@ pub(all) struct Caller {
 pub fn Caller::anonymous() -> Self
 pub fn Caller::from_wit(@common.Caller) -> Self
 
-pub struct InvocationContext {
-  // private fields
-}
+type InvocationContext
 pub fn InvocationContext::anonymous() -> Self
 pub fn InvocationContext::caller(Self) -> Caller
 pub fn InvocationContext::caller_or_ended(Self) -> Result[Caller, String]

@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/permissions"
 
 import {
@@ -62,9 +62,7 @@ pub fn Bounds::new(lower_positive? : Array[PatternGrant], lower_negative? : Arra
 pub fn Bounds::not_equal(Self, Self) -> Bool
 pub fn Bounds::to_repr(Self) -> @debug.Repr
 
-pub struct CardId {
-  // private fields
-}
+type CardId
 pub fn CardId::equal(Self, Self) -> Bool
 pub fn CardId::hash(Self) -> Int32
 pub fn CardId::hash_combine(Self, Hasher) -> Unit
@@ -110,9 +108,7 @@ pub fn KernelModule::not_equal(Self, Self) -> Bool
 pub fn KernelModule::to_repr(Self) -> @debug.Repr
 
 #derive(Eq, @debug.Debug)
-pub struct Lifespan {
-  // private fields
-}
+type Lifespan
 pub fn Lifespan::equal(Self, Self) -> Bool
 pub fn Lifespan::from_duration(@schema.Duration) -> Self raise PermissionError
 pub fn Lifespan::iso8601(String) -> Self
@@ -134,9 +130,7 @@ pub fn PatternGrant::hash_combine(Self, Hasher) -> Unit
 pub fn PatternGrant::not_equal(Self, Self) -> Bool
 pub fn PatternGrant::to_repr(Self) -> @debug.Repr
 
-pub struct PermissionCard {
-  // private fields
-}
+type PermissionCard
 pub fn PermissionCard::append_result_payload(Self, @schema.WireEncoder) -> Int32? raise @schema.WireError
 pub fn PermissionCard::append_result_type(@schema.WireTypeEncoder) -> Int32?
 pub fn PermissionCard::append_wire(Self, @schema.WireEncoder) -> Int32 raise @schema.WireError
@@ -178,9 +172,7 @@ pub fn PersistentCard::is_moved(Self) -> Bool
 pub async fn PersistentCard::parents(Self) -> Array[CardId]
 pub async fn PersistentCard::revoke(Self) -> UInt32
 
-pub struct PolymorphicPermissionCard {
-  // private fields
-}
+type PolymorphicPermissionCard
 pub fn PolymorphicPermissionCard::append_result_payload(Self, @schema.WireEncoder) -> Int32? raise @schema.WireError
 pub fn PolymorphicPermissionCard::append_result_type(@schema.WireTypeEncoder) -> Int32?
 pub fn PolymorphicPermissionCard::append_wire(Self, @schema.WireEncoder) -> Int32 raise @schema.WireError
@@ -225,11 +217,11 @@ pub(all) struct Timestamp {
 }
 pub fn Timestamp::compare(Self, Self) -> Int32
 pub fn Timestamp::equal(Self, Self) -> Bool
+pub fn Timestamp::ge(Self, Self) -> Bool
+pub fn Timestamp::gt(Self, Self) -> Bool
+pub fn Timestamp::le(Self, Self) -> Bool
+pub fn Timestamp::lt(Self, Self) -> Bool
 pub fn Timestamp::not_equal(Self, Self) -> Bool
-pub fn Timestamp::op_ge(Self, Self) -> Bool
-pub fn Timestamp::op_gt(Self, Self) -> Bool
-pub fn Timestamp::op_le(Self, Self) -> Bool
-pub fn Timestamp::op_lt(Self, Self) -> Bool
 pub fn Timestamp::to_repr(Self) -> @debug.Repr
 
 pub enum WalletCard {

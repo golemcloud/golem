@@ -231,8 +231,8 @@ pub fn Bounds::new(
 /// seconds, for example `"P1DT2H"` or `"PT30S"`. It rejects year, month and
 /// week units and malformed values with `PermissionError::InvalidPattern`.
 #derive(Eq, Debug)
-pub struct Lifespan {
-  priv iso_8601 : String
+struct Lifespan {
+  iso_8601 : String
 }
 
 ///|
@@ -340,7 +340,7 @@ pub(all) struct Timestamp {
 pub extend Timestamp with Eq::{equal, not_equal}
 
 ///|
-pub extend Timestamp with Compare::{compare, op_lt, op_le, op_gt, op_ge}
+pub extend Timestamp with Compare::{compare, lt, le, gt, ge}
 
 ///|
 pub extend Timestamp with Debug::{to_repr}
@@ -407,8 +407,8 @@ fn Holder::to_raw(self : Holder) -> @raw.Holder {
 /// the identifier it holds, and no way to turn it into a card. Printing,
 /// debugging and JSON output show the redacted placeholder
 /// `CardId(<redacted>)`.
-pub struct CardId {
-  priv uuid : @types.Uuid
+struct CardId {
+  uuid : @types.Uuid
 }
 
 ///|
@@ -484,8 +484,8 @@ fn CardId::from_raw(raw : @types.CardId) -> CardId {
 /// card's own type. A card that moves into a wire tree is no longer held: the
 /// type that decodes the tree decides its kind, as for a card that an agent
 /// receives. The host keeps the real kind of every card.
-pub struct PermissionCard {
-  priv handle : @card.GuestPermissionCardHandle
+struct PermissionCard {
+  handle : @card.GuestPermissionCardHandle
 }
 
 ///|
@@ -676,8 +676,8 @@ pub fn PermissionCard::drop(self : PermissionCard) -> Unit {
 /// `polymorphic: false`. A received card decodes into the type that the
 /// parameter or return value declares, and the host refuses an agent call
 /// input or output whose card does not match the declared kind.
-pub struct PolymorphicPermissionCard {
-  priv handle : @card.GuestPermissionCardHandle
+struct PolymorphicPermissionCard {
+  handle : @card.GuestPermissionCardHandle
 }
 
 ///|

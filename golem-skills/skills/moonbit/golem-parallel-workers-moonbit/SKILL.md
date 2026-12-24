@@ -110,7 +110,7 @@ pub async fn Coordinator::fan_out_chunked(
   let mut offset = 0
 
   while offset < items.length() {
-    let end = @math.minimum(offset + chunk_size, items.length())
+    let end = (offset + chunk_size).min(items.length())
     let promise_ids : Array[@types.PromiseId] = []
     for i = offset; i < end; i = i + 1 {
       let pid = @api.create_promise()

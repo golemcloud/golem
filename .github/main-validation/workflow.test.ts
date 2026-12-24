@@ -18,6 +18,19 @@ function script(text: string): string {
 }
 const publish = step(workflow, "Publish the exact-source result")
 const workload = step(workflow, "Validate the selected source")
+const sdkActionPath = ".github/actions/setup-sdk-toolchains/action.yml"
+const sdkAction = readFileSync(join(root, sdkActionPath), "utf8")
+const setupAction = Bun.YAML.parse(
+  readFileSync(join(root, ".github/actions/setup-main-validation/action.yml"), "utf8")
+) as { runs: { steps: { name?: string; uses?: string; run?: string; with?: Record<string, string> }[] } }
+const readMoonbitPins = setupAction.runs.steps.find((entry) => entry.name === "Read selected MoonBit pins")!
+function selectedMoonbitPins(f: Fixture, source?: string) {
+  if (source !== undefined) {
+    mkdirSync(join(f.directory, ".github/actions/setup-sdk-toolchains"), { recursive: true })
+    writeFileSync(join(f.directory, sdkActionPath), source)
+  }
+  return f.run(readMoonbitPins.run!.replace("bun -e", `${JSON.stringify(process.execPath)} -e`))
+}
 const success: Record<string, string> = {
   "needs.linux.result": "success",
   "needs.linux.outputs.workload_exit_code": "0",
@@ -144,6 +157,87 @@ const status = (state = "success", context = "Main validation", creator = "githu
   context,
   creator: { login: creator }
 })
+
+test("control setup reads selected RC1 and RC3 pins without executing selected steps", () =>
+  fixture((f) => {
+    expect(readMoonbitPins).toMatchObject({ id: "moonbit", shell: "bash" })
+    const install = setupAction.runs.steps.find((entry) =>
+      entry.uses === "./.validation-control/.github/actions/setup-sdk-toolchains"
+    )!
+    expect(install.with).toEqual({
+      "moonbit-version": "${{ steps.moonbit.outputs.version }}",
+      "moonbit-core-version": "${{ steps.moonbit.outputs.core-version }}"
+    })
+    expect(setupAction.runs.steps.indexOf(readMoonbitPins)).toBeLessThan(setupAction.runs.steps.indexOf(install))
+    expect(sdkAction.match(/default: '1\.0\.0-rc3\+59b6157b9'/g)?.length).toBe(2)
+    expect(sdkAction).toContain("version: ${{ inputs.moonbit-version }}")
+    expect(sdkAction).toContain("core-version: ${{ inputs.moonbit-core-version }}")
+    const rc1 = "1.0.0-rc1+3c0520448", rc3 = "1.0.0-rc3+59b6157b9"
+    for (const [compiler, core] of [[rc1, rc1], [rc3, rc3], [rc1, rc3]]) {
+      const source = Bun.YAML.stringify({
+        runs: {
+          steps: [
+            { run: "touch selected-script-executed" },
+            { uses: "hustcer/setup-moonbit@v1", with: { version: compiler, "core-version": core } }
+          ]
+        }
+      })
+      const result = selectedMoonbitPins(f, source)
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(f.read("output")).toBe(`version=${compiler}\ncore-version=${core}\n`)
+      expect(existsSync(join(f.directory, "selected-script-executed"))).toBe(false)
+    }
+    const current = selectedMoonbitPins(f, sdkAction)
+    expect(current.exitCode, current.stderr.toString()).toBe(0)
+    expect(f.read("output")).toBe(`version=${rc3}\ncore-version=${rc3}\n`)
+  }))
+
+test("selected MoonBit pins fail closed on absent, ambiguous, malformed or nonliteral data", () =>
+  fixture((f) => {
+    expect(selectedMoonbitPins(f).exitCode).not.toBe(0)
+    const pin = "1.0.0-rc1+3c0520448"
+    const moonbit = { uses: "hustcer/setup-moonbit@v1", with: { version: pin, "core-version": pin } }
+    const invalid = [
+      "[broken YAML",
+      "",
+      "{}",
+      Bun.YAML.stringify({ runs: { steps: {} } }),
+      Bun.YAML.stringify({ runs: { steps: [] } }),
+      Bun.YAML.stringify({ runs: { steps: [moonbit, moonbit] } }),
+      sdkAction.replace("default: '1.0.0-rc3+59b6157b9'", "default: latest"),
+      sdkAction.replace("default: '1.0.0-rc3+59b6157b9'", "description: missing pin")
+    ]
+    for (const key of ["version", "core-version"]) {
+      for (
+        const value of [
+          undefined,
+          null,
+          123,
+          {},
+          [],
+          "",
+          "latest",
+          "nightly",
+          "1.0.0-rc1",
+          "${{ inputs.unrecognized }}",
+          "$(touch selected-script-executed)",
+          `${pin}\nother=value`,
+          `${pin}\n`,
+          `${pin}/../../other`
+        ]
+      ) {
+        invalid.push(Bun.YAML.stringify({
+          runs: { steps: [{ ...moonbit, with: { ...moonbit.with, [key]: value } }] }
+        }))
+      }
+    }
+    for (const source of invalid) {
+      const result = selectedMoonbitPins(f, source)
+      expect(result.exitCode, source).not.toBe(0)
+      expect(existsSync(join(f.directory, "output")), source).toBe(false)
+      expect(existsSync(join(f.directory, "selected-script-executed"))).toBe(false)
+    }
+  }))
 
 test("workload shell retains real exit codes and output failures remain job failures", () =>
   fixture((f) => {

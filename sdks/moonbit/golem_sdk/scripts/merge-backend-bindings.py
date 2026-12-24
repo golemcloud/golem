@@ -74,6 +74,16 @@ def merge(wasm: Path, gc: Path, preserved: Path, output: Path) -> None:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(descriptor)
 
+        if root == "async-core":
+            # RC3 spells structs with an opaque public interface without `pub`
+            # or field `priv` modifiers. Keep generated runtime types opaque.
+            for path in (output / root).glob("*.mbt"):
+                path.write_text(re.sub(
+                    r"^pub struct ([^{\n]+) \{\n((?:  priv [^\n]+\n)+)\}",
+                    lambda m: "struct " + m[1] + " {\n" + m[2].replace("  priv ", "  ") + "}",
+                    path.read_text(), flags=re.M,
+                ).replace("\nstruct Coroutine {", "\npriv struct Coroutine {"))
+
 
 if __name__ == "__main__":
     merge(*map(Path, sys.argv[1:]))

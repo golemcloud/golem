@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/internal/permission_card"
 
 import {
@@ -34,9 +34,7 @@ pub async fn[R] with_borrowed_scope(ScopeCardHandle, async (@types.PermissionCar
 // Errors
 
 // Types and methods
-pub struct GuestPermissionCardHandle {
-  // private fields
-}
+type GuestPermissionCardHandle
 pub fn GuestPermissionCardHandle::equal(Self, Self) -> Bool
 pub fn GuestPermissionCardHandle::is_present(Self) -> Bool
 pub fn GuestPermissionCardHandle::not_equal(Self, Self) -> Bool
@@ -44,9 +42,7 @@ pub fn GuestPermissionCardHandle::to_repr(Self) -> @debug.Repr
 pub impl Eq for GuestPermissionCardHandle
 pub impl @debug.Debug for GuestPermissionCardHandle
 
-pub struct ScopeCardHandle {
-  // private fields
-}
+type ScopeCardHandle
 pub fn ScopeCardHandle::is_present(Self) -> Bool
 
 // Type aliases
