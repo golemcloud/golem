@@ -289,9 +289,9 @@ fn emit_expected_underlying(
 ) -> Unit {
   let wrapper = expected.source_name + "Underlying"
   buf.write_string(
-    "///|\npub struct " +
+    "///|\nstruct " +
     wrapper +
-    " { priv underlying : @toolMiddleware.UnderlyingTool }\n\n",
+    " { underlying : @toolMiddleware.UnderlyingTool }\n\n",
   )
   for surface in surfaces {
     if !surface.has_stdout && !surface.has_stderr {

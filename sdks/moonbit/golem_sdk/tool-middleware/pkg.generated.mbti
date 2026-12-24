@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/tool-middleware"
 
 import {
@@ -43,9 +43,7 @@ pub(all) struct CollectedUnderlyingInvocation[T] {
   stderr : @async-core.Stream[Byte]?
 }
 
-pub struct MiddlewareStdin {
-  // private fields
-}
+type MiddlewareStdin
 
 #alias(MonomorphicFunctionMiddlewareScope)
 pub(all) struct MonomorphicToolMiddlewareScope {
@@ -53,13 +51,9 @@ pub(all) struct MonomorphicToolMiddlewareScope {
   expected : @common.Tool?
 }
 
-pub struct OwnedInvocationResult {
-  // private fields
-}
+type OwnedInvocationResult
 
-pub struct OwnershipContext {
-  // private fields
-}
+type OwnershipContext
 
 #alias(RawCustomFunctionError)
 #derive(Eq, @debug.Debug)
@@ -68,15 +62,11 @@ pub(all) struct RawCustomToolError {
   payload : @schema_model.TypedSchemaValue
 }
 
-pub struct RawInvocationResult {
-  // private fields
-}
+type RawInvocationResult
 pub fn RawInvocationResult::drop(Self) -> Result[Unit, String]
 
 #alias(RawFunctionInvocation)
-pub struct RawToolInvocation {
-  // private fields
-}
+type RawToolInvocation
 pub fn RawToolInvocation::command_path(Self) -> Array[String]
 pub fn RawToolInvocation::empty_result(Self) -> RawInvocationResult
 pub fn RawToolInvocation::input(Self) -> RawTypedSchemaValue
@@ -87,24 +77,16 @@ pub fn RawToolInvocation::tool_metadata(Self) -> @common.Tool
 #alias(function_name)
 pub fn RawToolInvocation::tool_name(Self) -> String
 
-pub struct RawTypedSchemaValue {
-  // private fields
-}
+type RawTypedSchemaValue
 pub fn RawTypedSchemaValue::drop(Self) -> Result[Unit, String]
 pub fn RawTypedSchemaValue::schema_graph(Self) -> Result[@types.SchemaGraph, String]
 
 #derive(Eq, @debug.Debug)
-pub struct ResourceAcquisitionToken {
-  // private fields
-}
+type ResourceAcquisitionToken
 
-pub struct ResourceCandidate {
-  // private fields
-}
+type ResourceCandidate
 
-pub struct ResourceCarrierOwnership {
-  // private fields
-}
+type ResourceCarrierOwnership
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ResourceKind {
@@ -159,9 +141,7 @@ pub(all) struct ToolOutputStreams {
   stderr : @async-core.Stream[Byte]
 }
 
-pub struct UnderlyingInvocation[T, E] {
-  // private fields
-}
+type UnderlyingInvocation[T, E]
 pub fn[T, E] UnderlyingInvocation::cancel(Self[T, E]) -> Unit
 pub fn[T, E] UnderlyingInvocation::drop(Self[T, E]) -> Unit
 pub async fn[T, E] UnderlyingInvocation::get(Self[T, E]) -> Result[T, ToolInvokeError[E]]
@@ -171,9 +151,7 @@ pub fn[T, E] UnderlyingInvocation::stderr(Self[T, E]) -> @async-core.Stream[Byte
 pub fn[T, E] UnderlyingInvocation::stdout(Self[T, E]) -> @async-core.Stream[Byte]?
 
 #alias(UnderlyingFunction)
-pub struct UnderlyingTool {
-  // private fields
-}
+type UnderlyingTool
 pub async fn UnderlyingTool::invoke(Self, Array[String], @schema_model.TypedSchemaValue, MiddlewareStdin?) -> Result[OwnedInvocationResult, ToolInvokeError[RawCustomToolError]]
 pub async fn UnderlyingTool::invoke_raw(Self, Array[String], RawTypedSchemaValue, MiddlewareStdin?) -> Result[RawInvocationResult, ToolInvokeError[RawTypedSchemaValue]]
 pub async fn UnderlyingTool::start_raw(Self, Array[String], RawTypedSchemaValue, MiddlewareStdin?) -> Result[UnderlyingInvocation[RawInvocationResult, RawTypedSchemaValue], ToolInvokeError[RawTypedSchemaValue]]

@@ -815,8 +815,8 @@ fn[T : @schema.IntoSchema + @schema.FromSchema, E] __golem_middleware_decode_can
 
 ///|
 ///
-pub struct PresentedUnderlying {
-  priv underlying : @toolMiddleware.UnderlyingTool
+struct PresentedUnderlying {
+  underlying : @toolMiddleware.UnderlyingTool
 }
 
 ///|
@@ -1390,8 +1390,8 @@ pub async fn PresentedUnderlying::start_admin__run(
 
 ///|
 ///
-pub struct StorageUnderlying {
-  priv underlying : @toolMiddleware.UnderlyingTool
+struct StorageUnderlying {
+  underlying : @toolMiddleware.UnderlyingTool
 }
 
 ///|

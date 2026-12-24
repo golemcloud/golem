@@ -260,10 +260,10 @@ fn[E] decode_reflected_result(
 }
 
 ///|
-pub struct ReflectedToolInvocation {
-  priv command : ToolCommand
-  priv invocation : @tool.ToolInvocation[ReflectedToolCustomError]
-  priv terminal : Ref[
+struct ReflectedToolInvocation {
+  command : ToolCommand
+  invocation : @tool.ToolInvocation[ReflectedToolCustomError]
+  terminal : Ref[
     Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]?,
   ]
 }

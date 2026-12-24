@@ -14,11 +14,11 @@
 /// accepts only structured input. Neither lends a scope card. `cancel` withdraws
 /// an invocation that has not started, and asks a running one to stop: its code
 /// observes the request and decides when to return.
-pub struct Invocation[T] {
-  priv id : InvocationId
-  priv raw : @agentHost.Invocation
-  priv decode : (@types.InvocationOutput) -> T raise
-  priv decode_error : (@types.RpcError) -> T raise
+struct Invocation[T] {
+  id : InvocationId
+  raw : @agentHost.Invocation
+  decode : (@types.InvocationOutput) -> T raise
+  decode_error : (@types.RpcError) -> T raise
 }
 
 ///|

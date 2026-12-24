@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/rpc"
 
 import {
@@ -43,9 +43,7 @@ pub fn AgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Uni
 pub async fn[T] AgentClient::trigger(Self, String, @types.SchemaValueTree, (@types.SchemaValueTree?) -> T raise) -> Invocation[T]
 pub async fn AgentClient::upsert(String, @types.SchemaValueTree) -> Self
 
-pub struct Invocation[T] {
-  // private fields
-}
+type Invocation[T]
 pub async fn[T] Invocation::await_result(Self[T]) -> T
 pub async fn[T] Invocation::cancel(Self[T]) -> Bool
 pub fn[T] Invocation::drop(Self[T]) -> Unit

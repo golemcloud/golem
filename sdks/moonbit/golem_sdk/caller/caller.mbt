@@ -475,11 +475,11 @@ pub fn Caller::from_wit(c : @common.Caller) -> Caller {
 /// use, during the call, and the answer is kept for the rest of the invocation. Once the call
 /// has ended the host holds another invocation's caller, so a context that has not read it by
 /// then refuses to, and a context that has keeps the value it read.
-pub struct InvocationContext {
-  priv mut cached : Caller?
-  priv mut ended : Bool
-  priv read : () -> Caller
-  priv cancel_signal : CancelSignal
+struct InvocationContext {
+  mut cached : Caller?
+  mut ended : Bool
+  read : () -> Caller
+  cancel_signal : CancelSignal
 }
 
 ///|

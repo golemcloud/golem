@@ -8,8 +8,8 @@ pub(all) suberror Cancelled
 /// Cooperative cancellation of the running invocation. Keep the signal within
 /// its invocation, including producers of a returned stream. A request does
 /// not interrupt a task: race `cancelled` with the work that should stop.
-pub struct CancelSignal {
-  priv mut requested : Bool
+struct CancelSignal {
+  mut requested : Bool
 }
 
 ///|

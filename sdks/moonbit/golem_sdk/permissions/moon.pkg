@@ -25,6 +25,8 @@ warnings = "-44@partial_match"
 
 supported_targets = "+wasm+wasm-gc"
 
+pkgtype(kind: "library")
+
 options(
   link: { "wasm-gc": { "export-memory-name": "memory" } },
 )

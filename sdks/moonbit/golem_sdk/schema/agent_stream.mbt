@@ -34,13 +34,13 @@ pub extend AgentStream with WireSchema::{append_wire_type, append_result_type}
 ///|
 /// The writable endpoint of a typed agent stream.
 #warnings("-unused_type_variable")
-pub struct AgentStreamWriter[T] {
-  priv sink : @async-core.Sink[@types.SchemaValueTree]
-  priv completion : @async-core.Promise[Result[Unit, @types.StreamError]]
-  priv settled : Ref[Bool]
-  priv encode : async (T) -> @types.SchemaValueTree
-  priv cleanup_encoded : (@types.SchemaValueTree) -> Unit
-  priv release : (T) -> Unit
+struct AgentStreamWriter[T] {
+  sink : @async-core.Sink[@types.SchemaValueTree]
+  completion : @async-core.Promise[Result[Unit, @types.StreamError]]
+  settled : Ref[Bool]
+  encode : async (T) -> @types.SchemaValueTree
+  cleanup_encoded : (@types.SchemaValueTree) -> Unit
+  release : (T) -> Unit
 }
 
 ///|
