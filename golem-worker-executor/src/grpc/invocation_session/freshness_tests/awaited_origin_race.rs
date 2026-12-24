@@ -151,9 +151,26 @@ impl ShardManagerService for EpochZero {
     async fn deregister(&self) {}
 }
 
+/// The in-process server dispatches through the production gRPC path, which needs the thread stack
+/// of the production runtime.
 #[test]
-#[test_r::timeout("60s")]
-async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
+fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
+    let runtime = crate::bootstrap::create_runtime().unwrap();
+    let finished = runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::spawn(queued_origin_acceptance_race()),
+        )
+        .await
+    });
+    // A race that hangs can hold a blocking task, which must not hold the end of the test.
+    runtime.shutdown_background();
+    finished
+        .expect("the acceptance race did not finish within 60s")
+        .unwrap();
+}
+
+async fn queued_origin_acceptance_race() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     for cancel_first in [true, false] {
         let (mut request, metadata, mut invocation) = builder_fixture();
