@@ -577,7 +577,8 @@ async fn deliver_events(deps: &Deps, cache: &AccountTreeCache, since: ChangeEven
 
 /// A cache with a lease from a scripted registry, which requires a reload when the subscription
 /// opens and grants every renewal for `ttl`. The scripted registry sends no events, so the test
-/// decides which events reach the cache.
+/// decides which events reach the cache. It serves only the first connection: a later one stays
+/// silent, so a lease that ran out stays closed.
 async fn subscribed_cache(
     repo: Arc<dyn AccountTreeRepo>,
     capacity: usize,
@@ -585,6 +586,7 @@ async fn subscribed_cache(
     ttl: Duration,
 ) -> (Arc<AccountTreeCache>, AbortOnDropHandle<()>) {
     let cache = Arc::new(AccountTreeCache::new(repo, capacity, max_age));
+    let connections = Arc::new(AtomicUsize::new(0));
     let subscription = AbortOnDropHandle::new(tokio::spawn({
         let cache = cache.clone();
         async move {
@@ -593,6 +595,11 @@ async fn subscribed_cache(
                     &RegistryInvalidationEventSubscriberConfig::default(),
                     None,
                     move |requests: RegistrySubscriptionRequests| {
+                        if connections.fetch_add(1, Ordering::SeqCst) > 0 {
+                            let silent: RegistrySubscriptionResponses =
+                                Box::pin(futures::stream::pending());
+                            return futures::future::ready(Ok(silent));
+                        }
                         let responses: RegistrySubscriptionResponses =
                             Box::pin(requests.map(move |request| {
                                 Ok(match request {

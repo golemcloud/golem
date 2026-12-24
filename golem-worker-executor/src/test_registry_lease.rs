@@ -50,7 +50,9 @@ type Frames = mpsc::UnboundedSender<Result<RegistrySubscriptionResponse, Registr
 
 pub(crate) struct ScriptedLease {
     pub(crate) freshness: Arc<RegistryFreshness>,
-    frames: Frames,
+    /// The frames of the current connection. The subscription reopens a stream that stays
+    /// silent for longer than its lease, and every connection gets its own frames.
+    frames: Arc<Mutex<Frames>>,
     renewals: mpsc::UnboundedReceiver<u64>,
     _subscription: AbortOnDropHandle<()>,
 }
@@ -59,11 +61,18 @@ impl ScriptedLease {
     /// A subscription that has applied a reload and holds no lease.
     pub(crate) fn start() -> Self {
         let freshness = Arc::new(RegistryFreshness::new());
-        let (frames, responses) = mpsc::unbounded_channel();
+        let (first_frames, first_responses) = mpsc::unbounded_channel();
         let (renewal_sender, renewals) = mpsc::unbounded_channel();
-        let responses = Mutex::new(Some(responses));
+        first_frames
+            .send(Ok(RegistrySubscriptionResponse::ReloadRequired {
+                committed_event_id: 0,
+            }))
+            .unwrap();
+        let frames = Arc::new(Mutex::new(first_frames));
+        let first_responses = Mutex::new(Some(first_responses));
         let subscription = tokio::spawn({
             let freshness = freshness.clone();
+            let frames = frames.clone();
             async move {
                 run_registry_subscription(
                     "test",
@@ -82,29 +91,25 @@ impl ScriptedLease {
                                 }
                             }
                         });
-                        let responses = responses.lock().unwrap().take();
+                        // A later connection resumes from the applied event 0, so it needs no
+                        // reload.
+                        let responses =
+                            first_responses.lock().unwrap().take().unwrap_or_else(|| {
+                                let (sender, responses) = mpsc::unbounded_channel();
+                                *frames.lock().unwrap() = sender;
+                                responses
+                            });
                         async move {
-                            let responses = responses.ok_or_else(|| {
-                                RegistryServiceError::internal_client_error(
-                                    "the scripted registry serves one connection",
-                                )
-                            })?;
-                            Ok(
-                                Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(
-                                    responses,
-                                )) as RegistrySubscriptionResponses,
+                            Ok::<_, RegistryServiceError>(Box::pin(
+                                tokio_stream::wrappers::UnboundedReceiverStream::new(responses),
                             )
+                                as RegistrySubscriptionResponses)
                         }
                     },
                 )
                 .await
             }
         });
-        frames
-            .send(Ok(RegistrySubscriptionResponse::ReloadRequired {
-                committed_event_id: 0,
-            }))
-            .unwrap();
         Self {
             freshness,
             frames,
@@ -118,20 +123,27 @@ impl ScriptedLease {
         tokio::time::timeout(WAIT, async {
             while !self.freshness.is_current() {
                 while self.renewals.try_recv().is_ok() {}
-                self.frames
-                    .send(Ok(RegistrySubscriptionResponse::Heartbeat {
-                        committed_event_id: 0,
-                        pending_fence_event_id: 0,
-                    }))
-                    .unwrap();
-                let renewal_id = self.renewals.recv().await.unwrap();
-                self.frames
-                    .send(Ok(RegistrySubscriptionResponse::LeaseGranted {
-                        renewal_id,
-                        through_event_id: 0,
-                        ttl,
-                    }))
-                    .unwrap();
+                let frames = self.frames.lock().unwrap().clone();
+                let heartbeat = RegistrySubscriptionResponse::Heartbeat {
+                    committed_event_id: 0,
+                    pending_fence_event_id: 0,
+                };
+                if frames.send(Ok(heartbeat)).is_err() {
+                    // Between two connections the frames go nowhere. The next attempt uses the
+                    // next connection.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                let Ok(Some(renewal_id)) =
+                    tokio::time::timeout(Duration::from_millis(100), self.renewals.recv()).await
+                else {
+                    continue;
+                };
+                let _ = frames.send(Ok(RegistrySubscriptionResponse::LeaseGranted {
+                    renewal_id,
+                    through_event_id: 0,
+                    ttl,
+                }));
                 let _ = tokio::time::timeout(
                     Duration::from_millis(100),
                     self.freshness.wait_until_current(),

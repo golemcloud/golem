@@ -38,6 +38,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -91,6 +92,7 @@ pub async fn run_registry_subscription<S, F>(
             renewals: VecDeque::new(),
             next_renewal_id: 1,
             known_fence: 0,
+            frame_deadline: FRAME_DEADLINE_BEFORE_THE_FIRST_GRANT,
         };
         let connected = tokio::select! {
             connected = session.run(&subscribe) => connected,
@@ -142,6 +144,14 @@ struct Renewal {
 /// Unanswered renewals beyond this many are dropped, oldest first.
 const MAX_OUTSTANDING_RENEWALS: usize = 16;
 
+/// The loop stops reading the stream while this many received events wait for their
+/// application. The registry then waits too, so neither side holds a whole backlog in memory.
+const MAX_QUEUED_EVENTS: usize = 256;
+
+/// How long a new stream may stay silent before its first grant. After a grant, the limit is the
+/// lease duration of that grant: the registry sends a heartbeat more often than that.
+const FRAME_DEADLINE_BEFORE_THE_FIRST_GRANT: Duration = Duration::from_secs(10);
+
 struct Session {
     service_name: &'static str,
     freshness: Arc<RegistryFreshness>,
@@ -153,6 +163,8 @@ struct Session {
     renewals: VecDeque<Renewal>,
     next_renewal_id: u64,
     known_fence: u64,
+    /// The longest time without a frame, while the loop reads, before it reopens the stream.
+    frame_deadline: Duration,
 }
 
 impl Session {
@@ -166,16 +178,23 @@ impl Session {
         let _ = requests.send(RegistrySubscriptionRequest::Open {
             last_applied_event_id: self.applied,
         });
-        let mut responses = match subscribe(Box::pin(
+        let connect = subscribe(Box::pin(
             tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
-        ))
-        .await
-        {
-            Ok(responses) => responses,
-            Err(error) => {
+        ));
+        let mut responses = match tokio::time::timeout(self.frame_deadline, connect).await {
+            Ok(Ok(responses)) => responses,
+            Ok(Err(error)) => {
                 warn!(
                     service = self.service_name,
                     "Failed to connect to registry invalidation stream: {error}"
+                );
+                return false;
+            }
+            Err(_) => {
+                warn!(
+                    service = self.service_name,
+                    "The registry did not open the invalidation stream within {:?}",
+                    self.frame_deadline
                 );
                 return false;
             }
@@ -185,21 +204,42 @@ impl Session {
             "Connected to registry invalidation stream"
         );
 
+        // The frame deadline counts only while the loop reads the stream.
+        let mut silent_since = Instant::now();
+        let mut reading = true;
         loop {
+            let can_read = self.queue.len() < MAX_QUEUED_EVENTS;
+            if can_read && !reading {
+                silent_since = Instant::now();
+            }
+            reading = can_read;
+            let frame_deadline = silent_since.checked_add(self.frame_deadline);
             let step = tokio::select! {
-                frame = responses.next() => match frame {
-                    Some(Ok(frame)) => self
-                        .on_frame(frame)
-                        .await
-                        .map(|heartbeat| heartbeat.then_some(true)),
-                    Some(Err(error)) => Err(format!("error receiving registry event: {error}")),
-                    None => Err("registry invalidation stream ended".to_string()),
+                frame = responses.next(), if reading => {
+                    silent_since = Instant::now();
+                    match frame {
+                        Some(Ok(frame)) => self
+                            .on_frame(frame)
+                            .await
+                            .map(|heartbeat| heartbeat.then_some(true)),
+                        Some(Err(error)) => Err(format!("error receiving registry event: {error}")),
+                        None => Err("registry invalidation stream ended".to_string()),
+                    }
                 },
                 (through, result) = async { self.in_flight.as_mut().unwrap().await },
                     if self.in_flight.is_some() => {
                     self.in_flight = None;
                     self.on_applied(through, result).await.map(|()| Some(false))
                 }
+                _ = async {
+                    match frame_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if reading => Err(format!(
+                    "no registry frame arrived within {:?}",
+                    self.frame_deadline
+                )),
             };
             match step {
                 Ok(Some(after_heartbeat)) => self.renew(after_heartbeat, &requests),
@@ -272,6 +312,7 @@ impl Session {
                 through_event_id,
                 ttl,
             } => {
+                self.frame_deadline = ttl;
                 // A renewal goes out only when every received event is applied, and every loss of
                 // authority drops the outstanding renewals, so a matching grant covers applied
                 // events. Accepting a grant drops every older renewal.
@@ -396,7 +437,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use test_r::test;
     use tokio::sync::Semaphore;
@@ -441,6 +482,8 @@ mod tests {
         handler: Arc<Handler>,
         requests: mpsc::UnboundedReceiver<RegistrySubscriptionRequest>,
         connections: mpsc::UnboundedReceiver<Frames>,
+        /// The frames that the loop read, over all connections.
+        received: Arc<AtomicUsize>,
         _shutdown: tokio_util::sync::DropGuard,
     }
 
@@ -454,6 +497,7 @@ mod tests {
             });
             let (request_sender, requests) = mpsc::unbounded_channel();
             let (connection_sender, connections) = mpsc::unbounded_channel();
+            let received = Arc::new(AtomicUsize::new(0));
             let shutdown = CancellationToken::new();
             let config = RegistryInvalidationEventSubscriberConfig {
                 initial_backoff: Duration::from_millis(10),
@@ -463,6 +507,7 @@ mod tests {
                 let freshness = freshness.clone();
                 let handler = handler.clone();
                 let shutdown = shutdown.clone();
+                let received = received.clone();
                 async move {
                     run_registry_subscription(
                         "test",
@@ -472,6 +517,7 @@ mod tests {
                         handler,
                         move |mut stream: RegistrySubscriptionRequests| {
                             let request_sender = request_sender.clone();
+                            let received = received.clone();
                             let (frames, receiver) = mpsc::unbounded_channel();
                             let _ = connection_sender.send(frames);
                             tokio::spawn(async move {
@@ -480,12 +526,13 @@ mod tests {
                                 }
                             });
                             async move {
-                                Ok(
-                                    Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(
-                                        receiver,
-                                    ))
-                                        as RegistrySubscriptionResponses,
+                                Ok(Box::pin(
+                                    tokio_stream::wrappers::UnboundedReceiverStream::new(receiver)
+                                        .inspect(move |_| {
+                                            received.fetch_add(1, Ordering::SeqCst);
+                                        }),
                                 )
+                                    as RegistrySubscriptionResponses)
                             }
                         },
                     )
@@ -497,6 +544,7 @@ mod tests {
                 handler,
                 requests,
                 connections,
+                received,
                 _shutdown: shutdown.drop_guard(),
             }
         }
@@ -525,6 +573,10 @@ mod tests {
 
         /// Opens a connection at event 0 and obtains a lease through it.
         async fn fresh_at_zero(&mut self) -> Frames {
+            self.fresh_at_zero_with_ttl(TTL).await
+        }
+
+        async fn fresh_at_zero_with_ttl(&mut self, ttl: Duration) -> Frames {
             let frames = self.connection().await;
             assert_eq!(
                 self.request().await,
@@ -535,7 +587,7 @@ mod tests {
             frames.send(Ok(reload(0))).unwrap();
             frames.send(Ok(heartbeat(0, 0))).unwrap();
             let renewal_id = self.renewal(0).await;
-            frames.send(Ok(granted(renewal_id, 0, TTL))).unwrap();
+            frames.send(Ok(granted(renewal_id, 0, ttl))).unwrap();
             self.until(|harness| harness.freshness.is_current()).await;
             // The reload and the heartbeat can each send a renewal.
             while let Ok(Some(_)) =
@@ -771,5 +823,111 @@ mod tests {
                 last_applied_event_id: Some(0)
             }
         );
+    }
+
+    #[test]
+    async fn a_stalled_stream_reconnects_after_one_lease_period_without_a_frame() {
+        let mut harness = Harness::start();
+        let ttl = Duration::from_millis(300);
+        let frames = harness.fresh_at_zero_with_ttl(ttl).await;
+
+        // Heartbeats more often than the lease keep the stream, also without a grant.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            frames.send(Ok(heartbeat(0, 0))).unwrap();
+        }
+        assert!(
+            harness.connections.try_recv().is_err(),
+            "a stream that sends frames was reopened"
+        );
+
+        let silent_since = std::time::Instant::now();
+        harness.connection().await;
+        assert!(
+            silent_since.elapsed() >= ttl - Duration::from_millis(50),
+            "the stream was reopened after {:?}",
+            silent_since.elapsed()
+        );
+        let reopened = loop {
+            match harness.request().await {
+                RegistrySubscriptionRequest::Renew { .. } => {}
+                open => break open,
+            }
+        };
+        assert_eq!(
+            reopened,
+            RegistrySubscriptionRequest::Open {
+                last_applied_event_id: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_stream_without_a_first_frame_reconnects_after_ten_seconds() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut harness = Harness::start();
+                let _silent = harness.connection().await;
+                harness.request().await;
+
+                tokio::time::advance(Duration::from_secs(9)).await;
+                // Lets a reconnect that came too early through its backoff.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    harness.connections.try_recv().is_err(),
+                    "the stream was reopened before ten seconds"
+                );
+
+                tokio::time::advance(Duration::from_secs(1)).await;
+                harness.connection().await;
+                assert_eq!(
+                    harness.request().await,
+                    RegistrySubscriptionRequest::Open {
+                        last_applied_event_id: None
+                    }
+                );
+            });
+    }
+
+    #[test]
+    async fn a_backlog_stops_reading_and_resumes_on_the_same_stream() {
+        let mut harness = Harness::start();
+        let ttl = Duration::from_millis(500);
+        let frames = harness.fresh_at_zero_with_ttl(ttl).await;
+        harness
+            .handler
+            .gate
+            .acquire_many(OPEN_GATE)
+            .await
+            .unwrap()
+            .forget();
+        let before = harness.received.load(Ordering::SeqCst);
+        for event_id in 1..=u64::from(OPEN_GATE) {
+            frames.send(Ok(event(event_id))).unwrap();
+        }
+
+        // One event in application, and the full queue behind it.
+        let read_limit = MAX_QUEUED_EVENTS + 1;
+        harness
+            .until(|h| h.received.load(Ordering::SeqCst) - before == read_limit)
+            .await;
+        // Longer than the lease: a frame deadline that counted now would reopen the stream and
+        // drop the queue.
+        tokio::time::sleep(ttl * 3).await;
+        assert_eq!(harness.received.load(Ordering::SeqCst) - before, read_limit);
+
+        harness.handler.gate.add_permits(OPEN_GATE as usize);
+        harness
+            .until(|h| h.handler.applied.lock().unwrap().len() == 1 + OPEN_GATE as usize)
+            .await;
+        assert_eq!(
+            harness.handler.applied.lock().unwrap().last().unwrap(),
+            &format!("event {OPEN_GATE}")
+        );
+        assert!(harness.connections.try_recv().is_err());
     }
 }
