@@ -14,13 +14,14 @@
 
 use super::WorkerStream;
 use crate::service::connection_registry::ConnectionRegistration;
-use crate::service::limit::LimitService;
+use crate::service::limit::{LimitService, LimitServiceError};
 use futures::{Stream, StreamExt};
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::AgentId;
 use golem_common::model::account::AccountId;
 use golem_service_support::tracing::TraceOrigin;
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -90,20 +91,87 @@ impl Drop for ConnectWorkerStream {
             "Dropping worker {} connections",
             self.agent_id
         );
-        let limit_service = self.limit_service.clone();
-        let agent_id = self.agent_id;
-        let account_id = self.account_id;
-        tokio::spawn(async move {
-            let result = limit_service
-                .update_worker_connection_limit(account_id, &agent_id, false)
-                .await;
+        tokio::spawn(decrement(
+            self.limit_service.clone(),
+            self.account_id,
+            self.agent_id,
+        ));
+    }
+}
 
-            if let Err(error) = result {
-                tracing::error!(
-                    account_id = %account_id,
-                    "Decrement active connections failed {error}",
-                );
+/// The connection count increment of a connect that did not return its stream yet. The registry
+/// can apply an increment that the connect stops waiting for, so the increment runs in its own
+/// task. When the connect stops first, the drop waits for the increment in the background and
+/// takes the count back if the registry applied it.
+pub(crate) struct ConnectionCountIncrement {
+    task: Option<JoinHandle<Result<(), LimitServiceError>>>,
+    limit_service: Arc<dyn LimitService>,
+    account_id: AccountId,
+    agent_id: AgentId,
+}
+
+impl ConnectionCountIncrement {
+    pub(crate) fn start(
+        limit_service: Arc<dyn LimitService>,
+        account_id: AccountId,
+        agent_id: AgentId,
+    ) -> Self {
+        let task = tokio::spawn({
+            let limit_service = limit_service.clone();
+            async move {
+                limit_service
+                    .update_worker_connection_limit(account_id, &agent_id, true)
+                    .await
             }
         });
+        Self {
+            task: Some(task),
+            limit_service,
+            account_id,
+            agent_id,
+        }
+    }
+
+    /// Waits for the increment. A drop of this future before the increment finished keeps the
+    /// increment pending, so the drop of `self` still takes the count back.
+    pub(crate) async fn finished(&mut self) -> Result<(), LimitServiceError> {
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        let result = task.await;
+        self.task = None;
+        result.map_err(|error| {
+            LimitServiceError::InternalError(anyhow::anyhow!(
+                "the connection count update stopped: {error}"
+            ))
+        })?
+    }
+}
+
+impl Drop for ConnectionCountIncrement {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let limit_service = self.limit_service.clone();
+        let (account_id, agent_id) = (self.account_id, self.agent_id);
+        tokio::spawn(async move {
+            if let Ok(Ok(())) = task.await {
+                decrement(limit_service, account_id, agent_id).await;
+            }
+        });
+    }
+}
+
+async fn decrement(limit_service: Arc<dyn LimitService>, account_id: AccountId, agent_id: AgentId) {
+    let result = limit_service
+        .update_worker_connection_limit(account_id, &agent_id, false)
+        .await;
+
+    if let Err(error) = result {
+        tracing::error!(
+            account_id = %account_id,
+            "Decrement active connections failed {error}",
+        );
     }
 }
