@@ -61,10 +61,7 @@ add. They are hand-formatted with 2-space indentation and are not
 
 ## Prerequisites and versions
 
-- **MoonBit toolchain**: `moon 0.1.20261126 (ccd306a)`, `moonc
-  v1.0.0-rc1+3c0520448 (2026-11-26)`, installed into a private `MOON_HOME` at
-  `.amp/in/langs/moonbit/moonhome` with the standard installer
-  (`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOON_HOME=<dir> bash`).
+- **MoonBit toolchain**: Use the `moonbit-version` pin in `.github/workflows/prepare-golem-release.yaml` as the source of truth. Install that version into a private `MOON_HOME` at `.amp/in/langs/moonbit/moonhome`.
   A recent toolchain is required: the SDK and harness use the `moon.mod` /
   `moon.pkg` DSL (feature flags `rr_moon_mod,rr_moon_pkg`); the older
   `~/.moon` (`moon 0.1.20260427`) fails with "Unexpected key 'readme' found
