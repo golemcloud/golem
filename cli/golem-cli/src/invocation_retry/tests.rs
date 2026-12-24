@@ -41,7 +41,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::public_oplog_entry::{
-    AgentInvocationStartedParams, CreateParams, RevertParams, SuspendParams,
+    AgentInvocationStartedParams, CancelPendingInvocationParams, CreateParams,
+    InvocationCancelDeliveredParams, InvocationCancelRequestedParams, RevertParams, SuspendParams,
 };
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, OmittedOplogEntry, OplogCursor, OplogIndex,
@@ -150,6 +151,7 @@ const MAX_READS: u64 = 100;
 /// A server with one agent whose oplog holds the original, and the requests the retry sent.
 struct Server {
     state: InvocationState,
+    cancel_requested: bool,
     /// Entry `n` has index `n + 1`; the first one is the `Create` entry.
     entries: Vec<PublicOplogEntryWithIndex>,
     /// The size of each entry that pages omit, by its index.
@@ -167,6 +169,7 @@ impl Server {
     fn new() -> Self {
         let mut server = Self {
             state: InvocationState::Failed,
+            cancel_requested: false,
             entries: vec![],
             omitted: HashMap::new(),
             growth: 0,
@@ -254,6 +257,23 @@ impl Server {
                 tokens: vec![],
             },
         }));
+    }
+
+    /// Adds the cancel request of the original and its delivery, which name the original's ID.
+    fn push_cancel(&mut self) {
+        self.push(PublicOplogEntry::InvocationCancelRequested(
+            InvocationCancelRequestedParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(ORIGINAL),
+                entity_parent_start_index: None,
+            },
+        ));
+        self.push(PublicOplogEntry::InvocationCancelDelivered(
+            InvocationCancelDeliveredParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(ORIGINAL),
+            },
+        ));
     }
 
     /// Adds `count` entries that are not a start.
@@ -357,7 +377,7 @@ impl InvocationClient for Server {
                 operation: Some(METHOD.to_string()),
                 accepted_at: None,
                 changed_at: jiff::Timestamp::UNIX_EPOCH,
-                cancel_requested: false,
+                cancel_requested: self.cancel_requested,
             },
             result: None,
             caller: None,
@@ -933,4 +953,61 @@ async fn the_retry_ignores_entries_after_the_end_of_its_search() {
             "the retry fetches no entry after the end of its search: {entry_reads:?}"
         );
     }
+}
+
+/// A cancel request does not end a running invocation: it keeps running until its code ends it.
+#[test]
+async fn a_running_invocation_with_a_cancel_request_is_not_finished() {
+    let mut server = Server::with_start(0, native(record(vec![SchemaValue::S64(5)])));
+    server.push_cancel();
+    server.state = InvocationState::Running;
+    server.cancel_requested = true;
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NotFinished {
+            state: InvocationState::Running,
+            ..
+        }
+    ));
+}
+
+/// An invocation that its code ended after a cancel request is retried with its recorded request.
+/// The cancel entries after its start also name the original's ID.
+#[test]
+async fn an_invocation_cancelled_after_its_start_is_retried() {
+    let parameters = record(vec![SchemaValue::S64(5)]);
+    let mut server = Server::with_start(0, native(parameters.clone()));
+    server.push_cancel();
+    server.state = InvocationState::Cancelled;
+
+    server.retry().await.unwrap();
+
+    let invokes = server.invokes.lock().unwrap();
+    let [invoke] = invokes.as_slice() else {
+        panic!("the retry sends one invocation: {invokes:?}");
+    };
+    assert_eq!(
+        invoke.method_parameters,
+        ExternalSchemaValue::try_from(parameters).unwrap()
+    );
+}
+
+/// An invocation that was withdrawn before it started has no start, so it has no request to
+/// send again.
+#[test]
+async fn an_invocation_withdrawn_before_its_start_is_not_started() {
+    let mut server = Server::new();
+    server.push(PublicOplogEntry::CancelPendingInvocation(
+        CancelPendingInvocationParams {
+            timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(ORIGINAL),
+            requester: None,
+            removal_reason: None,
+        },
+    ));
+    server.state = InvocationState::Cancelled;
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NotStarted { .. }
+    ));
 }
