@@ -2256,6 +2256,45 @@ fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
     );
 }
 
+/// Containment relies on this rule: a network exception removes a child grant with the same host
+/// and ports, because the grant allows no lookup of that host. When the evaluator accepts a
+/// lookup, `removes_piece` must again ask the exception to block every port of the host.
+#[test]
+fn a_part_that_names_an_address_lookup_is_refused() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let facts = Facts::of(&w);
+    for name in ["connect", "prove-identity"] {
+        for grant in ["db.example.com", "db.example.com:443", "*"] {
+            let card = w.card(
+                1,
+                &[&format!("network(/acme/customer-1) @ * : {name} : {grant}")],
+                &[],
+            );
+            let lookup = Part {
+                verb: verb(Class::Network, name),
+                resource: ResourcePattern::Network(NetworkResourcePattern::lookup(
+                    "db.example.com",
+                )),
+                ..connect("93.184.216.34", 443)
+            };
+            assert_eq!(
+                run(
+                    &w,
+                    &facts,
+                    Some(&me),
+                    &[wallet(&card)],
+                    &[],
+                    &[lookup],
+                    request(None)
+                ),
+                Evaluation::Deny(Refusal::Error(EvaluationError::PartResource)),
+                "{name} {grant}"
+            );
+        }
+    }
+}
+
 #[test]
 fn wildcard_connects_reach_only_public_addresses() {
     let w = world();

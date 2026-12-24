@@ -320,7 +320,7 @@ fn usable_lent<'a>(
 /// part's class, a `connect` or a `prove-identity` that names the IP address it resolved, in its
 /// canonical text form, with linked hostnames in lower case and without a trailing dot (D20,
 /// D28), a filesystem path without a `.` or `..` segment, and a domain in its one form.
-fn in_checked_form(part: &Part) -> bool {
+pub(super) fn in_checked_form(part: &Part) -> bool {
     let class = part.verb.class();
     if matches!(
         part.verb,

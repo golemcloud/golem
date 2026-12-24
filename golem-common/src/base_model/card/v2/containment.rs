@@ -1449,25 +1449,13 @@ pub(super) fn removes_all(
         && exception_resource_contains(kept, except)
 }
 
-/// Whether the child exception `except` removes every operation that `piece` allows. A network
-/// grant also allows the address lookup of each host that it names, whatever its ports, and an
-/// exception removes a lookup only when it names every port. A host of exactly `*` with ports
-/// allows no lookup.
+/// Whether the child exception `except` removes every operation that `piece` allows. The
+/// evaluator refuses a part that names an address lookup, so a network piece allows no lookup,
+/// and an exception with the same host and ports removes it.
 pub(super) fn removes_piece(except: &Grant, piece: &Grant, directory: &dyn Directory) -> bool {
     piece
         .verb()
         .is_some_and(|verb| removes_all(except, piece, verb, directory))
-        && (piece.class() != Class::Network
-            || star_host_with_ports(piece.resource())
-            || match except.resource() {
-                ResourcePattern::Any | ResourcePattern::Network(NetworkResourcePattern::Any) => {
-                    true
-                }
-                ResourcePattern::Network(NetworkResourcePattern::HostPort { ports, .. }) => {
-                    ports.subsumes(&PortPattern::range(1, u16::MAX))
-                }
-                _ => false,
-            })
 }
 
 /// The principals for which an owner placeholder has a value.
