@@ -500,10 +500,12 @@ impl InvocationTerminalReader {
 
 /// Walks the cursor to the recorded `AgentInvocationSettled` of the invocation the loop
 /// replays, which closes its open invocation anchor.
+#[derive(Clone)]
 pub(crate) struct SettlementWalk {
     replay_state: ReplayState,
     anchor: OplogIndex,
     invocation_id: golem_common::model::InvocationId,
+    park: Arc<replay_state::WalkPark>,
 }
 
 impl SettlementWalk {
@@ -511,7 +513,23 @@ impl SettlementWalk {
     /// tail.
     pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
         self.replay_state
-            .close_invocation_anchor(self.anchor, &self.invocation_id)
+            .walk_to_settlement(self.anchor, &self.invocation_id, &self.park)
+            .await
+    }
+
+    /// Whether the walk waits at an entry of other work of the agent. Only the agent's idle ends
+    /// that wait when the work never consumes the entry.
+    pub(crate) fn waits_for_other_work(&self) -> bool {
+        self.park.index().is_some()
+    }
+
+    /// Decides the walk after the agent was idle while it waited for other work: `None` when
+    /// [`Self::run`] goes on.
+    pub(crate) async fn close_at_idle(
+        &self,
+    ) -> Result<Option<replay_state::SettledAt>, WorkerExecutorError> {
+        self.replay_state
+            .close_anchor_at_idle(self.anchor, &self.invocation_id, &self.park)
             .await
     }
 }
@@ -729,6 +747,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             replay_state: self.state.replay_state.clone(),
             anchor,
             invocation_id,
+            park: Arc::default(),
         })
     }
 
@@ -1736,13 +1755,15 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 return InvocationFailureDecision::Retry(RetryDecision::None);
             }
             // A `Cancelled` the oplog refused: the agent recovers, or stops with the error.
-            return match err.source {
-                error @ (WorkerExecutorError::RecoveryRequired { .. }
-                | WorkerExecutorError::OplogFailed { .. }) => {
-                    InvocationFailureDecision::Infrastructure(error)
-                }
-                _ => InvocationFailureDecision::Retry(RetryDecision::None),
-            };
+            if matches!(
+                err.source,
+                WorkerExecutorError::RecoveryRequired { .. }
+                    | WorkerExecutorError::OplogFailed { .. }
+            ) {
+                return InvocationFailureDecision::Infrastructure(err.source);
+            }
+            // Any other error leaves only the dropped call without a terminal, as a crash does.
+            // The failure that ended the invocation is still recorded, so its callers get it.
         }
 
         let retry_from = self

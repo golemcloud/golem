@@ -455,7 +455,7 @@ enum BoundaryKind {
     Settled,
 }
 
-/// Where [`ReplayState::close_invocation_anchor`] found the end of an invocation's background
+/// Where [`ReplayState::walk_to_settlement`] found the end of an invocation's background
 /// work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettledAt {
@@ -464,6 +464,28 @@ pub enum SettledAt {
     /// The replay range ends before the invocation's `AgentInvocationSettled`. The live run
     /// appends it.
     ReplayTail,
+}
+
+/// The entry at which a settlement walk ([`ReplayState::walk_to_settlement`]) waits for other
+/// work of the agent, while it does. The driver of the Store reads it to decide the walk when the
+/// agent is idle.
+#[derive(Debug, Default)]
+pub(crate) struct WalkPark(std::sync::atomic::AtomicU64);
+
+impl WalkPark {
+    pub(crate) fn index(&self) -> Option<OplogIndex> {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            index => Some(OplogIndex::from_u64(index)),
+        }
+    }
+
+    fn set(&self, index: Option<OplogIndex>) {
+        self.0.store(
+            index.map_or(0, |index| index.as_u64()),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 /// Where the recorded terminal of a replayed invocation lies
@@ -489,7 +511,8 @@ struct ScannedRecoveryMetadata {
 }
 
 /// The consuming invocation whose earlier retained Starts must be claimed before a native read
-/// is delivered, including host-internal descendants of its imports.
+/// is delivered, including host-internal descendants of its imports. An open import that resolves
+/// before it claims those descendants is the exception.
 #[derive(Clone)]
 pub(super) struct GuestReadOrder {
     pub anchor: OplogIndex,

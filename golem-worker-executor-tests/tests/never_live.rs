@@ -49,6 +49,7 @@ use test_r::{inherit_test_dep, test, timeout};
 
 mod cancels;
 mod hooks;
+mod http_bodies;
 mod initializers;
 mod lifecycle;
 mod peers;
@@ -69,6 +70,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("http_tests")]
     PrecompiledComponent
 );
 inherit_test_dep!(

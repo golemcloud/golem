@@ -15,6 +15,7 @@
 use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
 use golem_common::model::InvocationId;
 
+use crate::durable_host::SettlementWalk;
 use crate::durable_host::durability::{
     ClassifiedHostError, DurabilityHost, DurableCallTrapContextMarker, DurableRecoveryFailure,
     DurableRecoveryFailureKind, SemanticTrapRetryOverrideMarker,
@@ -1244,11 +1245,13 @@ enum InFlightPhase {
     },
     /// In replay, after its background work drained: its recorded `AgentInvocationSettled`. The
     /// walk to it runs in the event loop: the entries before it may belong to other work of the
-    /// agent that must still run.
+    /// agent that must still run. `run` is the running `walk`. While the walk waits for such
+    /// work, the agent's idle ends the wait too: nothing can consume the entry then.
     Walking {
         result: InvokeResult,
         settled_fuel: u64,
-        walk: WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
+        walk: SettlementWalk,
+        run: WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
     },
     /// A method whose declared result holds a stream, in the busy period of an agent that is not serial, after its
     /// export returned with `consumed_fuel`: the materialization of its result in its durable
@@ -1315,7 +1318,7 @@ pub enum Waited {
     Walked(Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>),
     /// The result of a method whose declared result holds a stream was materialized.
     Materialized(Materialized),
-    /// The agent is idle, or another invocation runs.
+    /// The agent is idle, or, for an invocation that ended normally, another invocation runs.
     Idle,
 }
 
@@ -1449,11 +1452,7 @@ impl InFlightInvocation {
             InFlightPhase::Draining { .. } => {
                 run_until_settled(store).await.map(|()| Waited::Drained)
             }
-            InFlightPhase::Walking { walk, .. } => {
-                run_event_loop_until(store, async |_accessor| walk.as_mut().await, false)
-                    .await
-                    .map(Waited::Walked)
-            }
+            InFlightPhase::Walking { walk, run, .. } => run_until_walked(store, walk, run).await,
             InFlightPhase::Materializing { .. } => {
                 unreachable!(
                     "only a method whose declared result holds a stream materializes, in a busy period"
@@ -1670,7 +1669,8 @@ impl InFlightInvocation {
                                         Some(walk) => Next::Phase(InFlightPhase::Walking {
                                             result,
                                             settled_fuel,
-                                            walk: Box::pin(walk.run()),
+                                            run: Box::pin(walk.clone().run()),
+                                            walk,
                                         }),
                                         None => Next::End(
                                             record_settlement(
@@ -1721,27 +1721,44 @@ impl InFlightInvocation {
                 InFlightPhase::Walking {
                     result,
                     settled_fuel,
-                    ..
-                } => Next::End(match waited {
-                    Ok(Waited::Walked(Ok(walked))) => {
-                        record_settlement(
-                            store,
-                            &display_name,
+                    walk,
+                    run,
+                } => {
+                    let walked = match waited {
+                        Ok(Waited::Walked(walked)) => walked.map(Some),
+                        Ok(Waited::Idle) => walk.close_at_idle().await,
+                        Ok(_) => unreachable!("a settlement walk waits for the settlement"),
+                        Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
+                        Err(
+                            GuestCallSettlementError::Trap(error)
+                            | GuestCallSettlementError::Interrupted(error),
+                        ) => {
+                            return Next::End(
+                                invoke_result_from_trap(store, settled_fuel, error).await,
+                            );
+                        }
+                    };
+                    match walked {
+                        Ok(Some(walked)) => Next::End(
+                            record_settlement(
+                                store,
+                                &display_name,
+                                result,
+                                settled_fuel,
+                                Some(walked),
+                                overlap,
+                            )
+                            .await,
+                        ),
+                        Ok(None) => Next::Phase(InFlightPhase::Walking {
                             result,
                             settled_fuel,
-                            Some(walked),
-                            overlap,
-                        )
-                        .await
+                            walk,
+                            run,
+                        }),
+                        Err(error) => Next::End(Err(error)),
                     }
-                    Ok(Waited::Walked(Err(error)))
-                    | Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
-                    Ok(_) => unreachable!("a settlement walk waits for the settlement"),
-                    Err(
-                        GuestCallSettlementError::Trap(error)
-                        | GuestCallSettlementError::Interrupted(error),
-                    ) => invoke_result_from_trap(store, settled_fuel, error).await,
-                }),
+                }
                 InFlightPhase::Materializing {
                     consumed_fuel,
                     output_has_streams,
@@ -2210,6 +2227,17 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     {
         return Ok(BusyStop::Waited(index, Waited::Idle));
     }
+    // The Store has one idle wait. The agent's idle ends a drain first; the walks then take their
+    // turn in a later run. An invocation that waits for the agent's idle never runs beside a walk.
+    let walks = invocations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, invocation)| match &invocation.0.phase {
+            InFlightPhase::Walking { walk, .. } => Some((index, walk.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let walks_wait_for_idle = !walks.is_empty() && draining.is_empty();
     let idle_tracker = tracker.clone();
     let idle_runtime = runtime.clone();
     let mut waits = invocations
@@ -2218,7 +2246,7 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
         .filter_map(|(index, invocation)| match &mut invocation.0.phase {
             InFlightPhase::Running(export) => Some((index, Wait::Return(&mut export.returned))),
             InFlightPhase::ReadingTerminal { read, .. } => Some((index, Wait::Terminal(read))),
-            InFlightPhase::Walking { walk, .. } => Some((index, Wait::Walk(walk))),
+            InFlightPhase::Walking { run, .. } => Some((index, Wait::Walk(run))),
             InFlightPhase::Materializing { materialized, .. } => {
                 Some((index, Wait::Materialize(materialized)))
             }
@@ -2244,11 +2272,15 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
                     )),
                 )
             });
-            let mut idle = awaiting_idle.map(|index| {
-                (
-                    index,
-                    Box::pin(idle_runtime.idle(move || idle_tracker.counts().total() == 0)),
-                )
+            let waiting_walks = walks.clone();
+            let mut idle = (awaiting_idle.is_some() || walks_wait_for_idle).then(|| {
+                Box::pin(idle_runtime.idle(move || {
+                    idle_tracker.counts().total() == 0
+                        && (awaiting_idle.is_some()
+                            || waiting_walks
+                                .iter()
+                                .any(|(_, walk)| walk.waits_for_other_work()))
+                }))
             });
             let mut wake = std::pin::pin!(wake);
             std::future::poll_fn(|cx| {
@@ -2257,15 +2289,27 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
                 if let std::task::Poll::Ready(kind) = interrupt.as_mut().poll(cx) {
                     return std::task::Poll::Ready(Stop::Interrupted(kind));
                 }
+                // Before the agent's idle: a walk whose entry was consumed clears its park here, so
+                // the idle decision never looks at a cursor that a delivery holds.
                 for (index, wait) in waits.iter_mut() {
                     if let std::task::Poll::Ready(waited) = wait.poll(cx) {
                         return std::task::Poll::Ready(Stop::Waited(*index, waited));
                     }
                 }
-                if let Some((index, idle)) = idle.as_mut()
+                if let Some(idle) = idle.as_mut()
                     && idle.as_mut().poll(cx).is_ready()
                 {
-                    return std::task::Poll::Ready(Stop::Waited(*index, Waited::Idle));
+                    // A walk that looks again since the idle point goes on in the next run.
+                    let index = awaiting_idle
+                        .or_else(|| {
+                            walks
+                                .iter()
+                                .find(|(_, walk)| walk.waits_for_other_work())
+                                .or(walks.first())
+                                .map(|(index, _)| *index)
+                        })
+                        .expect("only an invocation in flight waits for the agent's idle");
+                    return std::task::Poll::Ready(Stop::Waited(index, Waited::Idle));
                 }
                 if let Some((oldest, drained)) = drained.as_mut()
                     && drained.as_mut().poll(cx).is_ready()
@@ -3345,6 +3389,51 @@ async fn run_until_settled<Ctx: WorkerCtx>(
                     },
                 )
                 .await
+        },
+        false,
+    )
+    .await
+}
+
+/// Runs the Store's event loop until `run`, the settlement walk of the invocation of a serial
+/// agent, completes, or until the agent is idle (D8) and no tail work is active while the walk
+/// waits for other work. A Store without a runtime observer drained every guest task before the
+/// walk, so no such work is left when the walk waits for it.
+async fn run_until_walked<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    walk: &SettlementWalk,
+    run: &mut WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
+) -> Result<Waited, GuestCallSettlementError> {
+    let runtime = store.data().durable_ctx().runtime_suspension.clone();
+    let tracker = store.data().durable_ctx().tail_work_tracker();
+    let walk = walk.clone();
+    run_event_loop_until(
+        store,
+        async move |_accessor: &Accessor<Ctx>| {
+            let idle = async {
+                match &runtime {
+                    Some(runtime) => {
+                        runtime
+                            .idle(move || {
+                                tracker.counts().total() == 0 && walk.waits_for_other_work()
+                            })
+                            .await
+                    }
+                    None => {
+                        std::future::poll_fn(|_| match walk.waits_for_other_work() {
+                            true => std::task::Poll::Ready(()),
+                            false => std::task::Poll::Pending,
+                        })
+                        .await
+                    }
+                }
+            };
+            // The walk is polled first, so a poll in which it starts to wait sees that it does.
+            tokio::select! {
+                biased;
+                walked = run.as_mut() => Waited::Walked(walked),
+                () = idle => Waited::Idle,
+            }
         },
         false,
     )

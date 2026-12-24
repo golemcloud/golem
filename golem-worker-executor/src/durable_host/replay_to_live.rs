@@ -565,7 +565,13 @@ pub(in crate::durable_host) async fn begin_replay_to_live<Ctx: WorkerCtx>(
                     .await?;
                 replay_state.publish_primary_live(linear_memory).await?
             }
-            // An entity Store of a never-live owner never goes live.
+            // The stop of an open body can reach the primary Store of a never-live owner before that
+            // Store has settled the replay. So the body settles the replay of the owner before it
+            // stops, and the primary Store then applies the update.
+            StoreReplayState::IncompleteEntityReplay(_) if replay_state.is_never_live() => {
+                replay_state.publish_primary_live(linear_memory).await?
+            }
+            // Any other entity Store of a never-live owner never goes live.
             _ if replay_state.is_never_live() => ReplayToLiveOutcome::Ended,
             _ => {
                 let replay_target = replay_state.exhaust_replay_prefix().await?;

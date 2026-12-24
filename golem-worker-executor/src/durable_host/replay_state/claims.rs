@@ -35,7 +35,10 @@ pub(super) fn matching_admission_refusal(
                             ),
                         ),
                     ))
-                })? == claim.clone().with_abandoned_host_internal_calls(false)
+                })? == claim
+                    .clone()
+                    .with_abandoned_host_internal_calls(false)
+                    .with_resolution_before_host_internal_calls(false)
         }
         SerializableToolAdmissionRefusal::AtRecordedOplogEntry { .. }
         | SerializableToolAdmissionRefusal::BeforePositional { .. }
@@ -85,6 +88,10 @@ pub(crate) struct StartClaim {
     /// `Cancelled` without a partial result, the guest never observed the call, and the records
     /// of those host-internal calls are drained instead of claimed.
     host_internal_calls: bool,
+    /// Replay policy, not recorded admission identity: the call claims its host-internal calls
+    /// only after it resolves.
+    #[transient(false)]
+    resolves_before_host_internal_calls: bool,
     /// Replay policy, not recorded admission identity: a completed tool abandoned this
     /// guest call at return, so its host-internal records need no reconstruction.
     #[transient(false)]
@@ -107,6 +114,7 @@ impl StartClaim {
             invocation_id: None,
             custom_invocation: false,
             host_internal_calls: false,
+            resolves_before_host_internal_calls: false,
             abandon_incomplete_host_internal_calls: false,
         }
     }
@@ -190,6 +198,18 @@ impl StartClaim {
 
     pub(super) fn makes_host_internal_calls(&self) -> bool {
         self.host_internal_calls
+    }
+
+    pub(crate) fn with_resolution_before_host_internal_calls(
+        mut self,
+        resolves_before: bool,
+    ) -> Self {
+        self.resolves_before_host_internal_calls = resolves_before;
+        self
+    }
+
+    pub(super) fn resolves_before_host_internal_calls(&self) -> bool {
+        self.resolves_before_host_internal_calls
     }
 
     pub(crate) fn with_abandoned_host_internal_calls(mut self, abandoned: bool) -> Self {

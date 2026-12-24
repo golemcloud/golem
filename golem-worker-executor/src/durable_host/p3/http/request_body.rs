@@ -1270,6 +1270,18 @@ pub(crate) struct PendingHttpRequestBodyTransmission {
 }
 
 impl PendingHttpRequestBodyTransmission {
+    /// Resolves the transmission future of a request whose send the guest dropped.
+    pub(super) fn resolve_dropped_send(self) {
+        let _ = self
+            .resolution_tx
+            .send(HttpTransmissionResolution::Outcome(Err(
+                ErrorCode::InternalError(Some(
+                    "Future indicating transmission result dropped without being resolved."
+                        .to_string(),
+                )),
+            )));
+    }
+
     pub(super) fn install_write_interceptors<U: 'static>(
         &mut self,
         mut store: impl AsContextMut<Data = U>,

@@ -135,9 +135,9 @@ impl ToolExecution {
 
     pub(super) fn cancel_body(&self) -> bool {
         if !self.cancellable {
-            // Reproduce the caller's transient stdin closure without selecting a new
-            // outcome or interrupting a completed historical body. Its recorded calls
-            // after that closure still have to replay before the terminal can resolve.
+            // Reproduce the transient stdin closure of a structural cancellation without
+            // selecting a new outcome or interrupting a completed historical body. Its recorded
+            // calls after that closure still have to replay before the terminal can resolve.
             self.operation.cancel_unrecorded_stdin();
             return false;
         }
@@ -741,9 +741,9 @@ pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
 ///
 /// Dropping the import requests cancellation of the running body; it never stops the body
 /// (1.2 Rule 10). The owner's state actor checks that the body is still open, deduplicates the
-/// request and publishes it, so a replayed drop delivers it once. A body that cannot take a
-/// request, because completed replay reproduces it or it has no cancellation scope, keeps the
-/// host cancellation.
+/// request and publishes it, so a replayed drop delivers it once. Completed replay delivers the
+/// recorded request at its marker, so its drop changes nothing: the live drop did not close the
+/// body's stdin either. A body without a cancellation scope keeps the host cancellation.
 pub(super) struct SynchronousToolExecution {
     execution: Option<Arc<ToolExecution>>,
     teardown: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -766,7 +766,8 @@ impl Drop for SynchronousToolExecution {
         };
         match execution.cancel_scope {
             Some(scope) if execution.cancellable => (self.request_cancel)(scope),
-            _ => execution.cancel(),
+            Some(_) => {}
+            None => execution.cancel(),
         }
     }
 }

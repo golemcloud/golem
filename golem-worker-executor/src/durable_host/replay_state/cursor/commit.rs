@@ -487,7 +487,7 @@ impl CursorTx<'_> {
                 ..
             } => {
                 // The background work of an open anchor still replays after its terminal;
-                // `ReplayState::close_invocation_anchor` finishes the invocation's wallet replay
+                // `ReplayState::walk_to_settlement` finishes the invocation's wallet replay
                 // once that work settled.
                 if !self
                     .st

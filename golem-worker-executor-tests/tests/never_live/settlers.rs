@@ -283,7 +283,10 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
 const CANCEL_RESULT: &str = "golem-it::cancel-result";
 
 /// The entries appended to `oplog` after `cut` that are not update entries.
-fn non_update_entries(oplog: &[PublicOplogEntryWithIndex], cut: OplogIndex) -> Vec<String> {
+pub(super) fn non_update_entries(
+    oplog: &[PublicOplogEntryWithIndex],
+    cut: OplogIndex,
+) -> Vec<String> {
     super::entry_kinds(oplog, cut)
         .into_iter()
         .filter(|kind| {

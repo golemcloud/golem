@@ -377,7 +377,12 @@ where
             Some(recorded_body) => {
                 let (oplog, recording_enabled) = accessor.with(|mut access| {
                     let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-                    (ctx.state.oplog.clone(), !ctx.state.snapshotting_mode)
+                    (
+                        ctx.state.oplog.clone(),
+                        // Only a resend reads the healed recording, and a never-live agent
+                        // sends nothing.
+                        !ctx.state.snapshotting_mode && !ctx.state.never_live(),
+                    )
                 });
                 if recording_enabled {
                     let scan = scan_recorded_request_body_frames(
@@ -420,7 +425,7 @@ where
                             .park(drain_request_body_with_progress(body, &progress))
                             .await,
                         Some(Err(
-                            "the incomplete request-body recording cannot be healed while snapshotting"
+                            "the incomplete request-body recording cannot be healed while snapshotting or in a never-live agent"
                                 .to_string().into(),
                         )),
                     )

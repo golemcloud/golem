@@ -207,6 +207,7 @@ where
                 replay_drop,
                 permission_check: Some(permission_check),
                 host_internal_calls: prepared.is_ephemeral(),
+                resolves_before_host_internal_calls: prepared.is_ephemeral(),
                 abandon_incomplete_host_internal_calls: parks_incomplete_replay,
                 ..Default::default()
             },

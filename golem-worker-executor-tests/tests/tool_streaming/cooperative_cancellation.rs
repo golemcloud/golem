@@ -16,6 +16,8 @@ use super::support::{
     start_probe_effect_server, wait_for_promise_checkpoint_to_await,
 };
 use super::*;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::Teardown;
 use test_r::test;
 
@@ -778,5 +780,83 @@ async fn explicit_nested_cancellation_preserves_input_and_writer_boundaries_acro
         drop(checkpoints);
         effect_server.abort();
     }
+    Ok(())
+}
+
+/// The host fails while an import waits for its tool, whose body is still open. The guest did not
+/// drop the import, so recovery runs the body to its own result and no cancel request is recorded.
+#[test]
+#[timeout("4m")]
+async fn a_host_failure_of_a_nested_wait_does_not_cancel_the_tool(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
+    let mut checkpoints = PromiseCheckpointServer::start().await?;
+    let agent = agent_key!(CALLER_AGENT_TYPE, "nested-wait-host-failure");
+    let worker = executor
+        .start_agent_with(
+            &fixture.caller.id,
+            agent.clone(),
+            checkpoints.agent_env("PROVIDER"),
+            Vec::new(),
+        )
+        .await?;
+    let loads_before_failure = executor.instance_load_count(&worker.agent_id);
+    executor.fail_next_oplog_start(
+        &worker.agent_id,
+        HostFunctionName::GolemToolAwaitInvokeResults,
+    );
+
+    let call = executor.invoke_and_await_agent(
+        &fixture.caller,
+        &agent,
+        "middleware_probe_once",
+        data_value!("early-child(wait)"),
+    );
+    // The body ends only after the test completes the promise of its checkpoint. Recovery can
+    // run the body again from the start, which then reaches the checkpoint again.
+    let release_bodies = async {
+        while let Some(checkpoint) = checkpoints.recv().await {
+            let promise = executor.promise_id(&worker, checkpoint.oplog_index).await?;
+            executor
+                .complete_promise(&worker.environment_id, &promise, vec![])
+                .await?;
+        }
+        anyhow::Ok(())
+    };
+    let result: String = tokio::select! {
+        result = call => result?.into_typed()?,
+        released = release_bodies => {
+            released?;
+            anyhow::bail!("the checkpoint server stopped before the invocation finished")
+        }
+    };
+    assert_eq!(result, "leaf(early-child(wait))");
+
+    assert!(
+        executor.instance_load_count(&worker.agent_id) > loads_before_failure,
+        "the injected failure must reconstruct the agent"
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.starts_of(ENTITY_INVOKE_FN).len(), 1);
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::InvocationCancelRequested(_))),
+        0,
+        "{}",
+        oplog.describe()
+    );
     Ok(())
 }

@@ -116,6 +116,10 @@ pub trait HttpClient4 {
     /// before the server sends response headers.
     async fn get_and_cancel_before_response(&self) -> String;
 
+    /// Cancels a still-pending GET while a read of its request-body transmission future is
+    /// pending too, and returns the value that the read then gets.
+    async fn get_and_cancel_with_pending_transmission(&self) -> String;
+
     /// Starts a non-idempotent POST request and cancels the still-pending
     /// response future before the server sends response headers. Unlike the
     /// GET variant, the cancellable durable send is dropped mid-flight and
@@ -663,6 +667,10 @@ impl HttpClient4 for HttpClient4Impl {
         do_get_and_cancel_before_response().await
     }
 
+    async fn get_and_cancel_with_pending_transmission(&self) -> String {
+        do_get_and_cancel_with_pending_transmission().await
+    }
+
     async fn post_and_cancel_before_response(&self) -> String {
         do_post_and_cancel_before_response().await
     }
@@ -978,6 +986,41 @@ async fn do_get_and_cancel_before_response() -> String {
     };
 
     (request, cancel).race().await
+}
+
+async fn do_get_and_cancel_with_pending_transmission() -> String {
+    use futures_concurrency::prelude::*;
+    use golem_rust::wasip3::{clocks::monotonic_clock, http::client, wit_future};
+
+    let port = std::env::var("PORT").unwrap();
+    let (trailers, trailers_reader) = wit_future::new(|| Ok(None));
+    let (request, transmission) =
+        types::Request::new(types::Fields::new(), None, trailers_reader, None);
+    drop(trailers);
+    request.set_method(&types::Method::Get).unwrap();
+    request.set_scheme(Some(&types::Scheme::Http)).unwrap();
+    request
+        .set_authority(Some(&format!("localhost:{port}")))
+        .unwrap();
+    request
+        .set_path_with_query(Some("/delayed-response"))
+        .unwrap();
+    let mut transmission = std::pin::pin!(async move { format!("{:?}", transmission.await) });
+    let send = async {
+        panic!(
+            "send returned before cancellation: {:?}",
+            client::send(request).await
+        );
+    };
+    let transmitted = async {
+        panic!(
+            "transmission resolved before cancellation: {}",
+            transmission.as_mut().await
+        );
+    };
+    let cancel = monotonic_clock::wait_for(50_000_000);
+    (send, transmitted, cancel).race().await;
+    transmission.await
 }
 
 async fn do_post_and_cancel_before_response() -> String {

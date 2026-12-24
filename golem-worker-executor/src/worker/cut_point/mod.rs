@@ -34,7 +34,8 @@ use std::fmt::{Display, Formatter};
 use std::future::Future;
 
 /// Checks only the child's retained prefix. Source activity beyond the captured horizon must
-/// not let the child repair an awaited call under the source's dispatch identity.
+/// not let the child repair an awaited call under the source's dispatch identity. A never-live
+/// fork repairs no call, so this check does not apply to it.
 pub fn validate_forked_awaited_calls(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     deleted: &DeletedRegions,

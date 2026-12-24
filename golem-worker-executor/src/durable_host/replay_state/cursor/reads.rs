@@ -236,6 +236,8 @@ impl CursorTx<'_> {
                 // A native read waits for every earlier retained Start of its invocation,
                 // including host-internal children. Live host calls run those children eagerly
                 // before the guest can observe the read; reserving an import is not enough.
+                // The exception is a child of an import that is still open here and that claims
+                // the child only after it resolves: its terminal can lie only behind this read.
                 let unreached_guest_call = guest_order.is_some_and(|order| {
                     self.st
                         .starts
@@ -245,6 +247,7 @@ impl CursorTx<'_> {
                             matches!(&retained.entry, OplogEntry::Start {
                             invocation_id: Some(id), ..
                         } if id.anchor == order.anchor)
+                                && !self.st.starts.awaits_owner_resolution(retained)
                         })
                 });
                 if expected_delivery == Some((None, read_idx)) && !unreached_guest_call {
@@ -339,6 +342,7 @@ impl CursorTx<'_> {
                     && boundary.tolerates_abandoned()
                     && self.st.starts.get_retained(&owner).is_some()
                     && !self.marker_body_can_still_consume(boundary, owner)
+                    && !self.marker_is_of_other_work(boundary, owner)
                 {
                     return Err(WorkerExecutorError::replay_divergence(ReplayDivergence {
                         oplog_index: read_idx,
@@ -1867,14 +1871,15 @@ impl CursorTx<'_> {
         Ok(None)
     }
 
-    /// One transaction of [`ReplayState::close_invocation_anchor`]. Returns `None` while an entity
-    /// body that can still consume the entry at the head has not consumed it, or a retained
-    /// `Start` of the invocation lies under a body that can still claim it.
+    /// One transaction of [`ReplayState::walk_to_settlement`]. With `idle_at`, the agent was idle
+    /// while the walk waited for other work at the entry at that index, so nothing can consume
+    /// that entry anymore: it is a divergence when it is still at the head.
     async fn settle_open_anchor(
         &mut self,
         anchor: OplogIndex,
         invocation_id: golem_common::model::InvocationId,
-    ) -> Result<Option<SettledAt>, WorkerExecutorError> {
+        idle_at: Option<OplogIndex>,
+    ) -> Result<AnchorClose, WorkerExecutorError> {
         if self
             .st
             .owners
@@ -1895,8 +1900,9 @@ impl CursorTx<'_> {
             .settled_after(anchor, Some(&invocation_id))
             .is_none()
         {
-            // Every guest task of the invocation exited, so nothing can claim the records left
-            // before the settlement: the walk retains them for the abandoned-record tolerance.
+            // Every guest task of the invocation exited, so nothing can claim the records it left
+            // before the settlement: the walk retains them for the abandoned-record tolerance,
+            // and the records of other work for that work.
             self.try_get_oplog_entry_inner(
                 None,
                 None,
@@ -1927,11 +1933,23 @@ impl CursorTx<'_> {
                 // caller releases them at the live end of the drain
                 // (`release_retained_starts_at_live_invocation_end`).
                 self.finish_closed_anchor(anchor, self.cursor.replay_target().next());
-                return Ok(Some(SettledAt::ReplayTail));
+                return Ok(AnchorClose::Settled(SettledAt::ReplayTail));
             }
-            // Another invocation that overlaps this one consumes its own records.
-            if self.head_waits_for_another_invocation(Some(anchor)) {
-                return Ok(None);
+            // Another invocation that overlaps this one consumes its own records. Only a guest task
+            // consumes a delivery marker, an ordering point or a retry-policy change, so the
+            // agent's idle decides those below, whether or not their invocation is open.
+            let guest_consumes_head = matches!(
+                self.st.replay_buffer.front(),
+                Some((
+                    _,
+                    OplogEntry::CompletionDelivered { .. }
+                        | OplogEntry::FilesystemOrderingPoint { .. }
+                        | OplogEntry::SetRetryPolicy { .. }
+                        | OplogEntry::RemoveRetryPolicy { .. }
+                ))
+            );
+            if !guest_consumes_head && self.head_waits_for_another_invocation(Some(anchor)) {
+                return Ok(AnchorClose::Waits);
             }
             // An entity body replays in its own Store and can outlive the primary Store's guest
             // tasks, so its entry at the head waits for it while it can still consume it.
@@ -1942,11 +1960,17 @@ impl CursorTx<'_> {
                     Some(anchor),
                 )
             {
-                return Ok(None);
+                return Ok(AnchorClose::Waits);
             }
-            // Any other entry at the head is consumed only by a guest read of the primary Store
-            // or by a body that can no longer consume it, and every guest task of the invocation
-            // exited.
+            // Another open invocation, the work that a closed one left, and agent-level work can
+            // run before this settlement and consume their own records until the agent is idle.
+            if let Some(index) = self.head_of_other_work(anchor)
+                && idle_at != Some(index)
+            {
+                return Ok(AnchorClose::WaitsForOtherWork(index));
+            }
+            // Any other entry at the head is consumed only by a guest task of the invocation,
+            // which exited, or by work that can no longer consume it.
             let (index, head) = self
                 .st
                 .replay_buffer
@@ -1977,13 +2001,43 @@ impl CursorTx<'_> {
             },
         )?;
         if waiting {
-            return Ok(None);
+            return Ok(AnchorClose::Waits);
         }
         let mut abandoned = AbandonedStarts::default();
         self.fold_retained_into_abandoned(&mut abandoned, &own)?;
         abandoned.finish(&self.cursor.owned_agent_id)?;
         self.finish_closed_anchor(anchor, settled);
-        Ok(Some(SettledAt::Recorded(settled)))
+        Ok(AnchorClose::Settled(SettledAt::Recorded(settled)))
+    }
+
+    /// Whether the settlement walk leaves the delivery marker of the retained `Start` at
+    /// `start_index` at the head because the closing invocation does not own that `Start`.
+    fn marker_is_of_other_work(&self, boundary: BoundaryRead, start_index: OplogIndex) -> bool {
+        let BoundaryRead::ToleratingAbandoned {
+            settlement_after: Some(anchor),
+        } = boundary
+        else {
+            return false;
+        };
+        self.st
+            .owners
+            .owner(start_index)
+            .is_none_or(|owner| owner.invocation != InvocationOwner::Anchor(anchor))
+    }
+
+    /// The index of the entry at the head when work other than the invocation started at `anchor`
+    /// recorded it. A marker whose `Start` has no recorded owner is one: a close drops the owners
+    /// of the claimed `Start`s of its invocation, and the invocation at `anchor` is open.
+    fn head_of_other_work(&self, anchor: OplogIndex) -> Option<OplogIndex> {
+        let (index, head) = self.st.replay_buffer.front()?;
+        let other = match self.head_invocation(*index, head) {
+            Some(owner) => owner != anchor,
+            None => matches!(
+                head,
+                OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+            ),
+        };
+        other.then_some(*index)
     }
 
     /// Whether the settlement walk may leave the delivery marker of the retained `Start` at
@@ -2058,7 +2112,7 @@ impl ReplayState {
     /// open invocation records its result at the export's return. While the anchor is open, only
     /// [`Self::get_oplog_entry_agent_invocation_terminal_in_open_anchor`] consumes the
     /// invocation's terminal, the retained `Start`s stay claimable after that terminal, and the
-    /// wallet replay of the invocation stays open until [`Self::close_invocation_anchor`] closes
+    /// wallet replay of the invocation stays open until [`Self::walk_to_settlement`] closes
     /// the invocation.
     ///
     /// `export_returned` is the invocation's return signal, which the export call sets when it
@@ -2155,43 +2209,106 @@ impl ReplayState {
     /// Closes the open invocation anchor `anchor` of `invocation_id` and returns where the
     /// invocation settled.
     ///
-    /// The caller calls it after every guest task of the primary Store exited. At
+    /// The caller calls it after every guest task of the invocation exited or, at the agent's
+    /// idle, waits only on in-guest state. Work that earlier invocations left may still run. At
     /// [`SettledAt::Recorded`] the recorded settlement ends the invocation. At
     /// [`SettledAt::ReplayTail`] the caller then calls
     /// `release_retained_starts_at_live_invocation_end` and appends the `AgentInvocationSettled`.
     ///
-    /// The walk to the invocation's `AgentInvocationSettled`, found by invocation id even when
-    /// the cursor already skipped it as a hint, tolerates live-only abandoned durable-call
-    /// records (see [`AbandonedStarts`]): the never-claimed `Start`s of this invocation recorded
-    /// before the settlement, and their terminals, are validated and dropped. The `Start`s of
-    /// other invocations stay retained for their owners. An entry of an entity body that can still
-    /// consume it makes the walk wait for that body. Any other entry before the settlement is a
-    /// divergence, including a reserved delivery marker or a guest stream observation, which only
-    /// an exited guest task could consume. At [`SettledAt::ReplayTail`] the retained `Start`s are
-    /// kept. Either way the wallet replay of the invocation finishes and the anchor is closed.
-    pub(crate) async fn close_invocation_anchor(
+    /// The walk to the invocation's `AgentInvocationSettled`, found by invocation id even when the
+    /// cursor already skipped it as a hint, tolerates live-only abandoned durable-call records (see
+    /// [`AbandonedStarts`]): the never-claimed `Start`s of this invocation recorded before the
+    /// settlement, and their terminals, are validated and dropped. The `Start`s of other
+    /// invocations stay retained for their owners. An entry of an entity body that can still
+    /// consume it makes the walk wait for that body, and an entry of another open invocation for
+    /// that invocation. An entry that a guest task of other work consumes, such as the resumed work
+    /// of a closed invocation, makes the walk wait for that work: `park` then holds the index of
+    /// the entry, and [`Self::close_anchor_at_idle`] decides it once the agent is idle. Any other
+    /// entry before the settlement is a divergence, including a delivery marker or a guest stream
+    /// observation of this invocation, which only an exited guest task could consume. At
+    /// [`SettledAt::ReplayTail`] the retained `Start`s are kept. Either way the wallet replay of
+    /// the invocation finishes and the anchor is closed.
+    pub(crate) async fn walk_to_settlement(
         &self,
         anchor: OplogIndex,
         invocation_id: &golem_common::model::InvocationId,
+        park: &WalkPark,
     ) -> Result<SettledAt, WorkerExecutorError> {
-        let invocation_id = *invocation_id;
         loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
             let bodies = self.cursor.reconstruction_claims.subscribe_bodies();
-            let settled = self
-                .run_owned_cursor_op(move |state| async move {
-                    state
-                        .with_tx(async |tx| tx.settle_open_anchor(anchor, invocation_id).await)
-                        .await
-                })
-                .await?;
-            if let Some(settled) = settled {
-                return Ok(settled);
+            park.set(None);
+            match self
+                .look_for_settlement(anchor, invocation_id, None)
+                .await?
+            {
+                AnchorClose::Settled(settled) => return Ok(settled),
+                AnchorClose::Waits => {}
+                AnchorClose::WaitsForOtherWork(index) => park.set(Some(index)),
             }
             self.wait_while_blocked(BlockedOn::ActiveBody(bodies), progress)
                 .await?;
         }
     }
+
+    /// Decides the walk that waits for other work at the entry `park` holds, once the agent is
+    /// idle: the entry is a divergence when it is still at the head. Returns `None` when the walk
+    /// goes on, because it does not wait for other work or the cursor moved. The walk must not be
+    /// dropped then: a look in progress may close the anchor.
+    pub(crate) async fn close_anchor_at_idle(
+        &self,
+        anchor: OplogIndex,
+        invocation_id: &golem_common::model::InvocationId,
+        park: &WalkPark,
+    ) -> Result<Option<SettledAt>, WorkerExecutorError> {
+        let Some(index) = park.index() else {
+            return Ok(None);
+        };
+        match self
+            .look_for_settlement(anchor, invocation_id, Some(index))
+            .await?
+        {
+            AnchorClose::Settled(settled) => Ok(Some(settled)),
+            AnchorClose::Waits | AnchorClose::WaitsForOtherWork(_) => Ok(None),
+        }
+    }
+
+    async fn look_for_settlement(
+        &self,
+        anchor: OplogIndex,
+        invocation_id: &golem_common::model::InvocationId,
+        idle_at: Option<OplogIndex>,
+    ) -> Result<AnchorClose, WorkerExecutorError> {
+        let invocation_id = *invocation_id;
+        self.run_owned_cursor_op(move |state| async move {
+            state
+                .with_tx(async |tx| tx.settle_open_anchor(anchor, invocation_id, idle_at).await)
+                .await
+        })
+        .await
+    }
+
+    /// [`Self::walk_to_settlement`] without a caller that decides the walk at the agent's idle.
+    #[cfg(test)]
+    pub(crate) async fn close_invocation_anchor(
+        &self,
+        anchor: OplogIndex,
+        invocation_id: &golem_common::model::InvocationId,
+    ) -> Result<SettledAt, WorkerExecutorError> {
+        self.walk_to_settlement(anchor, invocation_id, &WalkPark::default())
+            .await
+    }
+}
+
+/// What one look of a settlement walk found.
+enum AnchorClose {
+    Settled(SettledAt),
+    /// The replay driver, the close of another open invocation, or an entity body that can still
+    /// consume an entry moves on first.
+    Waits,
+    /// The entry at this index, at the head, belongs to other work of the agent, which can
+    /// consume it until the agent is idle.
+    WaitsForOtherWork(OplogIndex),
 }

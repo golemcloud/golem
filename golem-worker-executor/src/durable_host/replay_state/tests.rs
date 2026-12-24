@@ -17242,6 +17242,314 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
     );
 }
 
+/// Entries of A (anchored at 2), which left background work and settled, and of B (anchored at
+/// 5), which recorded its result. `resumed`, from 7 on, is what A's work recorded when it resumed
+/// before B settled.
+fn resumed_work_before_the_settlement(resumed: Vec<OplogEntry>) -> Vec<OplogEntry> {
+    let mut entries = vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished_for(other_invocation_id()),
+    ];
+    entries.extend(resumed);
+    entries.push(invocation_settled_for(other_invocation_id()));
+    entries
+}
+
+/// Closes A and reads B's terminal over [`resumed_work_before_the_settlement`]. Returns the
+/// anchors of A and B.
+async fn replay_until_only_resumed_work_is_left(rs: &ReplayState) -> (OplogIndex, OplogIndex) {
+    let anchor_a = start_open_invocation(rs).await;
+    read_open_anchor_terminal(rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(4))
+    );
+    let anchor_b = start_open_invocation(rs).await;
+    read_open_anchor_terminal(rs, other_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    (anchor_a, anchor_b)
+}
+
+/// The guest consumes the delivery at `marker` of the claimed call at `start`.
+async fn consume_delivery(rs: &ReplayState, start: u64, marker: u64) {
+    rs.await_completion_delivery(
+        OplogIndex::from_u64(start),
+        OplogIndex::from_u64(marker),
+        None,
+    )
+    .await
+    .unwrap()
+    .acknowledge();
+}
+
+/// The resumed work of a closed invocation records a call that the guest received before B
+/// settled. B's close waits for that work to consume the delivery marker, on both kinds of agent,
+/// and whether or not the work claimed the call before the close looks.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_a_delivery_to_resumed_work_of_a_closed_invocation() {
+    for (overlap, claimed_first) in [
+        (InvocationOverlap::Overlapping, false),
+        (InvocationOverlap::Overlapping, true),
+        (InvocationOverlap::Serial, false),
+        (InvocationOverlap::Serial, true),
+    ] {
+        let rs = replay_state_with_overlap_over(
+            resumed_work_before_the_settlement(vec![
+                anchored_start(2, 0),
+                end_for(7, 41),
+                delivered_for(7),
+            ]),
+            ReplayOverlap::new(overlap, BTreeMap::new()),
+        )
+        .await;
+        let (_, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+        let claimed = match claimed_first {
+            true => Some(claim_anchored(&rs, 2, 0).await),
+            false => None,
+        };
+
+        let invocation_b = other_invocation_id();
+        let mut close_b = Box::pin(rs.close_invocation_anchor(anchor_b, &invocation_b));
+        assert_pending(&mut close_b, "B's close at the delivery marker of A's work").await;
+
+        let call = match claimed {
+            Some(call) => call,
+            None => claim_anchored(&rs, 2, 0).await,
+        };
+        assert_eq!(call.start_idx(), OplogIndex::from_u64(7));
+        rs.await_resolution(call).await.unwrap();
+        consume_delivery(&rs, 7, 9).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), close_b)
+                .await
+                .expect("B's close is decided once A's work consumed its marker")
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(10)),
+            "{overlap:?}, claimed first: {claimed_first}"
+        );
+    }
+}
+
+/// The entries of A (anchored at 2), which runs, and of B (anchored at 3), which settles after
+/// the guest received the result of A's call.
+fn delivery_to_an_overlapping_invocation() -> Vec<OplogEntry> {
+    vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished_for(other_invocation_id()),
+        anchored_start(2, 0),
+        end_for(5, 41),
+        delivered_for(5),
+        invocation_settled_for(other_invocation_id()),
+    ]
+}
+
+/// A runs while B settles: the close of B waits for A to claim its call and to consume the
+/// delivery marker.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_a_delivery_to_an_overlapping_invocation() {
+    let rs = overlapping_replay_state_over(delivery_to_an_overlapping_invocation()).await;
+    start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let invocation_b = other_invocation_id();
+    let mut close_b = Box::pin(rs.close_invocation_anchor(anchor_b, &invocation_b));
+    assert_pending(&mut close_b, "B's close at the delivery marker of A").await;
+
+    let call = claim_anchored(&rs, 2, 0).await;
+    rs.await_resolution(call).await.unwrap();
+    consume_delivery(&rs, 5, 7).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), close_b)
+            .await
+            .expect("B's close is decided once A consumed its marker")
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+}
+
+/// The resumed work of a closed invocation records a retry-policy change, which its positional
+/// read consumes.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_a_positional_read_of_resumed_work_of_a_closed_invocation() {
+    let rs = overlapping_replay_state_over(resumed_work_before_the_settlement(vec![
+        invocation_remove_retry_policy(2, 0),
+    ]))
+    .await;
+    let (anchor_a, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+    let invocation_b = other_invocation_id();
+    let mut close_b = Box::pin(rs.close_invocation_anchor(anchor_b, &invocation_b));
+    assert_pending(
+        &mut close_b,
+        "B's close at the retry-policy change of A's work",
+    )
+    .await;
+
+    positional_read_of(&rs, anchor_a).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), close_b)
+            .await
+            .expect("B's close is decided once A's work read its entry")
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+}
+
+/// No work claims the recorded call, so the agent becomes idle while the walk waits for it: the
+/// delivery marker is a divergence then.
+#[test]
+#[test_r::timeout("30s")]
+async fn an_idle_agent_ends_the_wait_of_a_settlement_walk_for_other_work() {
+    let rs = overlapping_replay_state_over(resumed_work_before_the_settlement(vec![
+        anchored_start(2, 0),
+        end_for(7, 41),
+        delivered_for(7),
+    ]))
+    .await;
+    let (_, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+    let invocation_b = other_invocation_id();
+    let park = WalkPark::default();
+    assert_eq!(park.index(), None);
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor_b, &invocation_b, &park));
+    assert_pending(&mut walk, "the walk at the delivery marker of other work").await;
+    assert_eq!(park.index(), Some(OplogIndex::from_u64(9)));
+
+    let error = rs
+        .close_anchor_at_idle(anchor_b, &invocation_b, &park)
+        .await
+        .expect_err("nothing can consume the marker of an idle agent");
+    assert!(
+        matches!(error, WorkerExecutorError::UnexpectedOplogEntry { .. })
+            && error.to_string().contains("CompletionDelivered"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A runs but never claims its recorded call, so its delivery marker is a divergence once the
+/// agent is idle.
+#[test]
+#[test_r::timeout("30s")]
+async fn an_idle_agent_ends_the_wait_of_a_settlement_walk_for_an_overlapping_invocation() {
+    let rs = overlapping_replay_state_over(delivery_to_an_overlapping_invocation()).await;
+    start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let invocation_b = other_invocation_id();
+    let park = WalkPark::default();
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor_b, &invocation_b, &park));
+    assert_pending(&mut walk, "the walk at the delivery marker of A").await;
+    assert_eq!(park.index(), Some(OplogIndex::from_u64(7)));
+
+    let error = rs
+        .close_anchor_at_idle(anchor_b, &invocation_b, &park)
+        .await
+        .expect_err("A cannot consume the marker of an idle agent");
+    assert!(
+        matches!(error, WorkerExecutorError::UnexpectedOplogEntry { .. })
+            && error.to_string().contains("CompletionDelivered"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The idle decision applies only to the entry the walk waited at: the work moved the cursor to
+/// its next entry since, so the walk goes on.
+#[test]
+#[test_r::timeout("30s")]
+async fn an_idle_decision_does_not_reject_a_later_entry_of_other_work() {
+    let rs = overlapping_replay_state_over(resumed_work_before_the_settlement(vec![
+        anchored_start(2, 0),
+        end_for(7, 41),
+        delivered_for(7),
+        anchored_start(2, 1),
+        end_for(10, 42),
+        delivered_for(10),
+    ]))
+    .await;
+    let (_, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+    let invocation_b = other_invocation_id();
+    let park = WalkPark::default();
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor_b, &invocation_b, &park));
+    assert_pending(
+        &mut walk,
+        "the walk at the first delivery marker of other work",
+    )
+    .await;
+    assert_eq!(park.index(), Some(OplogIndex::from_u64(9)));
+
+    let call = claim_anchored(&rs, 2, 0).await;
+    rs.await_resolution(call).await.unwrap();
+    consume_delivery(&rs, 7, 9).await;
+    assert_eq!(
+        rs.close_anchor_at_idle(anchor_b, &invocation_b, &park)
+            .await
+            .expect("the marker at 12 is not the one the walk waited at"),
+        None
+    );
+
+    let call = claim_anchored(&rs, 2, 1).await;
+    rs.await_resolution(call).await.unwrap();
+    consume_delivery(&rs, 10, 12).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), walk)
+            .await
+            .expect("the walk goes on after the idle decision")
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(13))
+    );
+}
+
+/// The start of the next invocation at the head waits for the replay driver, not for other work,
+/// so the agent's idle does not decide the walk.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_settlement_walk_at_the_start_of_an_invocation_does_not_wait_for_other_work() {
+    let rs = overlapping_replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    let anchor = start_open_invocation(&rs).await;
+    let invocation = replayed_invocation_id();
+    read_open_anchor_terminal(&rs, invocation)
+        .await
+        .unwrap()
+        .unwrap();
+    let park = WalkPark::default();
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor, &invocation, &park));
+    assert_pending(&mut walk, "the walk at the start of another invocation").await;
+    assert_eq!(park.index(), None);
+    assert_eq!(
+        rs.close_anchor_at_idle(anchor, &invocation, &park)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
 /// The entries of two invocations that overlap: B (anchored at 3) starts while A (anchored at
 /// 2) runs, and B ends and settles before A's terminal.
 fn overlapping_invocations_ending_out_of_order() -> Vec<OplogEntry> {

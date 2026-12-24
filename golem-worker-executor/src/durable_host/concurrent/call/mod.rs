@@ -407,6 +407,9 @@ pub struct AccessClaimOptions {
     /// a `Cancelled` without a partial result, the replay claim drains their records, because a
     /// replayed call parks at that terminal and never makes them again.
     pub(crate) host_internal_calls: bool,
+    /// On replay the call resolves before it claims its host-internal calls, so a guest read
+    /// recorded while the call is open must not wait for them.
+    pub(crate) resolves_before_host_internal_calls: bool,
     /// Opts audited host-internal observations into inert replay when completed tool
     /// reconstruction parks an outer guest call that has no recorded terminal.
     pub(crate) abandon_incomplete_host_internal_calls: bool,

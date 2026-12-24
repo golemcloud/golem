@@ -7481,17 +7481,8 @@ impl TestOplog {
     }
 
     async fn check_oplog_add(&self, entry: &OplogEntry) -> Result<(), String> {
-        if let OplogEntry::Start { function_name, .. } = entry {
-            let mut failures = self
-                .additional_test_deps
-                .oplog_start_failures
-                .lock()
-                .unwrap();
-            if failures.get(&self.owned_agent_id.agent_id) == Some(function_name) {
-                failures.remove(&self.owned_agent_id.agent_id);
-                return Err(format!("injected Start append failure for {function_name}"));
-            }
-        }
+        self.additional_test_deps
+            .take_oplog_start_failure(&self.owned_agent_id.agent_id, entry)?;
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(entry) {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
@@ -8263,8 +8254,15 @@ impl Oplog for TestOplog {
         let build_request: IndexedReservedStartBuilder = {
             let gate = gate.clone();
             let intercepted = intercepted.clone();
+            let test_deps = self.additional_test_deps.clone();
+            let agent_id = self.owned_agent_id.agent_id;
             Box::new(move |start_index| {
                 let (serialized_request, build_start) = build_request(start_index)?;
+                let build_start: ReservedRawStartBuilder = Box::new(move |raw| {
+                    let entry = build_start(raw)?;
+                    test_deps.take_oplog_start_failure(&agent_id, &entry)?;
+                    Ok(entry)
+                });
                 Ok((
                     serialized_request,
                     Self::intercept_consume_body_scope_start(gate, intercepted, build_start),
@@ -9419,6 +9417,22 @@ impl AdditionalTestDeps {
             .lock()
             .unwrap()
             .insert(agent_id);
+    }
+
+    /// Refuses `entry` when it is the `Start` that the test failed for `agent_id`.
+    fn take_oplog_start_failure(
+        &self,
+        agent_id: &AgentId,
+        entry: &OplogEntry,
+    ) -> Result<(), String> {
+        if let OplogEntry::Start { function_name, .. } = entry {
+            let mut failures = self.oplog_start_failures.lock().unwrap();
+            if failures.get(agent_id) == Some(function_name) {
+                failures.remove(agent_id);
+                return Err(format!("injected Start append failure for {function_name}"));
+            }
+        }
+        Ok(())
     }
 
     fn take_oplog_download_failure(&self, agent_id: &AgentId) -> bool {
