@@ -23,9 +23,9 @@ type state struct {
 func (s *state) Save() ([]byte, error) { return json.Marshal(s.count) }
 func (s *state) Load(b []byte) error   { return json.Unmarshal(b, &s.count) }
 
-func construct(snapstate.Id) *state { return &state{origin: "constructed;"} }
+func newState() *state { return &state{origin: "constructed;"} }
 
-func restore(_ *golem.InitContext[snapstate.Id, state, golem.NoConfig], s *state) error {
+func restored(s *state) error {
 	s.origin += "restored"
 	return nil
 }
@@ -40,17 +40,19 @@ func value(ctx *golem.Context[state], _ golem.Unit) int64 { return ctx.State.cou
 func origin(ctx *golem.Context[state], _ golem.Unit) string { return ctx.State.origin }
 
 var (
-	agent      = snapstate.Agent.Implement(construct)
-	imageAgent = snapstate.ImageAgent.Implement(construct)
+	agent      = snapstate.Agent.Implement(func(snapstate.Id) *state { return newState() })
+	imageAgent = snapstate.ImageAgent.Implement(func(snapstate.ImageId) *state { return newState() })
 )
 
 func init() {
-	agent.OnRestore(restore)
+	agent.OnRestore(func(_ *golem.InitContext[snapstate.Id, state, golem.NoConfig], s *state) error { return restored(s) })
 	agent.Handle(snapstate.Bump, bump)
 	agent.Handle(snapstate.Value, value)
 	agent.Handle(snapstate.Origin, origin)
 
-	imageAgent.OnRestore(restore)
+	imageAgent.OnRestore(func(_ *golem.InitContext[snapstate.ImageId, state, golem.NoConfig], s *state) error {
+		return restored(s)
+	})
 	imageAgent.Handle(snapstate.ImageBump, bump)
 	imageAgent.Handle(snapstate.ImageValue, value)
 	imageAgent.Handle(snapstate.ImageOrigin, origin)
