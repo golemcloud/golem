@@ -131,7 +131,6 @@ pub(all) enum ToolInvokeError[E] {
   RemoteAgentError(@types.AgentError)
   Conflict(String)
   Cancelled(String)
-  CannotCancelRunning(String)
   ReentrantCall(String)
   ResourceExhausted(String)
 }

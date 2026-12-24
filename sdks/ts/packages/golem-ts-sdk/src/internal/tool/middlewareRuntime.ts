@@ -157,7 +157,6 @@ export function encodeToolInvokeError<Errors>(
     error.cause.tag === 'remote-internal-error' ||
     error.cause.tag === 'not-found' ||
     error.cause.tag === 'conflict' ||
-    error.cause.tag === 'cannot-cancel-running' ||
     error.cause.tag === 'reentrant-call'
   ) {
     return { tag: 'invalid-result', val: `${error.cause.tag}: ${error.cause.val}` };
@@ -169,7 +168,7 @@ export function encodeToolInvokeError<Errors>(
     return { tag: 'constraint-violation', val: error.cause.val };
   }
   if (error.cause.tag === 'cancelled') {
-    return { tag: 'constraint-violation', val: 'underlying invocation was cancelled' };
+    return { tag: 'cancelled' };
   }
   if (error.cause.tag === 'resource-exhausted') {
     return { tag: 'constraint-violation', val: error.cause.val };
@@ -227,6 +226,7 @@ export interface MonomorphicToolMiddlewareInvocation {
   readonly stdout?: ToolOutputWriter;
   readonly stderr?: ToolOutputWriter;
   readonly caller: Caller;
+  readonly signal: AbortSignal;
 }
 
 export async function invokeMonomorphicToolMiddleware(
@@ -234,7 +234,7 @@ export async function invokeMonomorphicToolMiddleware(
   invocation: MonomorphicToolMiddlewareInvocation,
   raw: RawUnderlyingTool,
 ): Promise<WireInvocationResult> {
-  const { commandPath, input, parameters, stdin: rawStdin, caller } = invocation;
+  const { commandPath, input, parameters, stdin: rawStdin, caller, signal } = invocation;
   return withInvocationScopedUnderlying(
     raw,
     rawStdin,
@@ -265,6 +265,7 @@ export async function invokeMonomorphicToolMiddleware(
 
       const context: Record<string, unknown> = {
         caller,
+        signal,
         parameters: decodeMiddlewareParameters(source.parameterCodec, parameters),
         underlying: createToolUnderlyingForExtendedTool(
           source.expected,
@@ -343,6 +344,7 @@ export async function invokeUniversalToolMiddleware(
               stdout: invocation.stdout,
               stderr: invocation.stderr,
               caller: invocation.caller,
+              signal: invocation.signal,
             },
             'functionName',
             'functionMetadata',
@@ -685,7 +687,6 @@ function decodeUnderlyingTerminal(error: unknown): unknown {
     terminal?.tag === 'remote-agent-error' ||
     terminal?.tag === 'not-found' ||
     terminal?.tag === 'conflict' ||
-    terminal?.tag === 'cannot-cancel-running' ||
     terminal?.tag === 'reentrant-call' ||
     terminal?.tag === 'cancelled' ||
     terminal?.tag === 'resource-exhausted'
@@ -1080,6 +1081,7 @@ function presentedOutcomeOutput(
 
 function isWireToolError(value: unknown): value is WireToolError {
   if (!isObject(value) || typeof value.tag !== 'string') return false;
+  if (value.tag === 'cancelled') return true;
   if (value.tag === 'custom-error') return true;
   if (!hasOwn(value, 'val')) return false;
   switch (value.tag) {
@@ -1194,6 +1196,6 @@ function preflightTypedSchemaValue(value: WireTypedSchemaValue, drainOnFailure =
 }
 
 function errorMessage(error: unknown): string {
-  if (isWireToolError(error) && typeof error.val === 'string') return error.val;
+  if (isWireToolError(error) && 'val' in error && typeof error.val === 'string') return error.val;
   return error instanceof Error ? error.message : String(error);
 }

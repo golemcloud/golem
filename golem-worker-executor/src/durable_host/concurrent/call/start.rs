@@ -537,6 +537,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 Ok(ExecutedAccessStart {
                     start_idx,
                     state: SessionState::executing(CallRecording::Unrecorded, live_call_permit),
+                    replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
                     agent_auth_ctx,
                     execution_scope: execution_scope.finish(start_idx),
@@ -706,6 +707,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 start_idx,
                                 function_type: initiation_type,
                                 request_upload: request_upload.clone(),
+                                cancellation_recorder: None,
                                 entity_admission: Pair::HOST_FUNCTION_NAME
                                     == golem_common::model::oplog::host_functions::GolemEntityInvoke::HOST_FUNCTION_NAME,
                                 close_start_span,
@@ -752,6 +754,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 Ok(ExecutedAccessStart {
                     start_idx,
                     state,
+                    replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
                     agent_auth_ctx,
                     execution_scope: execution_scope.finish(start_idx),
@@ -768,6 +771,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             Ok(ExecutedAccessStart {
                 start_idx,
                 state: SessionState::replaying(replay),
+                replay_drop: prepared.claim_options.replay_drop,
                 requires_agent_authority: prepared.requires_agent_authority,
                 agent_auth_ctx,
                 execution_scope: execution_scope.finish(start_idx),
@@ -789,11 +793,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         if executed.state.has_recorded_start() {
             ctx.state.observe_bootstrap_start(executed.start_idx);
         }
-        DurableCallSession {
+        let mut session = DurableCallSession {
             start_idx: executed.start_idx,
             state: executed.state,
             cancellation_span_id: None,
             span_observer: None,
+            cancellation_recorder: None,
             host_internal_calls: false,
             execution_scope: executed.execution_scope,
             retry: executed.retry,
@@ -808,7 +813,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             drop_sink: executed.drop_sink,
             cleanup_sink: executed.cleanup_sink,
             _phantom: PhantomData,
+        };
+        if let Some(registration) = executed.replay_drop {
+            registration.attach(ctx, &mut session);
         }
+        session
     }
 
     /// First phase of a durable call: run `begin_durable_function` (read-only guard, pending replay
@@ -1080,6 +1089,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             ExecutedAccessStart {
                 start_idx,
                 state: SessionState::executing(recording, permit),
+                replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
                 agent_auth_ctx: self.agent_auth_ctx,
                 execution_scope: self.execution_scope.finish(start_idx),
@@ -1141,6 +1151,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             ExecutedAccessStart {
                 start_idx,
                 state: SessionState::replaying(replay),
+                replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
                 agent_auth_ctx: self.agent_auth_ctx,
                 execution_scope: self.execution_scope.finish(start_idx),

@@ -6,6 +6,7 @@ type Parameters = typeof Middleware.NoParameters.Type
 declare const tool: Middleware.MiddlewareInvocation<Parameters>["tool"]
 declare const input: Middleware.MiddlewareInvocation<Parameters>["input"]
 declare const caller: Middleware.MiddlewareInvocation<Parameters>["caller"]
+declare const signal: Middleware.MiddlewareInvocation<Parameters>["signal"]
 declare const underlying: Middleware.Underlying
 
 const request = {
@@ -14,6 +15,7 @@ const request = {
   commandPath: [],
   input,
   caller,
+  signal,
   parameters: {},
 }
 const rootRequest: Root.MiddlewareInvocation<Parameters> = request

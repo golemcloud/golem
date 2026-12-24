@@ -62,6 +62,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let mut final_decision = None;
         let mut unloaded_interrupt = None;
         let mut cleanup_ephemeral_worker = false;
+        let mut settled_before_stop = false;
         let mut recovery_failure = None;
         let mut cleanup_failure = None;
         let mut filesystem_limit_update = None;
@@ -81,6 +82,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 unload_request: None,
                 unloaded_interrupt: None,
                 cleanup_ephemeral_worker: false,
+                settled_before_stop: false,
                 recovery_failure: None,
                 cleanup_failure: Some(error),
                 filesystem_limit_update: None,
@@ -97,6 +99,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 unload_request: None,
                 unloaded_interrupt: None,
                 cleanup_ephemeral_worker: false,
+                settled_before_stop: false,
                 recovery_failure: None,
                 cleanup_failure: None,
                 filesystem_limit_update: None,
@@ -169,7 +172,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     break;
                 }
             }
-            let outcome = match cmd {
+            let mut outcome = match cmd {
                 WorkerCommand::WorkAvailable | WorkerCommand::InternalStatusChanged => {
                     loop {
                         // While a busy period lasts, an interrupt stops its invocations through
@@ -241,7 +244,19 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 }
                 WorkerCommand::UpdateFilesystemLimit { .. } => unreachable!(),
             };
+            // Never return to selection or drive the stopped Store for unfinished siblings.
+            if matches!(outcome, CommandOutcome::BreakAfterSettlement { .. })
+                && !self.busy.is_empty()
+            {
+                outcome = self.stop_busy_period_without_driving().await;
+            }
             match outcome {
+                CommandOutcome::BreakAfterSettlement { cleanup_ephemeral } => {
+                    unloaded_interrupt = take_pending_interrupt(&self.interrupts).await;
+                    settled_before_stop = cleanup_ephemeral;
+                    cleanup_ephemeral_worker = settled_before_stop;
+                    break;
+                }
                 CommandOutcome::BreakOuterLoop(error) => {
                     recovery_failure = error;
                     final_decision = Some(RetryDecision::None);
@@ -281,6 +296,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // The outer loop decides with the folded status, which must show the settlement.
         if let Err(error) = self.parent.commit_deferred_settlement().await {
             warn!(%agent_id, %error, "Failed to commit a deferred invocation settlement");
+            cleanup_failure = Some(WorkerExecutorError::from(error));
         }
 
         let result = InnerInvocationLoopResult {
@@ -289,6 +305,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             unload_request: None,
             unloaded_interrupt: None,
             cleanup_ephemeral_worker,
+            settled_before_stop,
             recovery_failure,
             cleanup_failure,
             filesystem_limit_update,

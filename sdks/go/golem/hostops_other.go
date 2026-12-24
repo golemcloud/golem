@@ -17,6 +17,7 @@
 package golem
 
 import (
+	"context"
 	"os"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
@@ -35,5 +36,7 @@ var selfEnv = os.Getenv
 var currentCaller = func() common.Caller {
 	return common.Caller{Original: common.MakePrincipalAnonymous(), Immediate: common.MakePrincipalAnonymous()}
 }
+
+func cancellationContext() context.Context { return context.Background() }
 
 type noHost struct{ agentHost }

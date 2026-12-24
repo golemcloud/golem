@@ -16,9 +16,9 @@ package golem
 
 import (
 	"fmt"
-	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"reflect"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 )
 
@@ -27,6 +27,7 @@ import (
 type streamish interface {
 	streamElem() reflect.Type
 	streamTake() (treeSource, error)
+	streamRestore(*types.SchemaValueNode)
 }
 
 func (s AgentStream[T]) streamElem() reflect.Type { return reflect.TypeFor[T]() }
@@ -52,6 +53,17 @@ func (s AgentStream[T]) streamTake() (treeSource, error) {
 	return s.st.src, nil
 }
 
+func (s AgentStream[T]) streamRestore(node *types.SchemaValueNode) {
+	if node != nil {
+		src, ok := streamSourceFromNode(*node)
+		if !ok {
+			panic("golem: cannot restore a transferred stream")
+		}
+		s.st.src = src
+	}
+	s.st.taken = false
+}
+
 // compileStream lowers AgentStream[T] to the WIT stream type.
 func compileStream(c *engine.Codec, inner *engine.Codec) {
 	c.Body = func(g *engine.GraphBuilder) types.SchemaTypeBody {
@@ -61,14 +73,18 @@ func compileStream(c *engine.Codec, inner *engine.Codec) {
 	}
 
 	c.Encode = func(b *engine.ValBuilder, v reflect.Value) int32 {
-		src, err := v.Interface().(streamish).streamTake()
+		stream := v.Interface().(streamish)
+		src, err := stream.streamTake()
 		if err != nil {
 			panic(&engine.EncodeError{Msg: err.Error()})
 		}
+		var wrapped *types.SchemaValueNode
+		b.Moved(func() { stream.streamRestore(wrapped) })
 		node, ok := streamNodeFrom(src)
 		if !ok {
 			panic(&engine.EncodeError{Msg: "a stream can only be transferred from inside a component"})
 		}
+		wrapped = &node
 		return b.Push(node)
 	}
 

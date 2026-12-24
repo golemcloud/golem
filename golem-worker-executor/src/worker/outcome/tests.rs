@@ -414,6 +414,7 @@ fn only_a_completed_initialization_below_the_start_is_answered_from_the_status()
     [
         InvocationEnd::Failed,
         InvocationEnd::Retrying,
+        InvocationEnd::Withdrawn,
         InvocationEnd::Cancelled,
     ]
     .into_iter()
@@ -505,7 +506,7 @@ async fn the_initialization_walk_reads_from_the_retained_start() {
     let after = RetainedOplog::new().await;
     after
         .add([
-            dated_entry(1),
+            after.create_entry(),
             dated_entry(2),
             invocation_started(),
             initialization_started(key),
@@ -527,7 +528,7 @@ async fn the_initialization_walk_reads_from_the_retained_start() {
     let below = RetainedOplog::new().await;
     below
         .add([
-            dated_entry(1),
+            below.create_entry(),
             initialization_started(key),
             dated_entry(3),
             dated_entry(4),
@@ -541,6 +542,86 @@ async fn the_initialization_walk_reads_from_the_retained_start() {
             .unwrap(),
         None
     );
+}
+
+/// A method or constructor that ended because of a cancel request reads as cancelled; any other
+/// recorded failure, including the one for a `cancelled` without a request, reads as failed.
+#[test]
+fn a_cancelled_result_reaches_its_waiters_as_cancelled() {
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let status = AgentStatusRecord::default();
+    let method = |error| InvocationResult::Cached {
+        result: Err(FailedInvocationResult::Method {
+            error,
+            stderr: String::new(),
+        }),
+    };
+    let constructor = |error| InvocationResult::Cached {
+        result: Err(FailedInvocationResult::Trap {
+            trap_type: TrapType::Error {
+                error,
+                retry_from: OplogIndex::INITIAL,
+                semantic_trap_retry_override: None,
+                provenance: crate::model::FailureProvenance::TargetReturned,
+            },
+            stderr: String::new(),
+        }),
+    };
+    for result in [
+        method(AgentError::Cancelled),
+        constructor(AgentError::Cancelled),
+    ] {
+        assert!(matches!(
+            lookup_result_from_cached_result(&status, &key, result),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
+        ));
+    }
+    let other = AgentError::InternalError("cancelled without a request".to_string());
+    for result in [method(other.clone()), constructor(other.clone())] {
+        assert!(matches!(
+            lookup_result_from_cached_result(&status, &key, result),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed { error, .. }))
+                if error == other
+        ));
+    }
+}
+
+/// A cancelled constructor fails the agent, which stops the methods queued behind it: they fail,
+/// and only the constructor reads cancelled. Other failures stop them with the same trap.
+#[test]
+fn a_cancelled_failure_fails_the_invocations_it_stops() {
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let status = AgentStatusRecord::default();
+    let trap = |error| TrapType::Error {
+        error,
+        retry_from: OplogIndex::INITIAL,
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::TargetReturned,
+    };
+    let lookup = |trap_type| {
+        lookup_result_from_cached_result(
+            &status,
+            &key,
+            InvocationResult::Cached {
+                result: Err(FailedInvocationResult::Trap {
+                    trap_type,
+                    stderr: String::new(),
+                }),
+            },
+        )
+    };
+    assert!(matches!(
+        lookup(stopped_invocation_trap(&key, &trap(AgentError::Cancelled))),
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(_),
+            ..
+        }))
+    ));
+    let other = AgentError::PermanentError("boom".to_string());
+    assert!(matches!(
+        stopped_invocation_trap(&key, &trap(other.clone())),
+        TrapType::Error { error, .. } if error == other
+    ));
 }
 
 #[test]
@@ -2372,7 +2453,7 @@ async fn evicted_withdrawal(
             .invocation_results
             .position(&key)
             .map(|position| (position.terminal, position.end)),
-        Some((withdrawal, InvocationEnd::Cancelled)),
+        Some((withdrawal, InvocationEnd::Withdrawn)),
         "the fold records the withdrawal of the evicted key"
     );
     (resident, older, withdrawal)
@@ -2724,7 +2805,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
         async move {
             let (committed, notified) = tokio::sync::oneshot::channel();
             let accepted = worker
-                .accept_queued_method(invocation, acceptance, attempt, committed)
+                .accept_queued_method(invocation, acceptance, attempt, committed, None)
                 .await;
             (accepted, notified.await.is_ok())
         }
@@ -3238,4 +3319,138 @@ async fn pending_retry_lookups_do_not_read_error_history() {
         ));
         resident.stop().await;
     }
+}
+
+impl ResidentWorker {
+    /// Records the start of the invocation `key`, a suspension after it and, when `cancelled`, a
+    /// cancel request that the suspended agent has not delivered.
+    async fn record_suspended_invocation(&self, key: InvocationId, cancelled: bool) {
+        let mut started = crate::services::oplog::retention::test_oplog::invocation_started();
+        let OplogEntry::AgentInvocationStarted { invocation_id, .. } = &mut started else {
+            unreachable!()
+        };
+        *invocation_id = key;
+        self.oplog.add(started).await.unwrap();
+        self.oplog.add(OplogEntry::suspend()).await.unwrap();
+        if cancelled {
+            self.oplog
+                .add(OplogEntry::invocation_cancel_requested(key, None))
+                .await
+                .unwrap();
+        }
+        self.worker
+            .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+            .await
+            .unwrap();
+    }
+
+    /// The binding of an awaited call that another agent sent to this worker.
+    fn awaited_rpc_binding(&self) -> Box<golem_common::model::oplog::AwaitedRpcBinding> {
+        use golem_common::model::oplog::{AwaitedRpcBinding, AwaitedRpcSource};
+        use golem_common::model::{AgentId, IdempotencyKey, InvocationRequestKey};
+        let OplogEntry::AgentInvocationStarted { payload, .. } =
+            crate::services::oplog::retention::test_oplog::invocation_started()
+        else {
+            unreachable!()
+        };
+        let OplogPayload::Inline(payload) = payload else {
+            unreachable!()
+        };
+        let target = self.worker.owned_agent_id.clone();
+        Box::new(AwaitedRpcBinding {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(target.environment_id, &AgentId::from_parts(72, 3)),
+                fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
+                start_index: OplogIndex::from_u64(5),
+            },
+            target,
+            target_fingerprint: self.worker.initial_worker_metadata.fingerprint,
+            request_key: InvocationRequestKey::Internal(IdempotencyKey::fresh()),
+            method_name: "read".into(),
+            payload: *payload,
+            source_request_digest: [31; 32],
+            logical_streaming_origin: None,
+        })
+    }
+}
+
+/// Calls `request` while the instance is locked, retires the generation as a revert does and then
+/// releases the lock. Nothing starts a retired generation, so the request must fail and record
+/// nothing: its caller repeats it on the next generation.
+async fn assert_a_retired_generation_refuses<T: std::fmt::Debug>(
+    request: impl AsyncFnOnce(&ResidentWorker, InvocationId) -> Result<T, WorkerExecutorError>,
+) {
+    let resident = ResidentWorker::start().await;
+    let key = InvocationId(uuid::Uuid::from_u128(0x1061));
+    resident.record_suspended_invocation(key, false).await;
+    let tail = resident.oplog.current_oplog_index().await;
+    let lifecycle = resident.worker.instance.lock().await;
+    let (answer, ()) = tokio::join!(request(&resident, key), async {
+        resident.worker.owner_retirement_requested.cancel();
+        drop(lifecycle);
+    });
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn a_cancel_that_waited_for_a_retiring_generation_records_no_request() {
+    assert_a_retired_generation_refuses(async |resident, key| {
+        resident.worker.cancel_invocation(key, None).await
+    })
+    .await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn an_awaited_rpc_cancel_that_waited_for_a_retiring_generation_records_no_answer() {
+    assert_a_retired_generation_refuses(async |resident, _| {
+        let binding = resident.awaited_rpc_binding();
+        resident
+            .worker
+            .cancel_awaited_rpc(crate::services::rpc::awaited_rpc::VerifiedDroppedRpc { binding })
+            .await
+    })
+    .await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn an_awaited_rpc_reservation_that_waited_for_a_retiring_generation_is_not_made() {
+    assert_a_retired_generation_refuses(async |resident, _| {
+        let binding = resident.awaited_rpc_binding();
+        resident.worker.reserve_awaited_rpc(binding).await
+    })
+    .await;
+}
+
+/// The cancel request was committed, and the revert retired the generation before the start that
+/// the request asked for. The revert then rejects its cut, so nothing else starts the agent.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_rejected_revert_starts_an_agent_that_holds_an_undelivered_cancel_request() {
+    let resident = ResidentWorker::start().await;
+    let key = InvocationId(uuid::Uuid::from_u128(0x1061));
+    resident.record_suspended_invocation(key, true).await;
+    let deps = &resident.worker.deps;
+    let id = &resident.worker.owned_agent_id;
+    let reverted = deps.active_agents().get_existing(deps, id).await.unwrap();
+    let after_the_tail = OplogIndex::from_u64(1_000);
+    let result = reverted
+        .revert_to_last_oplog_index(after_the_tail, None, crate::test_callers::sample_caller())
+        .await;
+    assert!(
+        matches!(result, Err(WorkerExecutorError::InvalidRequest { .. })),
+        "{result:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while deps.active_agents().try_get(id).await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the revert must start the generation that replaces the one it retired");
+    resident.stop().await;
 }

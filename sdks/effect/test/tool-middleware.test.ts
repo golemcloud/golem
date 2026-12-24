@@ -11,6 +11,7 @@ import {
   type TypedImplementation,
 } from "../src/Middleware.js"
 import { byteItems, startMiddleware, type ByteStreamItem } from "./tool-middleware-test-support.js"
+import * as InvocationHost from "./mocks/golem-agent-invocation-context.js"
 import { __resetCaller, __setCaller, withCaller } from "./mocks/golem-agent-invocation-context.js"
 import { accountPrincipal, userPrincipal } from "./callers.js"
 import * as Durability from "../src/Durability.js"
@@ -271,6 +272,63 @@ describe("typed tool middleware", () => {
       }),
     ).toThrow(/secret/)
   })
+
+  it.each(["handler", "underlying"] as const)(
+    "ends a middleware call cancelled through its %s as cancelled",
+    async (source) => {
+      let deliver!: () => void
+      let entered!: () => void
+      let finalized = false
+      const started = new Promise<void>((resolve) => (entered = resolve))
+      const requested = new Promise<void>((resolve) => (deliver = resolve))
+      const observer = vi
+        .spyOn(InvocationHost, "cancelRequested")
+        .mockReturnValueOnce(Object.assign(requested, { weak: () => requested }))
+      universal({
+        name: "cooperative-cancel",
+        parameters: Schema.Struct({}),
+        handler: (invocation, underlying) =>
+          Effect.gen(function* () {
+            expect(invocation.signal.aborted).toBe(false)
+            entered()
+            if (source === "underlying")
+              return yield* underlying.invoke([], invocation.input, undefined)
+            return yield* Effect.never
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                finalized = true
+              }),
+            ),
+          ),
+      })
+      try {
+        const result = toolMiddlewareGuest.invokeToolMiddleware(
+          "cooperative-cancel",
+          "tool",
+          metadata,
+          wire(Schema.Struct({}), {}),
+          [],
+          wire(Schema.Struct({}), {}),
+          undefined,
+          undefined,
+          undefined,
+          {
+            invoke: vi.fn(async () => {
+              throw { tag: "cancelled", val: "the call was cancelled" }
+            }),
+          } as never,
+        )
+        const rejected = expect(result).rejects.toEqual({ tag: "cancelled" })
+        await started
+        if (source === "handler") deliver()
+        await rejected
+        expect(finalized).toBe(true)
+      } finally {
+        observer.mockRestore()
+      }
+    },
+  )
 
   it("keeps the caller of the call for a stream that the handler returns", async () => {
     const presented = toolDefinition("presented").body((body) =>

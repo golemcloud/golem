@@ -136,7 +136,7 @@ pub struct ToolOperationSetMetadata {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum OwnerFailureWinner {
+pub enum OwnerFailureWinner {
     Trap(TrapType),
     Lifecycle(InterruptKind),
     Infrastructure(WorkerExecutorError),

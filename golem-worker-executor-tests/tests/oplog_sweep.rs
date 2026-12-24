@@ -150,6 +150,7 @@ async fn a_lookup_created_worker_expires_and_its_stranded_oplog_is_swept(
         .invoke_agent_session(InvocationStart {
             ancestors: Default::default(),
             requires_own_record: false,
+            awaited_rpc_proof: None,
             target: Some(AgentTarget {
                 target: Some(agent_target::Target::Id(agent_id.into())),
             }),

@@ -193,9 +193,10 @@ Wire names come from the SDK's declarations, not from Go identifiers:
 - Method descriptors must be **package-level vars** in the definition package: the same value drives
   the schema, the implementation binding and cross-agent calls.
 - State is **private to the implementation package** — a caller never sees it. Cross-agent calls go
-  through the definition: `client := ledger.Agent.Upsert(id)` then `ledger.Record.Call(client, in)`,
-  which returns `(Out, error)`, or `ledger.Record.MustCall(client, in)`, which panics on a remote
-  failure. The client hangs off the definition and the call off the descriptor, because Go methods
+  through the definition: `client := ledger.Agent.Upsert(id)` then `ledger.Record.Call(ctx, client, in)`,
+  which returns `(Out, error)`, or `ledger.Record.MustCall(ctx, client, in)`, which panics on a remote
+  failure. Pass the handler's `ctx`: when the invocation receives a cancel request, the awaited
+  call ends and its target receives a cancel request too. The client hangs off the definition and the call off the descriptor, because Go methods
   cannot introduce type parameters.
 - `main.go` (`package main`) holds an empty `func main() {}` plus a blank import of each agent's
   **implementation** package. The blank `_ "github.com/golemcloud/golem/sdks/go/golem"` import must

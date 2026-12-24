@@ -203,8 +203,8 @@ use admission::{AcceptanceRace, publish_acceptance, race_invocation_acceptance};
 
 mod request;
 pub(crate) use request::{
-    build_durable_streaming_request, capture_method_input, capture_session_acceptance,
-    decode_invocation_input, resumed_input_schema,
+    build_durable_streaming_request, capture_method_input, capture_rpc_origin,
+    capture_session_acceptance, decode_invocation_input, resumed_input_schema,
 };
 use request::{
     build_resume_attempt, request_agent_id, request_idempotency_key, route_durable_request,

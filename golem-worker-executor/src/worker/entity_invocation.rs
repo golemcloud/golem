@@ -636,6 +636,7 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
         if self.parent_end_prepared {
             return Ok(());
         }
+        self.context.close_cancellation();
         let monitor = self.reconstruction_tasks.monitor();
         tokio::select! {
             biased;

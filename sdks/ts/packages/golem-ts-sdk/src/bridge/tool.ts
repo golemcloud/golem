@@ -527,8 +527,9 @@ function isTypedSchemaValue(value: unknown): boolean {
   }
 }
 function isToolError(value: unknown): value is ToolError {
-  if (!implementationObject(value) || typeof value.tag !== 'string' || !hasOwn(value, 'val'))
-    return false;
+  if (!implementationObject(value) || typeof value.tag !== 'string') return false;
+  if (value.tag === 'cancelled') return true;
+  if (!hasOwn(value, 'val')) return false;
   switch (value.tag) {
     case 'invalid-tool-name':
     case 'invalid-input':
@@ -552,7 +553,6 @@ export function isRpcError(value: unknown): value is RpcError {
   switch (value.tag) {
     case 'cancelled':
     case 'conflict':
-    case 'cannot-cancel-running':
     case 'reentrant-call':
     case 'protocol-error':
     case 'denied':

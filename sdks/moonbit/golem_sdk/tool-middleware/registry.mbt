@@ -205,7 +205,10 @@ pub async fn invoke_registered_tool_middleware_wire(
   }
   let host_stdout = invocation.take_host_stdout()
   let host_stderr = invocation.take_host_stderr()
-  let authored = invoker(invocation, underlying)
+  let authored = invoker(invocation, underlying) catch {
+    @caller.Cancelled => Err(Cancelled("the middleware call was cancelled"))
+    error => raise error
+  }
   let final_result = match authored {
     Ok(result) =>
       result

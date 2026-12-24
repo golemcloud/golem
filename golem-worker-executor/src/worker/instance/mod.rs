@@ -995,6 +995,14 @@ impl OwnerExecution {
     pub async fn commit(&self, level: CommitLevel) -> Result<OplogIndex, OplogRefusal> {
         self.commit.commit_and_update_state(level).await
     }
+
+    pub async fn request_entity_cancel(
+        &self,
+        scope: golem_common::model::InvocationCancelScope,
+        requests: Arc<super::cancel_requests::CancelRequests>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit.request_entity_cancel(scope, requests).await
+    }
 }
 
 pub(crate) struct StoreFuelReservationPublication {

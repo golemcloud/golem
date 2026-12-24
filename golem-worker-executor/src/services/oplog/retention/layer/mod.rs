@@ -21,7 +21,8 @@
 //! entries between storage tiers with their own handles and do not see the retained start.
 
 use super::{
-    OplogRetention, read_stored_oplog_retention, remove_oplog_retention, restore_oplog_retention,
+    OplogRetention, oplog_fingerprint, read_stored_oplog_retention, remove_oplog_retention,
+    restore_oplog_retention,
 };
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
@@ -126,6 +127,13 @@ impl Oplog for RetentionOplog {
 
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
         self.inner.enqueue_add(entry)
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.inner.add_atomic_batch(entries).await
     }
 
     async fn add_durable_stream_batch(
@@ -303,8 +311,8 @@ impl Oplog for RetentionOplog {
 
 /// The [`OplogService`] that reads the retention record of each agent oplog and keeps every read
 /// at or after the retained start. `create` and `create_fresh` read no record, so the handle of a
-/// new oplog starts at index 1. `open` and the reads of the service read the record, also a record
-/// that an earlier incarnation of the agent left. The delete removes the record only after the
+/// new oplog starts at index 1. `open` and the reads of the service read the exact incarnation's
+/// record. The delete removes that record only after the
 /// delete of the oplog succeeds (fenced for a durable oplog). When the fence refuses the delete, or
 /// the delete fails, the record stays, and the oplog that stays keeps its start.
 pub struct RetentionOplogService {
@@ -502,6 +510,7 @@ impl OplogService for RetentionOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
+        let fingerprint = initial_worker_metadata.fingerprint;
         let inner = self
             .inner
             .open(
@@ -521,6 +530,7 @@ impl OplogService for RetentionOplogService {
             self.key_value_storage.as_ref(),
             owned_agent_id,
             agent_mode,
+            fingerprint,
         )
         .await?;
         let retention = match stored {
@@ -534,6 +544,7 @@ impl OplogService for RetentionOplogService {
                 self.key_value_storage.as_ref(),
                 owned_agent_id,
                 agent_mode,
+                fingerprint,
                 retention,
             )
             .await?;
@@ -570,10 +581,16 @@ impl OplogService for RetentionOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
+        let Some(fingerprint) =
+            oplog_fingerprint(self.inner.as_ref(), owned_agent_id, agent_mode).await?
+        else {
+            return Ok(OplogRetention::FULL);
+        };
         match read_stored_oplog_retention(
             self.key_value_storage.as_ref(),
             owned_agent_id,
             agent_mode,
+            fingerprint,
         )
         .await?
         {
@@ -610,9 +627,14 @@ impl OplogService for RetentionOplogService {
                 expected_epoch,
             )
             .await?;
-        remove_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode)
-            .await
-            .map_err(OplogError::Maintenance)
+        remove_oplog_retention(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+            fingerprint,
+        )
+        .await
+        .map_err(OplogError::Maintenance)
     }
 
     async fn read_exact(

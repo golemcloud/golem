@@ -34,6 +34,7 @@ pub mod archive_footprint;
 pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;
+mod cancel_idiom;
 mod cancel_rejection;
 pub mod compatibility;
 pub mod concurrent_delivery_order;
