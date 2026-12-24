@@ -764,7 +764,7 @@ fn guest_tool_mode_generates_name_aware_error_decoder() {
 
     let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
     for expected in [
-        "(name : String, value : @types.TypedSchemaValue) -> Result[NewError, String]?",
+        "(name : String, value : @model.TypedSchemaValue) -> Result[NewError, String]?",
         "\"first-text\" => {",
         "\"second-text\" => {",
         "\"empty\" => {",

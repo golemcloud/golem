@@ -9044,8 +9044,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
             export const CounterAgentImpl = CounterAgent.implement({
                 init: () => ({ count: 0 }),
                 methods: {
-                    increment() {
-                        this.count += this.config.value ? this.config.secret.get().length : 0;
+                    async increment() {
+                        this.count += this.config.value ? (await this.config.secret.get()).length : 0;
                         return this.count;
                     },
                 },
@@ -9124,8 +9124,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
             export const CounterAgentImpl = CounterAgent.implement({
                 init: () => ({ count: 0 }),
                 methods: {
-                    increment() {
-                        this.count += this.config.value ? this.config.secret.get() : 0;
+                    async increment() {
+                        this.count += this.config.value ? await this.config.secret.get() : 0;
                         return this.count;
                     },
                 },

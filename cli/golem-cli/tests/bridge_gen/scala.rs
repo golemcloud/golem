@@ -1503,7 +1503,7 @@ fn guest_only_temporary_parameter_names_are_mode_scoped() {
     )
     .unwrap();
     assert!(guest_client.contains(
-        "def apply(__decoded_2: _root_.scala.Predef.String, __invocation_2: _root_.scala.Predef.String)"
+        "def apply(__decoded_2: _root_.scala.Predef.String, __invocation_2: _root_.scala.Predef.String, signal: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never)"
     ));
 }
 
@@ -3270,7 +3270,7 @@ def start(
   stdout: _root_.scala.Boolean,
   stderr: _root_.scala.Boolean
 ): _root_.scala.Either[_root_.golem.tool.ToolRpcFailure, _root_.golem.tool.ToolRpcStarted] =
-  _root_.scala.Left(_root_.golem.tool.ToolRpcFailure.Cancelled)
+  _root_.scala.Left(_root_.golem.tool.ToolRpcFailure.Cancelled("cancelled"))
   }
 
   private val client = new GrepClient(rpc, _root_.scala.collection.immutable.List())

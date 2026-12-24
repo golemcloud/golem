@@ -85,7 +85,13 @@ pub trait Fixture {
     fn fail(&self) -> Result<(), FixtureError>;
     async fn delayed(&self, path: String) -> Result<String, FixtureError>;
     /// Append `before`, wait for the test to release an HTTP checkpoint, then append `after`.
-    async fn checkpoint(&self, path: String, authority: String) -> Result<String, FixtureError>;
+    /// A cancel request ends the wait.
+    async fn checkpoint(
+        &self,
+        context: golem_rust::agentic::InvocationContext,
+        path: String,
+        authority: String,
+    ) -> Result<String, FixtureError>;
     /// Write `out-1`, `err-1`, `out-2`, `err-2` alternately to stdout and stderr; `fail` then
     /// returns the selected error.
     #[arg(diagnostics, channel = "stderr")]
@@ -143,9 +149,20 @@ impl Fixture for FixtureImpl {
         Ok("completed".into())
     }
 
-    async fn checkpoint(&self, path: String, authority: String) -> Result<String, FixtureError> {
+    async fn checkpoint(
+        &self,
+        context: golem_rust::agentic::InvocationContext,
+        path: String,
+        authority: String,
+    ) -> Result<String, FixtureError> {
+        use futures_concurrency::prelude::*;
+
         append(&path, "before\n")?;
-        wait_at_checkpoint(&authority).await?;
+        let cancelled = async {
+            context.signal().cancelled().await;
+            Err(FixtureError::Checkpoint("cancelled".into()))
+        };
+        (wait_at_checkpoint(&authority), cancelled).race().await?;
         append(&path, "after\n")?;
         Ok("completed".into())
     }
