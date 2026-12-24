@@ -234,3 +234,4 @@ manage-mcp-oauth
 inspect-mcp-import
 preview-mcp-import
 list-account-cards
+list-account-deletion-holds

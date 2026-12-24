@@ -689,6 +689,11 @@ mod tests {
                 vec![account(AccountVerb::View)],
             ),
             (
+                "list the deletion holds of an account",
+                Op::ListAccountDeletionHolds,
+                vec![account(AccountVerb::View)],
+            ),
+            (
                 "delete an account",
                 Op::DeleteAccount,
                 vec![account(AccountVerb::View), account(AccountVerb::Delete)],

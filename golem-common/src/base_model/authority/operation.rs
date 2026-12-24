@@ -833,6 +833,10 @@ catalog! {
     ListAccountCards("list-account-cards") => [
         (Verb::Card(CardVerb::Inspect), All, [Account]),
     ],
+    /// Listing the deletion holds of an account takes the account's view.
+    ListAccountDeletionHolds("list-account-deletion-holds") => [
+        (Verb::Account(AccountVerb::View), None, [Account]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class

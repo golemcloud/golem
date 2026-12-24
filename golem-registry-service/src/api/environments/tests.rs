@@ -222,8 +222,8 @@ async fn unknown_tool_middleware_name_is_a_client_error_and_the_registry_keeps_s
 
 /// A request reads its parent account or environment behind today's view check, without a
 /// decision: it writes the records of its own decisions only. When no audit record can be
-/// written, a listing of tokens answers 503, not "account not found", and an empty listing of
-/// agent secrets, which decides nothing, still answers.
+/// written, a listing of tokens or of deletion holds answers 503, not "account not found", and an
+/// empty listing of agent secrets, which decides nothing, still answers.
 #[test]
 #[timeout("120s")]
 async fn a_parent_read_writes_no_audit_record() {
@@ -232,6 +232,7 @@ async fn a_parent_read_writes_no_audit_record() {
     let account_id = RegistryServiceConfig::default().initial_accounts["root"].id;
     let account = format!("/v1/accounts/{account_id}");
     let tokens = format!("/v1/accounts/{account_id}/tokens");
+    let holds = format!("/v1/accounts/{account_id}/deletion-holds");
     let application_id = fixture
         .services
         .environment_service
@@ -247,6 +248,7 @@ async fn a_parent_read_writes_no_audit_record() {
     for (path, operations) in [
         (&account, vec!["view-account"]),
         (&tokens, vec!["list-api-tokens"]),
+        (&holds, vec!["list-account-deletion-holds"]),
         (&application, vec!["view-application"]),
         (&environment, vec!["view-environment"]),
         (&secrets, vec![]),
@@ -262,6 +264,7 @@ async fn a_parent_read_writes_no_audit_record() {
     fixture.break_audit().await;
     for (path, status) in [
         (&tokens, StatusCode::SERVICE_UNAVAILABLE),
+        (&holds, StatusCode::SERVICE_UNAVAILABLE),
         (&environment, StatusCode::SERVICE_UNAVAILABLE),
         (&secrets, StatusCode::OK),
     ] {

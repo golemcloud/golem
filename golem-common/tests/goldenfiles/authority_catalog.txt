@@ -228,3 +228,4 @@ manage-mcp-oauth: environment : deploy [name] @ environment
 inspect-mcp-import: environment : view [none] @ environment ; environment : view-deployment [none] @ environment ; environment : view-tools [none] @ environment ; linked by same-target(0, 1), same-target(1, 2)
 preview-mcp-import: environment : view [none] @ environment ; environment : deploy [none] @ environment ; environment : view-tools [none] @ environment ; linked by same-target(0, 1), same-target(1, 2)
 list-account-cards: card : inspect [all] @ account
+list-account-deletion-holds: account : view [none] @ account

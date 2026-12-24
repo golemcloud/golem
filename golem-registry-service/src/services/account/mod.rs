@@ -275,7 +275,14 @@ impl AccountService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Vec<AccountDeletionHold>, AccountError> {
-        self.get(account_id, auth).await?;
+        let account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::ListAccountDeletionHolds,
+            &account,
+            vec![],
+        )
+        .await?;
 
         Ok(self
             .account_repo
