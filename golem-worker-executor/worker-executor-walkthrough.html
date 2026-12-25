@@ -821,6 +821,8 @@ mark { background: var(--warn-soft); color: inherit; padding: 0 .15em; border-ra
   </div>
 </div>
 
+<p id="stream-session-status"><strong>Live stream-session status needs no payload download.</strong> A live append retains its decoded session record alongside an <code>Inline</code>, <code>SerializedInline</code> or cached <code>External</code> payload. The committed fold borrows that record: <code>ConsumerCancelIntent</code> adds a cancellation, an exact <code>ConsumerCancelApplied</code> removes it, and <code>Attached</code> validates its earlier pending invocation. The fold does not normalize the session payloads. A receipt re-read without decoded records uses bounded reconstruction from storage; reverted records require no payload.</p>
+
 <h3>Append versus commit</h3>
 <p>Two persistence steps matter for every crash window. <strong>Append</strong> puts an entry into the oplog's in-memory buffer. A storage <strong>commit</strong> makes entries recoverable. The buffer exists so that not every append costs a storage round trip; where an entry must be recoverable before the executor proceeds, the code commits explicitly:</p>
 <ul>

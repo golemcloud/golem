@@ -273,6 +273,29 @@ fn baseline_is_invalidated(
             || has_uncovered_prefix(&baseline_without_overrides, &new_without_overrides))
 }
 
+/// Borrows the decoded record retained by a live append, without decoding or loading its payload.
+fn cached_stream_session_record(entry: &OplogEntry) -> Option<&StreamSessionRecord> {
+    match entry {
+        OplogEntry::StreamSession {
+            record: OplogPayload::Inline(record),
+            ..
+        } => Some(record.as_ref()),
+        OplogEntry::StreamSession {
+            record:
+                OplogPayload::SerializedInline {
+                    cached: Some(record),
+                    ..
+                }
+                | OplogPayload::External {
+                    cached: Some(record),
+                    ..
+                },
+            ..
+        } => Some(record.as_ref()),
+        _ => None,
+    }
+}
+
 /// The regions and the update steps of a region fold, which the status after the folded range
 /// takes: it moves the regions in.
 struct FoldedRegions<'a> {
@@ -426,12 +449,8 @@ fn update_status_with_precomputed_regions(
         if deleted_regions.is_in_deleted_region(*index) {
             continue;
         }
-        if let OplogEntry::StreamSession {
-            record: OplogPayload::Inline(record),
-            ..
-        } = entry
-        {
-            match record.as_ref() {
+        if let Some(record) = cached_stream_session_record(entry) {
+            match record {
                 StreamSessionRecord::ConsumerCancelIntent(intent) => {
                     if !pending_durable_stream_cancellations
                         .values()

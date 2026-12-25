@@ -354,20 +354,20 @@ where
         _ => horizon == baseline.oplog_idx,
     };
     let baseline_is_readable = delivery_snapshots_are_readable(&baseline);
-    if contiguous && baseline_is_readable {
+    let deleted = deleted_regions(baseline.deleted_regions.clone(), &entries);
+    // Re-read receipts can lack the decoded records that live appends retain. Reconstruct them
+    // through the storage path rather than loading payloads in the live fold.
+    let has_uncached_session = entries.iter().any(|(index, entry)| {
+        !deleted.is_in_deleted_region(*index)
+            && matches!(entry, OplogEntry::StreamSession { .. })
+            && cached_stream_session_record(entry).is_none()
+    });
+    if contiguous && baseline_is_readable && !has_uncached_session {
         // Live appends keep the decoded lookup payloads; only a payload without one downloads.
-        let deleted = deleted_regions(baseline.deleted_regions.clone(), &entries);
         let status = async {
-            // A commit report that was read again from storage holds serialized records. The
-            // fold applies a stream session record only in its decoded form.
-            hydrate_stream_session_payloads(
-                this,
-                owned_agent_id,
-                agent_mode,
-                &deleted,
-                &mut entries,
-            )
-            .await?;
+            validate_delivery_snapshots(owned_agent_id, &deleted, &entries)?;
+            hydrate_awaited_rpc_payloads(this, owned_agent_id, agent_mode, &deleted, &mut entries)
+                .await?;
             hydrate_lookup_payloads(
                 this,
                 owned_agent_id,
@@ -657,6 +657,24 @@ where
                 })?;
             *record = OplogPayload::Inline(Box::new(decoded));
         }
+    }
+    hydrate_awaited_rpc_payloads(this, owned_agent_id, agent_mode, deleted_regions, entries).await
+}
+
+async fn hydrate_awaited_rpc_payloads<T>(
+    this: &T,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    deleted_regions: &DeletedRegions,
+    entries: &mut BTreeMap<OplogIndex, OplogEntry>,
+) -> Result<(), StatusError>
+where
+    T: HasOplogService + Sync,
+{
+    for (index, entry) in entries.iter_mut() {
+        if deleted_regions.is_in_deleted_region(*index) {
+            continue;
+        }
         if let OplogEntry::AwaitedRpc { record, .. } = entry {
             let decoded = this
                 .oplog_service()
@@ -777,14 +795,8 @@ pub(super) async fn hydrate_initial_pending_evidence(
         if deleted.is_in_deleted_region(*attached_idx) {
             continue;
         }
-        let OplogEntry::StreamSession {
-            record: OplogPayload::Inline(record),
-            ..
-        } = entry
+        let Some(StreamSessionRecord::Attached(attached)) = cached_stream_session_record(entry)
         else {
-            continue;
-        };
-        let StreamSessionRecord::Attached(attached) = record.as_ref() else {
             continue;
         };
         let status = baseline
