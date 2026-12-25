@@ -5062,6 +5062,7 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
         revision: AgentSecretRevision::INITIAL,
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(plaintext.to_string())),
+        oauth: None,
     };
     secrets.set_agent_secret(secret.clone());
     let executor = start_with_overrides(
@@ -5325,6 +5326,7 @@ async fn a_persisted_secret_reveal_selects_only_an_unfinished_revision(
             revision: AgentSecretRevision::INITIAL,
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
             secret_value: Some(SchemaValue::String("snapshot-secret-value".to_string())),
+            oauth: None,
         };
         secrets.set_agent_secret(secret.clone());
         let executor = start_with_overrides(

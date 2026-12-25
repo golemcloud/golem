@@ -19,8 +19,10 @@ use crate::base_model::render_config_path;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId};
 use crate::schema::{SchemaGraph, SchemaValue};
-use crate::{declare_revision, declare_structs, declare_transparent_newtypes, newtype_uuid};
-use serde::{Deserialize, Serialize};
+use crate::{
+    declare_enums, declare_revision, declare_structs, declare_transparent_newtypes, newtype_uuid,
+};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::Display;
 use std::str::FromStr;
 
@@ -324,6 +326,56 @@ impl Display for CanonicalAgentSecretPath {
 impl From<AgentSecretPath> for CanonicalAgentSecretPath {
     fn from(value: AgentSecretPath) -> Self {
         Self(value.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase", deny_unknown_fields))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OAuthDefinition {
+    pub authorization_server: String,
+    pub client_id: String,
+    #[serde(
+        default,
+        deserialize_with = "supplied_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "full", oai(skip_serializing_if_is_none))]
+    pub client_secret: Option<SecretSelector>,
+    pub scopes: Vec<String>,
+    pub resource: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(deny_unknown_fields))]
+#[serde(deny_unknown_fields)]
+pub struct SecretSelector {
+    #[serde(rename = "$secret")]
+    #[cfg_attr(feature = "full", oai(rename = "$secret"))]
+    pub path: String,
+}
+
+/// Accepts a missing field but not an explicit null.
+pub(crate) fn supplied_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+declare_enums! {
+    #[derive(derive_more::FromStr)]
+    #[from_str(rename_all = "kebab-case")]
+    pub enum OAuthSecretStatus {
+        /// No consent has completed for the current definition.
+        PendingConsent,
+        Granted,
+        /// One caller owns the refresh token until it saves, restores or fails its claim.
+        Refreshing,
+        /// The refresh token was rejected, or it is unknown whether the server consumed it.
+        ReauthorizationRequired,
+        Disconnected,
     }
 }
 

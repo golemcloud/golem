@@ -1817,6 +1817,7 @@ fn stored_agent_secret(
         revision: AgentSecretRevision::INITIAL,
         secret_type,
         secret_value,
+        oauth: None,
     }
 }
 

@@ -16,11 +16,10 @@ use super::{Deps, NoopRegistryChangeNotifier, TestDb};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
-    CanonicalAgentSecretPath, SecretDestination,
+    CanonicalAgentSecretPath, OAuthDefinition, OAuthSecretStatus, SecretDestination,
 };
 use golem_common::model::environment::EnvironmentId;
-use golem_common::schema::config::OAuthDefinition;
-use golem_common::schema::{SchemaGraph, SchemaType};
+use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
 use golem_mcp_import::oauth::AuthorizationServerMetadata;
 use golem_registry_service::repo::model::agent_secrets::{
     AgentSecretCreationRecord, AgentSecretDestinations, AgentSecretRepoError,
@@ -31,11 +30,12 @@ use golem_registry_service::repo::model::environment::{
     EnvironmentExtRevisionRecord, EnvironmentRevisionRecord,
 };
 use golem_registry_service::repo::model::oauth_secret::{
-    OAuthSecretConsent, OAuthSecretGrant, OAuthSecretState, OAuthSecretStatus, OAuthSecretToken,
+    OAuthSecretConsent, OAuthSecretGrant, OAuthSecretState, OAuthSecretToken,
 };
 use golem_registry_service::repo::registry_change::RequiresNotificationSignal;
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::repo::{Blob, SqlDateTime};
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
@@ -665,6 +665,78 @@ pub async fn redefinition_races_with_ended_grants(deps: &Deps) {
         if round % 2 == 1 {
             assert_eq!(state.status, OAuthSecretStatus::PendingConsent);
         }
+    }
+}
+
+pub async fn secret_reads_carry_the_oauth_state(deps: &Deps) {
+    let fixture = Fixture::new(deps).await;
+    let environment_id = fixture.env.revision.environment_id;
+    let read = async || -> AgentSecret {
+        let repo = &deps.agent_secret_repo;
+        let by_id = repo.get_by_id(fixture.id).await.unwrap().unwrap();
+        let by_id: AgentSecret = by_id.agent_secret.try_into().unwrap();
+        let listed = repo.get_for_environment(environment_id).await.unwrap();
+        let [listed] = <[_; 1]>::try_from(listed).unwrap();
+        let listed: AgentSecret = listed.try_into().unwrap();
+        let by_path = repo.get_for_environment_and_path(environment_id, vec!["oauth".into()]);
+        let by_path: AgentSecret = by_path.await.unwrap().unwrap().try_into().unwrap();
+        for other in [&listed, &by_path] {
+            assert_eq!(by_id.oauth, other.oauth);
+            assert_eq!(by_id.secret_value, other.secret_value);
+        }
+        by_id
+    };
+    let pending = read().await;
+    assert_eq!(pending.secret_value, None);
+    let oauth = pending.oauth.unwrap();
+    assert_eq!(oauth.definition, definition("first"));
+    assert_eq!(oauth.status, OAuthSecretStatus::PendingConsent);
+    assert_eq!(oauth.access_expires_at, None);
+
+    assert!(fixture.consent("access-0", "refresh-0").await);
+    let granted = read().await;
+    let access = Some(SchemaValue::String("access-0".into()));
+    assert_eq!(granted.secret_value, access);
+    let state = granted.oauth.clone().unwrap();
+    assert_eq!(state.status, OAuthSecretStatus::Granted);
+    assert_eq!(
+        state.access_expires_at,
+        fixture.state().await.access_expires_at
+    );
+
+    // An edit through the model keeps the access token typed.
+    let first = granted.revision;
+    let edit = AgentSecret {
+        revision: granted.revision.next().unwrap(),
+        ..granted
+    };
+    let audit = DeletableRevisionAuditFields::new(fixture.owner);
+    let edit = AgentSecretRevisionRecord::from_model(edit, audit).unwrap();
+    let edited = signalled(deps.agent_secret_repo.update(edit).await.unwrap());
+    assert_eq!(
+        edited.revision.agent_secret_revision_data.value(),
+        &AgentSecretRevisionData::OAuthToken("access-0".into())
+    );
+    let edited: AgentSecret = edited.try_into().unwrap();
+    assert_eq!(edited.oauth.as_ref(), Some(&state));
+
+    // An older revision carries its own value and the state of the secret now.
+    for mode in [AgentSecretReadMode::Live, AgentSecretReadMode::Historical] {
+        let read = deps
+            .agent_secret_repo
+            .get_revision(
+                environment_id,
+                &AgentSecretOwner::Environment,
+                AgentSecretId(fixture.id),
+                vec!["oauth".into()],
+                AgentSecretRevisionSelector::Fixed(first),
+                mode,
+            )
+            .await
+            .unwrap();
+        let read: AgentSecret = read.unwrap().try_into().unwrap();
+        assert_eq!((read.revision, &read.secret_value), (first, &access));
+        assert_eq!(read.oauth.as_ref(), Some(&state));
     }
 }
 

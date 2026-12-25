@@ -909,6 +909,7 @@ fn string_secret(environment_id: EnvironmentId, value: &str) -> AgentSecret {
         revision: AgentSecretRevision::INITIAL,
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(value.to_string())),
+        oauth: None,
     }
 }
 

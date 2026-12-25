@@ -2189,6 +2189,7 @@ pub(super) fn environment_string_secret(
         revision: AgentSecretRevision::INITIAL,
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(value.to_string())),
+        oauth: None,
     }
 }
 

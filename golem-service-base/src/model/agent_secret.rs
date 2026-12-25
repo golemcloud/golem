@@ -14,11 +14,12 @@
 
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
-    SecretDestination,
+    OAuthDefinition, OAuthSecretStatus, SecretDestination, SecretSelector,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_value::SchemaValue;
+use jiff::Timestamp;
 
 /// In-memory representation of an agent secret.
 ///
@@ -39,7 +40,18 @@ pub struct AgentSecret {
     pub path: CanonicalAgentSecretPath,
     pub revision: AgentSecretRevision,
     pub secret_type: SchemaGraph,
+    /// The access token of an OAuth-backed secret, or `None` while its consent is pending.
     pub secret_value: Option<SchemaValue>,
+    /// Present only for OAuth-backed secrets. It describes the secret now, also on a read of an
+    /// older revision.
+    pub oauth: Option<AgentSecretOAuth>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSecretOAuth {
+    pub definition: OAuthDefinition,
+    pub status: OAuthSecretStatus,
+    pub access_expires_at: Option<Timestamp>,
 }
 
 impl From<AgentSecret> for golem_common::model::agent_secret::AgentSecretDto {
@@ -50,7 +62,7 @@ impl From<AgentSecret> for golem_common::model::agent_secret::AgentSecretDto {
             path: value.path,
             revision: value.revision,
             secret_type: value.secret_type,
-            has_value: value.secret_value.is_some(),
+            has_value: value.secret_value.is_some() || value.oauth.is_some(),
             destinations: value
                 .destinations
                 .into_iter()
@@ -77,6 +89,7 @@ impl TryFrom<AgentSecret> for golem_api_grpc::proto::golem::registry::AgentSecre
             revision: value.revision.into(),
             secret_type: Some(value.secret_type.into()),
             secret_value: value.secret_value.map(TryInto::try_into).transpose()?,
+            oauth: value.oauth.map(Into::into),
         })
     }
 }
@@ -118,6 +131,72 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecret> for AgentSecre
             revision: AgentSecretRevision::try_from(value.revision)?,
             secret_type,
             secret_value,
+            oauth: value.oauth.map(TryInto::try_into).transpose()?,
+        })
+    }
+}
+
+impl From<AgentSecretOAuth> for golem_api_grpc::proto::golem::registry::AgentSecretOAuth {
+    fn from(value: AgentSecretOAuth) -> Self {
+        use golem_api_grpc::proto::golem::registry::{
+            OAuthDefinition as ProtoDefinition, OAuthSecretStatus as ProtoStatus,
+        };
+        let status = match value.status {
+            OAuthSecretStatus::PendingConsent => ProtoStatus::PendingConsent,
+            OAuthSecretStatus::Granted => ProtoStatus::Granted,
+            OAuthSecretStatus::Refreshing => ProtoStatus::Refreshing,
+            OAuthSecretStatus::ReauthorizationRequired => ProtoStatus::ReauthorizationRequired,
+            OAuthSecretStatus::Disconnected => ProtoStatus::Disconnected,
+        };
+        Self {
+            definition: Some(ProtoDefinition {
+                authorization_server: value.definition.authorization_server,
+                client_id: value.definition.client_id,
+                client_secret: value.definition.client_secret.map(|secret| secret.path),
+                scopes: value.definition.scopes,
+                resource: value.definition.resource,
+            }),
+            status: status.into(),
+            access_expires_at: value.access_expires_at.map(|at| prost_types::Timestamp {
+                seconds: at.as_second(),
+                nanos: at.subsec_nanosecond(),
+            }),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecretOAuth> for AgentSecretOAuth {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::registry::AgentSecretOAuth,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::registry::OAuthSecretStatus as ProtoStatus;
+        let status = match value.status() {
+            ProtoStatus::PendingConsent => OAuthSecretStatus::PendingConsent,
+            ProtoStatus::Granted => OAuthSecretStatus::Granted,
+            ProtoStatus::Refreshing => OAuthSecretStatus::Refreshing,
+            ProtoStatus::ReauthorizationRequired => OAuthSecretStatus::ReauthorizationRequired,
+            ProtoStatus::Disconnected => OAuthSecretStatus::Disconnected,
+            ProtoStatus::Unspecified => return Err("Missing OAuth secret status".to_string()),
+        };
+        let definition = value.definition.ok_or("Missing OAuth definition")?;
+        Ok(Self {
+            definition: OAuthDefinition {
+                authorization_server: definition.authorization_server,
+                client_id: definition.client_id,
+                client_secret: definition.client_secret.map(|path| SecretSelector { path }),
+                scopes: definition.scopes,
+                resource: definition.resource,
+            },
+            status,
+            access_expires_at: value
+                .access_expires_at
+                .map(|at| {
+                    Timestamp::new(at.seconds, at.nanos)
+                        .map_err(|error| format!("Invalid access token expiry: {error}"))
+                })
+                .transpose()?,
         })
     }
 }
@@ -149,6 +228,7 @@ mod tests {
                 revision: AgentSecretRevision::INITIAL,
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: value,
+                oauth: None,
             };
             let domain = golem_common::model::agent_secret::AgentSecretDto::from(secret);
             let domain_json = serde_json::to_value(&domain).unwrap();
@@ -162,6 +242,52 @@ mod tests {
                 assert!(json.get("secretValue").is_none());
                 assert!(!json.to_string().contains("private-marker"));
             }
+        }
+    }
+
+    fn oauth(status: OAuthSecretStatus, access_expires_at: Option<Timestamp>) -> AgentSecretOAuth {
+        AgentSecretOAuth {
+            definition: OAuthDefinition {
+                authorization_server: "https://login.example.com".to_string(),
+                client_id: "client".to_string(),
+                client_secret: Some(SecretSelector {
+                    path: "login.clientSecret".to_string(),
+                }),
+                scopes: vec!["read".to_string(), "write".to_string()],
+                resource: "https://api.example.com/v1".to_string(),
+            },
+            status,
+            access_expires_at,
+        }
+    }
+
+    #[test]
+    fn oauth_state_survives_the_wire_and_counts_as_a_value() {
+        let expiry = Some(Timestamp::new(1_800_000_000, 250_000_000).unwrap());
+        for (status, expiry, value) in [
+            (OAuthSecretStatus::PendingConsent, None, None),
+            (OAuthSecretStatus::Granted, expiry, Some("access")),
+            (OAuthSecretStatus::Refreshing, expiry, Some("access")),
+            (OAuthSecretStatus::ReauthorizationRequired, None, None),
+            (OAuthSecretStatus::Disconnected, None, Some("access")),
+        ] {
+            let secret = AgentSecret {
+                id: AgentSecretId::new(),
+                owner: AgentSecretOwner::Environment,
+                destinations: vec![],
+                environment_id: EnvironmentId::new(),
+                path: CanonicalAgentSecretPath(vec!["github".to_string()]),
+                revision: AgentSecretRevision::INITIAL,
+                secret_type: SchemaGraph::anonymous(SchemaType::string()),
+                secret_value: value.map(|value| SchemaValue::String(value.to_string())),
+                oauth: Some(oauth(status, expiry)),
+            };
+            let wire: golem_api_grpc::proto::golem::registry::AgentSecret =
+                secret.clone().try_into().unwrap();
+            let decoded = AgentSecret::try_from(wire).unwrap();
+            assert_eq!(decoded.oauth, secret.oauth);
+            assert_eq!(decoded.secret_value, secret.secret_value);
+            assert!(golem_common::model::agent_secret::AgentSecretDto::from(secret).has_value);
         }
     }
 
@@ -186,6 +312,7 @@ mod tests {
                 destinations: vec!["https://*.example.com:8443".parse().unwrap()],
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(SchemaValue::String("value".to_string())),
+                oauth: None,
             };
             let wire: golem_api_grpc::proto::golem::registry::AgentSecret =
                 secret.clone().try_into().unwrap();

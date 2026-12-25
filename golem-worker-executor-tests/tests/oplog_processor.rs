@@ -264,6 +264,7 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
             destinations: vec![],
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
             secret_value: Some(SchemaValue::String(value.into())),
+            oauth: None,
         };
         environments.set_agent_secret(secret.clone());
         secrets.insert(id, secret);
@@ -558,6 +559,7 @@ async fn processor_secret_egress_is_limited_to_the_secret_destinations(
         destinations: vec![format!("http://127.0.0.1:{}", allowed.port()).parse()?],
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(value.clone())),
+        oauth: None,
     });
     let executor = start_with_overrides(
         deps,

@@ -571,7 +571,7 @@ impl AgentSecretService {
         }
 
         let audit = DeletableRevisionAuditFields::new(auth.actor_account_id().0);
-        let mut revision = AgentSecretRevisionRecord::from_model(agent_secret, audit);
+        let mut revision = AgentSecretRevisionRecord::from_model(agent_secret, audit)?;
         if let Some(destinations) = destinations {
             revision.destinations = AgentSecretDestinations::Set(destinations);
         }
@@ -638,7 +638,7 @@ impl AgentSecretService {
 
         let stored_agent_secret = self
             .agent_secret_repo
-            .delete(AgentSecretRevisionRecord::from_model(agent_secret, audit))
+            .delete(AgentSecretRevisionRecord::from_model(agent_secret, audit)?)
             .await
             .map_err(|err| match err {
                 AgentSecretRepoError::ConcurrentModification => {

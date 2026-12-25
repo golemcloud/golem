@@ -1079,6 +1079,11 @@ async fn oauth_secret_redefinition_races_with_ended_grants(deps: &Deps) {
 }
 
 #[test]
+async fn oauth_secret_reads_carry_the_oauth_state(deps: &Deps) {
+    crate::repo::oauth_secret::secret_reads_carry_the_oauth_state(deps).await;
+}
+
+#[test]
 async fn oauth_secret_deleted_environment_keeps_the_grant(deps: &Deps) {
     crate::repo::oauth_secret::deleted_environment_keeps_the_grant(deps).await;
 }

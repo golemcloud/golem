@@ -802,6 +802,7 @@ mod tests {
             revision: AgentSecretRevision::INITIAL,
             secret_type: SchemaGraph::anonymous(inner),
             secret_value: Some(value),
+            oauth: None,
         }
     }
 

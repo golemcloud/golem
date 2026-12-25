@@ -47,8 +47,8 @@
 mod catalog;
 mod descriptor;
 pub use catalog::{
-    ConfigCatalog, ConfigCatalogEntry, ConfigCatalogKind, ConfigDeclaration, OAuthDefinition,
-    ResourceInitializer, SecretDeclaration, SecretDefinition, SecretSelector,
+    ConfigCatalog, ConfigCatalogEntry, ConfigCatalogKind, ConfigDeclaration, ResourceInitializer,
+    SecretDeclaration, SecretDefinition,
 };
 pub use descriptor::ConfigDescriptorKind;
 

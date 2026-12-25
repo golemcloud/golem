@@ -21,12 +21,13 @@
 use super::agent_secret::DbAgentSecretRepo;
 use super::model::agent_secrets::{
     AgentSecretCreationRecord, AgentSecretDestinations, AgentSecretExtRevisionRecord,
-    AgentSecretRepoError, AgentSecretRevisionData, AgentSecretRevisionRecord,
+    AgentSecretOAuthColumns, AgentSecretRepoError, AgentSecretRevisionData,
+    AgentSecretRevisionRecord,
 };
 use super::model::audit::DeletableRevisionAuditFields;
 use super::model::oauth_secret::{
     OAuthSecretConsent, OAuthSecretConsentClaim, OAuthSecretGrant, OAuthSecretRefreshClaim,
-    OAuthSecretState, OAuthSecretStatus, OAuthSecretToken,
+    OAuthSecretState, OAuthSecretToken,
 };
 use super::registry_change::{
     DbRegistryChangeRepo, NewRegistryChangeEvent, RequiresNotificationSignal, RequiresSignalExt,
@@ -34,7 +35,7 @@ use super::registry_change::{
 use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
 use futures::FutureExt;
-use golem_common::schema::config::OAuthDefinition;
+use golem_common::model::agent_secret::OAuthDefinition;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
@@ -172,7 +173,7 @@ impl TryFrom<StateRow> for OAuthSecretState {
         Ok(Self {
             definition: row.definition.0,
             definition_id: row.definition_id,
-            status: OAuthSecretStatus::parse(&row.status)?,
+            status: row.status.parse().map_err(anyhow::Error::from)?,
             generation: row.generation,
             access_expires_at: row.access_expires_at.map(SqlDateTime::into_utc),
             refresh_claimed_at: row.refresh_claimed_at.map(SqlDateTime::into_utc),
@@ -235,6 +236,23 @@ impl DbOAuthSecretRepo<PostgresPool> {
             )
             .await?;
         Ok(cleared.is_some())
+    }
+
+    pub(crate) async fn columns_in_tx(
+        tx: &mut PoolLabelledTransaction<PostgresPool>,
+        agent_secret_id: Uuid,
+    ) -> RepoResult<AgentSecretOAuthColumns> {
+        let columns: Option<AgentSecretOAuthColumns> = tx
+            .fetch_optional_as(
+                sqlx::query_as(indoc! {"
+                    SELECT definition AS oauth_definition, status AS oauth_status,
+                        access_expires_at AS oauth_access_expires_at
+                    FROM agent_secret_oauth WHERE agent_secret_id = $1
+                "})
+                .bind(agent_secret_id),
+            )
+            .await?;
+        Ok(columns.unwrap_or_default())
     }
 
     async fn current_revision(
@@ -314,7 +332,7 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
         self.db_pool
             .with_tx_err(METRICS_SVC_NAME, "create", |tx| {
                 async move {
-                    let secret =
+                    let mut secret =
                         DbAgentSecretRepo::<PostgresPool>::create_within_transaction(tx, record)
                             .await?;
                     tx.execute(
@@ -329,6 +347,7 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
                         .bind(Uuid::new_v4()),
                     )
                     .await?;
+                    secret.oauth = Self::columns_in_tx(tx, secret.revision.agent_secret_id).await?;
                     Ok(secret)
                 }
                 .boxed()
@@ -346,7 +365,7 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
         self.db_pool
             .with_tx_err(METRICS_SVC_NAME, "redefine", |tx| {
                 async move {
-                    let secret =
+                    let mut secret =
                         DbAgentSecretRepo::<PostgresPool>::update_within_transaction(tx, revision)
                             .await?;
                     let id = secret.revision.agent_secret_id;
@@ -364,6 +383,7 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
                         .bind(Json(definition)),
                     )
                     .await?;
+                    secret.oauth = Self::columns_in_tx(tx, id).await?;
                     Ok(secret)
                 }
                 .boxed()

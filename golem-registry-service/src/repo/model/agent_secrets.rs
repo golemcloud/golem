@@ -18,14 +18,14 @@ use golem_common::error_forwarding;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
-    SecretDestination,
+    OAuthDefinition, SecretDestination,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentFingerprint, AgentId};
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_value::SchemaValue;
-use golem_service_base::model::agent_secret::AgentSecret;
+use golem_service_base::model::agent_secret::{AgentSecret, AgentSecretOAuth};
 use golem_service_base::repo::Blob;
 use golem_service_base::repo::RepoError;
 use golem_service_base::repo::SqlDateTime;
@@ -254,20 +254,29 @@ pub struct AgentSecretRevisionRecord {
 }
 
 impl AgentSecretRevisionRecord {
-    pub fn from_model(value: AgentSecret, audit: DeletableRevisionAuditFields) -> Self {
-        Self {
+    pub fn from_model(
+        value: AgentSecret,
+        audit: DeletableRevisionAuditFields,
+    ) -> anyhow::Result<Self> {
+        let data = match (value.oauth, value.secret_value) {
+            (None, secret_value) => AgentSecretRevisionData::Value(secret_value),
+            (Some(_), None) => AgentSecretRevisionData::OAuthPending,
+            (Some(_), Some(SchemaValue::String(token))) => {
+                AgentSecretRevisionData::OAuthToken(token)
+            }
+            (Some(_), Some(_)) => anyhow::bail!("the value of an OAuth secret is not a string"),
+        };
+        Ok(Self {
             agent_secret_id: value.id.0,
             revision_id: value.revision.into(),
-            agent_secret_revision_data: Blob::new(AgentSecretRevisionData::Value(
-                value.secret_value,
-            )),
+            agent_secret_revision_data: Blob::new(data),
             destinations: if audit.deleted {
                 AgentSecretDestinations::Set(vec![])
             } else {
                 AgentSecretDestinations::Copy
             },
             audit,
-        }
+        })
     }
 
     pub fn delete(
@@ -297,7 +306,34 @@ pub struct AgentSecretExtRevisionRecord {
     pub entity_created_at: SqlDateTime,
 
     #[sqlx(flatten)]
+    pub oauth: AgentSecretOAuthColumns,
+
+    #[sqlx(flatten)]
     pub revision: AgentSecretRevisionRecord,
+}
+
+/// The current state of an OAuth-backed secret. Every column is empty for other secrets.
+#[derive(FromRow, Debug, Clone, Default, PartialEq)]
+pub struct AgentSecretOAuthColumns {
+    pub oauth_definition: Option<Json<OAuthDefinition>>,
+    pub oauth_status: Option<String>,
+    pub oauth_access_expires_at: Option<SqlDateTime>,
+}
+
+impl TryFrom<AgentSecretOAuthColumns> for Option<AgentSecretOAuth> {
+    type Error = anyhow::Error;
+
+    fn try_from(columns: AgentSecretOAuthColumns) -> Result<Self, Self::Error> {
+        let (Some(definition), Some(status)) = (columns.oauth_definition, columns.oauth_status)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AgentSecretOAuth {
+            definition: definition.0,
+            status: status.parse()?,
+            access_expires_at: columns.oauth_access_expires_at.map(SqlDateTime::into_utc),
+        }))
+    }
 }
 
 #[derive(FromRow, Debug, Clone, PartialEq)]
@@ -333,6 +369,7 @@ impl TryFrom<AgentSecretExtRevisionRecord> for AgentSecret {
                 .agent_secret_revision_data
                 .into_value()
                 .into_secret_value(),
+            oauth: value.oauth.try_into()?,
         })
     }
 }
