@@ -1281,6 +1281,20 @@ pub trait Oplog: Any + Debug + Send + Sync {
             .map_or(retention::OplogRetention::FULL, |inner| inner.retention())
     }
 
+    /// Resolve the selected payload from folded status only while its record is retained.
+    fn retained_snapshot(
+        &self,
+        agent_id: &AgentId,
+        status: &AgentStatusRecord,
+        index: OplogIndex,
+    ) -> Result<Option<(OplogPayload<Vec<u8>>, String)>, UnreadableOplog> {
+        self.retention().check_agent_from(agent_id, index)?;
+        Ok(status
+            .history
+            .snapshot_payload(index)
+            .map(|(data, mime)| (data.clone(), mime.to_owned())))
+    }
+
     /// Returns the inner oplog wrapped by this implementation, if any.
     /// Wrapper oplogs should override this to enable generic traversal of the
     /// oplog composition chain (used by `downcast_oplog`).

@@ -2370,19 +2370,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
         snapshot_index: OplogIndex,
     ) -> Result<(), WorkerExecutorError> {
-        self.oplog
-            .retention()
-            .check_agent_from(&self.agent_id(), snapshot_index)?;
-        let (payload, _) = status
-            .history
-            .snapshot_payload(snapshot_index)
+        let (payload, _) = self
+            .oplog
+            .retained_snapshot(&self.agent_id(), status, snapshot_index)?
             .ok_or_else(|| {
                 WorkerExecutorError::runtime(format!(
                     "Expected snapshot payload at oplog index {snapshot_index}"
                 ))
             })?;
         self.oplog
-            .download_payload(payload.clone())
+            .download_payload(payload)
             .await
             .map_err(WorkerExecutorError::runtime)?;
         Ok(())

@@ -1940,14 +1940,12 @@ impl TestWorkerExecutor {
         Ok(())
     }
 
-    pub fn return_non_snapshot_after_oplog_reads(
-        &self,
-        agent_id: &AgentId,
-        oplog_index: OplogIndex,
-        reads_to_skip: usize,
-    ) {
+    pub fn omit_snapshot_once(&self, agent_id: &AgentId, index: OplogIndex) {
         self.additional_test_deps
-            .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
+            .omitted_snapshots
+            .lock()
+            .unwrap()
+            .insert((*agent_id, index));
     }
 
     /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
@@ -8040,14 +8038,31 @@ impl Oplog for TestOplog {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }
+        self.oplog.read(permit, oplog_index).await
+    }
+
+    fn retained_snapshot(
+        &self,
+        agent_id: &AgentId,
+        status: &AgentStatusRecord,
+        oplog_index: OplogIndex,
+    ) -> Result<Option<(OplogPayload<Vec<u8>>, String)>, UnreadableOplog> {
+        let Some((mut data, mime)) = self
+            .oplog
+            .retained_snapshot(agent_id, status, oplog_index)?
+        else {
+            return Ok(None);
+        };
         if self
             .additional_test_deps
-            .take_non_snapshot_oplog_read(&self.owned_agent_id.agent_id, oplog_index)
+            .omitted_snapshots
+            .lock()
+            .unwrap()
+            .remove(&(*agent_id, oplog_index))
         {
-            return Ok(OplogEntry::grow_memory(0));
+            return Ok(None);
         }
-        let mut entry = self.oplog.read(permit, oplog_index).await?;
-        if matches!(entry, OplogEntry::Snapshot { .. }) {
+        if status.history.snapshots.contains_key(&oplog_index) {
             self.additional_test_deps
                 .record_oplog_call(&self.owned_agent_id, "read_automatic_snapshot");
         }
@@ -8057,9 +8072,8 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .get(&(self.owned_agent_id.agent_id, oplog_index))
-            && let OplogEntry::Snapshot { data, .. } = &mut entry
         {
-            *data = OplogPayload::External {
+            data = OplogPayload::External {
                 payload_id: payload_id.clone(),
                 md5_hash: Vec::new(),
                 cached: None,
@@ -8072,19 +8086,9 @@ impl Oplog for TestOplog {
             .unwrap()
             .contains(&(self.owned_agent_id.agent_id, oplog_index))
         {
-            match &mut entry {
-                OplogEntry::Snapshot { data, .. } => {
-                    *data = OplogPayload::Inline(Box::new(Vec::new()))
-                }
-                OplogEntry::PendingUpdate {
-                    description:
-                        golem_common::model::oplog::UpdateDescription::SnapshotBased { payload, .. },
-                    ..
-                } => *payload = OplogPayload::Inline(Box::new(Vec::new())),
-                _ => panic!("{oplog_index} is not a snapshot"),
-            }
+            data = OplogPayload::Inline(Box::new(Vec::new()));
         }
-        Ok(entry)
+        Ok(Some((data, mime)))
     }
 
     async fn read_exact(
@@ -8723,7 +8727,7 @@ pub struct AdditionalTestDeps {
         Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::mpsc::UnboundedSender<usize>>>>,
     snapshot_download_failures: Arc<std::sync::Mutex<SnapshotDownloadFailures>>,
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
-    non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
+    omitted_snapshots: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
@@ -8826,7 +8830,7 @@ impl AdditionalTestDeps {
             runtime_disposal_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             snapshot_download_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            omitted_snapshots: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
@@ -9540,34 +9544,6 @@ impl AdditionalTestDeps {
             .get(agent_id)
             .copied()
             .unwrap_or_default()
-    }
-
-    fn return_non_snapshot_after_oplog_reads(
-        &self,
-        agent_id: AgentId,
-        oplog_index: OplogIndex,
-        reads_to_skip: usize,
-    ) {
-        self.non_snapshot_oplog_reads
-            .lock()
-            .unwrap()
-            .insert((agent_id, oplog_index), reads_to_skip);
-    }
-
-    fn take_non_snapshot_oplog_read(&self, agent_id: &AgentId, oplog_index: OplogIndex) -> bool {
-        let key = (*agent_id, oplog_index);
-        let mut reads = self.non_snapshot_oplog_reads.lock().unwrap();
-        match reads.get_mut(&key) {
-            Some(0) => {
-                reads.remove(&key);
-                true
-            }
-            Some(reads_to_skip) => {
-                *reads_to_skip -= 1;
-                false
-            }
-            None => false,
-        }
     }
 
     /// Stores the executor's `ActiveAgents` registry on first call. Subsequent
