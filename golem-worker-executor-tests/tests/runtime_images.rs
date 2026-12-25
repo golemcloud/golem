@@ -32,7 +32,8 @@ use golem_common::model::agent::SnapshotKind;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     AgentError, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageBase, SnapshotState,
+    PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageBase, RuntimeImageOpenEntries,
+    SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
@@ -332,6 +333,17 @@ async fn wait_for_full_image_and_link(
             |oplog| image_records(oplog).len() == 2,
         )
         .await?;
+    for entry in &oplog {
+        if let PublicOplogEntry::Snapshot(params) = &entry.entry
+            && let PublicSnapshotState::RuntimeImage(image) = &params.state
+        {
+            assert_eq!(
+                image.open_entries,
+                RuntimeImageOpenEntries::default(),
+                "nothing is open at an image of an idle agent"
+            );
+        }
+    }
     let images = image_records(&oplog);
     assert_eq!(
         images.iter().map(|(_, link)| *link).collect::<Vec<_>>(),
@@ -981,6 +993,7 @@ async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_be
                     digest: Box::new(golem_common::model::diff::Hash::new(blake3::hash(
                         b"other bytes",
                     ))),
+                    open_entries: Box::default(),
                 },
                 active_cards,
                 wallet_generation,

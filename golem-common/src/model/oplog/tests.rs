@@ -68,8 +68,8 @@ use crate::model::oplog::{
     PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome, PublicSpanStarted,
     PublicToolInvocationOperation, PublicTypedAgentConfigEntry, PublicUpdateDescription,
     QueuedCardEvent, RawSnapshotData, RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink,
-    SaveSnapshotParameters, SnapshotBasedUpdateParameters, SnapshotState, StringAttributeValue,
-    UpdateDescription, UpdateFailureClass,
+    RuntimeImageOpenEntries, SaveSnapshotParameters, SnapshotBasedUpdateParameters, SnapshotState,
+    StringAttributeValue, UpdateDescription, UpdateFailureClass,
 };
 use crate::model::regions::OplogRegion;
 use crate::model::{
@@ -3320,6 +3320,13 @@ fn runtime_image_binding() -> RuntimeImageBinding {
     }
 }
 
+fn runtime_image_open_entries() -> RuntimeImageOpenEntries {
+    RuntimeImageOpenEntries {
+        invocations: vec![OplogIndex::from_u64(5), OplogIndex::from_u64(9)],
+        calls: vec![OplogIndex::from_u64(12)],
+    }
+}
+
 #[test]
 fn raw_runtime_image_snapshots_roundtrip_through_binary_and_protobuf() {
     for base in [
@@ -3339,6 +3346,7 @@ fn raw_runtime_image_snapshots_roundtrip_through_binary_and_protobuf() {
                 base,
                 binding: Box::new(runtime_image_binding()),
                 digest: Box::new(crate::base_model::diff::Hash::new(blake3::hash(&[9, 8, 7]))),
+                open_entries: Box::new(runtime_image_open_entries()),
             },
             active_cards: Vec::new(),
             wallet_generation: 2,
@@ -3370,6 +3378,7 @@ fn public_runtime_image_snapshot_roundtrips_and_has_no_raw_form() {
             }),
             size: 4096,
             digest: crate::base_model::diff::Hash::new(blake3::hash(b"image bytes")),
+            open_entries: runtime_image_open_entries(),
         }),
         filesystem_snapshot: None,
         bootstrap: None,
@@ -3383,6 +3392,10 @@ fn public_runtime_image_snapshot_roundtrips_and_has_no_raw_form() {
     assert_eq!(
         json["state"]["digest"],
         blake3::hash(b"image bytes").to_hex().as_str()
+    );
+    assert_eq!(
+        json["state"]["openEntries"],
+        serde_json::json!({ "invocations": [5, 9], "calls": [12] })
     );
     assert_eq!(
         serde_json::from_value::<PublicOplogEntry>(json).unwrap(),

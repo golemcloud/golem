@@ -982,7 +982,11 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
               ),
               base = js.Dynamic.literal(tag = "link", `val` = js.BigInt("18446744073709551615")),
               size = js.BigInt("4096"),
-              digest = new Uint8Array(js.Array[Short](4, 255))
+              digest = new Uint8Array(js.Array[Short](4, 255)),
+              openEntries = js.Dynamic.literal(
+                invocations = js.Array(js.BigInt("5"), js.BigInt("18446744073709551615")),
+                calls = js.Array(js.BigInt("12"))
+              )
             )
           )
         )
@@ -996,6 +1000,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         image.base == RuntimeImageBase.Link(BigInt("18446744073709551615")),
         image.size == BigInt(4096),
         image.digest.toList == List[Byte](4, -1),
+        image.openEntries ==
+          RuntimeImageOpenEntries(List(BigInt(5), BigInt("18446744073709551615")), List(BigInt(12))),
         parsed.filesystemSnapshot.isEmpty
       )
     },
@@ -1014,7 +1020,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
               ),
               base = js.Dynamic.literal(tag = "full"),
               size = js.BigInt("10"),
-              digest = new Uint8Array(js.Array[Short](1))
+              digest = new Uint8Array(js.Array[Short](1)),
+              openEntries = js.Dynamic.literal(invocations = js.Array[js.BigInt](), calls = js.Array[js.BigInt]())
             )
           )
         )

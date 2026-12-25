@@ -613,6 +613,7 @@ message RawRuntimeImage {
   RuntimeImageBase base = 3;
   RuntimeImageBinding binding = 4;
   golem.common.Hash digest = 5;
+  RuntimeImageOpenEntries open_entries = 6;
 }
 
 message RawSnapshotConfirmedParameters {

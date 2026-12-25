@@ -201,7 +201,7 @@ async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
     }
     let full = live.capture(&mut images, 10).await;
     assert_eq!(full.base, ImageBase::Full);
-    let full_pages = full.memories[0].pages.clone();
+    let full_pages = full.store().memories[0].pages.clone();
     assert_eq!(full_pages, vec![1, 3, 8, 9, 10, 11, 12, 13, 14, 15]);
 
     // A link stores the pages that differ from the full image, including a grown page.
@@ -213,13 +213,13 @@ async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
         base: OplogIndex::from_u64(10),
     };
     assert_eq!(first_link.base, on_full);
-    assert_eq!(first_link.memories[0].pages, vec![5, 17]);
+    assert_eq!(first_link.store().memories[0].pages, vec![5, 17]);
 
     // The next link is on the full image too, and also holds the pages of the link before it.
     live.store_word(3 * PAGE, 31).await;
     let second_link = live.capture(&mut images, 30).await;
     assert_eq!(second_link.base, on_full);
-    assert_eq!(second_link.memories[0].pages, vec![3, 5, 17]);
+    assert_eq!(second_link.store().memories[0].pages, vec![3, 5, 17]);
     // After two links the next image is full again.
     live.store_word(5 * PAGE, 51).await;
     let next = live.capture(&mut images, 40).await;
@@ -254,7 +254,7 @@ async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
     let link = fresh.capture_with(&mut restored, 50, 3).await;
     assert_eq!(link.base, on_full);
     assert_eq!(link.links, 3);
-    assert_eq!(link.memories[0].pages, vec![3, 5, 7, 17]);
+    assert_eq!(link.store().memories[0].pages, vec![3, 5, 7, 17]);
     fresh.store_word(9 * PAGE, 90).await;
     let full_again = fresh.capture_with(&mut restored, 60, 3).await;
     assert_eq!(full_again.base, ImageBase::Full);
@@ -292,7 +292,10 @@ async fn a_link_as_large_as_its_full_image_makes_the_next_image_full() {
     }
     let large = live.capture_with(&mut images, 3, u32::MAX).await;
     assert_eq!(large.base, on_full);
-    assert_eq!(large.memories[0].pages, (6..16).collect::<Vec<u32>>());
+    assert_eq!(
+        large.store().memories[0].pages,
+        (6..16).collect::<Vec<u32>>()
+    );
     live.store_word(PAGE, 1).await;
     assert_eq!(
         live.capture_with(&mut images, 4, u32::MAX).await.base,
@@ -403,7 +406,7 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
         .unwrap();
     // The declined captures changed nothing, so this image is still the first full image.
     assert_eq!(pending.image.base, ImageBase::Full);
-    let pages = pending.image.memories[0].pages.clone();
+    let pages = pending.image.store().memories[0].pages.clone();
     assert_eq!(pages, vec![2, 5, 6]);
     // After the encoding, the grant holds what the image holds and the pages it adds to the bases.
     let resident = (pending.image.held_bytes().unwrap() + pages.len() * PAGE) as u64;
@@ -489,9 +492,10 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
         .await
         .unwrap();
     // The first reservation is made before the state is copied, and covers the copy.
-    let heap = pending.image.gc_heap.as_ref().unwrap();
+    let heap = pending.image.store().gc_heap.as_ref().unwrap();
     let tables: usize = pending
         .image
+        .store()
         .tables
         .iter()
         .map(|table| table.entries.capacity() * std::mem::size_of::<Option<FuncRef>>())
@@ -550,13 +554,14 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
     // A restore takes the pages and the copy of the GC heap that it hands to Wasmtime.
     let pages: usize = chain[0]
         .1
+        .store()
         .memories
         .iter()
         .map(|delta| delta.pages.len())
         .sum();
     assert_eq!(
         restore_bytes(&chain),
-        (2 * pages * PAGE + chain[0].1.gc_heap.as_ref().unwrap().bytes.len()) as u64
+        (2 * pages * PAGE + chain[0].1.store().gc_heap.as_ref().unwrap().bytes.len()) as u64
     );
     let mut fresh = Agent::start(&engine, &component).await;
     let mut restored = fresh.images();

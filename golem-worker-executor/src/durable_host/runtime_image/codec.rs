@@ -22,6 +22,8 @@
 //! Globals, tables, dropped segments, the GC heap, the handle tables and the agent-wide host
 //! state are small and are stored whole in every image. An image names what it may restore into
 //! ([`ImageBinding`]); anything else is a miss.
+//!
+//! An image holds a list of Stores ([`StoreImage`]). It has exactly one, the agent's own.
 
 use desert_rust::{BinaryCodec, BinaryDeserializer, BinaryInput, DeserializationContext, Options};
 use golem_common::base_model::diff::Hash;
@@ -36,7 +38,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -492,6 +494,14 @@ pub struct RuntimeImage {
     /// The ordinal of a link among the links on its full image, counting from 1, or 0 for a
     /// full image. A restore takes the count of links on the full image from it.
     pub links: u32,
+    /// The Stores of the agent: exactly one, which [`RuntimeImage::decode`] checks.
+    pub stores: Vec<StoreImage>,
+    pub host_state: HostState,
+}
+
+/// The state of one Store: of its component instance and of the host resources it holds.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct StoreImage {
     pub memories: Vec<MemoryDelta>,
     pub globals: Vec<GlobalImage>,
     pub tables: Vec<TableImage>,
@@ -499,28 +509,11 @@ pub struct RuntimeImage {
     pub gc_heap: Option<GcHeapImage>,
     pub handles: Vec<InstanceHandles>,
     pub host_resources: Vec<HostResourceRecord>,
-    pub host_state: HostState,
 }
 
-impl RuntimeImage {
-    /// The bytes of the image, in a buffer of exactly their length: [`Self::held_bytes`] as a
-    /// little-endian `u64`, which a reader reserves before it decodes the rest, and the image.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        let held = self.held_bytes()? as u64;
-        let mut bytes = Vec::with_capacity(self.serialized_len()?);
-        bytes.extend_from_slice(&held.to_le_bytes());
-        desert_rust::serialize(self, bytes).map_err(|error| EncodeError(error.to_string()))
-    }
-
-    /// The length of [`Self::to_bytes`], counted without writing the bytes.
-    pub fn serialized_len(&self) -> Result<usize, EncodeError> {
-        Ok(8 + desert_rust::serialized_size(self)
-            .map_err(|error| EncodeError(error.to_string()))?)
-    }
-
-    /// The bytes that the buffers of the image hold, by their capacity. The host state is counted
-    /// by [`retry_policy_mutation_bytes`].
-    pub fn held_bytes(&self) -> Result<usize, EncodeError> {
+impl StoreImage {
+    /// The bytes that the buffers of the Store hold, by their capacity.
+    fn held_bytes(&self) -> Result<usize, EncodeError> {
         use std::mem::size_of;
         let capacity = |len: usize, element: usize| len * element;
         let memories: usize = self
@@ -557,7 +550,6 @@ impl RuntimeImage {
                     + capacity(record.depends.capacity(), size_of::<u32>())
             })
             .sum();
-        let host_state = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?;
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())
             + capacity(self.globals.capacity(), size_of::<GlobalImage>())
@@ -575,8 +567,43 @@ impl RuntimeImage {
             + capacity(
                 self.host_resources.capacity(),
                 size_of::<HostResourceRecord>(),
-            )
-            + host_state)
+            ))
+    }
+}
+
+impl RuntimeImage {
+    /// The image of the agent's own Store.
+    pub fn store(&self) -> &StoreImage {
+        &self.stores[0]
+    }
+
+    pub fn store_mut(&mut self) -> &mut StoreImage {
+        &mut self.stores[0]
+    }
+
+    /// The bytes of the image, in a buffer of exactly their length: [`Self::held_bytes`] as a
+    /// little-endian `u64`, which a reader reserves before it decodes the rest, and the image.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        let held = self.held_bytes()? as u64;
+        let mut bytes = Vec::with_capacity(self.serialized_len()?);
+        bytes.extend_from_slice(&held.to_le_bytes());
+        desert_rust::serialize(self, bytes).map_err(|error| EncodeError(error.to_string()))
+    }
+
+    /// The length of [`Self::to_bytes`], counted without writing the bytes.
+    pub fn serialized_len(&self) -> Result<usize, EncodeError> {
+        Ok(8 + desert_rust::serialized_size(self)
+            .map_err(|error| EncodeError(error.to_string()))?)
+    }
+
+    /// The bytes that the buffers of the image hold, by their capacity. The host state is counted
+    /// by [`retry_policy_mutation_bytes`].
+    pub fn held_bytes(&self) -> Result<usize, EncodeError> {
+        let mut held = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?;
+        for store in &self.stores {
+            held += store.held_bytes()?;
+        }
+        Ok(held)
     }
 
     /// The digest the `Snapshot` entry records for the image bytes.
@@ -616,11 +643,18 @@ impl RuntimeImage {
                 found: Box::new(image.binding),
             });
         }
+        if image.stores.len() != 1 {
+            return Err(ImageMiss::Shape(format!(
+                "the image holds {} Stores, not one",
+                image.stores.len()
+            )));
+        }
         Ok(image)
     }
 
     fn memory_keys(&self) -> Result<Vec<(u32, u32)>, ImageMiss> {
         let mut keys: Vec<(u32, u32)> = self
+            .store()
             .memories
             .iter()
             .map(|delta| (delta.instance, delta.index))
@@ -700,7 +734,7 @@ pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
             }
         }
         let mut total: u64 = 0;
-        for delta in &image.memories {
+        for delta in &image.store().memories {
             total = total
                 .checked_add(delta.check()? as u64)
                 .filter(|total| *total <= max_bytes)
@@ -713,7 +747,7 @@ pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
     }
 
     let mut memories = Vec::with_capacity(keys.len());
-    for delta in &first.memories {
+    for delta in &first.store().memories {
         let base = fresh(delta.instance, delta.index).ok_or_else(|| {
             ImageMiss::Shape(format!(
                 "instance {} has no memory {}",
@@ -733,7 +767,7 @@ pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
         memories.push(((delta.instance, delta.index), base, full, memory));
     }
     for (_, link) in links {
-        for delta in &link.memories {
+        for delta in &link.store().memories {
             let (_, base, _, memory) = memories
                 .iter_mut()
                 .find(|(key, _, _, _)| *key == (delta.instance, delta.index))

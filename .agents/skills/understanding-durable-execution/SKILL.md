@@ -3909,8 +3909,12 @@ the replay of an ephemeral agent needs, and that replay then fails.
 A `Snapshot` record has a `state` of one of two kinds (`SnapshotState`): `Application`, the
 bytes and MIME type that `save-snapshot` returned, or `RuntimeImage`, an image of the Wasm runtime
 state in the payload with its size, a `base` (`Full`, or `Link` to an earlier image), a `binding`
-(component revision, Wasm hash, image format version) and the BLAKE3 `digest` of the bytes. The
-public oplog shows an image without its bytes. An agent type declares the kind of its periodic
+(component revision, Wasm hash, image format version), the BLAKE3 `digest` of the bytes and the
+`open_entries`: the indexes of the earlier entries that were still open, split into the
+`AgentInvocationStarted` entries of running invocations and the entries of calls in flight. They are
+in the record so that a start knows what to replay before it reads the image. Only idle agents are
+imaged, so both lists are empty. The payload holds a list of Stores (`codec::StoreImage`) with
+exactly one, the agent's own. The public oplog shows an image without its bytes. An agent type declares the kind of its periodic
 snapshots in `enabled-snapshotting.kind`. Every SDK writes a concrete kind: a declared one, or
 `Application` when the user wrote custom save and load hooks and `RuntimeImage` otherwise. `None`
 takes the executor's `default_snapshot_kind` (`RuntimeImage`), resolved per agent by

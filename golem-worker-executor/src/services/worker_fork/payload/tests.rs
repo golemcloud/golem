@@ -354,6 +354,7 @@ async fn visits_every_stream_payload_and_snapshot_update() {
                     format_version: 1,
                 }),
                 digest: Box::new(golem_common::model::diff::Hash::empty()),
+                open_entries: Box::default(),
             },
             active_cards: Vec::new(),
             wallet_generation: 0,

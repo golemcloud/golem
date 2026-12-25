@@ -26,7 +26,7 @@
 use super::codec::Decline;
 use super::codec::{
     ENCODE_SLACK, HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE, RuntimeImage,
-    apply_chain,
+    StoreImage, apply_chain,
 };
 use super::memory::{InitialPlan, MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
@@ -120,6 +120,7 @@ impl PendingImage {
         let base = match self.image.base {
             ImageBase::Full => self
                 .image
+                .store()
                 .memories
                 .iter()
                 .map(|delta| delta.pages.len() * PAGE)
@@ -176,7 +177,12 @@ impl PendingImage {
 /// The compressed page bytes of `image`, which decide when a link has grown as large as its full
 /// image.
 fn page_bytes(image: &RuntimeImage) -> usize {
-    image.memories.iter().map(|delta| delta.xored.len()).sum()
+    image
+        .store()
+        .memories
+        .iter()
+        .map(|delta| delta.xored.len())
+        .sum()
 }
 
 /// A restore that succeeded: the host handles the instance held before, which the caller
@@ -355,13 +361,15 @@ impl AgentImages {
                 binding,
                 base,
                 links,
-                memories,
-                globals: captured.globals,
-                tables: captured.tables,
-                dropped_segments: captured.dropped_segments,
-                gc_heap: captured.gc_heap,
-                handles: captured.handles,
-                host_resources: Vec::new(),
+                stores: vec![StoreImage {
+                    memories,
+                    globals: captured.globals,
+                    tables: captured.tables,
+                    dropped_segments: captured.dropped_segments,
+                    gc_heap: captured.gc_heap,
+                    handles: captured.handles,
+                    host_resources: Vec::new(),
+                }],
                 host_state: HostState::default(),
             },
             host_handles: captured.host_handles,
@@ -389,7 +397,7 @@ impl AgentImages {
                 let mut bases = self.initial.clone();
                 for (position, memory_index, memory) in memories(store, instance) {
                     let delta =
-                        pending.image.memories.iter().find(|delta| {
+                        pending.image.store().memories.iter().find(|delta| {
                             (delta.instance, delta.index) == (position, memory_index)
                         });
                     if let (Some(delta), Some(base)) =
@@ -492,11 +500,11 @@ impl AgentImages {
                 store,
                 instance,
                 &StateImage {
-                    globals: &last.globals,
-                    tables: &last.tables,
-                    dropped_segments: &last.dropped_segments,
-                    gc_heap: last.gc_heap.as_ref(),
-                    handles: &last.handles,
+                    globals: &last.store().globals,
+                    tables: &last.store().tables,
+                    dropped_segments: &last.store().dropped_segments,
+                    gc_heap: last.store().gc_heap.as_ref(),
+                    handles: &last.store().handles,
                 },
                 host_reps,
             )
@@ -533,13 +541,18 @@ impl AgentImages {
 /// image's GC heap that the restore hands to Wasmtime.
 pub fn restore_bytes(chain: &[(OplogIndex, RuntimeImage)]) -> u64 {
     let pages = |image: &RuntimeImage| -> usize {
-        image.memories.iter().map(|delta| delta.pages.len()).sum()
+        image
+            .store()
+            .memories
+            .iter()
+            .map(|delta| delta.pages.len())
+            .sum()
     };
     let full = chain.first().map_or(0, |(_, image)| pages(image));
     let all: usize = chain.iter().map(|(_, image)| pages(image)).sum();
     let gc_heap = chain
         .last()
-        .and_then(|(_, image)| image.gc_heap.as_ref())
+        .and_then(|(_, image)| image.store().gc_heap.as_ref())
         .map_or(0, |heap| heap.bytes.len());
     ((full + all) * PAGE + gc_heap) as u64
 }

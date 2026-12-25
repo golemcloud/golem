@@ -290,6 +290,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     // A recreation decodes its record beside the payload. The resource it makes is then held in
     // the resource table like any resource of the agent.
     let record_bytes: u64 = last
+        .store()
         .host_resources
         .iter()
         .map(|record| record.payload.len() as u64)
@@ -299,13 +300,16 @@ async fn restore_with<Ctx: WorkerCtx>(
             "the executor has no memory for the {record_bytes} bytes of the host resource records"
         ))
     })?;
-    let image_handles =
-        super::state::image_host_handles(&mut store.as_context_mut(), instance, &last.handles)
-            .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
+    let image_handles = super::state::image_host_handles(
+        &mut store.as_context_mut(),
+        instance,
+        &last.store().handles,
+    )
+    .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
     let host_reps = recipes::recreate(
         store.as_context_mut().data_mut().durable_ctx_mut(),
         &recipes,
-        &last.host_resources,
+        &last.store().host_resources,
         &image_handles,
     )
     .await
@@ -413,6 +417,7 @@ async fn read_chain<Ctx: WorkerCtx>(
                     base,
                     binding: entry_binding,
                     digest,
+                    open_entries: _,
                 },
             ..
         } = entry

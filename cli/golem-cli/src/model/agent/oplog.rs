@@ -17,6 +17,7 @@ use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use golem_common::model::OplogIndex;
 use golem_common::model::Timestamp;
 use golem_common::model::caller::{PublicCaller, PublicPrincipal};
 use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
@@ -1896,8 +1897,25 @@ fn render_snapshot_state_lines(pad: &str, state: &PublicSnapshotState) -> Vec<St
             ),
             format!("{pad}size:              ({} bytes)", image.size),
             format!("{pad}digest:            {}", format_id(&image.digest)),
+            format!(
+                "{pad}open invocations:  {}",
+                format_open_entries(&image.open_entries.invocations)
+            ),
+            format!(
+                "{pad}open call entries: {}",
+                format_open_entries(&image.open_entries.calls)
+            ),
         ],
     }
+}
+
+/// The number of open entries of a runtime image and their indexes.
+fn format_open_entries(indexes: &[OplogIndex]) -> String {
+    if indexes.is_empty() {
+        return "none".to_string();
+    }
+    let ids: Vec<String> = indexes.iter().map(format_id).collect();
+    format!("{} ({})", indexes.len(), ids.join(", "))
 }
 
 fn render_snapshot_data_lines(pad: &str, snapshot: &PublicSnapshotData) -> Vec<String> {
@@ -2025,7 +2043,8 @@ mod tests {
         AgentInitializationParameters, AgentMethodInvocationParameters, HostRequestSecretReveal,
         HostResponseSecretRevealed, LoadSnapshotParameters, ManualUpdateParameters,
         ProcessOplogEntriesParameters, PublicAgentEntity, PublicAgentEntityKind,
-        PublicEntityInvocationContext, PublicToolInvocationOperation, RawSnapshotData,
+        PublicEntityInvocationContext, PublicRuntimeImage, PublicToolInvocationOperation,
+        RawSnapshotData, RuntimeImageBinding, RuntimeImageOpenEntries,
     };
     use golem_common::schema::{
         IntoTypedSchemaValue, NamedFieldType, PermissionCardSpec, PermissionCardValuePayload,
@@ -2037,6 +2056,44 @@ mod tests {
 
     fn timestamp() -> Timestamp {
         Timestamp::from(0)
+    }
+
+    #[test]
+    fn a_runtime_image_lists_its_open_entries() {
+        let open_lines = |open_entries| {
+            let hash = golem_common::model::diff::Hash::empty();
+            render_snapshot_state_lines(
+                "",
+                &PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+                    binding: RuntimeImageBinding {
+                        component_revision: ComponentRevision::INITIAL,
+                        wasm_hash: hash,
+                        format_version: 1,
+                    },
+                    base: RuntimeImageBase::Full(Empty {}),
+                    size: 1,
+                    digest: hash,
+                    open_entries,
+                }),
+            )
+            .into_iter()
+            .filter_map(|line| {
+                let line = strip_ansi_escapes::strip_str(line);
+                line.strip_prefix("open ").map(str::to_string)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            open_lines(RuntimeImageOpenEntries::default()),
+            ["invocations:  none", "call entries: none"]
+        );
+        assert_eq!(
+            open_lines(RuntimeImageOpenEntries {
+                invocations: vec![OplogIndex::from_u64(5), OplogIndex::from_u64(9)],
+                calls: vec![OplogIndex::from_u64(12)],
+            }),
+            ["invocations:  2 (5, 9)", "call entries: 1 (12)"]
+        );
     }
 
     fn bob(claims: Option<golem_common::model::caller::PublicClaims>) -> PublicPrincipal {

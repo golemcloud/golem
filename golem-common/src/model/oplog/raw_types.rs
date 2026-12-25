@@ -725,6 +725,9 @@ pub enum SnapshotState {
         /// The BLAKE3 hash of the image bytes in the payload. A restore checks the downloaded
         /// bytes against it before it trusts them. Boxed for the same reason as `binding`.
         digest: Box<crate::base_model::diff::Hash>,
+        /// The earlier entries that were still open at the image. Boxed for the same reason as
+        /// `binding`.
+        open_entries: Box<crate::base_model::oplog::RuntimeImageOpenEntries>,
     },
 }
 

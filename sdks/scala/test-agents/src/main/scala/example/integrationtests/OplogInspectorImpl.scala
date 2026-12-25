@@ -179,7 +179,7 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.RolledBackRemoteTransaction(p)                                  => s"ROLLED_BACK_TX @ $ts begin=${p.beginIndex}"
       case OplogApi.OplogEntry.Snapshot(t, OplogApi.SnapshotState.Application(data, mime), fs) =>
         s"SNAPSHOT @ ${t.seconds}s ${data.length}B mime=$mime fs=${fs.getOrElse("none")}"
-      case OplogApi.OplogEntry.Snapshot(t, OplogApi.SnapshotState.RuntimeImage(_, base, size, _), fs) =>
+      case OplogApi.OplogEntry.Snapshot(t, OplogApi.SnapshotState.RuntimeImage(_, base, size, _, _), fs) =>
         s"SNAPSHOT @ ${t.seconds}s runtime-image ${size}B base=$base fs=${fs.getOrElse("none")}"
       case OplogApi.OplogEntry.SnapshotConfirmed(t, fs)               => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
       case OplogApi.OplogEntry.PeriodicSnapshotRejections(t, indexes) =>

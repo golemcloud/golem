@@ -25972,11 +25972,17 @@ components:
           description: The BLAKE3 hash of the image bytes in the payload.
           type: string
           format: hash
+        openEntries:
+          description: The earlier entries that were still open at the image.
+          allOf:
+          - $ref: '#/components/schemas/RuntimeImageOpenEntries'
+          - description: The earlier entries that were still open at the image.
       required:
       - binding
       - base
       - size
       - digest
+      - openEntries
     PublicSnapshotAssistedUpdateDetails:
       title: PublicSnapshotAssistedUpdateDetails
       type: object
@@ -26449,6 +26455,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          nullable: true
+          type: string
+          format: uuid
       required:
       - environmentId
       - resourceName
@@ -27013,6 +27023,31 @@ components:
           format: uint64
       required:
       - base
+    RuntimeImageOpenEntries:
+      title: RuntimeImageOpenEntries
+      description: |-
+        The entries before a runtime image that were still open when it was taken. The record holds
+        them so that they can be read without the image. Both lists are empty for an image of an idle
+        agent.
+      type: object
+      properties:
+        invocations:
+          description: The `AgentInvocationStarted` entry of each invocation in flight, in ascending order.
+          type: array
+          items:
+            type: integer
+            format: uint64
+        calls:
+          description: |-
+            The entries of the durable calls in flight that the guest had not received, in ascending
+            order.
+          type: array
+          items:
+            type: integer
+            format: uint64
+      required:
+      - invocations
+      - calls
     SaveSnapshotParameters:
       title: SaveSnapshotParameters
       type: object

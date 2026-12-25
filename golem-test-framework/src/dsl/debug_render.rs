@@ -515,6 +515,7 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                     let _ = writeln!(result, "{pad}binding:           {:?}", image.binding);
                     let _ = writeln!(result, "{pad}size:              {}", image.size);
                     let _ = writeln!(result, "{pad}digest:            {}", image.digest);
+                    let _ = writeln!(result, "{pad}open entries:      {:?}", image.open_entries);
                 }
                 PublicSnapshotState::Application(application) => match &application.data {
                     PublicSnapshotData::Raw(data) => {

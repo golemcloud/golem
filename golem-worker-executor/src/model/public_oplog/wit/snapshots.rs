@@ -233,6 +233,34 @@ fn runtime_image_base_from_wit(base: oplog::RuntimeImageBase) -> RuntimeImageBas
     }
 }
 
+pub(super) fn runtime_image_open_entries_to_wit(
+    open_entries: RuntimeImageOpenEntries,
+) -> oplog::RuntimeImageOpenEntries {
+    oplog::RuntimeImageOpenEntries {
+        invocations: open_entries
+            .invocations
+            .into_iter()
+            .map(u64::from)
+            .collect(),
+        calls: open_entries.calls.into_iter().map(u64::from).collect(),
+    }
+}
+
+fn runtime_image_open_entries_from_wit(
+    open_entries: oplog::RuntimeImageOpenEntries,
+) -> RuntimeImageOpenEntries {
+    let indexes = |indexes: Vec<u64>| {
+        indexes
+            .into_iter()
+            .map(golem_common::model::OplogIndex::from_u64)
+            .collect()
+    };
+    RuntimeImageOpenEntries {
+        invocations: indexes(open_entries.invocations),
+        calls: indexes(open_entries.calls),
+    }
+}
+
 pub(super) fn raw_snapshot_state_to_wit(
     state: SnapshotState,
 ) -> Result<oplog::RawSnapshotState, String> {
@@ -249,12 +277,14 @@ pub(super) fn raw_snapshot_state_to_wit(
             base,
             binding,
             digest,
+            open_entries,
         } => oplog::RawSnapshotState::RuntimeImage(oplog::RawRuntimeImage {
             payload: oplog_payload_to_wit(payload)?,
             size,
             base: runtime_image_base_to_wit(base),
             binding: runtime_image_binding_to_wit(*binding),
             digest: hash_to_wit(*digest),
+            open_entries: runtime_image_open_entries_to_wit(*open_entries),
         }),
     })
 }
@@ -273,6 +303,7 @@ pub(super) fn raw_snapshot_state_from_wit(
             base: runtime_image_base_from_wit(image.base),
             binding: Box::new(runtime_image_binding_from_wit(image.binding)?),
             digest: Box::new(hash_from_wit(&image.digest, "runtime image digest")?),
+            open_entries: Box::new(runtime_image_open_entries_from_wit(image.open_entries)),
         },
     })
 }

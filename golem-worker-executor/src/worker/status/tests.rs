@@ -11187,6 +11187,7 @@ fn update_fields_record_the_kind_of_each_snapshot_entry_and_the_base_of_a_link()
                 format_version: 1,
             }),
             digest: Box::new(golem_common::model::diff::Hash::new(blake3::hash(&[1, 2]))),
+            open_entries: Box::default(),
         },
         active_cards: Vec::new(),
         wallet_generation: 0,
