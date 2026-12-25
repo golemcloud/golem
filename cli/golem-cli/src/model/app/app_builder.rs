@@ -582,6 +582,16 @@ impl AppBuilder {
                     let unique_key = UniqueSourceCheckedEntityKey::Agent(agent_type_name.clone());
                     if self.add_entity_source(unique_key, &app.source) {
                         self.record_selectable_presets(agent_properties.presets.keys());
+                        Self::validate_reserved_file_targets(
+                            validation,
+                            &agent_type_name.0,
+                            agent_properties.files.iter().chain(
+                                agent_properties
+                                    .presets
+                                    .values()
+                                    .filter_map(|preset| preset.files.as_ref()),
+                            ),
+                        );
                         self.agents.insert(
                             agent_type_name,
                             WithSource::new(app.source.clone(), agent_properties),
@@ -653,6 +663,16 @@ impl AppBuilder {
 
                     if is_first_source {
                         self.record_selectable_presets(declaration.presets.keys());
+                        Self::validate_reserved_file_targets(
+                            validation,
+                            tool_name.as_str(),
+                            declaration.files.iter().chain(
+                                declaration
+                                    .presets
+                                    .values()
+                                    .filter_map(|preset| preset.files.as_ref()),
+                            ),
+                        );
                         self.tool_declarations.insert(
                             tool_name,
                             WithSource::new(app.source.clone(), declaration),
@@ -1729,6 +1749,24 @@ impl AppBuilder {
                 "Multiple initial component files map to the same target path: {}",
                 duplicate_targets.into_iter().join(", ")
             ));
+        }
+    }
+
+    // Manifest-time check of the files that an agent type or a tool declares itself. The registry
+    // checks the final files, including those from components, templates and directory sources.
+    fn validate_reserved_file_targets<'a>(
+        validation: &mut ValidationBuilder,
+        owner: &str,
+        files: impl Iterator<Item = &'a Vec<app_raw::InitialComponentFile>>,
+    ) {
+        for file in files.flatten() {
+            if file.target_path.is_in_config_directory_of(owner) {
+                validation.add_error(format!(
+                    "{} cannot have the initial file {}: Golem supplies the files in /etc/{owner}",
+                    owner.log_color_highlight(),
+                    file.target_path.to_string().log_color_error_highlight(),
+                ));
+            }
         }
     }
 

@@ -67,6 +67,13 @@ impl CanonicalFilePath {
     pub fn extend(&mut self, path: &str) -> Result<(), String> {
         self.0.push_checked(path).map_err(|e| e.to_string())
     }
+
+    /// Whether the path is `/etc/<owner>`, or lies below it. Golem supplies the files there, so an
+    /// agent type or a tool cannot have its own initial files in the directory with its name.
+    pub fn is_in_config_directory_of(&self, owner: &str) -> bool {
+        self.0
+            .starts_with(Utf8UnixPathBuf::from("/etc").join(owner))
+    }
 }
 
 impl Serialize for CanonicalFilePath {

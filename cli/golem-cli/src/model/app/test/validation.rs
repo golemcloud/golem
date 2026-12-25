@@ -305,6 +305,48 @@ fn component_files_reject_duplicate_target_paths() {
 }
 
 #[test]
+fn an_agent_and_a_tool_cannot_declare_files_in_their_config_directory() {
+    let errors = load_app_errors(indoc! { r#"
+        app: hello-app
+
+        environments:
+          local:
+            server: local
+
+        components:
+          app:main:
+            componentWasm: dummy-component.wasm
+
+        agents:
+          Counter:
+            files:
+              - sourcePath: a.txt
+                targetPath: /etc/CounterX/a.txt
+            presets:
+              special:
+                files:
+                  - sourcePath: b.txt
+                    targetPath: /data/../etc/Counter/b.txt
+
+        tools:
+          grep:
+            files:
+              - sourcePath: c.txt
+                targetPath: /etc/grep
+              - sourcePath: d.txt
+                targetPath: /etc/Counter/d.txt
+    "# });
+
+    assert_eq!(errors.len(), 2, "unexpected errors: {errors:?}");
+    for path in ["/etc/Counter/b.txt", "/etc/grep"] {
+        assert!(
+            errors.iter().any(|error| error.contains(path)),
+            "{path}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn test_agent_resolution_fails_on_unknown_template() {
     let source = indoc! { r#"
         app: hello-app

@@ -3335,6 +3335,91 @@ fn compile_tools_checks_original_release_integrity_for_aliases() {
 }
 
 #[test]
+fn an_agent_and_a_tool_cannot_have_initial_files_in_their_config_directory() {
+    use golem_common::model::component_metadata::AgentTypeProvisionConfig;
+
+    let files = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|path| InitialAgentFile {
+                content_hash: AgentFileContentHash(diff::Hash::empty()),
+                path: AgentFilePath::from_abs_str(path).unwrap(),
+                permissions: AgentFilePermissions::ReadOnly,
+                size: 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (agent_name, agent) = test_registered_agent_type("AgentA");
+    let tool_name = ToolName::try_from("grep").unwrap();
+    let mut component = test_tool_component(
+        "component",
+        BTreeMap::from([(
+            tool_name.clone(),
+            ToolDeploymentMetadata {
+                definition: test_tool(tool_name.as_str()),
+                configuration: ToolDeclarationConfig {
+                    provision: ToolProvisionConfig {
+                        files: files(&["/etc/grep/a", "/etc/grepx/a", "/etc/AgentA/a", "/grep/a"]),
+                        ..ToolProvisionConfig::default()
+                    },
+                    ..test_tool_configuration(ToolBindingInput::default())
+                },
+                components: BTreeSet::new(),
+                agents: BTreeSet::from([agent_name.clone()]),
+            },
+        )]),
+    );
+    component.metadata = component.metadata.with_provision_configs(BTreeMap::from([(
+        agent_name.clone(),
+        AgentTypeProvisionConfig {
+            files: files(&["/etc/AgentA", "/etc/AgentAB/b", "/etc/grep/b", "/etc/b"]),
+            env: BTreeMap::new(),
+            config: Default::default(),
+            plugins: vec![],
+            initial_permissions: golem_common::model::card::PolymorphicCard {
+                card_id: golem_common::model::card::CardId::new(),
+                parent_ids: vec![],
+                lower_positive: vec![],
+                lower_negative: vec![],
+                upper_positive: vec![],
+                upper_negative: vec![],
+                created_at: jiff::Timestamp::now(),
+                expires_at: None,
+                system_card: false,
+            },
+        },
+    )]));
+    let context = DeploymentContext {
+        environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
+        components: BTreeMap::from([(component.component_name.clone(), component)]),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::new(),
+        registered_agent_types: HashMap::from([(agent_name, agent)]),
+    };
+    let mut errors = Vec::new();
+    context.validate_agent_initial_files(&mut errors);
+    context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut Vec::new(),
+    );
+    let refused = errors
+        .iter()
+        .map(|error| match error {
+            DeployValidationError::ReservedInitialFilePath { owner, path } => {
+                (owner.as_str(), path.as_abs_str())
+            }
+            other => panic!("unexpected error: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        refused,
+        [("AgentA", "/etc/AgentA"), ("grep", "/etc/grep/a")]
+    );
+}
+
+#[test]
 fn compile_tools_enforces_filesystem_requirements_for_every_source_and_owner() {
     #[derive(Clone, Copy, Debug)]
     enum Source {
