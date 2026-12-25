@@ -896,6 +896,11 @@ run_privileged_test \
 run_privileged_test \
   lib \
   "${lib_test_binary}" \
+  filesystem::sandbox::host_adapter::sandbox_provisioning::managed::tests::managed_xfs_scratch_of_a_tool_counts_against_the_limits_of_the_agent_until_its_removal
+
+run_privileged_test \
+  lib \
+  "${lib_test_binary}" \
   filesystem::sandbox::host_adapter::tree_copy::tests::native::xfs::managed_xfs_copy_contents_shares_extents_and_charges_no_agent_quota
 
 run_privileged_test \
@@ -932,6 +937,11 @@ run_privileged_test \
   integration \
   "${integration_test_binary}" \
   wasi::linux::p2_p3_quota_classification_on_managed_xfs
+
+run_privileged_test \
+  integration \
+  "${integration_test_binary}" \
+  tool_streaming::private_directories::managed_xfs_scratch_of_overlapping_tools_shares_the_quota_of_the_agent
 
 run_privileged_test \
   integration \

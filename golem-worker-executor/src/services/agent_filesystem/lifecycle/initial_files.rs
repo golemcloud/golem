@@ -1355,6 +1355,8 @@ async fn holds_golems_file<Adapter: SandboxFilesystemAdapter>(
         {
             return Ok(false);
         }
+        // The view of a tool puts something else there.
+        Err(error) if error.view_refusal().is_some() => return Ok(false),
         Err(error) => return Err(error),
     };
     match initial_files::initial_file_match(declared, installed, &attributes) {

@@ -711,6 +711,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.filesystem_generation_handle = generation_handle;
     }
 
+    /// Whether the code of this Store has a filesystem: that of the agent, or, for a tool without
+    /// access to the files of the agent, its private directories.
+    pub(crate) fn has_filesystem(&self) -> bool {
+        self.filesystem == FilesystemCapability::Capable
+            || self.filesystem_generation_handle.tool_view().is_some()
+    }
+
     pub(crate) fn filesystem_preopen(&self) -> AgentDescriptor {
         self.filesystem_preopen
             .as_ref()

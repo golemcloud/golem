@@ -81,6 +81,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// by the `env:read` authority, and then the env overlay of the entity invocation that runs
     /// in this Store. The overlay comes from the invocation's starter, not from the owner, so it
     /// is not filtered; it never replaces a Golem variable. The primary Store has no overlay.
+    /// Last, a tool gets the variables that name its private directories, whatever the owner's
+    /// environment and its `env:read` authority hold.
     fn build_filtered_environment(&self) -> wasmtime::Result<FilteredEnvironment> {
         if matches!(
             self.owner_context(),
@@ -89,9 +91,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // A standalone declaration has no hosting agent environment to borrow. Its
             // environment is the provisioning pinned when the invocation was accepted.
             let mut environment = self.build_unfiltered_environment()?;
-            if let Some(scope) = self.entity_invocation_scope() {
-                AgentConfig::apply_env_overlay(&mut environment, scope.env_overlay());
-            }
+            self.apply_entity_environment(&mut environment);
             return Ok((environment, Vec::new()));
         }
         let owner = agent_owner(self)?;
@@ -121,10 +121,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .zip(&decisions)
             .filter_map(|((name, value, _), (_, allowed))| allowed.then_some((name, value)))
             .collect();
-        if let Some(scope) = self.entity_invocation_scope() {
-            AgentConfig::apply_env_overlay(&mut filtered, scope.env_overlay());
-        }
+        self.apply_entity_environment(&mut filtered);
         Ok((filtered, decisions))
+    }
+
+    fn apply_entity_environment(&self, environment: &mut Vec<(String, String)>) {
+        if let Some(scope) = self.entity_invocation_scope() {
+            AgentConfig::apply_env_overlay(environment, scope.env_overlay());
+        }
+        if let Some(view) = self.filesystem_generation_handle.tool_view() {
+            let variables = view.environment();
+            environment.retain(|(name, _)| variables.iter().all(|(own, _)| own != name));
+            environment.extend(variables.map(|(name, value)| (name.to_string(), value)));
+        }
     }
 
     fn load_recorded_environment_request(

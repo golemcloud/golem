@@ -2731,6 +2731,28 @@ impl TestWorkerExecutor {
         handle
     }
 
+    /// Pauses at the next filesystem ordering point append, committing the retained prefix first.
+    /// In after-append mode the ordering point is committed too, so a crash at the pause keeps it;
+    /// in before-append mode it never reaches the oplog.
+    pub async fn gate_next_filesystem_ordering_point_append(
+        &self,
+        agent_id: &AgentId,
+        after_append: bool,
+    ) -> AgentInitializationEnqueueGateHandle {
+        let handle = self
+            .additional_test_deps
+            .gate_next_append(*agent_id, |entry| {
+                matches!(entry, OplogEntry::FilesystemOrderingPoint { .. })
+            })
+            .await;
+        handle
+            .gate
+            .after_append
+            .store(after_append, Ordering::SeqCst);
+        handle.gate.commit_prefix.store(true, Ordering::SeqCst);
+        handle
+    }
+
     /// Pauses at the next update outcome append, committing the retained prefix first. In
     /// after-append mode the outcome is committed too, so a crash at the pause keeps it; in
     /// before-append mode it never reaches the oplog.
@@ -4680,78 +4702,23 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
         self.head(ctx, format!("{uri}/after")).await
     }
 
+    /// The outcome of the descriptor checks on a file of the agent, and then on one in `TMPDIR`.
     async fn filesystem_rights(
         &self,
         ctx: &mut NativeTestContext,
     ) -> golem_native_tool::HostResult<String> {
-        use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
-
-        let path = "native-rights.txt";
-        match ctx
-            .open_file(
-                path,
-                NativeFileOptions {
-                    read: true,
-                    write: true,
-                    create: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(mut file) => {
-                file.write_at(0, bytes::Bytes::from_static(b"rights-17"))
-                    .await?;
-            }
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<WorkerExecutorError>(),
-                    Some(WorkerExecutorError::PermissionDenied { .. })
-                ) =>
-            {
-                return Ok("denied".into());
-            }
-            Err(error) => return Err(error),
-        }
-        let read_only = ctx
-            .open_file(
-                path,
-                NativeFileOptions {
-                    read: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        match read_only.write_via_stream(None).await {
-            Err(error) => {
-                anyhow::ensure!(matches!(
-                    error.downcast_ref::<ErrorCode>(),
-                    Some(ErrorCode::NotPermitted)
-                ))
-            }
-            Ok(_) => anyhow::bail!("read-only descriptor accepted a write"),
-        }
-        let write_only = ctx
-            .open_file(
-                path,
-                NativeFileOptions {
-                    write: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        match write_only.read_via_stream(0).await {
-            Err(error) => {
-                anyhow::ensure!(matches!(
-                    error.downcast_ref::<ErrorCode>(),
-                    Some(ErrorCode::NotPermitted)
-                ))
-            }
-            Ok(_) => anyhow::bail!("write-only descriptor accepted a read"),
-        }
-        let mut reader = read_only.read_via_stream(0).await?;
-        anyhow::ensure!(reader.read(100).await? == "rights-17");
-        Ok("descriptor-rights-enforced".into())
+        let environment = ctx.get_environment().await?;
+        let (_, scratch) = environment
+            .iter()
+            .find(|(name, _)| name == "TMPDIR")
+            .ok_or_else(|| anyhow!("TMPDIR is not set"))?;
+        let scratch = scratch.trim_start_matches('/');
+        let file = "native-rights.txt";
+        Ok(format!(
+            "{};{}",
+            check_descriptor_rights(ctx, file).await?,
+            check_descriptor_rights(ctx, &format!("{scratch}{file}")).await?
+        ))
     }
 
     async fn head(
@@ -4893,6 +4860,77 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
             .push((live, observed.clone(), nonce));
         Ok(observed)
     }
+}
+
+/// Checks that a descriptor of the new file `path` allows only what its open asked for. Gives
+/// `read-only` when the filesystem refuses to create the file. The type of that error is private to
+/// the executor, so its text tells it.
+async fn check_descriptor_rights(
+    ctx: &NativeTestContext,
+    path: &str,
+) -> golem_native_tool::HostResult<&'static str> {
+    use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
+
+    match ctx
+        .open_file(
+            path,
+            NativeFileOptions {
+                read: true,
+                write: true,
+                create: true,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(mut file) => {
+            file.write_at(0, bytes::Bytes::from_static(b"rights-17"))
+                .await?;
+        }
+        Err(error) if error.to_string() == "filesystem directory lacks mutation capability" => {
+            return Ok("read-only");
+        }
+        Err(error) => return Err(error),
+    }
+    let read_only = ctx
+        .open_file(
+            path,
+            NativeFileOptions {
+                read: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    match read_only.write_via_stream(None).await {
+        Err(error) => {
+            anyhow::ensure!(matches!(
+                error.downcast_ref::<ErrorCode>(),
+                Some(ErrorCode::NotPermitted)
+            ))
+        }
+        Ok(_) => anyhow::bail!("read-only descriptor accepted a write"),
+    }
+    let write_only = ctx
+        .open_file(
+            path,
+            NativeFileOptions {
+                write: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    match write_only.read_via_stream(0).await {
+        Err(error) => {
+            anyhow::ensure!(matches!(
+                error.downcast_ref::<ErrorCode>(),
+                Some(ErrorCode::NotPermitted)
+            ))
+        }
+        Ok(_) => anyhow::bail!("write-only descriptor accepted a read"),
+    }
+    let mut reader = read_only.read_via_stream(0).await?;
+    anyhow::ensure!(reader.read(100).await? == "rights-17");
+    Ok("descriptor-rights-enforced")
 }
 
 #[golem_native_tool::tool_definition(version = "1.0.0")]

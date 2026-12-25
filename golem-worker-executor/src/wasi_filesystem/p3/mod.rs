@@ -57,7 +57,6 @@ use crate::workerctx::WorkerCtx;
 use bytes::{Bytes, BytesMut};
 use golem_common::model::InterruptKind;
 use golem_common::model::card::{FilesystemVerb, PermissionTarget};
-use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::oplog::host_functions::{
     FilesystemPermissionCheck, P3FilesystemTypesDescriptorAppendViaStream,
     P3FilesystemTypesDescriptorStat, P3FilesystemTypesDescriptorStatAt,
@@ -122,7 +121,7 @@ impl<Ctx: WorkerCtx> preopens::Host for DurableP3View<'_, Ctx> {
     fn get_directories(&mut self) -> wasmtime::Result<Vec<(Resource<Descriptor>, String)>> {
         observe_function_call(&*self.0, "filesystem::preopens", "get-directories");
         let ctx = self.0.durable_ctx_mut();
-        if ctx.filesystem_capability() == FilesystemCapability::Incapable {
+        if !ctx.has_filesystem() {
             return Ok(Vec::new());
         }
         let preopen = ctx.filesystem_preopen();

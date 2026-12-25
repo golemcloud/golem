@@ -198,6 +198,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 }
 
 impl FilesystemOrder {
+    /// The order for an effect that the owner of an entity runs outside every Store.
+    pub(crate) fn outside_stores(
+        oplog: Arc<dyn Oplog>,
+        replay_state: ReplayState,
+        generation_handle: FilesystemGenerationHandle,
+    ) -> Self {
+        Self {
+            runtime: None,
+            release: EffectRelease::InStoreHoldingCall,
+            oplog,
+            replay_state,
+            generation_handle,
+        }
+    }
+
     /// Runs `effect` at the ordering point `point` of the filesystem call whose `Start` is
     /// `anchor`.
     ///
@@ -225,6 +240,11 @@ impl FilesystemOrder {
             self.await_guest_block().await;
         }
         let place = self.place(anchor, point, history).await?;
+        // The effect task can still fail to start, but its ordering point is then in the history.
+        // The removal of the private directories of the tool must not depend on which happens.
+        if let Some(view) = self.generation_handle.tool_view() {
+            view.record_effect();
+        }
         let order = self.generation_handle.effect_order();
         let task = match place {
             PointPlace::Recorded(barrier) => tokio::spawn(async move {
@@ -299,6 +319,10 @@ impl FilesystemOrder {
                 .await?
             {
                 OrderingPointReplay::Recorded(barrier) => PointPlace::Recorded(barrier),
+                // A never-live fork replays, and then ends. It appends nothing to its history.
+                OrderingPointReplay::Live if self.replay_state.is_never_live() => {
+                    PointPlace::Unpersisted
+                }
                 OrderingPointReplay::Live => live(),
             },
         })
@@ -338,7 +362,8 @@ enum PointPlace {
     },
     /// At its recorded marker, which the cursor consumed and holds until the point is reached.
     Recorded(ReplayDeliveryBarrier),
-    /// In a call that durability does not record: nothing is appended or consumed.
+    /// In a call that durability does not record, or after the history of a never-live fork:
+    /// nothing is appended or consumed.
     Unpersisted,
 }
 

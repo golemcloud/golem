@@ -13,10 +13,19 @@
 // limitations under the License.
 
 use super::*;
+use crate::filesystem::sandbox::ViewRefusal;
 
 fn p3_agent_storage_error(error: FilesystemStorageError) -> FilesystemError {
     if error.is_sandbox_escape() {
         return types::ErrorCode::Access.into();
+    }
+    if let Some(refusal) = error.view_refusal() {
+        return match refusal {
+            ViewRefusal::ReadOnly => types::ErrorCode::ReadOnly,
+            ViewRefusal::Busy => types::ErrorCode::Busy,
+            ViewRefusal::LeavesScratch => types::ErrorCode::NotPermitted,
+        }
+        .into();
     }
     match error.io_error() {
         Some(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {

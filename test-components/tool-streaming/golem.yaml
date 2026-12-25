@@ -58,6 +58,8 @@ tools:
     component: golem-it:tool-streaming-rust-provider
   artifact:
     component: golem-it:tool-streaming-rust-provider
+  file-probe:
+    component: golem-it:tool-streaming-rust-provider
   middleware-probe:
     component: golem-it:tool-streaming-rust-provider
   permissions:
