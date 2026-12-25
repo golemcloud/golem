@@ -110,6 +110,7 @@ impl ProducerMetadataRow {
             | (Key::Coordinate(_), Row::Coordinate(_))
             | (Key::SessionPage(_), Row::SessionPage(_))
             | (Key::Session(_), Row::Session(_))
+            | (Key::Result(_), Row::Result(..))
             | (Key::Batch(..), Row::Batch(_))
             | (Key::ConsumerHead(..), Row::ConsumerHead(_))
             | (Key::ActiveAttachmentCount(..), Row::ActiveAttachmentCount(_))
@@ -490,8 +491,10 @@ impl Projection<'_> {
             &author.agent_id,
             fingerprint,
         ) {
-            if let ProducerMetadataKey::Stream(stream) = key {
-                self.stream(stream).await?;
+            match key {
+                ProducerMetadataKey::Stream(stream) => self.stream(stream).await?,
+                ProducerMetadataKey::Result(_) => self.load(key).await?,
+                _ => {}
             }
         }
         if let Some(session) = crate::worker::stream_session_record_key(
@@ -612,11 +615,13 @@ pub(crate) async fn project_producer_metadata(
         match entry {
             OplogEntry::AgentInvocationReturned {
                 invocation_id,
-                result,
+                method_name,
+                component_revision,
+                result: payload,
                 ..
             } => {
                 let result = oplog
-                    .download_payload(owner, mode, result.clone())
+                    .download_payload(owner, mode, payload.clone())
                     .await
                     .map_err(|error| payload_error(*index, error))?;
                 let session = StreamRegistrationInvocation::Local(*invocation_id).qualify(
@@ -650,14 +655,23 @@ pub(crate) async fn project_producer_metadata(
                         projection.stream(stream).await?;
                     }
                 }
-                if projection
+                projection
+                    .load(ProducerMetadataKey::Result(session.clone()))
+                    .await?;
+                projection
                     .index
-                    .invocation_results
-                    .insert(session.clone(), *index)
-                    .is_some()
-                {
-                    return Err("invocation returned more than once".into());
-                }
+                    .index_result(
+                        session.clone(),
+                        *index,
+                        ResultEvidence::Returned {
+                            invocation_id: *invocation_id,
+                            method_name: method_name.clone(),
+                            component_revision: *component_revision,
+                            result: payload.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
                 projection
                     .index
                     .apply_returned_bindings(&session, &result.stream_bindings)
@@ -776,11 +790,11 @@ pub(crate) async fn project_producer_metadata(
             }
             OplogEntry::StreamSession {
                 entity_parent_start_index,
-                record,
+                record: payload,
                 ..
             } => {
                 let record = oplog
-                    .download_payload(owner, mode, record.clone())
+                    .download_payload(owner, mode, payload.clone())
                     .await
                     .map_err(|error| payload_error(*index, error))?;
                 if let Some(original_index) = record.reobserves() {
@@ -838,13 +852,18 @@ pub(crate) async fn project_producer_metadata(
                         fingerprint,
                     )
                     .map_err(|error| error.to_string())?;
-                projection.index.apply_result_offset(
-                    *index,
-                    &record,
-                    owner.environment_id,
-                    &owner.agent_id,
-                    fingerprint,
-                );
+                if let StreamSessionRecord::RemoteResult(remote) = &record {
+                    let key = remote.session_key.qualify(
+                        owner.environment_id,
+                        &owner.agent_id,
+                        fingerprint,
+                    );
+                    projection
+                        .index
+                        .index_result(key, *index, ResultEvidence::Remote(payload.clone()))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
                 if let StreamSessionRecord::ExternalProducerState(value) = &record {
                     projection.index.apply_external_producer_state(value);
                 }

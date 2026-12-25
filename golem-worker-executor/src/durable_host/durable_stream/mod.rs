@@ -23,6 +23,7 @@ mod mutation;
 mod probe;
 mod publication;
 mod registration;
+mod result;
 mod routing;
 mod session;
 mod session_state;
@@ -43,6 +44,7 @@ pub use probe::{
 };
 use publication::CommittedEventRetention;
 pub use registration::{ResultStreamRegistration, StreamResultRead};
+use result::{IndexedResult, ResultEvidence, ResultSpool};
 pub use routing::{RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl};
 pub use session_state::{
     CancellationWork, RecoveredMappings, RecoveryTopology, ResultMaterializationState,
@@ -696,7 +698,8 @@ struct ProducerStreamIndex {
     session_consumer_streams: HashMap<StreamSessionKey, HashSet<LocalStreamReaderId>>,
     session_entity_parent_start_indices: HashMap<StreamSessionKey, Option<OplogIndex>>,
     open_session_streams: HashMap<StreamSessionKey, HashSet<StreamId>>,
-    invocation_results: HashMap<StreamSessionKey, OplogIndex>,
+    invocation_results: HashMap<StreamSessionKey, IndexedResult>,
+    result_spool: Option<Arc<ResultSpool>>,
     finished_sessions: HashSet<StreamSessionKey>,
     attachments: HashMap<(AttachmentId, StreamId, EnvironmentId, AgentId), IndexedStreamAttachment>,
     active_attachments_by_session_stream: HashMap<(StreamSessionKey, StreamId), u64>,
@@ -1014,6 +1017,7 @@ impl DurableStreamStore {
                 .map_err(StreamStoreError::from)?;
         let retention = oplog.retention();
         let mut index = ProducerStreamIndex::retained_by(*producer, retention);
+        index.result_spool = Some(Arc::default());
         let mut pending_nested_registrations = Vec::new();
         let mut covered = OplogIndex::NONE;
         while let Some(chunk) = retention.chunk(covered.next(), current_index, 1024) {
@@ -1026,37 +1030,41 @@ impl DurableStreamStore {
                 match entry {
                     OplogEntry::AgentInvocationReturned {
                         invocation_id,
+                        method_name,
+                        component_revision,
                         result,
                         ..
                     } => {
-                        let result =
-                            oplog
-                                .download_payload_classified(result)
-                                .await
-                                .map_err(|error| {
-                                    UnreadableOplog::of_payload(
-                                        producer,
-                                        "invocation result",
-                                        oplog_index,
-                                        error,
-                                    )
-                                })?;
+                        let value = oplog
+                            .download_payload_classified(result.clone())
+                            .await
+                            .map_err(|error| {
+                                UnreadableOplog::of_payload(
+                                    producer,
+                                    "invocation result",
+                                    oplog_index,
+                                    error,
+                                )
+                            })?;
                         let session = StreamRegistrationInvocation::Local(invocation_id).qualify(
                             environment_id,
                             producer,
                             producer_fingerprint,
                         );
                         index.apply_session_attribution(&session, None)?;
-                        if index
-                            .invocation_results
-                            .insert(session.clone(), oplog_index)
-                            .is_some()
-                        {
-                            return Err(StreamStoreError::CorruptHistory(
-                                "invocation returned more than once".into(),
-                            ));
-                        }
-                        index.apply_returned_bindings(&session, &result.stream_bindings)?;
+                        index
+                            .index_result(
+                                session.clone(),
+                                oplog_index,
+                                ResultEvidence::Returned {
+                                    invocation_id,
+                                    method_name,
+                                    component_revision,
+                                    result,
+                                },
+                            )
+                            .await?;
+                        index.apply_returned_bindings(&session, &value.stream_bindings)?;
                     }
                     OplogEntry::StreamRegistered {
                         entity_parent_start_index,
@@ -1136,7 +1144,7 @@ impl DurableStreamStore {
                     }
                     OplogEntry::StreamSession {
                         entity_parent_start_index,
-                        record,
+                        record: payload,
                         ..
                     } => {
                         if !pending_nested_registrations.is_empty() {
@@ -1146,7 +1154,8 @@ impl DurableStreamStore {
                             ));
                         }
                         let record =
-                            download_history_record(oplog, producer, oplog_index, record).await?;
+                            download_history_record(oplog, producer, oplog_index, payload.clone())
+                                .await?;
                         Self::validate_consumer_reobservation(
                             producer,
                             oplog,
@@ -1182,13 +1191,16 @@ impl DurableStreamStore {
                             producer,
                             producer_fingerprint,
                         )?;
-                        index.apply_result_offset(
-                            oplog_index,
-                            &record,
-                            environment_id,
-                            producer,
-                            producer_fingerprint,
-                        );
+                        if let StreamSessionRecord::RemoteResult(remote) = &record {
+                            let key = remote.session_key.qualify(
+                                environment_id,
+                                producer,
+                                producer_fingerprint,
+                            );
+                            index
+                                .index_result(key, oplog_index, ResultEvidence::Remote(payload))
+                                .await?;
+                        }
                         if let StreamSessionRecord::ExternalProducerState(value) = &record {
                             index.apply_external_producer_state(value);
                         }

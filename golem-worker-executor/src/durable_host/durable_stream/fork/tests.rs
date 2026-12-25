@@ -9,8 +9,8 @@
 use super::*;
 use crate::durable_host::durable_stream::registration::{registered_stream, registration_record};
 use crate::durable_host::durable_stream::{
-    CommittedProducerStreamEventPayload, IndexedExternalProducer, ProducerRegistrationRequest,
-    RegisteredStream,
+    CommittedProducerStreamEventPayload, IndexedExternalProducer, IndexedResult,
+    ProducerRegistrationRequest, RegisteredStream, ResultEvidence,
     tests::{attachment_key, identity},
 };
 use crate::services::oplog::OplogOps;
@@ -35,6 +35,8 @@ use golem_common::model::InvocationRequestOperation;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::durable_stream::StreamSessionRemoteResultRecord;
+use golem_common::model::oplog::OplogPayload;
 use test_r::test;
 use uuid::Uuid;
 
@@ -1448,6 +1450,20 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
     assert_eq!(index.streams[&root_next.stream_id].next_sequence, 3);
 }
 
+fn remote_result(index: u64, session_key: StreamRegistrationInvocation) -> IndexedResult {
+    IndexedResult::resident(
+        OplogIndex::from_u64(index),
+        ResultEvidence::Remote(OplogPayload::Inline(Box::new(
+            StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key,
+                result: vec![17],
+                stream_mappings: vec![],
+            }),
+        ))),
+    )
+}
+
 #[test]
 fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
     let identity = identity();
@@ -1490,9 +1506,13 @@ fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
     index
         .session_entity_parent_start_indices
         .insert(output_only_source.clone(), None);
-    index
-        .invocation_results
-        .insert(output_only_source.clone(), OplogIndex::from_u64(9));
+    index.invocation_results.insert(
+        output_only_source.clone(),
+        remote_result(
+            9,
+            StreamRegistrationInvocation::Local(output_only_source.idempotency_key),
+        ),
+    );
     index.deleting = true;
     index.consumer_deleting = true;
     let first_next = continuation(&first, "fork-output-only");
@@ -1590,9 +1610,10 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
                 identity.fingerprint,
             )
             .unwrap();
-        index
-            .invocation_results
-            .insert(session.clone(), OplogIndex::from_u64(10));
+        index.invocation_results.insert(
+            session.clone(),
+            remote_result(10, session_reference.clone()),
+        );
         index
                 .apply_consumer_journal_record(
                     &StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
@@ -1737,7 +1758,10 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
             index.session_stream_counts[session],
             if session == &target { 1 } else { 2 }
         );
-        assert_eq!(index.invocation_results[session], OplogIndex::from_u64(10));
+        assert_eq!(
+            index.invocation_results[session].index,
+            OplogIndex::from_u64(10)
+        );
         assert_eq!(
             index.session_entity_parent_start_indices[session],
             (session == &target).then_some(OplogIndex::from_u64(1))

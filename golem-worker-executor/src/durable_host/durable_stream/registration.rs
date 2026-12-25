@@ -283,7 +283,10 @@ impl DurableStreamStore {
             golem_common::model::component::ComponentRevision,
         )>,
     ) -> Result<ResultStreamRegistration, StreamStoreError> {
-        let mut keys = vec![ProducerMetadataKey::Session(session_key.clone())];
+        let mut keys = vec![
+            ProducerMetadataKey::Session(session_key.clone()),
+            ProducerMetadataKey::Result(session_key.clone()),
+        ];
         for output in &outputs {
             match &output.source {
                 ProducerOutputSource::New(request) => {
@@ -325,7 +328,7 @@ impl DurableStreamStore {
                             ))
                         }))
         });
-        let result_offset = index.invocation_results.get(&session_key).copied();
+        let recorded_result = index.invocation_results.get(&session_key).cloned();
         let result_session_key = session_key.clone();
         let result_session_reference =
             StreamRegistrationInvocation::Local(session_key.idempotency_key);
@@ -382,29 +385,6 @@ impl DurableStreamStore {
         }) {
             return Err(StreamStoreError::RegistrationDivergence);
         }
-        if requests.is_empty()
-            && let Some(result_offset) = result_offset
-        {
-            let expected = make_result(outputs, Vec::new());
-            drop(index);
-            let record = self
-                .validate_result_registration(
-                    result_offset,
-                    result_session_key.idempotency_key,
-                    &expected,
-                    &invocation,
-                )
-                .await?;
-            return if record == expected {
-                Ok(ResultStreamRegistration {
-                    handles: Vec::new(),
-                    returned_value: record,
-                    oplog_index: result_offset,
-                })
-            } else {
-                Err(StreamStoreError::RegistrationDivergence)
-            };
-        }
         let existing_handles = requests
             .iter()
             .map(|request| {
@@ -417,7 +397,7 @@ impl DurableStreamStore {
             })
             .collect::<Vec<_>>();
         let mut registered_handles = Vec::new();
-        if existing_handles.iter().any(Option::is_some) {
+        if existing_handles.iter().any(Option::is_some) || existing_handles.is_empty() {
             if existing_handles.iter().any(Option::is_none) {
                 return Err(StreamStoreError::RegistrationDivergence);
             }
@@ -425,7 +405,8 @@ impl DurableStreamStore {
                 .into_iter()
                 .map(Option::unwrap)
                 .collect::<Vec<_>>();
-            if let Some(offset) = result_offset {
+            if let Some(recorded) = recorded_result {
+                let offset = recorded.index;
                 let sources = handles
                     .iter()
                     .map(|handle| {
@@ -439,26 +420,27 @@ impl DurableStreamStore {
                 drop(index);
                 let record = self
                     .validate_result_registration(
-                        offset,
+                        recorded,
                         result_session_key.idempotency_key,
                         &expected,
                         &invocation,
                     )
                     .await?;
-                if record == expected {
+                if !handles.is_empty() {
                     crate::metrics::durable_stream::record_producer_operation(
                         "register_result",
                         true,
                     );
-                    return Ok(ResultStreamRegistration {
-                        handles,
-                        returned_value: record,
-                        oplog_index: offset,
-                    });
                 }
-                return Err(StreamStoreError::RegistrationDivergence);
+                return Ok(ResultStreamRegistration {
+                    handles,
+                    returned_value: record,
+                    oplog_index: offset,
+                });
             }
             registered_handles = handles;
+        } else if recorded_result.is_some() && !invalid_existing_handle {
+            return Err(StreamStoreError::RegistrationDivergence);
         }
         // Exact committed replay preserves foreign handles without granting live authority.
         if invalid_existing_handle {
@@ -745,13 +727,26 @@ impl DurableStreamStore {
                 }
                 OplogEntry::AgentInvocationReturned {
                     invocation_id,
+                    method_name,
+                    component_revision,
                     result,
                     ..
                 } => {
-                    let value = self.download_result_payload(oplog_index, result).await?;
+                    let value = self
+                        .download_result_payload(oplog_index, result.clone())
+                        .await?;
                     index
-                        .invocation_results
-                        .insert(result_session_key.clone(), oplog_index);
+                        .index_result(
+                            result_session_key.clone(),
+                            oplog_index,
+                            ResultEvidence::Returned {
+                                invocation_id,
+                                method_name,
+                                component_revision,
+                                result,
+                            },
+                        )
+                        .await?;
                     index.apply_returned_bindings(&result_session_key, &value.stream_bindings)?;
                     if invocation_id != result_session_key.idempotency_key {
                         return Err(StreamStoreError::RegistrationDivergence);
@@ -760,12 +755,12 @@ impl DurableStreamStore {
                 }
                 OplogEntry::StreamSession {
                     entity_parent_start_index,
-                    record,
+                    record: payload,
                     ..
                 } => {
                     let record = self
                         .oplog
-                        .download_payload(record)
+                        .download_payload(payload.clone())
                         .await
                         .map_err(StreamStoreError::Oplog)?;
                     index.apply_session_references(
@@ -775,14 +770,14 @@ impl DurableStreamStore {
                         &self.producer,
                         self.producer_fingerprint,
                     )?;
-                    index.apply_result_offset(
-                        oplog_index,
-                        &record,
-                        self.environment_id,
-                        &self.producer,
-                        self.producer_fingerprint,
-                    );
                     if let StreamSessionRecord::RemoteResult(record) = record {
+                        index
+                            .index_result(
+                                self.qualify_session(&record.session_key),
+                                oplog_index,
+                                ResultEvidence::Remote(payload),
+                            )
+                            .await?;
                         invocation_returned = Some((
                             oplog_index,
                             ReturnedValue {
@@ -842,7 +837,7 @@ impl DurableStreamStore {
 
     async fn validate_result_registration(
         &self,
-        index: OplogIndex,
+        recorded: IndexedResult,
         invocation_id: InvocationId,
         expected: &ReturnedValue,
         invocation: &Option<(
@@ -850,8 +845,10 @@ impl DurableStreamStore {
             golem_common::model::component::ComponentRevision,
         )>,
     ) -> Result<ReturnedValue, StreamStoreError> {
+        let index = recorded.index;
+        let evidence = recorded.resolve().await?;
         if invocation.is_none() {
-            let OplogEntry::StreamSession { record, .. } = self.oplog.read(index).await? else {
+            let ResultEvidence::Remote(record) = evidence else {
                 return Err(StreamStoreError::RegistrationDivergence);
             };
             let StreamSessionRecord::RemoteResult(record) =
@@ -871,13 +868,12 @@ impl DurableStreamStore {
                 stream_bindings: record.stream_mappings,
             });
         }
-        let OplogEntry::AgentInvocationReturned {
+        let ResultEvidence::Returned {
             invocation_id: recorded_id,
             result,
             method_name: recorded_method,
             component_revision: recorded_revision,
-            ..
-        } = self.oplog.read(index).await?
+        } = evidence
         else {
             return Err(StreamStoreError::RegistrationDivergence);
         };

@@ -47,8 +47,9 @@ use golem_common::base_model::durable_stream::{
     StreamRecordReference, StreamRegistrationCoordinate, StreamRegistrationInvocation,
     StreamRootKind, StreamSessionExpiryPolicy, StreamSessionMapping, StreamSessionMappingRecord,
     StreamSessionMappingUpdateRecord, StreamSessionPreparedRecord, StreamSessionRecord,
-    StreamSourceKind, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
-    StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
+    StreamSessionRemoteResultRecord, StreamSourceKind, StreamTerminal, StreamTerminalAuthor,
+    StreamTerminalOrigin, StreamTopologyActivatedRecord, StreamTopologyPreparedRecord,
+    StreamValuePathStep,
 };
 use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::{AgentFingerprint, AgentId, OplogIndex};
@@ -6744,6 +6745,65 @@ async fn protocol_terminalization_closes_an_open_stream_once() {
 }
 
 #[test]
+async fn session_append_keeps_the_first_remote_result_without_rereading_entries() {
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let live = producer(oplog.clone(), &identity, None).await;
+    for byte in [17, 29] {
+        live.append_session_record(
+            None,
+            StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key: StreamRegistrationInvocation::Local(
+                    identity.invocation.idempotency_key,
+                ),
+                result: vec![byte],
+                stream_mappings: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let cold = producer(oplog.clone(), &identity, None).await;
+    let reads = oplog.point_read_count();
+    for store in [live, cold] {
+        let replay = async |byte| {
+            store
+                .register_result_streams(
+                    None,
+                    identity.invocation.clone(),
+                    vec![byte],
+                    vec![],
+                    None,
+                )
+                .await
+        };
+        assert_eq!(replay(17).await.unwrap().oplog_index, OplogIndex::INITIAL);
+        assert_eq!(
+            replay(29).await.unwrap_err(),
+            StreamStoreError::RegistrationDivergence
+        );
+        assert_eq!(
+            store
+                .register_invocation_return(
+                    None,
+                    identity.invocation.clone(),
+                    vec![17],
+                    vec![],
+                    None,
+                    None,
+                    ComponentRevision::INITIAL
+                )
+                .await
+                .unwrap_err(),
+            StreamStoreError::RegistrationDivergence
+        );
+    }
+    assert_eq!(oplog.point_read_count(), reads);
+    assert_eq!(oplog.committed_length(), 2);
+}
+
+#[test]
 async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
     use prost::Message;
     let identity = identity();
@@ -6786,6 +6846,7 @@ async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
         oplog.read(TEST_READ, returned.oplog_index).await.unwrap(),
         OplogEntry::AgentInvocationReturned { .. }
     ));
+    let reads = oplog.point_read_count();
 
     producer
         .register_invocation_return(
@@ -6840,6 +6901,7 @@ async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
             StreamStoreError::RegistrationDivergence
         );
     }
+    assert_eq!(oplog.point_read_count(), reads);
 }
 
 #[test]

@@ -654,10 +654,14 @@ impl DurableStreamStore {
             .await
             .map_err(StreamStoreError::from)?;
         for (position, key) in result_keys {
+            let (offset, OplogEntry::StreamSession { record, .. }) = &entries[position] else {
+                return Err(StreamStoreError::CorruptHistory(
+                    "expected a stream session result".into(),
+                ));
+            };
             staged
-                .invocation_results
-                .entry(key)
-                .or_insert(entries[position].0);
+                .index_result(key, *offset, ResultEvidence::Remote(record.clone()))
+                .await?;
         }
         self.commit(context).await?;
         *index = staged;

@@ -64,6 +64,7 @@ pub enum ProducerMetadataKey {
     Position(StreamId, OplogIndex),
     ExternalProducerHead(StreamSessionKey, StreamId, ExternalProducerId),
     ExternalProducerSequence(StreamSessionKey, StreamId, ExternalProducerId, u64, u64),
+    Result(StreamSessionKey),
 }
 
 impl ProducerMetadataKey {
@@ -100,7 +101,14 @@ impl ProducerMetadataKey {
         let bindings: &[StreamBindingRecord] = match record {
             StreamSessionRecord::Mapping(record) => std::slice::from_ref(&record.mapping),
             StreamSessionRecord::Prepared(record) => &record.stream_mappings,
-            StreamSessionRecord::RemoteResult(record) => &record.stream_mappings,
+            StreamSessionRecord::RemoteResult(record) => {
+                keys.push(Self::Result(record.session_key.qualify(
+                    owner_environment_id,
+                    owner,
+                    owner_fingerprint,
+                )));
+                &record.stream_mappings
+            }
             _ => &[],
         };
         keys.extend(bindings.iter().filter_map(|binding| {
@@ -208,7 +216,6 @@ pub struct ProducerSessionMetadata {
     open_streams: HashSet<StreamId>,
     consumer_streams: HashSet<LocalStreamReaderId>,
     entity_parent_start_index: Option<OplogIndex>,
-    invocation_result: Option<OplogIndex>,
     finished: bool,
 }
 
@@ -238,6 +245,7 @@ pub enum ProducerMetadataRow {
     Position(u64, u64),
     ExternalProducer(IndexedExternalProducer),
     ExternalProducerOffset(StreamOffset),
+    Result(OplogIndex, Box<ResultEvidence>),
 }
 
 #[cfg(test)]

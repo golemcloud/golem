@@ -81,6 +81,7 @@ impl ProducerStreamIndex {
             session_entity_parent_start_indices: Default::default(),
             open_session_streams: Default::default(),
             invocation_results: Default::default(),
+            result_spool: None,
             finished_sessions: Default::default(),
             attachments: Default::default(),
             active_attachments_by_session_stream: Default::default(),
@@ -250,23 +251,6 @@ impl ProducerStreamIndex {
             _ => {}
         }
         Ok(())
-    }
-
-    pub(super) fn apply_result_offset(
-        &mut self,
-        index: OplogIndex,
-        record: &StreamSessionRecord,
-        owner_environment_id: EnvironmentId,
-        owner: &AgentId,
-        owner_fingerprint: AgentFingerprint,
-    ) {
-        if let StreamSessionRecord::RemoteResult(record) = record {
-            let session_key =
-                record
-                    .session_key
-                    .qualify(owner_environment_id, owner, owner_fingerprint);
-            self.invocation_results.entry(session_key).or_insert(index);
-        }
     }
 
     pub(super) fn apply_session_references(

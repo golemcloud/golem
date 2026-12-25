@@ -715,6 +715,41 @@ async fn mapping_free_return_is_idempotent_after_cold_load() {
 
 #[test]
 #[timeout("60s")]
+async fn remote_result_replay_downloads_the_payload_without_retaining_a_decoded_copy() {
+    let fixture = Fixture::new().await;
+    let register = async |producer: &DurableStreamStore, byte| {
+        producer
+            .register_result_streams(
+                None,
+                fixture.identity.invocation.clone(),
+                vec![byte; 256],
+                vec![],
+                None,
+            )
+            .await
+    };
+    let live = fixture.producer().await;
+    let first = register(&live, 17).await.unwrap();
+    fixture.blobs.reset();
+    assert_eq!(register(&live, 17).await.unwrap(), first);
+    assert_eq!(fixture.blobs.reads(), 1);
+    fixture.persist().await;
+    drop(live);
+    let cold = fixture.producer().await;
+    assert_eq!(register(&cold, 17).await.unwrap(), first);
+    let reads = fixture.indexed.reads();
+    let downloads = fixture.blobs.reads();
+    assert_eq!(
+        register(&cold, 29).await.unwrap_err(),
+        StreamStoreError::RegistrationDivergence
+    );
+    assert_eq!(fixture.indexed.reads(), reads);
+    assert_eq!(fixture.blobs.reads(), downloads + 1);
+    assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+}
+
+#[test]
+#[timeout("60s")]
 async fn external_producer_offsets_survive_indexed_cold_load() {
     let fixture = Fixture::new().await;
     let producer = fixture.producer().await;

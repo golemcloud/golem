@@ -72,9 +72,12 @@ impl ProducerStreamIndex {
                     entity_parent_start_index: *self
                         .session_entity_parent_start_indices
                         .get(key)?,
-                    invocation_result: self.invocation_results.get(key).copied(),
                     finished: self.finished_sessions.contains(key),
                 })
+            }
+            ProducerMetadataKey::Result(key) => {
+                let result = self.invocation_results.get(key)?;
+                ProducerMetadataRow::Result(result.index, Box::new(result.projected().clone()))
             }
             ProducerMetadataKey::Batch(id, sequence) => {
                 ProducerMetadataRow::Batch(*self.streams.get(id)?.batches.get(sequence)?)
@@ -220,12 +223,13 @@ impl ProducerStreamIndex {
                     .insert(key.clone(), value.consumer_streams);
                 self.session_entity_parent_start_indices
                     .insert(key.clone(), value.entity_parent_start_index);
-                if let Some(offset) = value.invocation_result {
-                    self.invocation_results.insert(key.clone(), offset);
-                }
                 if value.finished {
                     self.finished_sessions.insert(key);
                 }
+            }
+            (ProducerMetadataKey::Result(key), ProducerMetadataRow::Result(index, evidence)) => {
+                self.invocation_results
+                    .insert(key, IndexedResult::resident(index, *evidence));
             }
             (ProducerMetadataKey::Batch(stream, sequence), ProducerMetadataRow::Batch(offset)) => {
                 self.streams
