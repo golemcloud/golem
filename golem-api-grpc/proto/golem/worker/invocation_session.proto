@@ -69,12 +69,15 @@ message InvocationStart {
   AwaitedRpcProof awaited_rpc_proof = 28;
 }
 
-// The serialized `AwaitedRpcBinding` that the source committed at `binding_index` before it
-// sent the call. The receiver trusts the source shard owner at `source_epoch` for it.
+// The `AwaitedRpcBinding` that the source committed at `binding_index` before it sent the call.
+// The receiver trusts the source shard owner at `source_epoch` for it. `call` is the serialized
+// binding without its payload, and `payload` the serialized payload. A dispatch leaves `payload`
+// empty, because the input of its invocation carries it.
 message AwaitedRpcProof {
-  bytes binding = 1;
-  uint64 binding_index = 2;
-  uint64 source_epoch = 3;
+  bytes call = 1;
+  bytes payload = 2;
+  uint64 binding_index = 3;
+  uint64 source_epoch = 4;
 }
 
 // The serialized `AwaitedRpcBinding` of a source call that the source cancelled at

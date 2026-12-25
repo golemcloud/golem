@@ -685,6 +685,50 @@ async fn awaited_rpc_source_revert_serializes_with_ack_and_rediscovery() {
 
 #[test]
 #[timeout("60s")]
+async fn awaited_rpc_source_revert_waits_for_and_fences_in_flight_relays() {
+    use crate::services::oplog::DurableStreamOplogRecord;
+    use golem_common::model::ShardEpoch;
+    use golem_common::model::regions::OplogRegion;
+
+    let (fixture, bound) = Fixture::source().await;
+    fixture.drop_source(bound).await.unwrap();
+    let pending = fixture
+        .actor
+        .reconcile_dropped_rpcs(ShardEpoch(0))
+        .await
+        .unwrap()
+        .remove(0);
+    let terminal = fixture.oplog.current_oplog_index().await;
+    let lease = pending.relay.lease().await.unwrap();
+    let mut revert = Box::pin(fixture.actor.revert(
+        terminal,
+        vec![DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
+            OplogRegion {
+                start: bound,
+                end: terminal,
+            },
+            golem_common::model::component::ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ))],
+        false,
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), revert.as_mut())
+            .await
+            .is_err(),
+        "the revert waits for the relay in flight"
+    );
+    drop(lease);
+    revert.await.unwrap();
+    assert!(
+        pending.relay.lease().await.is_err(),
+        "a relay read before the revert cannot start after it"
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
 async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable() {
     let (fixture, bound) = Fixture::source().await;
     let before = fixture.oplog.current_oplog_index().await;

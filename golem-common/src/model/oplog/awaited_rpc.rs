@@ -65,6 +65,51 @@ impl AwaitedRpcBinding {
     }
 }
 
+/// An [`AwaitedRpcBinding`] without its payload. A dispatch sends the payload once, as the input of
+/// its invocation, so its proof carries only this.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct AwaitedRpcCall {
+    pub source: AwaitedRpcSource,
+    pub target: OwnedAgentId,
+    pub target_fingerprint: AgentFingerprint,
+    pub request_key: InvocationRequestKey,
+    pub method_name: String,
+    pub source_request_digest: [u8; 32],
+    pub logical_streaming_origin: Option<StreamInvocationId>,
+}
+
+impl AwaitedRpcCall {
+    pub fn with_payload(self, payload: StoredAgentInvocationPayload) -> AwaitedRpcBinding {
+        AwaitedRpcBinding {
+            source: self.source,
+            target: self.target,
+            target_fingerprint: self.target_fingerprint,
+            request_key: self.request_key,
+            method_name: self.method_name,
+            payload,
+            source_request_digest: self.source_request_digest,
+            logical_streaming_origin: self.logical_streaming_origin,
+        }
+    }
+}
+
+impl AwaitedRpcBinding {
+    pub fn into_call(self) -> (AwaitedRpcCall, StoredAgentInvocationPayload) {
+        (
+            AwaitedRpcCall {
+                source: self.source,
+                target: self.target,
+                target_fingerprint: self.target_fingerprint,
+                request_key: self.request_key,
+                method_name: self.method_name,
+                source_request_digest: self.source_request_digest,
+                logical_streaming_origin: self.logical_streaming_origin,
+            },
+            self.payload,
+        )
+    }
+}
+
 /// The binding the source committed before it sent the call. The target trusts the source shard
 /// owner of `source_epoch` for it, and reads none of the source's history.
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -74,34 +119,81 @@ pub struct AwaitedRpcProof {
     pub source_epoch: ShardEpoch,
 }
 
+/// The wire form of a reservation relay, which carries the payload.
 impl From<AwaitedRpcProof> for golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
     fn from(proof: AwaitedRpcProof) -> Self {
+        let (call, payload) = proof.binding.into_call();
         Self {
-            binding: crate::serialization::serialize(proof.binding.as_ref())
-                .expect("an awaited RPC binding serializes"),
+            call: serialize_proof_part(&call),
+            payload: serialize_proof_part(&payload),
             binding_index: proof.binding_index.as_u64(),
             source_epoch: proof.source_epoch.0,
         }
     }
 }
 
+/// Decodes the wire form of a reservation relay. A dispatch proof has no payload, so it fails.
 impl TryFrom<golem_api_grpc::proto::golem::worker::AwaitedRpcProof> for AwaitedRpcProof {
     type Error = String;
 
     fn try_from(
         proof: golem_api_grpc::proto::golem::worker::AwaitedRpcProof,
     ) -> Result<Self, String> {
-        let binding = decode_binding(&proof.binding, "awaited RPC proof")?;
-        let start_index = binding.source.start_index.as_u64();
+        if proof.payload.is_empty() {
+            return Err("awaited RPC proof has no payload".into());
+        }
+        let payload = crate::serialization::deserialize(&proof.payload)
+            .map_err(|error| format!("awaited RPC proof has an invalid payload: {error}"))?;
+        Self::decode(proof, payload)
+    }
+}
+
+impl AwaitedRpcProof {
+    /// The wire form of a dispatch, whose invocation input carries the payload.
+    pub fn into_dispatch_wire(self) -> golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
+        let (call, _) = self.binding.into_call();
+        golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
+            call: serialize_proof_part(&call),
+            payload: Vec::new(),
+            binding_index: self.binding_index.as_u64(),
+            source_epoch: self.source_epoch.0,
+        }
+    }
+
+    /// Decodes the proof of a dispatch with the payload of the invocation that carries it.
+    pub fn try_from_dispatch_wire(
+        proof: golem_api_grpc::proto::golem::worker::AwaitedRpcProof,
+        payload: StoredAgentInvocationPayload,
+    ) -> Result<Self, String> {
+        if !proof.payload.is_empty() {
+            return Err("awaited RPC dispatch proof repeats its payload".into());
+        }
+        Self::decode(proof, payload)
+    }
+
+    fn decode(
+        proof: golem_api_grpc::proto::golem::worker::AwaitedRpcProof,
+        payload: StoredAgentInvocationPayload,
+    ) -> Result<Self, String> {
+        if proof.call.is_empty() {
+            return Err("awaited RPC proof has no call".into());
+        }
+        let call: AwaitedRpcCall = crate::serialization::deserialize(&proof.call)
+            .map_err(|error| format!("awaited RPC proof has an invalid call: {error}"))?;
+        let start_index = call.source.start_index.as_u64();
         if start_index == 0 || proof.binding_index <= start_index {
             return Err("awaited RPC proof has invalid source indexes".into());
         }
         Ok(Self {
-            binding,
+            binding: Box::new(call.with_payload(payload)),
             binding_index: OplogIndex::from_u64(proof.binding_index),
             source_epoch: ShardEpoch(proof.source_epoch),
         })
     }
+}
+
+fn serialize_proof_part<T: desert_rust::BinarySerializer>(part: &T) -> Vec<u8> {
+    crate::serialization::serialize(part).expect("an awaited RPC proof serializes")
 }
 
 fn decode_binding(bytes: &[u8], what: &str) -> Result<Box<AwaitedRpcBinding>, String> {
@@ -126,8 +218,7 @@ pub struct DroppedRpcCancelProof {
 impl From<DroppedRpcCancelProof> for golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof {
     fn from(proof: DroppedRpcCancelProof) -> Self {
         Self {
-            binding: crate::serialization::serialize(proof.binding.as_ref())
-                .expect("an awaited RPC binding serializes"),
+            binding: serialize_proof_part(proof.binding.as_ref()),
             cancelled_index: proof.cancelled_index.as_u64(),
             source_epoch: proof.source_epoch.0,
         }
@@ -572,26 +663,62 @@ mod tests {
         let decoded = Wire::decode(wire.encode_to_vec().as_slice()).unwrap();
         assert_eq!(AwaitedRpcProof::try_from(decoded).unwrap(), proof);
 
-        let mut missing_binding = wire.clone();
-        missing_binding.binding.clear();
-        let mut truncated_binding = wire.clone();
-        truncated_binding.binding.truncate(wire.binding.len() / 2);
+        let mut missing_call = wire.clone();
+        missing_call.call.clear();
+        let mut truncated_call = wire.clone();
+        truncated_call.call.truncate(wire.call.len() / 2);
+        let mut missing_payload = wire.clone();
+        missing_payload.payload.clear();
         let mut same_index = wire.clone();
         same_index.binding_index = 19;
         let mut reversed_indexes = wire.clone();
         reversed_indexes.binding_index = 18;
         let mut zero_start = wire;
-        zero_start.binding = crate::serialization::serialize(binding(0).as_ref()).unwrap();
+        zero_start.call = serialize_proof_part(&binding(0).into_call().0);
         zero_start.binding_index = 1;
         for malformed in [
-            missing_binding,
-            truncated_binding,
+            missing_call,
+            truncated_call,
+            missing_payload,
             same_index,
             reversed_indexes,
             zero_start,
         ] {
             assert!(AwaitedRpcProof::try_from(malformed).is_err());
         }
+    }
+
+    #[test]
+    fn a_dispatch_proof_leaves_the_payload_to_its_invocation() {
+        let mut large = binding(19);
+        large.payload = StoredAgentInvocationPayload::AgentInitialization {
+            input: crate::schema::schema_value::SchemaValue::String("x".repeat(1024 * 1024)),
+            caller: crate::base_model::caller::Caller::anonymous(),
+        };
+        let proof = AwaitedRpcProof {
+            binding: large.clone(),
+            binding_index: OplogIndex::from_u64(23),
+            source_epoch: ShardEpoch(4),
+        };
+        let wire = proof.clone().into_dispatch_wire();
+        assert!(wire.payload.is_empty());
+        assert!(
+            wire.encode_to_vec().len() < 1024,
+            "the input travels only once"
+        );
+        assert_eq!(
+            AwaitedRpcProof::try_from_dispatch_wire(wire.clone(), large.payload.clone()).unwrap(),
+            proof
+        );
+        assert!(
+            AwaitedRpcProof::try_from(wire).is_err(),
+            "a relay needs the payload"
+        );
+        let relay: golem_api_grpc::proto::golem::worker::AwaitedRpcProof = proof.into();
+        assert!(
+            AwaitedRpcProof::try_from_dispatch_wire(relay, large.payload).is_err(),
+            "a dispatch must not carry the input twice"
+        );
     }
 
     #[test]

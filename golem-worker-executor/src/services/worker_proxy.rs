@@ -2740,7 +2740,7 @@ mod tests {
         let Some(invocation_request::Request::Start(start)) = &recorded[1].request else {
             panic!("expected Start")
         };
-        assert_eq!(start.awaited_rpc_proof, Some(proof.into()));
+        assert_eq!(start.awaited_rpc_proof, Some(proof.into_dispatch_wire()));
         assert_eq!(
             start.expected_callee_fingerprint,
             Some(fingerprint.0.into())

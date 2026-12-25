@@ -20,6 +20,8 @@ use golem_common::model::{ShardEpoch, ShardId};
 pub struct PendingRpcCancellation {
     pub proof: DroppedRpcCancelProof,
     pub binding_index: OplogIndex,
+    /// The relay of the proof must hold a lease of this generation.
+    pub relay: crate::services::worker::recovery_index::RelayGeneration,
 }
 
 impl<Ctx: WorkerCtx> StatusState<Ctx> {
@@ -43,6 +45,11 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         } else {
             None
         };
+        // A relay that is already in flight would deliver a cancellation that the revert can
+        // remove, and the target cannot detect that.
+        if let Some(guard) = &guard {
+            guard.fence_relays().await;
+        }
         let actual_tail = self.oplog.current_oplog_index().await;
         if actual_tail != expected_tail {
             return Err(WorkerExecutorError::invalid_request(format!(
@@ -195,6 +202,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         index.claim(shard, epoch).await?;
         self.commit_and_update_state(CommitLevel::Always, None)
             .await?;
+        let relay = guard.relay_generation().await;
         let status = self.last_known_status.load();
         let awaited = &status.awaited_rpc;
         let mut pending = Vec::new();
@@ -217,6 +225,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
                     source_epoch: epoch,
                 },
                 binding_index: *binding_index,
+                relay: relay.clone(),
             });
         }
         drop(status);

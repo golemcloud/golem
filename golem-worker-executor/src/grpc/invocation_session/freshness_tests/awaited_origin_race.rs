@@ -376,14 +376,12 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
             .await
             .unwrap();
         logs[1].commit(CommitLevel::Always).await.unwrap();
-        request.awaited_rpc_proof = Some(
-            AwaitedRpcProof {
-                binding: binding.clone(),
-                binding_index,
-                source_epoch: ShardEpoch(0),
-            }
-            .into(),
-        );
+        let proof = AwaitedRpcProof {
+            binding: binding.clone(),
+            binding_index,
+            source_epoch: ShardEpoch(0),
+        };
+        request.awaited_rpc_proof = Some(proof.clone().into_dispatch_wire());
         let cancelled_index = logs[1]
             .add(OplogEntry::cancelled(
                 start_index,
@@ -415,7 +413,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 agent_id: Some(target.agent_id.into()),
                 operation: Some(
                     golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Reserve(
-                        request.awaited_rpc_proof.clone().unwrap(),
+                        proof.into(),
                     ),
                 ),
             })
@@ -555,10 +553,10 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 }
                 2 => {
                     let proof = forged.awaited_rpc_proof.as_mut().unwrap();
-                    let mut other_source: AwaitedRpcBinding =
-                        golem_common::serialization::deserialize(&proof.binding).unwrap();
+                    let mut other_source: golem_common::model::oplog::AwaitedRpcCall =
+                        golem_common::serialization::deserialize(&proof.call).unwrap();
                     other_source.source.fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
-                    proof.binding = golem_common::serialization::serialize(&other_source).unwrap();
+                    proof.call = golem_common::serialization::serialize(&other_source).unwrap();
                 }
                 _ => {
                     let mut input = decode_invocation_input(forged.input.clone().unwrap()).unwrap();

@@ -272,6 +272,7 @@ async fn relay_and_acknowledge<Ctx: WorkerCtx>(
         )),
     };
     let result = bounded_io(io, "Awaited RPC cancellation", async {
+        let _lease = pending.relay.lease().await?;
         deps.rpc().relay_awaited_rpc(request).await
     })
     .await?;

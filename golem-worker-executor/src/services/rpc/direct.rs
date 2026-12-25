@@ -970,7 +970,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         let start = InvocationStart {
             requires_own_record: false,
-            awaited_rpc_proof: awaited_rpc_proof.clone().map(Into::into),
+            awaited_rpc_proof: awaited_rpc_proof
+                .clone()
+                .map(golem_common::model::oplog::AwaitedRpcProof::into_dispatch_wire),
             target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
                 target: Some(
                     golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
