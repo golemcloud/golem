@@ -773,6 +773,9 @@ struct ReplayCursor {
     /// no later oplog entry can be consumed until the actual guest-delivery boundary acknowledges
     /// and releases it.
     advance_gate: Arc<tokio::sync::Mutex<()>>,
+    /// A suspended positional transaction or a marked claim awaiting materialization.
+    /// State-only retained claims can still progress, but no new advance may begin.
+    buffered_reads: AtomicUsize,
     /// Distinguishes an unacknowledged guest delivery from an ordinary cursor transaction.
     delivery_in_progress: AtomicBool,
     /// The reads of invocation terminals in progress ([`TerminalReadInProgress`]). A read can
@@ -1055,6 +1058,8 @@ struct PublishedPosition {
 /// [`ReplayCursor::state`]; this is the single thing the "cursor lock" protects.
 #[derive(Debug)]
 struct CursorState {
+    // A retained Start is not claimable until all of its trailing hints have committed.
+    suspended_retention: Option<OplogIndex>,
     quota_starts: HashMap<OplogIndex, OplogEntry>,
     last_quota_credit_end: Option<OplogIndex>,
     /// Whether the invocations of the history at the cursor may overlap: the mode of the

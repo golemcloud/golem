@@ -254,6 +254,7 @@ impl ReplayState {
             initializer_running: AtomicBool::new(false),
             owner_tool_operations,
             advance_gate: Arc::new(tokio::sync::Mutex::new(())),
+            buffered_reads: AtomicUsize::new(0),
             delivery_in_progress: AtomicBool::new(false),
             terminal_reads: AtomicUsize::new(0),
             delivery_failure: std::sync::Mutex::new(None),
@@ -269,6 +270,7 @@ impl ReplayState {
             replay_target: AtomicOplogIndex::from_oplog_index(last_oplog_index),
             transition_phase: AtomicReplayTransitionPhase::replaying(),
             state: Mutex::new(CursorState {
+                suspended_retention: None,
                 quota_starts: HashMap::new(),
                 last_quota_credit_end: None,
                 invocation_overlap,
@@ -310,6 +312,7 @@ impl ReplayState {
             let mut tx = cursor.tx().await?;
             tx.move_replay_idx(OplogIndex::INITIAL).await?; // By this we handle initial skipped regions applied by manual updates correctly
             tx.skip_forward().await?;
+            cursor.finish_tx(tx);
         }
         // A never-live cursor at the tail does not publish live: it ends through primary
         // settling, which releases its replay events.

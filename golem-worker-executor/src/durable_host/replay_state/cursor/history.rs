@@ -99,10 +99,17 @@ struct Spill {
 
 impl Spill {
     async fn load(self: &Arc<Self>) -> Result<Arc<Page>, WorkerExecutorError> {
+        let block = self.clone();
+        tokio::spawn(async move { block.load_owned().await })
+            .await
+            .map_err(failure)?
+    }
+
+    async fn load_owned(self: Arc<Self>) -> Result<Arc<Page>, WorkerExecutorError> {
         // The job owns the cache lock. A waiter disappearing cannot cancel a shared load.
         let mut cache = self.cache.clone().lock_owned().await;
         if let Some((key, page)) = &*cache
-            && key.ptr_eq(&Arc::downgrade(self))
+            && key.ptr_eq(&Arc::downgrade(&self))
         {
             return Ok(page.clone());
         }
@@ -571,12 +578,31 @@ impl TerminalRef {
     }
 }
 
+pub struct Head(Record);
+
+impl Head {
+    pub fn spilled(&self) -> bool {
+        matches!(self.0.block.storage, Storage::Disk(_))
+    }
+
+    pub async fn load(&self) -> Result<OplogEntry, WorkerExecutorError> {
+        self.0.load().await
+    }
+
+    pub fn current(&self, cursor: &ReplayCursor, index: OplogIndex) -> bool {
+        cursor.last_replayed_index().next() == index
+            && cursor
+                .history
+                .find(index)
+                .is_some_and(|record| Arc::ptr_eq(&self.0.block, &record.block))
+    }
+}
+
 impl ReplayCursor {
-    pub async fn head(&self) -> Result<OplogEntry, WorkerExecutorError> {
+    pub fn head(&self) -> Result<Head, WorkerExecutorError> {
         self.history
-            .record(self.last_replayed_index().next())?
-            .load()
-            .await
+            .record(self.last_replayed_index().next())
+            .map(Head)
     }
 }
 

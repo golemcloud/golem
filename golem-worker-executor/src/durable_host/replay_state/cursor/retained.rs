@@ -285,7 +285,9 @@ impl RetainedClaims<'_> {
             .lock()
             .unwrap()
             .get(&start_index)?;
-        (!self.st.skipped_regions.is_in_deleted_region(marker.index())).then_some(marker)
+        (marker.index() <= self.cursor.replay_target()
+            && !self.st.skipped_regions.is_in_deleted_region(marker.index()))
+        .then_some(marker)
     }
 
     pub(in crate::durable_host::replay_state) async fn claim_start(
@@ -327,6 +329,9 @@ impl RetainedClaims<'_> {
             .retained_candidates
             .first(claim, OplogIndex::INITIAL)
         {
+            if self.st.suspended_retention == Some(idx) {
+                return Ok(None);
+            }
             let retained = self
                 .st
                 .starts
@@ -508,12 +513,10 @@ impl RetainedClaims<'_> {
 
         let receiver = self.st.starts.register(start_idx, parent_start_index)?;
         if let Some((terminal, marker)) = prefetched {
-            let sender = self.st.starts.reserve_prefetch(start_idx, terminal.index);
             *self.prefetch = Some(Prefetch {
                 start_idx,
                 terminal,
                 marker,
-                sender,
             });
         }
         *self.notify_progress = true;
@@ -521,13 +524,12 @@ impl RetainedClaims<'_> {
     }
 }
 
-/// Registration transfers drainage to the cursor. The owned claim task materializes the
-/// response after releasing both locks and before handing the receiver to its caller.
+/// Keep the sender in Waiting until the owned task has loaded and validated the End.
+/// A read fence prevents drainage and live publication until that handoff succeeds.
 pub struct Prefetch {
     start_idx: OplogIndex,
     terminal: history::TerminalRef,
     marker: CompletionMarker,
-    sender: oneshot::Sender<ResolutionOutcome>,
 }
 
 impl Prefetch {
@@ -537,10 +539,11 @@ impl Prefetch {
                 "invalid buffered End",
             ));
         };
-        let st = cursor.state.lock().await;
+        let mut st = cursor.state.lock().await;
         if !self
             .terminal
             .current(&cursor.history, self.start_idx, &st.skipped_regions)
+            || self.marker.index() > cursor.replay_target()
             || st.skipped_regions.is_in_deleted_region(self.marker.index())
             || cursor
                 .completion_markers
@@ -566,8 +569,8 @@ impl Prefetch {
                 response,
             },
         };
-        let _ = self.sender.send(ResolutionOutcome::Resolved(resolution));
-        Ok(())
+        st.starts
+            .resolve_prefetched(self.start_idx, end_idx, resolution)
     }
 }
 

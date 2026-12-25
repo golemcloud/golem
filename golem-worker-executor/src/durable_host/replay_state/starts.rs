@@ -239,13 +239,16 @@ impl ReplayStarts {
         true
     }
 
-    pub fn reserve_prefetch(
+    pub fn resolve_prefetched(
         &mut self,
         start_idx: OplogIndex,
         terminal_idx: OplogIndex,
-    ) -> ReplayableOneshot<ResolutionOutcome> {
+        resolution: Resolution,
+    ) -> Result<(), WorkerExecutorError> {
         let Some(ReplayStart::Claimed { terminal, .. }) = self.entries.get_mut(&start_idx) else {
-            panic!("a completion is prefetched only while registering its claimed Start");
+            return Err(WorkerExecutorError::recovery_required(
+                "claim lost during prefetch",
+            ));
         };
         assert!(matches!(terminal, ClaimTerminal::Waiting(_)));
         let ClaimTerminal::Waiting(claim) = std::mem::replace(
@@ -256,7 +259,8 @@ impl ReplayStarts {
         ) else {
             unreachable!();
         };
-        claim.tx
+        let _ = claim.tx.send(ResolutionOutcome::Resolved(resolution));
+        Ok(())
     }
 
     /// Explicit finalization only. Natural cursor exhaustion must not discard obligations.

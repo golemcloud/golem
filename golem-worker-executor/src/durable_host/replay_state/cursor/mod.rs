@@ -61,7 +61,7 @@ type PositionalAdmission = (OwnerToolOperation, SerializableToolPositionalReques
 /// (via [`ReplayCursor::finish_tx`]) after the guard is dropped.
 pub(super) struct CursorTx<'a> {
     pub(super) cursor: &'a ReplayCursor,
-    pub(super) st: MutexGuard<'a, CursorState>,
+    pub st: io::TransactionState<'a, CursorState>,
     /// Normally released with the transaction. Consuming a `CompletionDelivered` marker transfers
     /// it to the matching [`ReplayDeliveryBarrier`] so no later transaction can advance first.
     advance_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
