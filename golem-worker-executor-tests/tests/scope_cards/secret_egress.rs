@@ -23,18 +23,24 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use golem_common::model::agent_secret::SecretDestination;
 use golem_common::model::card::parse_permission;
 use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
+use golem_common::model::oplog::payload::types::{
+    SecretSubstitutionLocation, SerializableP3HttpClientSend,
+};
 use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy};
 use golem_common::serialization::serialize;
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_worker_executor::services::golem_config::{HttpClientConfig, HttpClientDisabledConfig};
 use golem_worker_executor_test_utils::agent_deployments_service::environment_secret_argument;
 use std::sync::{Mutex, OnceLock};
-use test_r::{test, timeout};
+use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::watch;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
@@ -42,6 +48,11 @@ use tracing::{Event, Id, Subscriber};
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
+
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
 
 /// The prefix of every secret value in these tests. The leak layer keeps only the log and span
 /// fields that contain it.
@@ -70,18 +81,44 @@ fn leaked_fields() -> &'static Mutex<Vec<String>> {
     LEAKS.get_or_init(Default::default)
 }
 
+fn encoded_markers() -> &'static Mutex<Vec<String>> {
+    static MARKERS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    MARKERS.get_or_init(Default::default)
+}
+
+fn contains_secret_marker(value: &str) -> bool {
+    value.contains(MARKER_PREFIX)
+        || encoded_markers()
+            .lock()
+            .expect("encoded markers lock poisoned")
+            .iter()
+            .any(|marker| value.contains(marker))
+}
+
+fn basic_authorization(username: &str, password: &str) -> String {
+    let credentials = format!("{username}:{password}");
+    let encoded = STANDARD.encode(&credentials);
+    if credentials.contains(MARKER_PREFIX) {
+        encoded_markers()
+            .lock()
+            .expect("encoded markers lock poisoned")
+            .push(encoded.clone());
+    }
+    format!("Basic {encoded}")
+}
+
 struct LeakVisitor(Vec<String>);
 
 impl Visit for LeakVisitor {
     fn record_str(&mut self, _field: &Field, value: &str) {
-        if value.contains(MARKER_PREFIX) {
+        if contains_secret_marker(value) {
             self.0.push(value.to_string());
         }
     }
 
     fn record_debug(&mut self, _field: &Field, value: &dyn std::fmt::Debug) {
         let value = format!("{value:?}");
-        if value.contains(MARKER_PREFIX) {
+        if contains_secret_marker(&value) {
             self.0.push(value);
         }
     }
@@ -510,6 +547,12 @@ impl EgressFixture {
         Ok(self.send(vec![request]).await?.remove(0))
     }
 
+    async fn send_url(&self, url: String) -> anyhow::Result<SendResult> {
+        self.executor
+            .invoke_and_await_typed(&self.component, &self.agent, "send_url", data_value!(url))
+            .await
+    }
+
     async fn send_as(
         &self,
         agent: &ParsedAgentKey,
@@ -613,6 +656,29 @@ impl EgressFixture {
             .collect()
     }
 
+    async fn recorded_heads(&self) -> anyhow::Result<Vec<SerializableP3HttpClientSend>> {
+        let mut heads = Vec::new();
+        for entry in self.executor.stored_oplog(&self.worker.agent_id).await {
+            if let OplogEntry::Start {
+                function_name,
+                request: Some(request),
+                ..
+            } = entry
+                && function_name.to_string() == HTTP_SEND
+            {
+                let HostRequest::P3HttpClientSend(send) = self
+                    .executor
+                    .stored_payload(&self.worker.agent_id, request)
+                    .await?
+                else {
+                    panic!("an HTTP send must retain its typed request");
+                };
+                heads.push(send.request);
+            }
+        }
+        Ok(heads)
+    }
+
     /// Checks that the agent's history is settled: every send that a crash interrupted was
     /// completed under its own `Start`.
     async fn assert_settled_history(&self) -> anyhow::Result<()> {
@@ -643,6 +709,41 @@ impl EgressFixture {
                     .any(|window| window == id.as_bytes()),
                 "the raw oplog entry {entry:?} must not contain the secret value"
             );
+            let payload = match entry {
+                OplogEntry::Start {
+                    request: Some(request),
+                    ..
+                } => Some(
+                    serialize(
+                        &self
+                            .executor
+                            .stored_payload(&self.worker.agent_id, request)
+                            .await?,
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ),
+                OplogEntry::End {
+                    response: Some(response),
+                    ..
+                } => Some(
+                    serialize(
+                        &self
+                            .executor
+                            .stored_payload(&self.worker.agent_id, response)
+                            .await?,
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ),
+                _ => None,
+            };
+            if let Some(payload) = payload {
+                assert!(
+                    !payload
+                        .windows(id.len())
+                        .any(|window| window == id.as_bytes()),
+                    "a raw call payload must not contain the secret value"
+                );
+            }
         }
         let leaks = leaked_fields()
             .lock()
@@ -673,6 +774,601 @@ fn assert_refused(result: &SendResult, kind: EgressAuthKind, what: &str) {
         }),
         "{what}"
     );
+}
+
+#[test]
+#[timeout("4m")]
+async fn basic_auth_from_node_http_url_credentials_reaches_the_peer(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_ts")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let forbidden = RecordingServer::start(Reply::Text("must not connect")).await?;
+    let MarkedValue { value, id } = marked_value();
+    let password = basic_authorization("user", &value);
+    let username = basic_authorization(&value, "password");
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let environments = Arc::new(TestEnvironmentStateService::default());
+    let secret = destined_secret(
+        context.default_environment_id,
+        "secretPath",
+        &value,
+        vec![server.destination()],
+    );
+    environments.set_agent_secret(secret.clone());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        scope_card_overrides(&authority).with_environment_state(&environments),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, wasm)
+        .unique()
+        .without_default_host_permissions("LocalCasingSharedConfigAgent")
+        .grant(
+            "LocalCasingSharedConfigAgent",
+            vec![
+                config_permission("*"),
+                secret_permission("hold", "*"),
+                network_grant(&server),
+                network_grant(&forbidden),
+            ],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("LocalCasingSharedConfigAgent", "node-http-credentials");
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let fixture = EgressFixture {
+        authority,
+        environments,
+        executor,
+        component,
+        agent,
+        worker,
+        secret,
+    };
+
+    for username in [false, true] {
+        let status: String = fixture
+            .executor
+            .invoke_and_await_typed(
+                &fixture.component,
+                &fixture.agent,
+                "sendUrlCredentials",
+                data_value!(server.authority(), username),
+            )
+            .await?;
+        assert_eq!(status, "200");
+        let refused: String = fixture
+            .executor
+            .invoke_and_await_typed(
+                &fixture.component,
+                &fixture.agent,
+                "sendUrlCredentials",
+                data_value!(forbidden.authority(), username),
+            )
+            .await?;
+        assert!(
+            refused.contains("golem-egress-auth: destination"),
+            "expected a destination refusal: {refused}"
+        );
+    }
+
+    assert_eq!(forbidden.count(), 0);
+    let received = server.received();
+    assert_eq!(received.len(), 2);
+    for (request, expected) in received.iter().zip([&password, &username]) {
+        assert_eq!(request.header("authorization"), Some(expected.as_str()));
+        assert_eq!(request.header("host"), Some(server.authority().as_str()));
+    }
+    for needle in [
+        &id,
+        password.strip_prefix("Basic ").unwrap(),
+        username.strip_prefix("Basic ").unwrap(),
+    ] {
+        fixture.assert_marker_absent(needle).await?;
+    }
+    fixture.assert_settled_history().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secrets(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let MarkedValue {
+        value: first,
+        id: first_id,
+    } = marked_value();
+    let MarkedValue {
+        value: second,
+        id: second_id,
+    } = marked_value();
+    let first_password = basic_authorization("user", &first);
+    let first_username = basic_authorization(&first, "literal:password");
+    let second_password = basic_authorization("user", &second);
+    let mut fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &first,
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let basic = OutgoingRequest::get(&server.authority(), "/basic")
+        .header("authorization", basic_authorization("user", &stand_in));
+    let username = OutgoingRequest::get(&server.authority(), "/username").header(
+        "authorization",
+        basic_authorization(&stand_in, "literal:password"),
+    );
+
+    assert_eq!(
+        fixture.send(vec![basic.clone(), username]).await?,
+        vec![ok("ok"); 2]
+    );
+    assert_eq!(
+        fixture
+            .send_url(format!("http://user:{stand_in}@{}/raw", server.authority()))
+            .await?,
+        ok("ok")
+    );
+    fixture.rotate(&second)?;
+    assert_eq!(fixture.send_one(basic).await?, ok("ok"));
+    assert_eq!(
+        fixture
+            .send_url(format!(
+                "http://user:{stand_in}@{}/rotated",
+                server.authority()
+            ))
+            .await?,
+        ok("ok")
+    );
+
+    let received = server.received();
+    assert_eq!(received.len(), 5);
+    for (path, expected) in [
+        ("/basic", &first_password),
+        ("/username", &first_username),
+        ("/raw", &first_password),
+        ("/basic", &second_password),
+        ("/rotated", &second_password),
+    ] {
+        assert!(
+            received
+                .iter()
+                .any(|request| request.path_with_query == path
+                    && request.header("authorization") == Some(expected.as_str()))
+        );
+    }
+    for request in &received {
+        assert_eq!(request.header("host"), Some(server.authority().as_str()));
+        assert!(!request.path_with_query.contains('@'));
+    }
+    let starts = fixture.send_starts().await?;
+    assert_eq!(starts.len(), 5);
+    assert!(
+        starts[..3]
+            .iter()
+            .all(|start| start.contains(&substitution_marker(AgentSecretRevision::INITIAL)))
+    );
+    assert!(
+        starts[3..]
+            .iter()
+            .all(|start| start.contains(&substitution_marker(
+                AgentSecretRevision::INITIAL.next().unwrap()
+            )))
+    );
+    let heads = fixture.recorded_heads().await?;
+    assert_eq!(heads.len(), 5);
+    for (index, head) in heads.iter().enumerate() {
+        assert_eq!(head.substitutions.len(), 1);
+        let substitution = &head.substitutions[0];
+        assert_eq!(substitution.environment_id, fixture.secret.environment_id);
+        assert_eq!(substitution.owner, SecretOwner::Environment);
+        assert_eq!(substitution.secret_id, fixture.secret.id.0);
+        assert_eq!(substitution.path, vec!["secretPath"]);
+        assert_eq!(
+            substitution.revision,
+            if index < 3 {
+                AgentSecretRevision::INITIAL
+            } else {
+                AgentSecretRevision::INITIAL.next()?
+            }
+        );
+        let expected_location = if matches!(index, 2 | 4) {
+            assert_eq!(
+                head.authority.as_deref(),
+                Some(format!("user:{stand_in}@{}", server.authority()).as_str())
+            );
+            assert!(!head.headers.contains_key("authorization"));
+            SecretSubstitutionLocation::UserInfo
+        } else {
+            assert_eq!(head.authority.as_deref(), Some(server.authority().as_str()));
+            let authorization = &head.headers["authorization"][0];
+            let decoded = STANDARD.decode(authorization.strip_prefix(b"Basic ").unwrap())?;
+            assert!(String::from_utf8(decoded)?.contains(&stand_in));
+            SecretSubstitutionLocation::BasicHeader
+        };
+        assert_eq!(substitution.location, expected_location);
+    }
+
+    let fixture = fixture.restart().await?;
+    let lookups = fixture.environments.agent_secret_revision_calls();
+    let saved: Option<String> = fixture
+        .executor
+        .invoke_and_await_typed(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(saved, Some(stand_in));
+    assert_eq!(fixture.environments.agent_secret_revision_calls(), lookups);
+    assert_eq!(
+        server.count(),
+        5,
+        "completed replay must not repeat an HTTP effect"
+    );
+    fixture.assert_settled_history().await?;
+    for needle in [
+        &first_id,
+        &second_id,
+        &first_password,
+        &first_username,
+        &second_password,
+    ] {
+        fixture
+            .assert_marker_absent(needle.strip_prefix("Basic ").unwrap_or(needle))
+            .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_auth_and_raw_user_info_refuse_non_destinations_before_connecting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        Vec::new(),
+        vec![network_grant(&server)],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let basic = fixture
+        .send_one(
+            OutgoingRequest::get(&server.authority(), "/")
+                .header("authorization", basic_authorization("user", &stand_in)),
+        )
+        .await?;
+    let raw = fixture
+        .send_url(format!("http://user:{stand_in}@{}/", server.authority()))
+        .await?;
+    assert_refused(
+        &basic,
+        EgressAuthKind::Destination,
+        "Basic must check the credential-free destination",
+    );
+    assert_refused(
+        &raw,
+        EgressAuthKind::Destination,
+        "user info must check the credential-free destination",
+    );
+    assert_eq!(server.count(), 0);
+    fixture.assert_marker_absent(&id).await?;
+    fixture.assert_settled_history().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_auth_invalid_credentials_fail_preflight_even_with_a_retry_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &format!("{value}\0"),
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    fixture
+        .environments
+        .set_retry_policies(vec![NamedRetryPolicy {
+            name: "quick-send-retries".into(),
+            priority: 100,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 3,
+                inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(10))),
+            },
+        }]);
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let results = fixture
+        .send(vec![
+            OutgoingRequest::get(&server.authority(), "/")
+                .header("authorization", basic_authorization("user", &stand_in)),
+            OutgoingRequest::get(&format!("user:{stand_in}@{}", server.authority()), "/"),
+        ])
+        .await?;
+    for (result, location) in results.iter().zip(["basic header", "user info"]) {
+        let Err(SendFailure::Other { error }) = result else {
+            panic!("expected safe preflight failure: {result:?}");
+        };
+        assert!(error.contains(&format!("secret value is not valid in {location}")));
+        assert!(!error.contains(&id));
+    }
+    assert_eq!(server.count(), 0);
+    let oplog = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        0,
+        "invalid credentials must never enter the retry policy"
+    );
+    fixture.assert_marker_absent(&id).await?;
+    fixture.assert_settled_history().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_auth_conflicting_authorization_and_guest_host_override_never_send(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("must not connect")).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    fixture
+        .environments
+        .set_retry_policies(vec![NamedRetryPolicy {
+            name: "quick-send-retries".into(),
+            priority: 100,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 3,
+                inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(10))),
+            },
+        }]);
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let results = fixture
+        .send(vec![
+            OutgoingRequest::get(&format!("user:{stand_in}@{}", server.authority()), "/")
+                .header("authorization", "Bearer literal"),
+            OutgoingRequest::get(&server.authority(), "/").header("hOsT", &stand_in),
+        ])
+        .await?;
+    assert_eq!(
+        results,
+        vec![
+            Err(SendFailure::Other {
+                error: "ErrorCode::InternalError(Some(\"secret value is not valid in user info\"))"
+                    .into()
+            }),
+            Err(SendFailure::Other {
+                error: "headers:HeaderError::Forbidden".into()
+            }),
+        ]
+    );
+    assert_eq!(server.count(), 0);
+    assert_eq!(
+        fixture.send_starts().await?.len(),
+        1,
+        "only the conflict reaches send; guest Host is forbidden before send"
+    );
+    let oplog = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        0,
+        "neither preflight rejection may enter the retry policy"
+    );
+    fixture.assert_marker_absent(&id).await?;
+    fixture.assert_settled_history().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_auth_transport_errors_and_logs_hide_encoded_credentials_with_and_without_pooling(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let peer = super::socket_policy::CountingPeer::start("127.0.0.1:0").await?;
+    let peer_authority = peer.address.to_string();
+    let MarkedValue { value, id } = marked_value();
+    let password = basic_authorization("user", &value);
+    let username = basic_authorization(&value, "password");
+    let mut fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        vec![
+            server.destination(),
+            format!("http://{peer_authority}").parse()?,
+        ],
+        vec![
+            network_grant(&server),
+            parse_polymorphic_permission(&format!("network() @ * : connect : {peer_authority}"))?,
+        ],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+
+    for http_client in [
+        HttpClientConfig::default(),
+        HttpClientConfig::Disabled(HttpClientDisabledConfig {}),
+    ] {
+        let mut overrides =
+            scope_card_overrides(&fixture.authority).with_environment_state(&fixture.environments);
+        overrides.configure = Some(Arc::new(move |config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+            config.http_client = http_client.clone();
+        }));
+        fixture.executor = fixture
+            .executor
+            .restart_with(Teardown::Drop, overrides)
+            .await?;
+        assert_eq!(
+            fixture
+                .send(vec![
+                    basic_credential_request(&server.authority(), &stand_in),
+                    user_info_request(&server.authority(), &stand_in),
+                ])
+                .await?,
+            vec![ok("ok"); 2]
+        );
+        let errors = fixture
+            .send(vec![
+                basic_credential_request(&peer_authority, &stand_in),
+                user_info_request(&peer_authority, &stand_in),
+                OutgoingRequest::get(&peer_authority, "/username")
+                    .header("authorization", basic_authorization(&stand_in, "password")),
+            ])
+            .await?;
+        for result in errors {
+            let Err(SendFailure::Other { error }) = result else {
+                panic!("the peer closes each connection: {result:?}");
+            };
+            assert!(!error.contains(&id));
+            assert!(!error.contains(password.strip_prefix("Basic ").unwrap()));
+            assert!(!error.contains(username.strip_prefix("Basic ").unwrap()));
+        }
+    }
+    assert_eq!(server.count(), 4);
+    assert!(
+        peer.accepted() >= 6,
+        "every failure path reaches the closing peer"
+    );
+    for needle in [
+        id.as_str(),
+        password.strip_prefix("Basic ").unwrap(),
+        username.strip_prefix("Basic ").unwrap(),
+    ] {
+        fixture.assert_marker_absent(needle).await?;
+    }
+    fixture.assert_settled_history().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_auth_host_stand_ins_are_not_substituted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        Vec::new(),
+        vec![parse_polymorphic_permission("network() @ * : connect : *")?],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let before = fixture.environments.agent_secret_revision_calls();
+    let result = fixture
+        .send_one(OutgoingRequest::get(&format!("{stand_in}.invalid:80"), "/"))
+        .await?;
+    assert!(
+        matches!(result, Err(SendFailure::Other { .. })),
+        "the unchanged host fails as an ordinary DNS/connect error: {result:?}"
+    );
+    assert_eq!(fixture.environments.agent_secret_revision_calls(), before);
+    let starts = fixture.send_starts().await?;
+    assert_eq!(starts.len(), 1);
+    assert!(!starts[0].contains(&substitution_marker(AgentSecretRevision::INITIAL)));
+    fixture.assert_marker_absent(&id).await?;
+    fixture.assert_settled_history().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_auth_unported_password_user_info_remains_a_guest_uri_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        "unused",
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let result = fixture
+        .send_url(format!("http://user:{stand_in}@127.0.0.1/"))
+        .await?;
+    assert_eq!(
+        result,
+        Err(SendFailure::Other {
+            error: "ErrorCode::HttpRequestUriInvalid".into()
+        })
+    );
+    assert!(
+        fixture.send_starts().await?.is_empty(),
+        "the pinned authority setter rejects this before send"
+    );
+    assert_eq!(server.count(), 0);
+    fixture.assert_settled_history().await?;
+    Ok(())
 }
 
 /// E1, E2 and L1 for one send: a whole header value, a mid-value cookie, the path and the
@@ -1137,7 +1833,20 @@ struct CrashedSend {
     lookups: Vec<(AgentSecretRevisionSelector, AgentSecretReadMode)>,
 }
 
-/// Sends one request carrying a header stand-in to a server that answers with `reply`, waits
+fn api_key_request(authority: &str, stand_in: &str) -> OutgoingRequest {
+    OutgoingRequest::get(authority, "/stream").header("x-api-key", stand_in)
+}
+
+fn basic_credential_request(authority: &str, stand_in: &str) -> OutgoingRequest {
+    OutgoingRequest::get(authority, "/stream")
+        .header("authorization", basic_authorization("user", stand_in))
+}
+
+fn user_info_request(authority: &str, stand_in: &str) -> OutgoingRequest {
+    OutgoingRequest::get(&format!("user:{stand_in}@{authority}"), "/stream")
+}
+
+/// Sends one request carrying a stand-in to a server that answers with `reply`, waits
 /// until `crash_window` holds for the committed oplog, applies `change`, restarts and awaits the
 /// interrupted invocation.
 async fn crash_a_send(
@@ -1147,6 +1856,7 @@ async fn crash_a_send(
     reply: Reply,
     crash_window: CrashWindow,
     change: BetweenCrashAndRestart,
+    request: fn(&str, &str) -> OutgoingRequest,
 ) -> anyhow::Result<CrashedSend> {
     let server = RecordingServer::start(reply).await?;
     let MarkedValue {
@@ -1174,8 +1884,8 @@ async fn crash_a_send(
         None
     };
     let stand_in = fixture.disguise(&fixture.agent).await?;
-    let requests =
-        vec![OutgoingRequest::get(&server.authority(), "/stream").header("x-api-key", stand_in)];
+    let requests = vec![request(&server.authority(), &stand_in)];
+    basic_authorization("user", &first);
     let key = IdempotencyKey::fresh();
 
     fixture.start_send(&key, requests.clone()).await?;
@@ -1240,6 +1950,180 @@ const MID_BODY: CrashWindow = CrashWindow {
     },
 };
 
+#[test]
+#[timeout("6m")]
+async fn basic_auth_recovery_before_headers_keeps_each_credential_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (request, location) in [
+        (
+            basic_credential_request as fn(&str, &str) -> OutgoingRequest,
+            SecretSubstitutionLocation::BasicHeader,
+        ),
+        (user_info_request, SecretSubstitutionLocation::UserInfo),
+    ] {
+        let run = crash_a_send(
+            deps,
+            last_unique_id,
+            wasm,
+            Reply::HoldFirst,
+            BEFORE_HEADERS,
+            BetweenCrashAndRestart::Rotate,
+            request,
+        )
+        .await?;
+        assert_credential_reissue(run, "ok", location).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("6m")]
+async fn basic_auth_range_reissue_keeps_each_credential_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (request, location) in [
+        (
+            basic_credential_request as fn(&str, &str) -> OutgoingRequest,
+            SecretSubstitutionLocation::BasicHeader,
+        ),
+        (user_info_request, SecretSubstitutionLocation::UserInfo),
+    ] {
+        let run = crash_a_send(
+            deps,
+            last_unique_id,
+            wasm,
+            Reply::PrefixThenHold { range: true },
+            MID_BODY,
+            BetweenCrashAndRestart::Rotate,
+            request,
+        )
+        .await?;
+        assert_eq!(
+            run.server.received()[1].header("range"),
+            Some(format!("bytes={}-", STREAMED_PREFIX.len()).as_str())
+        );
+        assert_credential_reissue(run, STREAMED_BODY, location).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("6m")]
+async fn basic_auth_full_response_reissue_keeps_each_credential_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (request, location) in [
+        (
+            basic_credential_request as fn(&str, &str) -> OutgoingRequest,
+            SecretSubstitutionLocation::BasicHeader,
+        ),
+        (user_info_request, SecretSubstitutionLocation::UserInfo),
+    ] {
+        let run = crash_a_send(
+            deps,
+            last_unique_id,
+            wasm,
+            Reply::PrefixThenHold { range: false },
+            MID_BODY,
+            BetweenCrashAndRestart::Rotate,
+            request,
+        )
+        .await?;
+        assert_credential_reissue(run, STREAMED_BODY, location).await?;
+    }
+    Ok(())
+}
+
+async fn assert_credential_reissue(
+    run: CrashedSend,
+    body: &str,
+    location: SecretSubstitutionLocation,
+) -> anyhow::Result<()> {
+    assert_eq!(run.results, vec![ok(body)]);
+    let expected = basic_authorization("user", &run.first);
+    let received = run.server.received();
+    assert_eq!(
+        received.len(),
+        2,
+        "one initial send and one recovery effect"
+    );
+    for request in received {
+        assert_eq!(request.header("authorization"), Some(expected.as_str()));
+        assert_eq!(
+            request.header("host"),
+            Some(run.server.authority().as_str())
+        );
+    }
+    assert_eq!(
+        run.lookups,
+        vec![(
+            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            AgentSecretReadMode::Live,
+        )],
+        "recovery must read the pinned revision once"
+    );
+    let heads = run.fixture.recorded_heads().await?;
+    assert_eq!(
+        heads.len(),
+        1,
+        "recovery must reuse the original send Start"
+    );
+    let head = &heads[0];
+    assert_eq!(head.substitutions.len(), 1);
+    let substitution = &head.substitutions[0];
+    assert_eq!(
+        substitution.environment_id,
+        run.fixture.secret.environment_id
+    );
+    assert_eq!(substitution.owner, SecretOwner::Environment);
+    assert_eq!(substitution.secret_id, run.fixture.secret.id.0);
+    assert_eq!(substitution.path, vec!["secretPath"]);
+    assert_eq!(substitution.revision, AgentSecretRevision::INITIAL);
+    assert_eq!(substitution.location, location);
+    let stand_in: Option<String> = run
+        .fixture
+        .executor
+        .invoke_and_await_typed(
+            &run.fixture.component,
+            &run.fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    let stand_in = stand_in.expect("the original holder retains its stand-in");
+    if location == SecretSubstitutionLocation::UserInfo {
+        assert_eq!(
+            head.authority.as_deref(),
+            Some(format!("user:{stand_in}@{}", run.server.authority()).as_str())
+        );
+        assert!(!head.headers.contains_key("authorization"));
+    } else {
+        assert_eq!(
+            head.authority.as_deref(),
+            Some(run.server.authority().as_str())
+        );
+        assert_eq!(
+            head.headers["authorization"],
+            vec![basic_authorization("user", &stand_in).into_bytes()]
+        );
+    }
+    run.fixture.assert_marker_absent(&run.first_id).await?;
+    run.fixture
+        .assert_marker_absent(expected.strip_prefix("Basic ").unwrap())
+        .await?;
+    Ok(())
+}
+
 /// D3 and D7 (resend): a send interrupted before its response head is sent again with the
 /// revision it recorded, read from the registry in live mode exactly once.
 #[test]
@@ -1257,6 +2141,7 @@ async fn a_resend_before_headers_carries_the_recorded_revision(
         Reply::HoldFirst,
         BEFORE_HEADERS,
         BetweenCrashAndRestart::Rotate,
+        api_key_request,
     )
     .await?;
 
@@ -1301,6 +2186,7 @@ async fn a_resend_of_a_deleted_secret_is_refused(
         Reply::HoldFirst,
         BEFORE_HEADERS,
         BetweenCrashAndRestart::Delete,
+        api_key_request,
     )
     .await?;
 
@@ -1333,6 +2219,7 @@ async fn a_resend_after_the_network_grant_is_revoked_is_refused(
         Reply::HoldFirst,
         BEFORE_HEADERS,
         BetweenCrashAndRestart::RevokeNetwork,
+        api_key_request,
     )
     .await?;
 
@@ -1366,6 +2253,7 @@ async fn a_range_resume_mid_body_carries_the_recorded_revision(
             Reply::PrefixThenHold { range: true },
             MID_BODY,
             BetweenCrashAndRestart::Rotate,
+            api_key_request,
         )
         .await?,
     )
@@ -1389,6 +2277,7 @@ async fn a_full_response_continuation_mid_body_carries_the_recorded_revision(
             Reply::PrefixThenHold { range: false },
             MID_BODY,
             BetweenCrashAndRestart::Rotate,
+            api_key_request,
         )
         .await?,
     )
@@ -1425,6 +2314,7 @@ async fn a_mid_body_reissue_after_hold_is_revoked_sends_nothing(
         Reply::PrefixThenHold { range: true },
         MID_BODY,
         BetweenCrashAndRestart::RevokeRootCard,
+        api_key_request,
     )
     .await?;
 

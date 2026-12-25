@@ -16,7 +16,6 @@ use super::rebuild::AbortOnDropIoTask;
 use super::rebuild::P3HttpSendRebuild;
 use super::serialization::{serialize_error_code, serialize_request, serialize_response_headers};
 use super::*;
-use crate::durable_host::authorization::targets::http_target;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallSpanObserver, Cancellable,
     DeferredCallReplayOutcome, DropPolicy, DurableCallSession, InvocationIdSource,
@@ -27,6 +26,7 @@ use crate::durable_host::durability::{
     InFunctionRetryState, TaskRetryContext, evaluate_host_trap_retry, is_write_side_effect,
     semantic_trap_retry_override_error, try_trigger_host_trap_retry, wait_retry_backoff,
 };
+use crate::durable_host::http::egress::http_target;
 use crate::durable_host::http::policy::{
     apply_managed_http_headers, classify_serializable_http_error_code, golem_managed_http_headers,
     http_worker_state_allows_retry,

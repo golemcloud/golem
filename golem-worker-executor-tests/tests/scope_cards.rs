@@ -134,6 +134,10 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_update_v2")]
     PrecompiledComponent
 );
