@@ -123,6 +123,46 @@ const WAKE_RETRY: golem_common::model::RetryConfig = golem_common::model::RetryC
 };
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
+    /// Active requests are folded. Completed requests are historical data addressed by the
+    /// exact result index, including the handed-off tail of an ephemeral agent.
+    pub async fn request_payload(
+        &self,
+        active: Option<&Arc<golem_common::model::agent::InvocationPayloadRef>>,
+        key: &InvocationId,
+        index: OplogIndex,
+    ) -> Result<AgentInvocationPayload, WorkerExecutorError> {
+        use golem_common::model::agent::InvocationPayloadRef;
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        let request = match active {
+            Some(request) => request.clone(),
+            None => InvocationPayloadRef::from_entry(&self.oplog.read(&OutcomeRead(()).into(), index).await?)
+                .map(Arc::new)
+                .ok_or_else(|| {
+                    WorkerExecutorError::runtime(
+                        "indexed request entry does not hold the accepted invocation",
+                    )
+                })?,
+        };
+        if request.invocation_id != *key {
+            return Err(WorkerExecutorError::runtime(
+                "indexed request entry does not hold the accepted invocation",
+            ));
+        }
+        self.oplog
+            .download_request_classified(request.operation.clone(), request.payload.clone())
+            .await
+            .map_err(|error| {
+                self.invocation_payload_read_error(
+                    "accepted invocation request payload",
+                    index,
+                    error,
+                )
+                .into()
+            })
+    }
+
     /// Observes the reserved initialization without admitting another invocation.
     pub(crate) async fn await_initialization(self: Arc<Self>) -> Result<(), WorkerExecutorError> {
         let key = self.retained_initialization_key().await?;
