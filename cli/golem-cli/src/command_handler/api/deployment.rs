@@ -271,6 +271,7 @@ impl ApiDeploymentCommandHandler {
                             .openapi_prefix
                             .clone(),
                         agents: deployable_http_api_deployment.agents.clone(),
+                        tools: deployable_http_api_deployment.tools.clone(),
                     },
                 )
                 .await
@@ -375,6 +376,11 @@ impl ApiDeploymentCommandHandler {
             diff::DiffForHashOf::ValueDiff { diff } => !diff.agents_changes.is_empty(),
         };
 
+        let tools_changed = match diff {
+            diff::DiffForHashOf::HashDiff { .. } => true,
+            diff::DiffForHashOf::ValueDiff { diff } => !diff.tools_changes.is_empty(),
+        };
+
         let deployment = self
             .ctx
             .golem_clients()
@@ -400,6 +406,7 @@ impl ApiDeploymentCommandHandler {
                     } else {
                         None
                     },
+                    tools: tools_changed.then(|| deployable_http_api_deployment.tools.clone()),
                 },
             )
             .await

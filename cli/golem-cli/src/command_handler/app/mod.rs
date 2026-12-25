@@ -1840,6 +1840,11 @@ impl AppCommandHandler {
                         webhooks_prefix: http_api_deployment.webhooks_prefix.clone(),
                         openapi_endpoint_prefix: http_api_deployment.openapi_prefix.clone(),
                         agents,
+                        tools: http_api_deployment
+                            .tools
+                            .iter()
+                            .map(|(name, options)| (name.to_string(), options.to_diffable()))
+                            .collect(),
                     }
                     .into(),
                 );

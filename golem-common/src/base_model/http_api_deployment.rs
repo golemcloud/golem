@@ -17,6 +17,7 @@ use crate::base_model::agent::AgentTypeName;
 use crate::base_model::diff;
 use crate::base_model::domain_registration::Domain;
 use crate::base_model::environment::EnvironmentId;
+use crate::base_model::tool::ToolName;
 use crate::{declare_enums, declare_revision, declare_structs, declare_unions, newtype_uuid};
 use jiff::Timestamp;
 use std::collections::BTreeMap;
@@ -77,6 +78,25 @@ declare_structs! {
         pub security: Option<HttpApiDeploymentAgentSecurity>
     }
 
+    #[derive(Default)]
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    #[serde(deny_unknown_fields)]
+    #[cfg_attr(feature = "full", oai(deny_unknown_fields))]
+    pub struct HttpApiDeploymentToolOptions {
+        pub security_scheme: Option<SecuritySchemeName>,
+        pub include: Option<Vec<String>>,
+        pub exclude: Option<Vec<String>>,
+        /// Code-declared route policy entries. These entries do not select routes.
+        pub routes: Option<BTreeMap<String, HttpApiDeploymentToolRouteOptions>>,
+    }
+
+    #[derive(Default)]
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    #[serde(deny_unknown_fields)]
+    #[cfg_attr(feature = "full", oai(deny_unknown_fields))]
+    /// An empty route policy object. Route-level overrides are not supported.
+    pub struct HttpApiDeploymentToolRouteOptions {}
+
     pub struct HttpApiDeploymentCreation {
         pub domain: Domain,
         /// Public scheme advertised in OpenAPI. Does not configure the HTTP listener.
@@ -85,7 +105,10 @@ declare_structs! {
         pub scheme: HttpApiDeploymentScheme,
         pub webhooks_prefix: String,
         pub openapi_endpoint_prefix: String,
-        pub agents: BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>
+        pub agents: BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>,
+        #[serde(default)]
+        #[cfg_attr(feature = "full", oai(default))]
+        pub tools: BTreeMap<ToolName, HttpApiDeploymentToolOptions>
     }
 
     pub struct HttpApiDeploymentUpdate {
@@ -93,7 +116,8 @@ declare_structs! {
         pub scheme: Option<HttpApiDeploymentScheme>,
         pub webhook_prefix: Option<String>,
         pub openapi_endpoint_prefix: Option<String>,
-        pub agents: Option<BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>>
+        pub agents: Option<BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>>,
+        pub tools: Option<BTreeMap<ToolName, HttpApiDeploymentToolOptions>>
     }
 }
 
@@ -110,6 +134,7 @@ crate::declare_datetime_struct! {
         pub scheme: HttpApiDeploymentScheme,
         pub hash: diff::Hash,
         pub agents: BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>,
+        pub tools: BTreeMap<ToolName, HttpApiDeploymentToolOptions>,
         pub webhooks_prefix: String,
         pub openapi_endpoint_prefix: String,
         pub created_at: Timestamp => crate::model::poem::datetime::OpenApiTimestamp,
@@ -150,6 +175,44 @@ impl HttpApiDeploymentCreation {
 mod tests {
     use super::{Domain, HttpApiDeploymentCreation, HttpApiDeploymentScheme};
     use test_r::test;
+
+    #[test]
+    fn http_tool_policy_rejects_unsupported_settings() {
+        for (route, valid) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"securityScheme": "login"}), false),
+        ] {
+            let json = serde_json::json!({
+                "domain": "ledger.example.com", "webhooksPrefix": "/webhooks/",
+                "openapiEndpointPrefix": "/docs/", "agents": {},
+                "tools": {"ledger": {"routes": {"ledger.post": route}}}
+            });
+            assert_eq!(
+                serde_json::from_value::<HttpApiDeploymentCreation>(json.clone()).is_ok(),
+                valid
+            );
+            #[cfg(feature = "full")]
+            {
+                use poem_openapi::types::ParseFromJSON;
+                assert_eq!(
+                    HttpApiDeploymentCreation::parse_from_json(Some(json)).is_ok(),
+                    valid
+                );
+            }
+        }
+        let unsupported = serde_json::json!({"securitySchemeOverride": "login"});
+        assert!(
+            serde_json::from_value::<super::HttpApiDeploymentToolOptions>(unsupported.clone())
+                .is_err()
+        );
+        #[cfg(feature = "full")]
+        {
+            use poem_openapi::types::ParseFromJSON;
+            assert!(
+                super::HttpApiDeploymentToolOptions::parse_from_json(Some(unsupported)).is_err()
+            );
+        }
+    }
 
     #[test]
     fn http_api_deployment_scheme_defaults_and_validates() {

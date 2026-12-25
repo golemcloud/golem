@@ -54,6 +54,10 @@ pub struct HttpApiDeploymentData {
     pub webhooks_prefix: String,
     pub openapi_endpoint_prefix: String,
     pub agents: BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>,
+    pub tools: BTreeMap<
+        golem_common::model::tool::ToolName,
+        golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions,
+    >,
 }
 
 #[derive(Debug, Clone, FromRow, PartialEq)]
@@ -98,6 +102,10 @@ impl HttpApiDeploymentRevisionRecord {
         webhooks_prefix: String,
         openapi_endpoint_prefix: String,
         agents: BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>,
+        tools: BTreeMap<
+            golem_common::model::tool::ToolName,
+            golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions,
+        >,
         actor: AccountId,
     ) -> Result<Self, HttpApiDeploymentRepoError> {
         let mut value = Self {
@@ -110,6 +118,7 @@ impl HttpApiDeploymentRevisionRecord {
                 webhooks_prefix,
                 openapi_endpoint_prefix,
                 agents,
+                tools,
             }),
         };
         value.update_hash()?;
@@ -130,6 +139,7 @@ impl HttpApiDeploymentRevisionRecord {
                 webhooks_prefix: value.webhooks_prefix,
                 openapi_endpoint_prefix: value.openapi_endpoint_prefix,
                 agents: value.agents,
+                tools: value.tools,
             }),
         };
         value.update_hash()?;
@@ -151,6 +161,7 @@ impl HttpApiDeploymentRevisionRecord {
                 webhooks_prefix: "".to_string(),
                 openapi_endpoint_prefix: "".to_string(),
                 agents: BTreeMap::new(),
+                tools: BTreeMap::new(),
             }),
         };
         value.update_hash()?;
@@ -162,6 +173,13 @@ impl HttpApiDeploymentRevisionRecord {
             scheme: self.data.value().scheme,
             webhooks_prefix: self.data.value().webhooks_prefix.clone(),
             openapi_endpoint_prefix: self.data.value().openapi_endpoint_prefix.clone(),
+            tools: self
+                .data
+                .value()
+                .tools
+                .iter()
+                .map(|(name, options)| (name.to_string(), options.to_diffable()))
+                .collect(),
             agents: self
                 .data
                 .value()
@@ -223,6 +241,7 @@ impl TryFrom<HttpApiDeploymentExtRevisionRecord> for HttpApiDeployment {
             webhooks_prefix: data.webhooks_prefix,
             openapi_endpoint_prefix: data.openapi_endpoint_prefix,
             agents: data.agents,
+            tools: data.tools,
             created_at: value.entity_created_at.into(),
         })
     }
@@ -259,18 +278,29 @@ mod tests {
             HttpApiDeploymentScheme::Http,
             HttpApiDeploymentScheme::Https,
         ] {
+            let tools = BTreeMap::from([(
+                golem_common::model::tool::ToolName::try_from("ledger").unwrap(),
+                golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions {
+                    security_scheme: Some(golem_common::model::security_scheme::SecuritySchemeName("login".into())),
+                    include: Some(vec!["ledger.post".into()]),
+                    exclude: Some(vec!["ledger.close".into()]),
+                    routes: Some(BTreeMap::from([("ledger.post".into(), golem_common::model::http_api_deployment::HttpApiDeploymentToolRouteOptions {})])),
+                },
+            )]);
             let revision = HttpApiDeploymentRevisionRecord::creation(
                 HttpApiDeploymentId::new(),
                 scheme,
                 "/webhooks/".into(),
                 "/docs/".into(),
                 BTreeMap::new(),
+                tools.clone(),
                 AccountId::new(),
             )
             .unwrap();
             let bytes = desert_rust::serialize_to_byte_vec(revision.data.value()).unwrap();
             let data: HttpApiDeploymentData = desert_rust::deserialize(&bytes).unwrap();
             assert_eq!(data.scheme, scheme);
+            assert_eq!(data.tools, tools);
             let model = HttpApiDeployment::try_from(HttpApiDeploymentExtRevisionRecord {
                 environment_id: Uuid::new_v4(),
                 domain: "example.com:9006".into(),
@@ -279,6 +309,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(model.scheme, scheme);
+            assert_eq!(model.tools, tools);
             assert_eq!(
                 model.to_diffable().hash().unwrap(),
                 revision.to_diffable().hash().unwrap()
@@ -286,6 +317,7 @@ mod tests {
             let restored =
                 HttpApiDeploymentRevisionRecord::from_model(model, revision.audit).unwrap();
             assert_eq!(restored.data.value().scheme, scheme);
+            assert_eq!(restored.data.value().tools, tools);
             assert_eq!(restored.hash, revision.hash);
         }
     }

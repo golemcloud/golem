@@ -67,6 +67,32 @@ fn http_api_deployment_fields(dep: &HttpApiDeployment) -> Vec<(String, String)> 
         .fmt_field("OpenAPI endpoint", &dep.openapi_endpoint_prefix, |d| {
             d.clone()
         })
+        .fmt_field("Tools", &dep.tools, |tools| {
+            tools
+                .iter()
+                .map(|(name, options)| {
+                    format!(
+                        "- Tool: {name}, security scheme: {}, include: {}, exclude: {}",
+                        options
+                            .security_scheme
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "none".into()),
+                        options
+                            .include
+                            .as_ref()
+                            .map(|ids| ids.join(", "))
+                            .unwrap_or_else(|| "all".into()),
+                        options
+                            .exclude
+                            .as_ref()
+                            .map(|ids| ids.join(", "))
+                            .unwrap_or_else(|| "none".into()),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
         .fmt_field("Agents", &dep.agents, |agents| {
             let mut result = String::new();
             for (agent_id, agent_options) in agents {

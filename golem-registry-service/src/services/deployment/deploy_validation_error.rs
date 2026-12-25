@@ -73,6 +73,12 @@ pub enum DeployValidationError {
         http_api_deployment_domain: Domain,
         missing_agent_type: AgentTypeName,
     },
+    #[error("HTTP API deployment {domain} tool {tool_name}: {error}")]
+    HttpApiDeploymentInvalidTool {
+        domain: Domain,
+        tool_name: ToolName,
+        error: String,
+    },
     #[error(
         "Agent type {missing_agent_type} requested by mcp deployment {mcp_deployment_domain} is not part of the deployment"
     )]

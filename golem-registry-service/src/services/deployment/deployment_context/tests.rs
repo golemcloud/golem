@@ -36,7 +36,9 @@ use golem_common::schema::tool::{
     CommandBody, CommandIndex, CommandNode, CommandTree, Doc, Globals, Positionals, Tool,
 };
 use golem_schema::Empty;
-use golem_service_base::custom_api::{MountBehaviour, MountFileSource, MountTarget};
+use golem_service_base::custom_api::{
+    MountBehaviour, MountFileSource, MountTarget, RouteBehaviour,
+};
 use golem_service_base::mcp::CompiledMcp;
 use golem_service_base::repo::Blob;
 use serde_json::json;
@@ -203,6 +205,7 @@ fn http_context(agents: Vec<AgentTypeSchema>) -> DeploymentContext {
     let environment = test_environment();
     let domain = Domain("example.com".into());
     let deployment = HttpApiDeployment {
+        tools: BTreeMap::new(),
         scheme: Default::default(),
         id: HttpApiDeploymentId::new(),
         revision: HttpApiDeploymentRevision::INITIAL,
@@ -365,6 +368,7 @@ fn http_compilation_preserves_route_modes_and_rejects_unserved_redeployment() {
         let mut context = http_context(vec![agent]);
         let mut errors = vec![];
         let routes = context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -398,6 +402,7 @@ fn http_compilation_preserves_route_modes_and_rejects_unserved_redeployment() {
             HttpRouteMode::Plain
         });
         context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -422,6 +427,7 @@ fn id_mount_emits_only_the_selector_path_without_constructor_bindings() {
             )]);
         let mut errors = vec![];
         let routes = http_context(vec![agent]).compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -483,6 +489,7 @@ fn id_mount_validation_preserves_application_binding_ownership() {
     for agent in invalid {
         let mut errors = vec![];
         http_context(vec![agent]).compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -529,6 +536,7 @@ fn id_mount_preserves_method_captures_and_stream_families() {
         ));
         let mut errors = vec![];
         let routes = context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -583,6 +591,7 @@ fn id_mount_keeps_existing_exact_route_precedence() {
             InputSchema::parameters([NamedField::user_supplied("rest", SchemaType::string())]);
         let mut errors = vec![];
         http_context(vec![selected]).compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -601,6 +610,7 @@ fn id_mount_keeps_existing_exact_route_precedence() {
         }
         let mut errors = vec![];
         http_context(vec![selected, literal]).compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -614,6 +624,7 @@ fn id_mount_keeps_existing_exact_route_precedence() {
         InputSchema::parameters([NamedField::user_supplied("value", SchemaType::string())]);
     let mut errors = vec![];
     http_context(vec![selected]).compile_http_api_routes(
+        &BTreeMap::new(),
         &HashMap::new(),
         &mut errors,
         &mut vec![],
@@ -641,6 +652,7 @@ fn query_id_mount_reserves_stream_controls() {
                 }
                 let mut errors = vec![];
                 let routes = http_context(vec![agent]).compile_http_api_routes(
+                    &BTreeMap::new(),
                     &HashMap::new(),
                     &mut errors,
                     &mut vec![],
@@ -729,6 +741,7 @@ fn id_file_and_create_routes_keep_constructor_schema_security_and_location() {
         ));
         let mut errors = vec![];
         let routes = context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -842,6 +855,7 @@ fn create_routes_reject_key_binding_capture_paths_and_duplicate_posts() {
         }
         let mut errors = vec![];
         http_context(vec![agent]).compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -857,6 +871,7 @@ fn create_routes_reject_key_binding_capture_paths_and_duplicate_posts() {
     }
     let mut errors = vec![];
     http_context(vec![first, second]).compile_http_api_routes(
+        &BTreeMap::new(),
         &HashMap::new(),
         &mut errors,
         &mut vec![],
@@ -912,6 +927,7 @@ fn tooling_corpus_keeps_router_provisioning_and_secret_config() {
 
     let mut route_errors = vec![];
     let routes = context.compile_http_api_routes(
+        &BTreeMap::new(),
         &HashMap::new(),
         &mut route_errors,
         &mut Vec::new(),
@@ -1000,6 +1016,7 @@ fn http_mount_compilation_loads_metadata_corpus() {
         let context = http_context(vec![agent]);
         let mut errors = vec![];
         let routes = context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -1119,6 +1136,7 @@ async fn router_index_preparation_reuses_upload_hash_and_pins_policy() {
         .insert(component.component_name.clone(), component.clone());
     let mut errors = vec![];
     let mut routes = context.compile_http_api_routes(
+        &BTreeMap::new(),
         &HashMap::new(),
         &mut errors,
         &mut vec![],
@@ -1204,6 +1222,7 @@ fn http_mount_compilation_provider_limit_and_order() {
         let context = http_context(agents[..count].to_vec());
         let mut errors = vec![];
         let routes = context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -1223,6 +1242,7 @@ fn http_mount_compilation_provider_limit_and_order() {
     let context = http_context(vec![router_agent("a", "/a/b"), router_agent("z", "/a-")]);
     let mut errors = vec![];
     let routes = context.compile_http_api_routes(
+        &BTreeMap::new(),
         &HashMap::new(),
         &mut errors,
         &mut vec![],
@@ -1270,6 +1290,7 @@ fn http_mount_compilation_rejects_equal_not_nested_or_literal_parameter_overlap(
         let context = http_context(agents);
         let mut errors = vec![];
         context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut vec![],
@@ -1306,6 +1327,7 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
     let context = http_context(vec![agent]);
     let mut errors = vec![];
     let routes = context.compile_http_api_routes(
+        &BTreeMap::new(),
         &HashMap::new(),
         &mut errors,
         &mut vec![],
@@ -1713,6 +1735,7 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
         assert!(
             context
                 .compile_http_api_routes(
+                    &BTreeMap::new(),
                     &HashMap::new(),
                     &mut errors,
                     &mut warnings,
@@ -1725,6 +1748,7 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
         context.http_api_deployments.insert(
             domain.clone(),
             HttpApiDeployment {
+                tools: BTreeMap::new(),
                 scheme: Default::default(),
                 id: HttpApiDeploymentId::new(),
                 revision: HttpApiDeploymentRevision::INITIAL,
@@ -1738,6 +1762,7 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
             },
         );
         let routes = context.compile_http_api_routes(
+            &BTreeMap::new(),
             &HashMap::new(),
             &mut errors,
             &mut warnings,
@@ -1838,6 +1863,454 @@ fn test_tool(name: &str) -> Tool {
         },
         schema: SchemaGraph::empty(),
     }
+}
+
+#[test]
+fn compile_http_tools_uses_effective_declarations_and_exact_route_selection() {
+    use golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions;
+    use golem_common::schema::tool::{CommandHttp, ToolHttpEndpoint, ToolHttpMount};
+    use golem_schema::http::{HttpMethod, HttpRouteMode, LiteralSegment, PathSegment};
+
+    let mut definition = executable_test_tool("root", "run");
+    definition.http_mount = Some(ToolHttpMount {
+        path_prefix: vec![PathSegment::Literal(LiteralSegment {
+            value: "tools".into(),
+        })],
+    });
+    definition.commands.nodes[1].aliases = vec!["alias".into()];
+    definition.commands.nodes[1].http = Some(CommandHttp::Endpoint(ToolHttpEndpoint {
+        route_id: Some("execute".into()),
+        http_method: HttpMethod::Post(Empty {}),
+        path_suffix: vec![PathSegment::Literal(LiteralSegment {
+            value: "execute".into(),
+        })],
+        query_vars: vec![],
+        header_vars: vec![],
+        response_headers: vec![],
+        mode: Some(HttpRouteMode::Plain),
+        durable_streams: None,
+    }));
+    let name = ToolName::try_from("declared-name").unwrap();
+    let component = native_tool_component("owner", name.as_str(), definition);
+    let mut context = http_context(vec![]);
+    context.executable_revisions = test_executable_revisions(&[&component]);
+    context
+        .components
+        .insert(component.component_name.clone(), component);
+    let mut errors = vec![];
+    let tools = context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut vec![],
+    );
+    let mut chains = test_mcp_declaration_chains(&context, &tools);
+    // The HTTP compiler must consume the effective declaration, not component metadata.
+    let effective = &mut chains.get_mut(&name).unwrap().effective_definition;
+    effective.commands.nodes[1].body.as_mut().unwrap().result =
+        Some(golem_common::schema::tool::ResultSpec {
+            type_: SchemaType::u32(),
+            doc: Doc::default(),
+            formatters: vec![],
+            default_formatter: String::new(),
+        });
+    let Some(CommandHttp::Endpoint(endpoint)) = &mut effective.commands.nodes[1].http else {
+        unreachable!()
+    };
+    endpoint.path_suffix = vec![PathSegment::Literal(LiteralSegment {
+        value: "effective".into(),
+    })];
+    endpoint.response_headers = vec![golem_schema::http::FileResponseHeader {
+        name: "x-tool".into(),
+        value: "effective".into(),
+    }];
+    for (include, exclude, policy_id, expected_routes, expected_error) in [
+        (None, None, None, 1, None),
+        (Some(vec![]), None, Some("execute"), 0, None),
+        (Some(vec!["execute"]), Some(vec!["execute"]), None, 0, None),
+        (
+            Some(vec!["unknown"]),
+            Some(vec!["unknown"]),
+            None,
+            0,
+            Some("unknown route ID"),
+        ),
+        (None, None, Some("unknown"), 1, Some("unknown route ID")),
+    ] {
+        errors.clear();
+        context
+            .http_api_deployments
+            .values_mut()
+            .next()
+            .unwrap()
+            .tools = BTreeMap::from([(
+            name.clone(),
+            HttpApiDeploymentToolOptions {
+                include: include.map(|ids| ids.into_iter().map(String::from).collect()),
+                exclude: exclude.map(|ids| ids.into_iter().map(String::from).collect()),
+                routes: policy_id.map(|id| BTreeMap::from([(id.into(), Default::default())])),
+                security_scheme: None,
+            },
+        )]);
+        let routes = context.compile_http_api_routes(
+            &chains,
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        let calls = routes
+            .iter()
+            .filter_map(|route| match &route.behaviour {
+                RouteBehaviour::CallTool(call) => Some((route, call)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), expected_routes);
+        if let Some(message) = expected_error {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| format!("{error:?}").contains(message)),
+                "{errors:?}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        if let Some((route, call)) = calls.first() {
+            assert_eq!(call.tool_name, name);
+            assert_eq!(call.command_path, vec!["run"]);
+            assert_eq!(
+                route
+                    .path
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                vec!["tools", "effective"]
+            );
+            let restored = golem_service_base::custom_api::RouteBehaviour::try_from(
+                golem_api_grpc::proto::golem::customapi::RouteBehaviour::from(
+                    RouteBehaviour::CallTool((*call).clone()),
+                ),
+            )
+            .unwrap();
+            let RouteBehaviour::CallTool(restored) = restored else {
+                panic!("expected tool route")
+            };
+            assert_eq!(restored.command_path, call.command_path);
+            assert_eq!(restored.input.graph, call.input.graph);
+            assert_eq!(restored.tool_name, call.tool_name);
+            assert_eq!(restored.result.unwrap().graph.root, SchemaType::u32());
+            assert_eq!(
+                restored.response_headers,
+                vec![golem_schema::http::FileResponseHeader {
+                    name: "x-tool".into(),
+                    value: "effective".into()
+                }]
+            );
+        }
+    }
+
+    let original = chains[&name].effective_definition.clone();
+    for unsupported in [
+        "path",
+        "query",
+        "header",
+        "stdin",
+        "stdout",
+        "mode",
+        "stderr-default",
+        "implicit-query",
+        "GET",
+        "HEAD",
+        "DELETE",
+        "typed-stream",
+        "input-stream",
+        "error-stream",
+    ] {
+        let definition = &mut chains.get_mut(&name).unwrap().effective_definition;
+        *definition = original.clone();
+        let Some(CommandHttp::Endpoint(endpoint)) = &mut definition.commands.nodes[1].http else {
+            unreachable!()
+        };
+        let stream = golem_common::schema::tool::StreamSpec {
+            doc: Doc::default(),
+            mime: vec![],
+            required: false,
+        };
+        match unsupported {
+            "path" => {
+                definition
+                    .http_mount
+                    .as_mut()
+                    .unwrap()
+                    .path_prefix
+                    .push(PathSegment::PathVariable(
+                        golem_schema::http::PathVariable {
+                            variable_name: "key".into(),
+                        },
+                    ))
+            }
+            "query" => endpoint.query_vars.push(golem_schema::http::QueryVariable {
+                query_param_name: "q".into(),
+                variable_name: "key".into(),
+            }),
+            "header" => endpoint
+                .header_vars
+                .push(golem_schema::http::HeaderVariable {
+                    header_name: "x-key".into(),
+                    variable_name: "key".into(),
+                }),
+            "mode" => endpoint.mode = Some(HttpRouteMode::DurableStreams),
+            "stdin" => definition.commands.nodes[1].body.as_mut().unwrap().stdin = Some(stream),
+            "stdout" => definition.commands.nodes[1].body.as_mut().unwrap().stdout = Some(stream),
+            "stderr-default" => {
+                endpoint.mode = None;
+                definition.commands.nodes[1].body.as_mut().unwrap().stderr = Some(stream);
+            }
+            "implicit-query" | "GET" | "HEAD" | "DELETE" => {
+                endpoint.http_method = if unsupported == "implicit-query" {
+                    HttpMethod::Get(Empty {})
+                } else {
+                    HttpMethod::Custom(golem_schema::http::CustomHttpMethod {
+                        value: unsupported.into(),
+                    })
+                };
+                definition.commands.nodes[1]
+                    .body
+                    .as_mut()
+                    .unwrap()
+                    .positionals
+                    .fixed
+                    .push(golem_common::schema::tool::Positional {
+                        name: "originalName".into(),
+                        doc: Doc::default(),
+                        value_name: None,
+                        type_: SchemaType::u32(),
+                        default: None,
+                        required: true,
+                        accepts_stdio: false,
+                    });
+            }
+            "typed-stream" => {
+                definition.commands.nodes[1]
+                    .body
+                    .as_mut()
+                    .unwrap()
+                    .result
+                    .as_mut()
+                    .unwrap()
+                    .type_ = SchemaType::stream(Some(SchemaType::u8()))
+            }
+            "input-stream" => definition.commands.nodes[1]
+                .body
+                .as_mut()
+                .unwrap()
+                .positionals
+                .fixed
+                .push(golem_common::schema::tool::Positional {
+                    name: "events".into(),
+                    doc: Doc::default(),
+                    value_name: None,
+                    type_: SchemaType::stream(Some(SchemaType::u8())),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
+                }),
+            "error-stream" => definition.commands.nodes[1]
+                .body
+                .as_mut()
+                .unwrap()
+                .errors
+                .push(golem_common::schema::tool::ErrorCase {
+                    name: "failed".into(),
+                    doc: Doc::default(),
+                    kind: golem_common::schema::tool::ErrorKind::RuntimeError,
+                    exit_code: 1,
+                    payload: Some(SchemaType::stream(Some(SchemaType::u8()))),
+                }),
+            _ => unreachable!(),
+        }
+        context
+            .http_api_deployments
+            .values_mut()
+            .next()
+            .unwrap()
+            .tools
+            .get_mut(&name)
+            .unwrap()
+            .routes = None;
+        errors.clear();
+        context.compile_http_api_routes(
+            &chains,
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        assert!(errors.iter().any(|error| matches!(error, DeployValidationError::HttpApiDeploymentInvalidTool { tool_name, error, .. } if tool_name == &name && error.contains("execute") && error.contains("not yet supported"))), "{unsupported}: {errors:?}");
+    }
+
+    chains.get_mut(&name).unwrap().effective_definition = original;
+    chains
+        .get_mut(&name)
+        .unwrap()
+        .effective_definition
+        .commands
+        .nodes[1]
+        .body
+        .as_mut()
+        .unwrap()
+        .stderr = Some(golem_common::schema::tool::StreamSpec {
+        doc: Doc::default(),
+        mime: vec![],
+        required: false,
+    });
+    errors.clear();
+    let routes = context.compile_http_api_routes(
+        &chains,
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(errors.is_empty(), "explicit Plain stderr: {errors:?}");
+    assert!(
+        routes
+            .iter()
+            .any(|route| matches!(&route.behaviour, RouteBehaviour::CallTool(call) if call.stderr))
+    );
+    let second_name = ToolName::try_from("second-declaration").unwrap();
+    chains.insert(second_name.clone(), chains[&name].clone());
+    let deployment = context.http_api_deployments.values_mut().next().unwrap();
+    deployment
+        .tools
+        .insert(second_name.clone(), Default::default());
+    errors.clear();
+    context.compile_http_api_routes(
+        &chains,
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(
+        !errors.is_empty(),
+        "two tools cannot publish the same method and path"
+    );
+    let Some(CommandHttp::Endpoint(endpoint)) = &mut chains
+        .get_mut(&second_name)
+        .unwrap()
+        .effective_definition
+        .commands
+        .nodes[1]
+        .http
+    else {
+        unreachable!()
+    };
+    endpoint.path_suffix = vec![PathSegment::Literal(LiteralSegment {
+        value: "other".into(),
+    })];
+    errors.clear();
+    let routes = context.compile_http_api_routes(
+        &chains,
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let names = routes
+        .iter()
+        .filter_map(|route| match &route.behaviour {
+            RouteBehaviour::CallTool(call) => Some(call.tool_name.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(names, BTreeSet::from([name.clone(), second_name.clone()]));
+    assert!(
+        !routes
+            .iter()
+            .any(|route| matches!(route.behaviour, RouteBehaviour::Mount(_)))
+    );
+
+    chains.remove(&second_name);
+    let definition = &mut chains.get_mut(&name).unwrap().effective_definition;
+    let mut close = definition.commands.nodes[1].clone();
+    close.name = "close".into();
+    close.aliases.clear();
+    let Some(CommandHttp::Endpoint(endpoint)) = &mut close.http else {
+        unreachable!()
+    };
+    endpoint.route_id = Some("close".into());
+    endpoint.path_suffix = vec![PathSegment::Literal(LiteralSegment {
+        value: "close".into(),
+    })];
+    definition.commands.nodes.push(close);
+    definition.commands.nodes[0]
+        .subcommands
+        .push(CommandIndex(2));
+    let scheme_name = SecuritySchemeName("login".into());
+    let deployment = context.http_api_deployments.values_mut().next().unwrap();
+    deployment.tools.remove(&second_name);
+    deployment.tools.get_mut(&name).unwrap().security_scheme = Some(scheme_name.clone());
+    let schemes = HashMap::from([(
+        scheme_name.clone(),
+        test_security_scheme(scheme_name.clone()),
+    )]);
+    errors.clear();
+    let routes = context.compile_http_api_routes(
+        &chains,
+        &schemes,
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let calls = routes
+        .iter()
+        .filter(|route| matches!(route.behaviour, RouteBehaviour::CallTool(_)))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|route| matches!(
+        &route.security,
+        crate::model::api_definition::UnboundRouteSecurity::SecurityScheme(scheme)
+            if scheme.security_scheme == scheme_name
+    )));
+
+    let mut agent = selector_test_agent("/tools/effective");
+    agent.mode = AgentMode::Ephemeral;
+    let mount = agent.http_mount.as_mut().unwrap();
+    mount.agent_id_binding = None;
+    mount.phantom_agent = true;
+    agent.methods[0].http_endpoint[0].http_method =
+        golem_common::model::agent::HttpMethod::Method(HttpMethod::Post(Empty {}));
+    let agent_context = http_context(vec![agent]);
+    context.registered_agent_types = agent_context.registered_agent_types;
+    context
+        .http_api_deployments
+        .values_mut()
+        .next()
+        .unwrap()
+        .agents = agent_context
+        .http_api_deployments
+        .into_values()
+        .next()
+        .unwrap()
+        .agents;
+    errors.clear();
+    context.compile_http_api_routes(
+        &chains,
+        &schemes,
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| matches!(error, DeployValidationError::RouteIsAmbiguous { .. })),
+        "tool and agent routes must share conflict checks: {errors:?}"
+    );
 }
 
 fn executable_test_tool(root: &str, command: &str) -> Tool {
@@ -2176,6 +2649,7 @@ fn compile_mcp_rejects_a_domain_that_also_has_an_http_api_deployment() {
         http_api_deployments: BTreeMap::from([(
             shared.clone(),
             HttpApiDeployment {
+                tools: BTreeMap::new(),
                 scheme: Default::default(),
                 id: golem_common::model::http_api_deployment::HttpApiDeploymentId::new(),
                 revision:

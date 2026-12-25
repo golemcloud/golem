@@ -813,6 +813,7 @@ impl ThroughputBenchmark {
 
         async {
             let http_api_deployment_creation = HttpApiDeploymentCreation {
+                tools: BTreeMap::new(),
                 scheme: Default::default(),
                 domain: domain.clone(),
                 webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),

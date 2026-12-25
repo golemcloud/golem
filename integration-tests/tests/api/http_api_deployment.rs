@@ -60,6 +60,7 @@ impl DomainEnv {
 /// struct-update syntax.
 fn deployment_update(current_revision: HttpApiDeploymentRevision) -> HttpApiDeploymentUpdate {
     HttpApiDeploymentUpdate {
+        tools: None,
         scheme: None,
         current_revision,
         agents: None,
