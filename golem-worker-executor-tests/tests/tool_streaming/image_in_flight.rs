@@ -17,10 +17,11 @@ use crate::Tracing;
 use crate::runtime_images_in_flight::{first_image_in_flight, first_recovery};
 use golem_common::model::entity::{EntityInvocationDescriptor, EntityInvocationRequest};
 use golem_common::model::oplog::host_functions::HostFunctionName;
-use golem_common::model::oplog::{HostRequest, OplogEntry};
+use golem_common::model::oplog::{HostRequest, OplogEntry, OplogIndex};
 use golem_common::model::{IdempotencyKey, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestExecutorOverrides, TestWorkerExecutor,
@@ -127,5 +128,7 @@ async fn a_tool_call_after_an_image_continues_the_attempt_ordinals(
     assert_eq!(observed, vec![Some(worker_id.agent_id.to_string()); 2]);
     assert!(first_recovery(&mut events).await? >= image);
     assert_eq!(tool_attempt_ordinals(executor, &worker_id).await?, [0, 1]);
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
     Ok(())
 }

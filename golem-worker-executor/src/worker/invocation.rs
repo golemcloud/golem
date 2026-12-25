@@ -1330,6 +1330,7 @@ pub enum Waited {
 
 /// What a run of the event loop for one invocation of a serial agent stopped at
 /// ([`InFlightInvocation::wait_alone`]).
+#[allow(clippy::large_enum_variant)]
 enum WaitedAlone<W> {
     /// What the invocation waited for completed.
     Waited(Waited),

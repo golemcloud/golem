@@ -608,9 +608,9 @@ fn retry_scope_images(scopes: &[RetryPolicyScope]) -> Vec<RetryScopeImage> {
         .collect()
 }
 
-/// Adds the invocations in flight to the image of `pending`, and sets the open entries of its
-/// record. `entries` are the entries that replay sees from the start of the first of them to the
-/// end of the oplog.
+/// Adds the waitable sets and streams of the guest and the invocations in flight to the image of
+/// `pending`, and sets the open entries of its record. `entries` are the entries that replay sees
+/// from the start of the first invocation in flight to the end of the oplog; an idle agent has none.
 pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     pending: &mut PendingImage,

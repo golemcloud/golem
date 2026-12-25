@@ -26,8 +26,9 @@ use golem_common::model::agent::{
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    AgentError, OplogEntry, OplogIndex, OplogPayload, PayloadId, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageOpenEntries, SnapshotState,
+    AgentError, OplogEntry, OplogIndex, OplogPayload, PayloadId, PublicAgentInvocation,
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageOpenEntries,
+    SnapshotState,
 };
 use golem_common::model::{
     AgentEvent, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId,
@@ -39,7 +40,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::{AgentResult, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogShape;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
 use golem_worker_executor::services::resource_limits::ResourceLimits;
 use golem_worker_executor_test_utils::blob_storage_decorator::{
@@ -52,10 +53,12 @@ use golem_worker_executor_test_utils::{
 };
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -73,33 +76,46 @@ const IMAGE_PERIOD: Duration = Duration::from_millis(200);
 /// The words of the guest's heap, as in the fixture.
 const HEAP_WORDS: usize = 1 << 17;
 
-/// Changes how the payloads of some images read back.
+/// The blob storage of the images, in which a test can hold an upload and make reads fail. The
+/// agents of these tests have no other payloads there.
 #[derive(Debug, Default)]
-struct ImageReads {
-    /// These payloads read back with a changed byte.
-    damaged: Mutex<Vec<PayloadId>>,
-    /// Reads of these payloads fail.
+struct ImageStorage {
+    /// Every image reads back with a changed byte.
+    damaged: AtomicBool,
+    /// Reads of these images fail.
     unavailable: Mutex<Vec<PayloadId>>,
+    /// The next upload of an image waits here.
+    held_upload: Mutex<Option<UploadGate>>,
 }
 
-impl ImageReads {
-    fn selects(
-        payloads: &Mutex<Vec<PayloadId>>,
-        namespace: &BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> bool {
+#[derive(Debug)]
+struct UploadGate {
+    entered: oneshot::Sender<()>,
+    released: oneshot::Receiver<()>,
+}
+
+impl ImageStorage {
+    /// Holds the next upload of an image. The receiver completes when the upload waits, and the
+    /// sender lets it go on.
+    fn hold_next_upload(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, upload_entered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *self.held_upload.lock().unwrap() = Some(UploadGate { entered, released });
+        (upload_entered, release)
+    }
+
+    fn is_unavailable(&self, path: &NormalizedBlobPath<'_>) -> bool {
         let name = path.to_path_buf().to_string_lossy().into_owned();
-        matches!(namespace, BlobStorageNamespace::OplogPayload { .. })
-            && payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|payload| name.contains(&payload.to_string()))
+        self.unavailable
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|payload| name.contains(&payload.to_string()))
     }
 }
 
 #[async_trait::async_trait]
-impl BlobStorageDecorator for ImageReads {
+impl BlobStorageDecorator for ImageStorage {
     async fn get_raw_at(
         &self,
         inner: &WrappedBlobStorage,
@@ -108,10 +124,11 @@ impl BlobStorageDecorator for ImageReads {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        if Self::selects(&self.unavailable, &namespace, path) {
+        let is_image = matches!(namespace, BlobStorageNamespace::OplogPayload { .. });
+        if is_image && self.is_unavailable(path) {
             anyhow::bail!("the image is unavailable");
         }
-        let damaged = Self::selects(&self.damaged, &namespace, path);
+        let damaged = is_image && self.damaged.load(Ordering::SeqCst);
         let mut data = inner
             .get_raw_at(target_label, op_label, namespace, path)
             .await?;
@@ -120,19 +137,67 @@ impl BlobStorageDecorator for ImageReads {
         }
         Ok(data)
     }
+
+    async fn put_raw_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        if matches!(namespace, BlobStorageNamespace::OplogPayload { .. }) {
+            let gate = self.held_upload.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.released.await;
+            }
+        }
+        inner
+            .put_raw_at(target_label, op_label, namespace, path, data)
+            .await
+    }
 }
 
 /// How often the peer got each request.
 type Requests = Arc<Mutex<BTreeMap<String, u32>>>;
 
+/// What an executor of the fixture starts with.
+#[derive(Clone)]
+struct ExecutorSettings {
+    /// Changes the configuration, in which the executor takes images in flight.
+    configure: fn(&mut GolemConfig),
+    resource_limits: Option<Arc<dyn ResourceLimits>>,
+    image_storage: Arc<ImageStorage>,
+    worker_service: EmulatedWorkerService,
+}
+
+impl ExecutorSettings {
+    fn overrides(&self) -> TestExecutorOverrides {
+        let configure = self.configure;
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(self.image_storage.clone().wrap_blob_storage()),
+            resource_limits: self.resource_limits.clone(),
+            ..TestExecutorOverrides::configured(move |config| {
+                config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+                config.oplog.runtime_images_in_flight = true;
+                configure(config);
+            })
+        }
+        .with_worker_service(&self.worker_service)
+    }
+}
+
 /// An agent of the fixture component whose requests go to a peer that counts them.
 struct InFlightFixture {
     executor: TestWorkerExecutor,
+    settings: ExecutorSettings,
     component: ComponentDto,
     agent_id: ParsedAgentKey,
     worker_id: OwnedAgentId,
     requests: Requests,
-    image_reads: Arc<ImageReads>,
+    image_storage: Arc<ImageStorage>,
     _peer: LocalHttpServer,
 }
 
@@ -141,6 +206,12 @@ fn frequent_images(config: &mut GolemConfig) {
     config.oplog.default_snapshotting = SnapshotPolicy::Periodic {
         period: IMAGE_PERIOD,
     };
+}
+
+/// As [`frequent_images`], but only between the invocations.
+fn frequent_images_at_idle(config: &mut GolemConfig) {
+    frequent_images(config);
+    config.oplog.runtime_images_in_flight = false;
 }
 
 /// The agent suspends soon in a wait, and takes images only then.
@@ -205,24 +276,16 @@ async fn start_limited_fixture(
     ))
     .await?;
     let context = TestContext::new(last_unique_id);
-    let image_reads = Arc::new(ImageReads::default());
+    let image_storage = Arc::new(ImageStorage::default());
     // It resumes the forks of the agent.
     let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_blob_storage: Some(image_reads.clone().wrap_blob_storage()),
-            resource_limits,
-            ..TestExecutorOverrides::configured(move |config| {
-                config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
-                config.oplog.runtime_images_in_flight = true;
-                configure(config);
-            })
-        }
-        .with_worker_service(&worker_service),
-    )
-    .await?;
+    let settings = ExecutorSettings {
+        configure,
+        resource_limits,
+        image_storage: image_storage.clone(),
+        worker_service,
+    };
+    let executor = start_with_overrides(deps, &context, settings.overrides()).await?;
     let port = vec![("PORT".to_string(), peer.port().to_string())];
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -244,11 +307,12 @@ async fn start_limited_fixture(
         .await?;
     Ok(InFlightFixture {
         executor,
+        settings,
         component,
         agent_id,
         worker_id,
         requests,
-        image_reads,
+        image_storage,
         _peer: peer,
     })
 }
@@ -388,10 +452,24 @@ impl InFlightFixture {
     /// Damages every image of the settled agent and restarts the executor, so that the agent
     /// replays its whole history. Checks that this replay accepts the entries that the starts from
     /// images wrote, and gives the results `finished`. Returns the fixture with the replayed agent.
-    async fn assert_full_replay_gives(mut self, finished: &[String]) -> anyhow::Result<Self> {
+    async fn assert_full_replay_gives(self, finished: &[String]) -> anyhow::Result<Self> {
+        let configure = self.settings.configure;
+        self.assert_full_replay_with(configure, finished).await
+    }
+
+    /// [`Self::assert_full_replay_gives`] on an executor with another configuration.
+    async fn assert_full_replay_with(
+        mut self,
+        configure: fn(&mut GolemConfig),
+        finished: &[String],
+    ) -> anyhow::Result<Self> {
         self.assert_settled().await?;
-        *self.image_reads.damaged.lock().unwrap() = self.image_payloads().await;
-        self.executor = self.executor.restart(Teardown::Release).await?;
+        self.image_storage.damaged.store(true, Ordering::SeqCst);
+        self.settings.configure = configure;
+        self.executor = self
+            .executor
+            .restart_with(Teardown::Release, self.settings.overrides())
+            .await?;
         let mut events = self.executor.capture_output(&self.worker_id).await?;
         assert_eq!(self.finished().await?, finished);
         let recoveries = recoveries(&mut events);
@@ -520,7 +598,7 @@ async fn overlapping_invocations_continue_from_an_image_after_a_crash(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let fixture = start_fixture(
+    let mut fixture = start_fixture(
         deps,
         last_unique_id,
         host_api_tests,
@@ -538,29 +616,50 @@ async fn overlapping_invocations_continue_from_an_image_after_a_crash(
 
     assert_walk(slow.await??, "slow", 40, 3)?;
     assert_walk(quick.await??, "quick", 20, 4)?;
-    let mut log = both.await??.into_typed::<Vec<String>>()?;
-    log.sort();
-    let sent = (0..4)
-        .map(|step| format!("quick-{step}"))
-        .chain((0..3).map(|step| format!("slow-{step}")))
-        .collect::<Vec<_>>();
+    let log = both.await??.into_typed::<Vec<String>>()?;
+    let (quick_steps, slow_steps): (Vec<_>, Vec<_>) = log
+        .iter()
+        .map(String::as_str)
+        .partition(|answer| answer.starts_with("[quick"));
     assert_eq!(
-        log,
-        sent.iter()
-            .map(|tag| format!("[{tag}#1]"))
-            .collect::<Vec<_>>(),
-        "the shared state of the agent has the steps of both walks"
+        (&quick_steps[..], &slow_steps[..]),
+        (
+            &["[quick-0#1]", "[quick-1#1]", "[quick-2#1]", "[quick-3#1]"][..],
+            &["[slow-0#1]", "[slow-1#1]", "[slow-2#1]"][..]
+        ),
+        "the shared state of the agent has the steps of both walks in their order"
     );
-    assert_eq!(
-        *fixture.requests.lock().unwrap(),
-        sent.into_iter().map(|tag| (tag, 1)).collect(),
-        "the peer got each request once"
-    );
+    fixture.assert_requested_once(&[
+        "quick-0", "quick-1", "quick-2", "quick-3", "slow-0", "slow-1", "slow-2",
+    ]);
     assert!(
         first_recovery(&mut events).await? >= image,
         "the start after the crash used an image taken in flight"
     );
-    fixture.assert_settled().await
+    fixture.assert_settled().await?;
+
+    fixture.image_storage.damaged.store(true, Ordering::SeqCst);
+    fixture.executor = fixture.executor.restart(Teardown::Release).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let replayed = fixture
+        .executor
+        .invoke_and_await_typed::<Vec<String>>(
+            &fixture.component,
+            &fixture.agent_id,
+            "log",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(
+        replayed, log,
+        "a full replay interleaves the walks as the restored agent did"
+    );
+    let recoveries = recoveries(&mut events);
+    assert!(
+        !recoveries.is_empty() && recoveries.iter().all(|(_, error)| error.is_some()),
+        "the start restored none of the damaged images: {recoveries:?}"
+    );
+    Ok(())
 }
 
 /// Checks the result of `SerialSleeper.run`: the heap from before its first timer, and the
@@ -616,7 +715,7 @@ async fn a_serial_invocation_continues_from_an_image_after_a_crash(
         images_in_flight(&fixture.oplog().await?).last() > Some(&crashed_at),
         "the recovered invocation is in an image again"
     );
-    assert_eq!(fixture.finished().await?, [result.clone()]);
+    assert_eq!(fixture.finished().await?, std::slice::from_ref(&result));
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
 }
@@ -768,6 +867,20 @@ async fn assert_waits_for_the_other_agent(
         )
     );
     fixture.assert_requested_once(&["called-0", "called-1", "called-2", "called-3", "returned"]);
+    let target = fixture.executor.keyed_agent_id(
+        fixture.component.environment_id,
+        &agent_key!("OverlappingWalkers", "target"),
+    )?;
+    let walks = fixture
+        .executor
+        .get_oplog(&target, OplogIndex::INITIAL)
+        .await?
+        .count_of(|entry| {
+            matches!(entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(walk)
+                    if walk.method_name == "walk"))
+        });
+    assert_eq!(walks, 1, "the target accepted the call once");
     assert!(
         first_recovery(&mut events).await? >= image,
         "the start after the crash used an image taken in flight"
@@ -858,12 +971,88 @@ async fn a_scope_card_derived_after_an_image_keeps_its_identity_in_a_full_replay
     Ok(())
 }
 
-/// The first timer completes between the image and the crash, so its `End` follows the image that
-/// holds it as a wait. The start delivers that completion and waits for the second timer.
+/// The crash comes after the `End` of the first timer is recorded and before the guest gets it, so
+/// it follows the image that holds the timer as a wait. The start delivers that completion and
+/// waits for the second timer.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
 async fn a_timer_that_completed_after_the_image_is_delivered_from_the_oplog(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialSleeper",
+        one_image_before_the_timers,
+    )
+    .await?;
+    let run = fixture.spawn("run", data_value!(40u64, 5000u64, 1u32));
+    let image = fixture.image_in_flight(1).await?;
+    let mut recorded = fixture
+        .executor
+        .gate_next_call_end(&fixture.worker_id.agent_id, true)
+        .await;
+    within(
+        IMAGE_TIMEOUT,
+        "the recorded end of the first timer",
+        recorded.entered(),
+    )
+    .await?;
+    let timer = recorded.start_index();
+    let crashed = fixture.oplog().await?;
+    let call = crashed.call(timer);
+    assert!(
+        matches!(&call.start.expect("the Start").entry, PublicOplogEntry::Start(start)
+            if start.function_name.ends_with("monotonic-clock::wait-for")
+                && start.parent_start_index.is_none()),
+        "the timer itself ended, not a call that it made: {}",
+        crashed.describe()
+    );
+    assert_eq!(images_in_flight(&crashed), [image]);
+    assert!(
+        crashed
+            .iter()
+            .filter(|entry| entry.oplog_index == image)
+            .find_map(open_entries)
+            .expect("the image")
+            .calls
+            .contains(&timer),
+        "the image holds the timer as a wait"
+    );
+    assert_eq!(
+        (&call.ends[..], &call.deliveries[..]),
+        (&[crashed.last().expect("an entry")][..], &[][..]),
+        "the history ends with the undelivered end of the timer"
+    );
+    run.abort();
+    fixture.executor = fixture.executor.crash_at_gate(recorded).await?;
+
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let finished = fixture.finished().await?;
+    let [result] = &finished[..] else {
+        panic!("one finished run: {finished:?}")
+    };
+    assert_run(result, 40, 5000, 1);
+    fixture.assert_requested_once(&["before", "after-0"]);
+    assert_eq!(first_recovery(&mut events).await?, image);
+    let oplog = fixture.oplog().await?;
+    let call = oplog.call(timer);
+    assert_eq!((call.ends.len(), call.deliveries.len()), (1, 1));
+    fixture.assert_full_replay_gives(&finished).await?;
+    Ok(())
+}
+
+/// The timers of the first wait end while its image is uploaded, so the invocation goes on to the
+/// second wait in the same run of the Store. The suspension of that wait takes an image first too.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_wait_after_a_slow_upload_is_in_an_image_before_it_suspends(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -874,44 +1063,62 @@ async fn a_timer_that_completed_after_the_image_is_delivered_from_the_oplog(
         last_unique_id,
         host_api_tests,
         "SerialSleeper",
-        one_image_before_the_timers,
+        images_at_suspension,
     )
     .await?;
-    let run = fixture.spawn("run", data_value!(40u64, 5000u64, 1u32));
-    let image = fixture.image_in_flight(1).await?;
-    let completed = |oplog: &[PublicOplogEntryWithIndex]| {
-        let calls = oplog
-            .iter()
-            .filter(|entry| entry.oplog_index == image)
-            .find_map(open_entries)
-            .expect("the image")
-            .calls
-            .clone();
-        oplog.iter().any(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end) if calls.contains(&end.start_index))
-        })
-    };
-    let oplog = fixture
-        .executor
-        .wait_for_oplog(
-            &fixture.worker_id,
-            IMAGE_TIMEOUT,
-            "the end of the first timer",
-            |oplog| completed(oplog),
-        )
-        .await?;
-    assert_eq!(
-        images_in_flight(&oplog),
-        [image],
-        "no later image holds the completion"
-    );
-    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
-    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let (uploading, release) = fixture.image_storage.hold_next_upload();
+    let run = fixture.spawn("run", data_value!(40u64, 3000u64, 2u32));
+    within(IMAGE_TIMEOUT, "the upload of the first image", uploading).await??;
+    // Both timers started before the capture, and the longer one takes this time.
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    release.send(()).expect("the upload waits");
 
     let result = run.await??.into_typed::<String>()?;
-    assert_run(&result, 40, 5000, 1);
-    fixture.assert_requested_once(&["before", "after-0"]);
-    assert_eq!(first_recovery(&mut events).await?, image);
+    assert_run(&result, 40, 3000, 2);
+    fixture.assert_requested_once(&["before", "after-0", "after-1"]);
+    let oplog = fixture.oplog().await?;
+    let suspended = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::Suspend(_)))
+        .expect("the invocation suspends in the second wait");
+    let covering = images_in_flight(&oplog)
+        .into_iter()
+        .rfind(|image| *image < suspended)
+        .expect("an image before the suspension");
+    let timers = oplog
+        .starts_of("clocks::monotonic-clock::wait-for")
+        .iter()
+        .map(|start| start.oplog_index)
+        .collect::<Vec<_>>();
+    let [_, _, second_wait @ ..] = &timers[..] else {
+        panic!("two timers in each of two waits: {timers:?}")
+    };
+    assert_eq!(second_wait.len(), 2);
+    let open = oplog
+        .iter()
+        .filter(|entry| entry.oplog_index == covering)
+        .find_map(open_entries)
+        .expect("the image");
+    assert!(
+        second_wait.iter().all(|timer| open.calls.contains(timer)),
+        "the image before the first suspension holds the second wait: {}",
+        oplog.describe()
+    );
+    let calls_until_suspension = oplog
+        .iter()
+        .filter(|entry| entry.oplog_index > covering && entry.oplog_index < suspended)
+        .filter(|entry| {
+            matches!(
+                entry.entry,
+                PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+            )
+        })
+        .count();
+    assert_eq!(
+        calls_until_suspension,
+        0,
+        "the image at {covering} holds the wait that suspends at {suspended}: {}",
+        oplog.describe()
+    );
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
 }
@@ -951,14 +1158,85 @@ async fn finished_invocations_make_an_image_of_a_running_one_due(
     fixture.assert_settled().await
 }
 
-/// How many HTTP requests, and how many calls of other agents, one invocation may make.
-const CALL_LIMIT: u32 = 2;
+/// An image taken in flight covers the invocations that made it due: no other snapshot follows when
+/// the running invocation ends, and the next one comes after as many invocations again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_image_in_flight_starts_the_next_count_of_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        images_after_three_invocations,
+    )
+    .await?;
+    let finish_two = async || {
+        for _ in 0..2 {
+            fixture
+                .executor
+                .invoke_and_await_agent(&fixture.component, &fixture.agent_id, "log", data_value!())
+                .await?;
+        }
+        anyhow::Ok(())
+    };
+    let walk = fixture.spawn("walk", data_value!("slow", 40u64, 4000u64, 1u32));
+    // The initialization of the agent is the first of the three.
+    finish_two().await?;
+    let image = fixture.image_in_flight(1).await?;
+    assert_walk(walk.await??, "slow", 40, 1)?;
+    // The walk is the first of the next three.
+    finish_two().await?;
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the snapshot after three more invocations",
+            |oplog| oplog.snapshot_indexes().len() >= 2,
+        )
+        .await?;
 
-/// An agent whose invocations make at most [`CALL_LIMIT`] calls of each kind.
+    let snapshots = oplog.snapshot_indexes();
+    let finished_before = |index: OplogIndex| {
+        oplog
+            .iter()
+            .filter(|entry| entry.oplog_index < index)
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            .count()
+    };
+    assert_eq!(snapshots[0], image);
+    assert_eq!(
+        snapshots
+            .iter()
+            .map(|index| finished_before(*index))
+            .collect::<Vec<_>>(),
+        [3, 6],
+        "one snapshot after each three invocations: {}",
+        oplog.describe()
+    );
+    fixture.assert_settled().await
+}
+
+/// How many calls of each limited kind one invocation may make.
+const CALL_LIMIT: u32 = 2;
+/// A limit that no invocation of these tests reaches.
+const UNREACHED_LIMIT: u32 = 1000;
+
+/// An agent whose invocations make at most `http_calls` requests and `rpc_calls` calls of other
+/// agents.
 async fn start_call_limited_fixture(
     deps: &WorkerExecutorTestDependencies,
     last_unique_id: &LastUniqueId,
     host_api_tests: &PrecompiledComponent,
+    http_calls: u32,
+    rpc_calls: u32,
 ) -> anyhow::Result<InFlightFixture> {
     start_limited_fixture(
         deps,
@@ -967,8 +1245,8 @@ async fn start_call_limited_fixture(
         "SerialWaiter",
         frequent_images,
         Some(fixed_invocation_limits(
-            u64::from(CALL_LIMIT),
-            u64::from(CALL_LIMIT),
+            u64::from(http_calls),
+            u64::from(rpc_calls),
         )),
     )
     .await
@@ -1000,7 +1278,10 @@ async fn calls_before_an_image_do_not_count_after_the_start_as_in_a_full_replay(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let limited = async || start_call_limited_fixture(deps, last_unique_id, host_api_tests).await;
+    let limited = async || {
+        start_call_limited_fixture(deps, last_unique_id, host_api_tests, CALL_LIMIT, CALL_LIMIT)
+            .await
+    };
     let expected = format!(
         "{} [call-0#1];[call-1#1];[call-2#1];[call-3#1]",
         heap_checksum(1)
@@ -1024,7 +1305,10 @@ async fn calls_before_an_image_do_not_count_after_the_start_as_in_a_full_replay(
         data_value!("target", CALL_LIMIT, 4000u64, CALL_LIMIT),
     );
     from_start.image_in_timer().await?;
-    *from_start.image_reads.damaged.lock().unwrap() = from_start.image_payloads().await;
+    from_start
+        .image_storage
+        .damaged
+        .store(true, Ordering::SeqCst);
     let mut events = from_start
         .executor
         .capture_output(&from_start.worker_id)
@@ -1041,17 +1325,25 @@ async fn calls_before_an_image_do_not_count_after_the_start_as_in_a_full_replay(
     Ok(())
 }
 
-/// The limits hold for the calls that an invocation makes after its start from an image.
+/// The limit of the calls of other agents holds for those that an invocation makes after its start
+/// from an image.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
-async fn the_call_limits_hold_after_a_start_from_an_image(
+async fn the_rpc_call_limit_holds_after_a_start_from_an_image(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let fixture = start_call_limited_fixture(deps, last_unique_id, host_api_tests).await?;
+    let fixture = start_call_limited_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        UNREACHED_LIMIT,
+        CALL_LIMIT,
+    )
+    .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     let calls = spend_the_limit_and_crash(&fixture, CALL_LIMIT + 1).await?;
     let error = calls
@@ -1061,6 +1353,42 @@ async fn the_call_limits_hold_after_a_start_from_an_image(
         error,
         WorkerExecutorError::InvocationFailed {
             error: AgentError::ExceededRpcCallLimit,
+            ..
+        }
+    );
+    first_recovery(&mut events).await?;
+    fixture.assert_requested_once(&["call-0", "call-1", "call-2", "call-3"]);
+    Ok(())
+}
+
+/// The limit of the requests holds for those that an invocation makes after its start from an
+/// image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn the_http_call_limit_holds_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_call_limited_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        CALL_LIMIT,
+        UNREACHED_LIMIT,
+    )
+    .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let calls = spend_the_limit_and_crash(&fixture, CALL_LIMIT + 1).await?;
+    let error = calls
+        .await?
+        .expect_err("the invocation makes more requests than the limit after the start");
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::ExceededHttpCallLimit,
             ..
         }
     );
@@ -1293,6 +1621,160 @@ async fn a_record_with_an_open_entry_that_starts_nothing_falls_back_to_the_image
     .await
 }
 
+/// The record names an entry that did not exist at the image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_record_with_an_open_entry_after_it_falls_back_to_the_image_before_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialSleeper",
+        frequent_images,
+    )
+    .await?;
+    assert_rejects_other_open_entries(fixture, |open| {
+        open.calls.push(OplogIndex::from_u64(1_000_000));
+    })
+    .await
+}
+
+/// The storage does not answer the first read of an open entry, so that start replays without the
+/// open entries and cannot use the image. The record stays valid for later starts.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_open_entry_that_does_not_read_once_skips_the_image_and_does_not_reject_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialSleeper",
+        images_at_suspension,
+    )
+    .await?;
+    let agent = &fixture.worker_id.agent_id;
+    let run = fixture.spawn("run", data_value!(40u64, 10_000u64, 1u32));
+    let image = fixture.image_in_flight(1).await?;
+    fixture
+        .executor
+        .wait_for_status(&fixture.worker_id, AgentStatus::Suspended, IMAGE_TIMEOUT)
+        .await?;
+    let oplog = fixture.oplog().await?;
+    let open = oplog
+        .iter()
+        .filter(|entry| entry.oplog_index == image)
+        .find_map(open_entries)
+        .expect("the image");
+    fixture.executor.fail_next_oplog_read(agent, open.calls[0]);
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    recoveries(&mut events);
+    fixture.executor.resume(&fixture.worker_id, false).await?;
+
+    let result = run.await??.into_typed::<String>()?;
+    assert_run(&result, 40, 10_000, 1);
+    fixture.assert_requested_once(&["before", "after-0"]);
+    let recoveries = recoveries(&mut events);
+    let skipped = format!("skips the open entry {}", open.invocations[0]);
+    assert!(
+        matches!(&recoveries[..], [(record, Some(error)), ..]
+            if *record == image && error.contains(&skipped)),
+        "the start with the failed read skips the image at {image}: {recoveries:?}"
+    );
+    assert!(
+        !fixture
+            .executor
+            .rejected_automatic_snapshots(agent)
+            .await?
+            .contains(&image),
+        "a later start can use the image"
+    );
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// The history of an executor that takes images in flight replays on one that takes them only
+/// between the invocations.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_history_with_images_in_flight_replays_without_the_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialSleeper",
+        frequent_images,
+    )
+    .await?;
+    let (result, _image) = finish_run_with_image(&fixture).await?;
+    fixture
+        .assert_full_replay_with(frequent_images_at_idle, &[result])
+        .await?;
+    Ok(())
+}
+
+/// The history of an executor that takes images only between the invocations replays on one that
+/// takes them in flight.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_history_without_images_in_flight_replays_with_the_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialSleeper",
+        frequent_images_at_idle,
+    )
+    .await?;
+    let result = fixture
+        .spawn("run", data_value!(40u64, 1500u64, 1u32))
+        .await??
+        .into_typed::<String>()?;
+    assert_run(&result, 40, 1500, 1);
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the image after the run",
+            |oplog| {
+                let finished = oplog.last_index_of(|entry| {
+                    matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))
+                });
+                oplog.snapshot_indexes().last().copied() > finished
+            },
+        )
+        .await?;
+    assert_eq!(images_in_flight(&oplog), []);
+    fixture
+        .assert_full_replay_with(frequent_images, &[result])
+        .await?;
+    Ok(())
+}
+
 /// The images cannot be read at the next start, so the invocation continues from a full replay.
 /// The suspension after it writes another image, which the start after that restores.
 #[test]
@@ -1314,7 +1796,7 @@ async fn an_unavailable_image_in_flight_is_skipped(
     .await?;
     let run = fixture.spawn("run", data_value!(40u64, 10_000u64, 1u32));
     let unavailable = fixture.image_in_flight(1).await?;
-    *fixture.image_reads.unavailable.lock().unwrap() = fixture.image_payloads().await;
+    *fixture.image_storage.unavailable.lock().unwrap() = fixture.image_payloads().await;
     fixture
         .executor
         .wait_for_status(&fixture.worker_id, AgentStatus::Suspended, IMAGE_TIMEOUT)
@@ -1478,8 +1960,9 @@ async fn a_fork_at_an_image_in_flight_replays_its_history(
     Ok(())
 }
 
-/// An automatic update arrives while the invocation is in an image. The image is bound to the old
-/// revision, so the new one replays the full history, and the invocation ends there.
+/// An automatic update arrives while the invocation is in an image. The start of an automatic update
+/// selects no runtime image, so the new revision replays the full history, and the invocation ends
+/// there.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]

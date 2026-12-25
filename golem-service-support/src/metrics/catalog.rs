@@ -894,8 +894,8 @@ catalog! {
              that the actor names)");
         metric RUNTIME_IMAGE_PAUSE_SECONDS: Histogram = Metric::histogram(
             "golem_runtime_image_pause_seconds", Seconds, &[], DEFAULT_TIME_BUCKETS,
-            "Time that running invocations stood still for a runtime image, from the capture \
-             until its record was written, with the upload of the image");
+            "Time that running invocations stood still for an attempt to take a runtime image, \
+             with the upload of the image");
         metric RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL: Counter = Metric::new(
             "golem_runtime_image_written_bytes_total", Bytes, &[],
             "Bytes of the runtime image payloads that periodic snapshots wrote");

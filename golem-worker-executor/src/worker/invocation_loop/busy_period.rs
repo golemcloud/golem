@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The busy period of an agent that is not serial: the invocations in flight at the same time,
-//! from the start of the first one until the last one settles.
+//! The busy period of an agent: the invocations in flight at the same time, from the start of the
+//! first one until the last one settles. An agent that is not serial has one, and so has a serial
+//! agent that takes images while its invocations run; its busy period holds one invocation.
 //!
 //! The exports of the invocations run as tasks of the Store. The loop runs the Store's event
 //! loop with a root that stops at the first thing that needs the loop: an export returned, a
@@ -42,10 +43,11 @@ use crate::services::oplog::UnreadableOplog;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, Waited, run_busy_period, run_until_guest_blocks,
 };
+use crate::worker::suspension::SuspensionHold;
 use wasmtime::AsContextMut;
 
-/// The invocations of the busy period of an agent that is not serial, in the order they started,
-/// and what waits for the end of the busy period.
+/// The invocations of the busy period of an agent, in the order they started, and what waits for
+/// the end of the busy period.
 pub struct BusyPeriod<Ctx: WorkerCtx> {
     invocations: Vec<BusyInvocation<Ctx>>,
     /// Commands that wait for the end of the busy period.
@@ -57,18 +59,19 @@ pub struct BusyPeriod<Ctx: WorkerCtx> {
     commands_closed: bool,
     /// The last attempt to take an image in the busy period.
     image_attempt: Option<ImageAttempt>,
-    /// The agent was ready to suspend and the loop handled the image that was due then, so the
-    /// next run lets it suspend.
-    suspends_next: bool,
 }
 
 /// An attempt to take an image in the busy period.
 #[derive(Clone, Copy)]
 struct ImageAttempt {
-    /// The end of the oplog at the attempt. The guest only waits until the oplog has a later
-    /// entry, so another attempt before it would give the same image, or be declined again.
+    /// The last entry that the attempt covers. The guest only waits until the oplog has a later
+    /// entry, so another attempt before it would give the same image, or be declined again. The
+    /// agent may suspend without another attempt until then.
     through: OplogIndex,
-    /// The time of the next attempt after a postponed image, and the wait before it.
+    /// The time of the next attempt after a postponed image, and the wait before it. It bounds the
+    /// attempts while the invocations run. An agent that is ready to suspend does not wait for it:
+    /// the call that postponed the image can have ended meanwhile, and the agent would stay loaded
+    /// only for the wait. After that attempt it may suspend until the oplog has a later entry.
     postponed: Option<(tokio::time::Instant, Duration)>,
 }
 
@@ -85,10 +88,8 @@ const NEW_ENTRY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 enum BusyWake {
     /// A command arrived, or the command channel closed.
     Command(Option<WorkerCommand>),
-    /// An image is due.
-    ImageDue,
-    /// The agent is ready to suspend.
-    BeforeSuspension,
+    /// An image is due, or the agent is ready to suspend and has work that no attempt covers.
+    TakeImage,
 }
 
 impl<Ctx: WorkerCtx> BusyPeriod<Ctx> {
@@ -101,7 +102,6 @@ impl<Ctx: WorkerCtx> BusyPeriod<Ctx> {
             alone_waits: false,
             commands_closed: false,
             image_attempt: None,
-            suspends_next: false,
         }
     }
 
@@ -155,7 +155,6 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let stop = match self.deferred_wakeups.pop_front() {
             Some(command) => Ok(BusyStop::Woken(BusyWake::Command(Some(command)))),
             None => {
-                let suspends_next = std::mem::take(&mut self.busy.suspends_next);
                 let takes_images = self
                     .store
                     .lock()
@@ -170,10 +169,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 let attempted_through = self.busy.image_attempt.map(|attempt| attempt.through);
                 // The wait runs outside the Store's event loop: a host call that holds the Store
                 // could otherwise block on the oplog behind it.
+                let waited_oplog = oplog.clone();
                 let mut image_wait = image_due.map(|wait| {
                     tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                         tokio::time::sleep(wait).await;
-                        while attempted_through == Some(oplog.current_oplog_index().await) {
+                        while attempted_through == Some(waited_oplog.current_oplog_index().await) {
                             tokio::time::sleep(NEW_ENTRY_CHECK_INTERVAL).await;
                         }
                     }))
@@ -181,7 +181,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 let mut store = self.store.lock().await;
                 let suspension = store
                     .with_data(|ctx| ctx.durable_ctx().runtime_suspension.clone())
-                    .filter(|_| takes_images && !suspends_next);
+                    .filter(|_| takes_images);
+                let hold: SuspensionHold = Arc::new(move || {
+                    let oplog = oplog.clone();
+                    Box::pin(
+                        async move { attempted_through != Some(oplog.current_oplog_index().await) },
+                    )
+                });
                 let mut in_flight = self
                     .busy
                     .invocations
@@ -208,15 +214,15 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     };
                     let before_suspension = async {
                         match &suspension {
-                            Some(runtime) => runtime.before_suspension().await,
+                            Some(runtime) => runtime.before_suspension(hold).await,
                             None => std::future::pending().await,
                         }
                     };
                     tokio::select! {
                         biased;
                         command = command => BusyWake::Command(command),
-                        () = image_due => BusyWake::ImageDue,
-                        () = before_suspension => BusyWake::BeforeSuspension,
+                        () = image_due => BusyWake::TakeImage,
+                        () = before_suspension => BusyWake::TakeImage,
                     }
                 };
                 match store.wasm_mut() {
@@ -239,11 +245,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 self.busy.commands_closed = true;
                 CommandOutcome::Continue
             }
-            Ok(BusyStop::Woken(BusyWake::ImageDue)) => self.take_image_of_busy_period().await,
-            Ok(BusyStop::Woken(BusyWake::BeforeSuspension)) => {
-                self.busy.suspends_next = true;
-                self.take_image_of_busy_period().await
-            }
+            Ok(BusyStop::Woken(BusyWake::TakeImage)) => self.take_image_of_busy_period().await,
             Ok(BusyStop::Waited(index, waited)) => self.busy_step(index, Ok(waited)).await,
             Ok(BusyStop::Drained(index)) => self.busy_step(index, Ok(Waited::Drained)).await,
             Err(error) => {
@@ -288,12 +290,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// Runs the Store until the guest blocks and takes an image there with every invocation in
     /// flight, which go on in the same Store.
     async fn take_image_of_busy_period(&mut self) -> CommandOutcome {
-        match self.changed_since_image().await {
+        let through = self.parent.oplog.current_oplog_index().await;
+        match self.changed_since_image(through).await {
             Ok(true) => {}
             Ok(false) => {
                 *self.last_periodic_attempt = Some(Timestamp::now_utc());
                 self.busy.image_attempt = Some(ImageAttempt {
-                    through: self.parent.oplog.current_oplog_index().await,
+                    through,
                     postponed: None,
                 });
                 return CommandOutcome::Continue;
@@ -307,10 +310,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let mut store = self.store.lock().await;
         let (outcome, record) = self.invocation(&mut store).take_image_in_flight().await;
         drop(store);
-        let attempt = if record.is_some() {
+        let attempt = if let Some(record) = record {
             *self.last_periodic_attempt = Some(Timestamp::now_utc());
+            self.remove_injected_snapshot().await;
             ImageAttempt {
-                through: self.parent.oplog.current_oplog_index().await,
+                through: record,
                 postponed: None,
             }
         } else {
@@ -331,35 +335,24 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// Whether the agent did any work since the periodic snapshot record that its next start
     /// would select. Invocations that only wait do none and need no new image, also when the
     /// agent suspended and started again meanwhile.
-    async fn changed_since_image(&self) -> Result<bool, UnreadableOplog> {
-        /// More entries than this count as work without a look at them.
-        const MAX_ENTRIES: u64 = 32;
+    /// `through` is the end of the oplog.
+    async fn changed_since_image(&self, through: OplogIndex) -> Result<bool, UnreadableOplog> {
+        /// How many entries one read gives. The first one finds the work of an agent that did any.
+        const ENTRIES_PER_READ: u64 = 32;
         let status = self.parent.get_last_known_status().await;
         let Some(record) = self.holding_snapshot(&status) else {
             return Ok(true);
         };
-        let last = self.parent.oplog.current_oplog_index().await;
-        let count = u64::from(last).saturating_sub(u64::from(record));
-        if count == 0 {
-            return Ok(false);
+        let mut read = record;
+        while read < through {
+            let count = (u64::from(through) - u64::from(read)).min(ENTRIES_PER_READ);
+            let entries = self.parent.oplog.read_exact(read.next(), count).await?;
+            if entries.values().any(is_work) {
+                return Ok(true);
+            }
+            read = OplogIndex::from_u64(u64::from(read) + count);
         }
-        if count > MAX_ENTRIES {
-            return Ok(true);
-        }
-        let entries = self.parent.oplog.read_exact(record.next(), count).await?;
-        Ok(entries.values().any(|entry| {
-            !matches!(
-                entry,
-                OplogEntry::Snapshot { .. }
-                    | OplogEntry::SnapshotConfirmed { .. }
-                    | OplogEntry::Suspend { .. }
-                    | OplogEntry::Interrupted { .. }
-                    | OplogEntry::Restart { .. }
-                    | OplogEntry::Resumed { .. }
-                    | OplogEntry::ResumeRequested { .. }
-                    | OplogEntry::MemorySizeReconciled { .. }
-            )
-        }))
+        Ok(false)
     }
 
     /// Runs the Store until the guest blocks, where a new invocation joins the busy period
@@ -444,4 +437,20 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             uses_streams: false,
         }
     }
+}
+
+/// Whether `entry` records work of the agent, and not only that it was started or stopped, or that
+/// its state was saved.
+fn is_work(entry: &OplogEntry) -> bool {
+    !matches!(
+        entry,
+        OplogEntry::Snapshot { .. }
+            | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::Suspend { .. }
+            | OplogEntry::Interrupted { .. }
+            | OplogEntry::Restart { .. }
+            | OplogEntry::Resumed { .. }
+            | OplogEntry::ResumeRequested { .. }
+            | OplogEntry::MemorySizeReconciled { .. }
+    )
 }

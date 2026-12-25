@@ -1040,13 +1040,76 @@ async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_be
     assert_settled(&executor, &worker_id).await
 }
 
-/// An agent that holds both ends of a Component Model stream at idle cannot be imaged: the
-/// capture declines, so no record is written while it holds the stream, and the next interval
-/// after it drops the stream captures again. A restart restores that image.
+/// An agent that holds both ends of a Component Model stream at idle is imaged with the stream. The
+/// restored agent sends a value through it.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_it(
+async fn an_agent_holding_a_stream_at_idle_uses_it_after_a_start_from_its_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+        }),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotDecline");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+    // The initialization is the first of the two invocations before the image.
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "hold_stream", data_value!())
+            .await?,
+        0
+    );
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image of the agent that holds the stream",
+            |oplog| !image_records(oplog).is_empty(),
+        )
+        .await?;
+    let image = image_records(&oplog)[0].0;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        1
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "use_stream", data_value!())
+            .await?,
+        1
+    );
+    assert_eq!(kept_recovery(&mut events).await, image);
+    assert_settled(&executor, &worker_id).await
+}
+
+/// An agent that holds both ends of a Component Model future at idle cannot be imaged: the
+/// capture declines, so no record is written while it holds the future, and the next interval
+/// after it drops the future captures again. A restart restores that image.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn an_agent_holding_a_future_at_idle_declines_the_capture_until_it_drops_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
@@ -1084,17 +1147,17 @@ async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_i
             |oplog| image_records(oplog).len() == 1,
         )
         .await?;
-    // The fourth and the fifth invocation end while the agent holds the stream, so both
+    // The fourth and the fifth invocation end while the agent holds the future, so both
     // intervals decline.
-    assert_eq!(call("hold").await?, 2);
+    assert_eq!(call("hold_future").await?, 2);
     assert_eq!(call("increment").await?, 3);
     assert_eq!(call("increment").await?, 4);
-    assert_eq!(call("release").await?, 4);
+    assert_eq!(call("release_future").await?, 4);
     let oplog = executor
         .wait_for_oplog(
             &worker_id,
             SNAPSHOT_TIMEOUT,
-            "the runtime image after the agent drops the stream",
+            "the runtime image after the agent drops the future",
             |oplog| image_records(oplog).len() == 2,
         )
         .await?;
@@ -1116,12 +1179,12 @@ async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_i
     };
     let images = image_records(&oplog);
     assert!(
-        images[0].0 < started("hold"),
+        images[0].0 < started("hold_future"),
         "the first image is from before the hold"
     );
     assert!(
-        images[1].0 > started("release"),
-        "no image is written while the agent holds the stream: {images:?}"
+        images[1].0 > started("release_future"),
+        "no image is written while the agent holds the future: {images:?}"
     );
 
     let executor = executor.restart(Teardown::Drop).await?;

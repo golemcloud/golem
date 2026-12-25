@@ -14,14 +14,24 @@ use bindings::exports::golem::{
 use bindings::golem::agent::common::*;
 use bindings::golem::core::types::*;
 use bindings::golem::core::types::{MetadataEnvelope, SchemaGraph, SchemaValueTree};
+use bindings::wasi::cli0_3_0::stdout::ErrorCode;
 use std::cell::{Cell, RefCell};
+
+/// Both ends of a future.
+type HeldFuture = (
+    wit_bindgen::FutureReader<Result<(), ErrorCode>>,
+    wit_bindgen::FutureWriter<Result<(), ErrorCode>>,
+);
+/// Both ends of a stream.
+type HeldStream = (wit_bindgen::StreamWriter<u8>, wit_bindgen::StreamReader<u8>);
 
 thread_local! {
     static COUNT: Cell<u32> = const { Cell::new(0) };
     static DECLINE: Cell<bool> = const { Cell::new(true) };
-    /// Both ends of a stream, which the agent holds at idle between `hold` and `release`.
-    static HELD: RefCell<Option<(wit_bindgen::StreamWriter<u8>, wit_bindgen::StreamReader<u8>)>> =
-        const { RefCell::new(None) };
+    /// The agent holds it at idle between `hold_future` and `release_future`.
+    static HELD_FUTURE: RefCell<Option<HeldFuture>> = const { RefCell::new(None) };
+    /// The agent holds it at idle between `hold_stream` and `use_stream`.
+    static HELD_STREAM: RefCell<Option<HeldStream>> = const { RefCell::new(None) };
 }
 
 struct Component;
@@ -53,18 +63,27 @@ fn definition() -> AgentType {
             prompt_hint: None,
             input_schema: InputSchema::Parameters(vec![]),
         },
-        methods: ["increment", "allow", "decline", "get", "hold", "release"]
-            .into_iter()
-            .map(|name| AgentMethod {
-                name: name.into(),
-                description: String::new(),
-                prompt_hint: None,
-                input_schema: InputSchema::Parameters(vec![]),
-                output_schema: OutputSchema::Single(0),
-                http_endpoint: vec![],
-                read_only: None,
-            })
-            .collect(),
+        methods: [
+            "increment",
+            "allow",
+            "decline",
+            "get",
+            "hold_future",
+            "release_future",
+            "hold_stream",
+            "use_stream",
+        ]
+        .into_iter()
+        .map(|name| AgentMethod {
+            name: name.into(),
+            description: String::new(),
+            prompt_hint: None,
+            input_schema: InputSchema::Parameters(vec![]),
+            output_schema: OutputSchema::Single(0),
+            http_endpoint: vec![],
+            read_only: None,
+        })
+        .collect(),
         dependencies: vec![],
         mode: AgentMode::Durable,
         serial: true,
@@ -110,13 +129,27 @@ impl guest::Guest for Component {
                 COUNT.get()
             }
             "get" => COUNT.get(),
-            "hold" => {
-                HELD.set(Some(bindings::wit_stream::new::<u8>()));
+            "hold_future" => {
+                let (writer, reader) = bindings::wit_future::new(|| Ok(()));
+                HELD_FUTURE.set(Some((reader, writer)));
                 COUNT.get()
             }
-            "release" => {
-                HELD.set(None);
+            "release_future" => {
+                HELD_FUTURE.set(None);
                 COUNT.get()
+            }
+            "hold_stream" => {
+                HELD_STREAM.set(Some(bindings::wit_stream::new::<u8>()));
+                COUNT.get()
+            }
+            // Sends the count through the held stream.
+            "use_stream" => {
+                let (mut writer, mut reader) = HELD_STREAM.take().expect("a held stream");
+                let count = u8::try_from(COUNT.get()).expect("a small count");
+                wit_bindgen::spawn_local(async move {
+                    writer.write_one(count).await;
+                });
+                u32::from(reader.next().await.expect("the count"))
             }
             _ => return Err(AgentError::InvalidInput(method)),
         };

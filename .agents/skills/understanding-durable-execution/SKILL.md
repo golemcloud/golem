@@ -3996,17 +3996,23 @@ keeps a link without its base is valid, and the image then counts as a miss.
 
 With `oplog.runtime_images_in_flight` (off by default), the loop also takes images while
 invocations run (`invocation_loop/busy_period.rs`, `runtime_image/suspended.rs`). An image is due
-when the snapshot policy says so, and when the agent is ready to suspend
-(`RuntimeStore::before_suspension` holds that suspension until the loop took the image). It is due
-only when the oplog has work after the record that the next start would select, so an agent that
-only waits writes one image over many suspensions. The loop runs the Store until the guest blocks,
-then captures the guest tasks through the fork's `capture_suspended` together with the state above.
+when the snapshot policy says so, and when the agent is ready to suspend: the suspension policy
+asks `RuntimeStore::before_suspension`'s hold for each suspension, and the hold gives true while the
+oplog has an entry that the last attempt does not cover. The loop writes an image only when the
+oplog has work after the record that the next start would select, so an agent that only waits
+writes one image over many suspensions. The loop runs the Store until the guest blocks, then
+captures the guest tasks through the fork's `capture_suspended` together with the state above. An
+image in flight also covers a snapshot that the queue already holds, so the loop removes that one.
+The capture carries a stream whose two ends the guest holds, also at idle; it declines a future, a
+guest subtask and a stream whose other end is in the host.
 
 Every durable call in flight must be one that a start can issue again from its recorded `Start`:
 timers, promise `get`, `invoke-and-await` and the `await` of an invocation handle (`is_reissued`).
 Any other open call, such as HTTP or a running tool, postpones the image until its retry time
 passed and the oplog has a new entry; `golem_runtime_image_postponed_total` counts these by
-function. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
+function. An agent that is ready to suspend does not wait for the retry time: the loop makes one
+attempt when the oplog has a new entry, and then the agent may suspend with or without an image
+until the oplog has another one. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
 open invocation (`codec::InvocationImage`), and the record names their entries in `open_entries`.
 
 A start from such a record uncovers the open entries in the skipped prefix, so the cursor reads

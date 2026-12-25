@@ -158,6 +158,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn inject_snapshot_as_next_action(&self) {
         self.active.write().await.push_snapshot_front();
     }
+
+    pub(super) async fn remove_injected_snapshot(&self) {
+        self.active.write().await.remove_snapshot();
+    }
 }
 
 impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
@@ -554,9 +558,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         }
         let started = std::time::Instant::now();
         let taken = self.take_periodic_snapshot(true).await;
-        if taken.1.is_some() {
-            crate::metrics::workers::record_runtime_image_pause(started.elapsed());
-        }
+        crate::metrics::workers::record_runtime_image_pause(started.elapsed());
         taken
     }
 
@@ -591,9 +593,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         (outcome, written.index)
     }
 
-    /// Captures a runtime image of the idle agent. A capture that is declined takes no snapshot
-    /// this interval: the agent tries again at the next one, and its recovery uses its previous
-    /// record or replay.
+    /// Captures a runtime image of the agent, which is idle or blocked in its waits. A capture that
+    /// is declined takes no snapshot this interval: the agent tries again at the next one, and its
+    /// recovery uses its previous record or replay.
     async fn capture_runtime_image(
         &mut self,
     ) -> Result<crate::durable_host::runtime_image::agent::PendingImage, CommandOutcome> {
@@ -664,20 +666,26 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .map(|()| pending),
             Err(decline) => Err(decline),
         };
-        let result = match (result, in_flight.first_start()) {
-            (Ok(mut pending), Some(first)) => {
+        let result = match result {
+            Ok(mut pending) => {
+                let entries = match in_flight.first_start() {
+                    Some(first) => open_entries::since(
+                        self.parent.oplog.as_ref(),
+                        first,
+                        &self.parent.get_last_known_status().await.skipped_regions,
+                    )
+                    .await
+                    .map_err(|error| Decline(format!("the entries cannot be read: {error}"))),
+                    None => Ok(Default::default()),
+                };
                 let ctx = store.data().durable_ctx();
-                open_entries::since(
-                    self.parent.oplog.as_ref(),
-                    first,
-                    &self.parent.get_last_known_status().await.skipped_regions,
-                )
-                .await
-                .map_err(|error| Decline(format!("the entries cannot be read: {error}")))
-                .and_then(|entries| suspended::add_to_image(ctx, &mut pending, in_flight, &entries))
-                .map(|()| pending)
+                entries
+                    .and_then(|entries| {
+                        suspended::add_to_image(ctx, &mut pending, in_flight, &entries)
+                    })
+                    .map(|()| pending)
             }
-            (result, _) => result,
+            Err(decline) => Err(decline),
         };
         let result = match result {
             Ok(mut pending) => async {

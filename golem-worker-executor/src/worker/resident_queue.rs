@@ -72,6 +72,12 @@ impl ResidentQueue {
         }
     }
 
+    /// Removes the queued guest snapshot: a snapshot taken meanwhile covers its due point.
+    pub fn remove_snapshot(&mut self) {
+        self.work
+            .retain(|work| !matches!(work, QueuedWorkerInvocation::SaveSnapshot));
+    }
+
     /// Answers every residency wait: the loop published a residency.
     pub fn answer_residency_waits(&mut self) {
         for sender in self.residency_waits.drain(..) {
