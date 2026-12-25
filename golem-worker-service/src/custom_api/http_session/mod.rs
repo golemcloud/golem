@@ -20,10 +20,12 @@
 //! Resume to Takeover (or vice versa); epoch rejection is terminal rather than guessed around.
 
 use golem_api_grpc::proto::golem::worker::{
-    InvocationAccepted, InvocationStart, StreamEnd, StreamTerminalAuthor,
+    AgentId as ProtoAgentId, InvocationAccepted, InvocationStart, StreamEnd, StreamTerminalAuthor,
 };
+use golem_common::model::AgentId;
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use prost::Message;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -53,7 +55,8 @@ pub use crate::config::HttpSessionLimits;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpSessionError {
     InvalidStart(String),
-    Rejected,
+    /// The executor refused the session, with its error when it named one.
+    Rejected(Option<Box<WorkerExecutorError>>),
     InvocationIdentityConflict(String),
     Protocol(String),
     TransportUnavailable,
@@ -67,7 +70,7 @@ impl HttpSessionError {
     fn metric_label(&self) -> &'static str {
         match self {
             Self::InvalidStart(_) => "invalid_start",
-            Self::Rejected => "rejected",
+            Self::Rejected(_) => "rejected",
             Self::InvocationIdentityConflict(_) => "invocation_identity_conflict",
             Self::Protocol(_) => "protocol",
             Self::TransportUnavailable => "transport_unavailable",
@@ -371,14 +374,16 @@ impl HttpSession {
 
     /// Starts a session for a client connection. Dropping it does not cancel the invocation: the
     /// session delivers what it was given, ends each input that is still open as interrupted, and
-    /// detaches.
+    /// detaches. The start can name `agent` by its key.
     pub fn connect(
+        agent: AgentId,
         prepared_start: InvocationStart,
         worker_service: Arc<WorkerService>,
         limits: HttpSessionLimits,
     ) -> Result<Self, HttpSessionError> {
         Self::run(
             SessionOwner::Connection,
+            agent.into(),
             prepared_start,
             worker_service,
             limits,
@@ -390,11 +395,21 @@ impl HttpSession {
         transport: Arc<dyn SessionTransport>,
         limits: HttpSessionLimits,
     ) -> Result<Self, HttpSessionError> {
-        Self::run(SessionOwner::Exchange, prepared_start, transport, limits)
+        let agent = *prepared_start.target_agent_id().ok_or_else(|| {
+            HttpSessionError::InvalidStart("prepared start does not name its agent by ID".into())
+        })?;
+        Self::run(
+            SessionOwner::Exchange,
+            agent,
+            prepared_start,
+            transport,
+            limits,
+        )
     }
 
     fn run(
         owner: SessionOwner,
+        agent: ProtoAgentId,
         prepared_start: InvocationStart,
         transport: Arc<dyn SessionTransport>,
         limits: HttpSessionLimits,
@@ -431,13 +446,14 @@ impl HttpSession {
         let prepared_cleanup_identity = prepared_unkeyed_identity(&prepared_start);
         let session_span = info_span!(
             "http_invocation_session",
-            agent = ?cleanup_start.target_agent_id(),
+            agent = ?agent,
             idempotency_key = cleanup_start.idempotency_key.as_ref().map(|key| key.value.as_str()),
         );
         tokio::spawn(async move {
             let outcome = {
                 let session = run_session(
                     owner,
+                    agent,
                     prepared_start,
                     transport,
                     limits,
@@ -546,7 +562,7 @@ fn prepared_unkeyed_identity(
     let golem_common::model::InvocationRequestKey::Unkeyed(uuid) = request_key else {
         return None;
     };
-    let agent = golem_common::model::AgentId::try_from(*start.target_agent_id()?).ok()?;
+    let agent = AgentId::try_from(*start.target_agent_id()?).ok()?;
     let environment_id =
         golem_common::model::environment::EnvironmentId::try_from(start.environment_id?).ok()?;
     Some((

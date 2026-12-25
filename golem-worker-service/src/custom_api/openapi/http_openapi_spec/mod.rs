@@ -53,11 +53,14 @@ impl HttpApiOpenApiSpec {
         routes: &[&RichCompiledRoute],
         public_origin: &str,
     ) -> Result<Value, String> {
-        let mut ds_only_paths: HashSet<_> = routes
+        let mut undocumented_paths: HashSet<_> = routes
             .iter()
             .flat_map(|route| match &route.behavior {
                 RichRouteBehaviour::CallAgent(inner)
-                    if inner.route_mode == AgentRouteMode::DurableStreams =>
+                    if matches!(
+                        inner.route_mode,
+                        AgentRouteMode::DurableStreams | AgentRouteMode::WebSocket
+                    ) =>
                 {
                     let mut paths = vec![route.path.clone()];
                     let path_variables = route
@@ -88,10 +91,13 @@ impl HttpApiOpenApiSpec {
         for route in routes {
             match &route.behavior {
                 RichRouteBehaviour::CallAgent(inner)
-                    if inner.route_mode == AgentRouteMode::DurableStreams => {}
+                    if matches!(
+                        inner.route_mode,
+                        AgentRouteMode::DurableStreams | AgentRouteMode::WebSocket
+                    ) => {}
                 RichRouteBehaviour::CorsPreflight(_) => {}
                 _ => {
-                    ds_only_paths.remove(&route.path);
+                    undocumented_paths.remove(&route.path);
                 }
             }
         }
@@ -112,7 +118,7 @@ impl HttpApiOpenApiSpec {
                             .count()
                             == inner.base_path_variables as usize)
                 }
-                RichRouteBehaviour::CorsPreflight(_) => !ds_only_paths.contains(&route.path),
+                RichRouteBehaviour::CorsPreflight(_) => !undocumented_paths.contains(&route.path),
                 _ => true,
             })
             .copied()

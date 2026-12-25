@@ -16,10 +16,10 @@
 use futures::StreamExt;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
-    DurableStreamMapping, InvocationAccepted, InvocationRejectionReason, InvocationRequest,
-    InvocationStart, ResumeAttach, ResumeOperation, StreamCursor, StreamDirection, StreamEnd,
-    StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response, stream_error,
-    stream_terminal,
+    AgentId as ProtoAgentId, DurableStreamMapping, InvocationAccepted, InvocationRejectionReason,
+    InvocationRequest, InvocationStart, ResumeAttach, ResumeOperation, StreamCursor,
+    StreamDirection, StreamEnd, StreamTerminalAuthor, input_stream_item, invocation_request,
+    invocation_response, stream_error, stream_terminal,
 };
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_common::model::environment::EnvironmentId;
@@ -42,6 +42,7 @@ use crate::service::worker::{
 
 pub(super) async fn run_session(
     owner: SessionOwner,
+    agent: ProtoAgentId,
     start: InvocationStart,
     transport: Arc<dyn SessionTransport>,
     limits: HttpSessionLimits,
@@ -209,7 +210,7 @@ pub(super) async fn run_session(
                     && rejected.reason() == InvocationRejectionReason::InvalidAttachmentState =>
             {
                 let Some(previous) = recovery.pending.take() else {
-                    send_error(&events, HttpSessionError::Rejected).await;
+                    send_error(&events, HttpSessionError::Rejected(None)).await;
                     return;
                 };
                 let operation = if previous.operation() == ResumeOperation::Resume {
@@ -235,7 +236,12 @@ pub(super) async fn run_session(
                 let error = if rejected.reason() == InvocationRejectionReason::IdempotencyConflict {
                     HttpSessionError::InvocationIdentityConflict(rejected.error)
                 } else {
-                    HttpSessionError::Rejected
+                    HttpSessionError::Rejected(
+                        rejected
+                            .worker_error
+                            .and_then(|error| error.try_into().ok())
+                            .map(Box::new),
+                    )
                 };
                 send_error(&events, error).await;
                 return;
@@ -243,9 +249,7 @@ pub(super) async fn run_session(
             _ => unreachable!(),
         };
         if accepted.is_none() && current.component_revision.is_none() {
-            if current.agent_id.as_ref() != start.target_agent_id()
-                || current.method_name != start.method_name
-            {
+            if current.agent_id != Some(agent) || current.method_name != start.method_name {
                 send_error(
                     &events,
                     HttpSessionError::Protocol("acceptance changed target".into()),
@@ -307,7 +311,7 @@ pub(super) async fn run_session(
                     continue 'attempts;
                 }
                 _ => {
-                    send_error(&events, HttpSessionError::Rejected).await;
+                    send_error(&events, HttpSessionError::Rejected(None)).await;
                     return;
                 }
             }
@@ -325,9 +329,7 @@ pub(super) async fn run_session(
                 .await;
                 return;
             }
-        } else if current.agent_id.as_ref() != start.target_agent_id()
-            || current.method_name != start.method_name
-        {
+        } else if current.agent_id != Some(agent) || current.method_name != start.method_name {
             send_error(
                 &events,
                 HttpSessionError::Protocol("acceptance changed target".into()),
@@ -721,11 +723,6 @@ pub(super) fn validate_prepared_start(start: &InvocationStart) -> Result<(), Htt
     InvocationSessionState::default()
         .validate_trusted_request(&request)
         .map_err(HttpSessionError::InvalidStart)?;
-    if start.target_agent_id().is_none() {
-        return Err(HttpSessionError::InvalidStart(
-            "prepared start does not name its agent by ID".into(),
-        ));
-    }
     let prepared = start.request_key.clone().ok_or_else(|| {
         HttpSessionError::InvalidStart("prepared start is missing request_key".into())
     })?;

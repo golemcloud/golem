@@ -25,8 +25,10 @@ use super::mounted_dispatch::MountedDispatch;
 use super::oidc::handler::OidcHandler;
 use super::openapi::OpenApiService;
 use super::raw_handler::RawHandler;
+use super::route_authority::RouteAuthority;
 use super::route_resolver::{ResolvedRouteEntry, RouteResolver, RouteResolverError};
 use super::session_from_header_security::apply_session_from_header_security_middleware;
+use super::web_socket::WebSocketHandler;
 use super::webhooks::WebhookCallbackHandler;
 use super::{OidcCallbackBehaviour, ResponseBody, RichRouteSecurity, RouteExecutionResult};
 use crate::custom_api::RichRequest;
@@ -48,6 +50,7 @@ pub struct RequestHandler {
     oidc_handler: Arc<OidcHandler>,
     webhook_callback_handler: Arc<WebhookCallbackHandler>,
     raw_handler: RawHandler,
+    web_socket_handler: WebSocketHandler,
     mounted_dispatch: MountedDispatch,
     openapi_service: Arc<OpenApiService>,
     body_limit: RequestBodyLimit,
@@ -86,12 +89,21 @@ impl RequestHandler {
         webhook_callback_handler: Arc<WebhookCallbackHandler>,
         worker_service: Arc<crate::service::worker::WorkerService>,
         http_session_limits: crate::config::HttpSessionLimits,
+        web_socket: crate::config::InvocationSessionConfig,
+        route_authority: Arc<RouteAuthority>,
         initial_files: Arc<InitialAgentFilesService>,
         openapi_service: Arc<OpenApiService>,
         max_body_size: usize,
     ) -> Self {
         Self {
             route_resolver,
+            web_socket_handler: WebSocketHandler::new(
+                worker_service.clone(),
+                call_agent_handler.clone(),
+                http_session_limits.clone(),
+                web_socket,
+                route_authority,
+            ),
             call_agent_handler,
             durable_streams_handler,
             oidc_handler,
@@ -199,6 +211,15 @@ impl RequestHandler {
                     == golem_service_base::custom_api::AgentRouteMode::DurableStreams =>
             {
                 self.durable_streams_handler
+                    .handle(request, resolved_route, behaviour)
+                    .await
+                    .or_else(super::durable_streams::error_response)
+            }
+            RichRouteBehaviour::CallAgent(behaviour)
+                if behaviour.route_mode
+                    == golem_service_base::custom_api::AgentRouteMode::WebSocket =>
+            {
+                self.web_socket_handler
                     .handle(request, resolved_route, behaviour)
                     .await
                     .or_else(super::durable_streams::error_response)
@@ -621,6 +642,8 @@ mod mounted_tests {
                 )),
                 harness.worker_service.clone(),
                 Default::default(),
+                Default::default(),
+                crate::custom_api::route_authority::test_route_authority(),
                 Arc::new(InitialAgentFilesService::new(Arc::new(
                     golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
                 ))),

@@ -13,6 +13,9 @@ mod load;
 mod read;
 mod session;
 
+pub(super) use access::decide_start;
+pub(super) use session::streaming_method_input;
+
 use super::call_agent::{CallAgentHandler, route_agent_binding, validate_query_parameters};
 use super::error::RequestHandlerError;
 use super::route_resolver::ResolvedRouteEntry;

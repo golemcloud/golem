@@ -168,6 +168,18 @@ pub(super) fn validate_mode(
             if !uses_streams {
                 return Err(format!("{} requires streams; use plain", mode.as_str()));
             }
+            // An EventSource and a WebSocket handshake can only send GET.
+            if !matches!(
+                endpoint.http_method,
+                golem_common::model::agent::HttpMethod::Method(
+                    golem_schema::http::HttpMethod::Get(_)
+                )
+            ) {
+                return Err(format!(
+                    "{} requires GET; use durableStreams",
+                    mode.as_str()
+                ));
+            }
             let mut inputs = Vec::new();
             for field in method.input_schema.fields() {
                 collect_stream_representations(
@@ -187,14 +199,6 @@ pub(super) fn validate_mode(
                 )?;
             }
             if mode == HttpRouteMode::Sse {
-                if !matches!(
-                    endpoint.http_method,
-                    golem_common::model::agent::HttpMethod::Method(
-                        golem_schema::http::HttpMethod::Get(_)
-                    )
-                ) {
-                    return Err("sse requires GET; use durableStreams".into());
-                }
                 if !inputs.is_empty() {
                     return Err("sse accepts no input stream; use durableStreams".into());
                 }
@@ -212,10 +216,31 @@ pub(super) fn validate_mode(
                     mode.as_str()
                 ));
             }
-            Err(format!("{} mode not served yet", mode.as_str()))
+            if mode == HttpRouteMode::Sse {
+                return Err("sse mode not served yet".into());
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// The inputs of a `webSocket` route that the handshake binds. The items of its top-level stream
+/// inputs arrive as messages instead.
+pub(super) fn handshake_input(
+    agent: &AgentTypeSchema,
+    method: &AgentMethodSchema,
+) -> Result<InputSchema, String> {
+    let mut fields = Vec::new();
+    for field in method.input_schema.fields() {
+        if !matches!(
+            resolve(&agent.schema, &field.schema)?,
+            SchemaType::Stream { .. }
+        ) {
+            fields.push(field.clone());
+        }
+    }
+    Ok(InputSchema::parameters(fields))
 }
 
 fn collect_stream_representations(
@@ -761,27 +786,20 @@ mod tests {
                 vec![field("in", item())],
                 item(),
                 false,
-                "webSocket mode not served yet",
-            ),
-            (
-                HttpRouteMode::WebSocket,
-                vec![],
-                pair(),
-                false,
-                "webSocket mode not served yet",
+                "requires GET",
             ),
             (
                 HttpRouteMode::WebSocket,
                 vec![field("in", bytes())],
                 item(),
-                false,
+                true,
                 "item-typed",
             ),
             (
                 HttpRouteMode::WebSocket,
                 vec![field("in", item())],
                 bytes(),
-                false,
+                true,
                 "item-typed",
             ),
             (
@@ -820,6 +838,21 @@ mod tests {
             } else if !message.contains("not served yet") && mode != HttpRouteMode::DurableStreams {
                 assert!(error.contains("durableStreams"), "{error}");
             }
+        }
+
+        for (input, output) in [
+            (vec![field("in", item())], item()),
+            (vec![field("in", item())], SchemaType::string()),
+            (vec![], pair()),
+        ] {
+            let (agent, method) = fixtures(input, output);
+            let (_, mut endpoint) = route();
+            endpoint.http_method =
+                HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {}));
+            assert_eq!(
+                validate_mode(&agent, &method, &endpoint, HttpRouteMode::WebSocket),
+                Ok(())
+            );
         }
 
         for element in [

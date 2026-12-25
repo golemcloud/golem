@@ -33,11 +33,11 @@ use crate::service::worker::{
 };
 use test_r::{test, timeout as test_timeout};
 
-mod connection;
+pub(in crate::custom_api) mod connection;
 
-type ResponseSender = mpsc::Sender<Result<InvocationResponse, Status>>;
+pub(in crate::custom_api) type ResponseSender = mpsc::Sender<Result<InvocationResponse, Status>>;
 
-enum Call {
+pub(in crate::custom_api) enum Call {
     Start(Box<InvocationStart>, InvocationRequestStream),
     Resume(Box<ResumeAttach>, InvocationRequestStream),
 }
@@ -89,8 +89,8 @@ impl SessionTransport for ScriptTransport {
 
 pub(in crate::custom_api) struct Harness {
     transport: Arc<ScriptTransport>,
-    calls: mpsc::UnboundedReceiver<Call>,
-    cleanups: mpsc::UnboundedReceiver<(OwnedAgentId, InvocationId)>,
+    pub(in crate::custom_api) calls: mpsc::UnboundedReceiver<Call>,
+    pub(in crate::custom_api) cleanups: mpsc::UnboundedReceiver<(OwnedAgentId, InvocationId)>,
     pub(in crate::custom_api) response_txs: Vec<ResponseSender>,
 }
 
@@ -176,7 +176,7 @@ fn harness_with_cleanup_permits(attempts: usize, cleanup_permits: usize) -> Harn
     }
 }
 
-fn uuid(n: u64) -> Uuid {
+pub(in crate::custom_api) fn uuid(n: u64) -> Uuid {
     Uuid {
         high_bits: 0,
         low_bits: n,
@@ -202,7 +202,7 @@ fn key() -> Uuid {
     uuid(6)
 }
 
-fn stream_value(id: u64) -> SchemaValue {
+pub(in crate::custom_api) fn stream_value(id: u64) -> SchemaValue {
     SchemaValue {
         value: Some(schema_value::Value::StreamReference(
             SchemaValueStreamReference { stream_id: id },
@@ -210,7 +210,7 @@ fn stream_value(id: u64) -> SchemaValue {
     }
 }
 
-fn start() -> InvocationStart {
+pub(in crate::custom_api) fn start() -> InvocationStart {
     InvocationStart {
         target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
             target: Some(
@@ -230,7 +230,7 @@ fn start() -> InvocationStart {
     }
 }
 
-fn mapping(high_water: Option<u64>) -> DurableStreamMapping {
+pub(in crate::custom_api) fn mapping(high_water: Option<u64>) -> DurableStreamMapping {
     DurableStreamMapping {
         transport_stream_id: INPUT_STREAM_ID,
         handle: Some(DurableStreamHandle {
@@ -264,7 +264,7 @@ fn mapping(high_water: Option<u64>) -> DurableStreamMapping {
     }
 }
 
-fn output_mapping() -> DurableStreamMapping {
+pub(in crate::custom_api) fn output_mapping() -> DurableStreamMapping {
     let mut mapping = mapping(None);
     mapping.transport_stream_id = 9;
     mapping.role = StreamMappingRole::Output as i32;
@@ -303,7 +303,7 @@ fn scalar_result() -> InvocationResponse {
     ))
 }
 
-fn output_item(sequence: u64) -> InvocationResponse {
+pub(in crate::custom_api) fn output_item(sequence: u64) -> InvocationResponse {
     response(invocation_response::Response::OutputItem(
         OutputStreamItem {
             transport_stream_id: 9,
@@ -361,7 +361,10 @@ pub(in crate::custom_api) fn accepted(epoch: u64, high_water: Option<u64>) -> In
     ))
 }
 
-fn resumed_accepted(resume: &ResumeAttach, high_water: Option<u64>) -> InvocationResponse {
+pub(in crate::custom_api) fn resumed_accepted(
+    resume: &ResumeAttach,
+    high_water: Option<u64>,
+) -> InvocationResponse {
     let mut response = accepted(resume.expected_epoch + 1, high_water);
     let Some(invocation_response::Response::Accepted(accepted)) = response.response.as_mut() else {
         unreachable!()
@@ -370,7 +373,7 @@ fn resumed_accepted(resume: &ResumeAttach, high_water: Option<u64>) -> Invocatio
     response
 }
 
-fn response(value: invocation_response::Response) -> InvocationResponse {
+pub(in crate::custom_api) fn response(value: invocation_response::Response) -> InvocationResponse {
     InvocationResponse {
         response: Some(value),
     }
@@ -387,7 +390,7 @@ fn rejected(reason: InvocationRejectionReason) -> InvocationResponse {
         },
     ))
 }
-fn offset(n: u64) -> Vec<u8> {
+pub(in crate::custom_api) fn offset(n: u64) -> Vec<u8> {
     let mut v = vec![0; 24];
     v[0] = 1;
     v[8..16].copy_from_slice(&n.to_be_bytes());
@@ -404,14 +407,14 @@ fn ack(sequence: u64, epoch: u64) -> InvocationResponse {
         new_stream_mappings: vec![],
     }))
 }
-fn finished() -> InvocationResponse {
+pub(in crate::custom_api) fn finished() -> InvocationResponse {
     response(invocation_response::Response::Finished(
         InvocationSessionCompletion {
             outcome: Some(invocation_session_completion::Outcome::Success(Empty {})),
         },
     ))
 }
-fn failed() -> InvocationResponse {
+pub(in crate::custom_api) fn failed() -> InvocationResponse {
     response(invocation_response::Response::Finished(
         InvocationSessionCompletion {
             outcome: Some(invocation_session_completion::Outcome::Failure(
@@ -425,7 +428,7 @@ fn failed() -> InvocationResponse {
         },
     ))
 }
-fn limits() -> HttpSessionLimits {
+pub(in crate::custom_api) fn limits() -> HttpSessionLimits {
     HttpSessionLimits {
         retry_delay: Duration::ZERO,
         retry_deadline: Duration::from_secs(2),
@@ -433,7 +436,7 @@ fn limits() -> HttpSessionLimits {
         ..Default::default()
     }
 }
-async fn send(tx: &ResponseSender, r: InvocationResponse) {
+pub(in crate::custom_api) async fn send(tx: &ResponseSender, r: InvocationResponse) {
     tx.send(Ok(r)).await.unwrap();
 }
 async fn event(session: &mut HttpSession) -> HttpSessionEvent {
@@ -442,7 +445,7 @@ async fn event(session: &mut HttpSession) -> HttpSessionEvent {
         .unwrap()
         .unwrap()
 }
-async fn call(calls: &mut mpsc::UnboundedReceiver<Call>) -> Call {
+pub(in crate::custom_api) async fn call(calls: &mut mpsc::UnboundedReceiver<Call>) -> Call {
     timeout(Duration::from_secs(1), calls.recv())
         .await
         .unwrap()
@@ -495,7 +498,7 @@ fn output_bytes(sequence: u64, bytes: &[u8], epoch: u64) -> InvocationResponse {
     response
 }
 
-fn output_end(sequence: u64, epoch: u64) -> InvocationResponse {
+pub(in crate::custom_api) fn output_end(sequence: u64, epoch: u64) -> InvocationResponse {
     response(invocation_response::Response::StreamEnd(StreamEnd {
         transport_stream_id: 9,
         producer_sequence: sequence,
@@ -1098,7 +1101,7 @@ async fn rejected_start_cleans_up_its_prepared_unkeyed_identity_exactly_once() {
     .await;
     assert!(matches!(
         event(&mut session).await,
-        HttpSessionEvent::Error(HttpSessionError::Rejected)
+        HttpSessionEvent::Error(HttpSessionError::Rejected(None))
     ));
     let (agent, key) = timeout(Duration::from_secs(1), h.cleanups.recv())
         .await
@@ -1775,7 +1778,7 @@ fn body_bytes_are_absent_from_session_trace_logs() {
             .await;
             assert!(matches!(
                 event(&mut session).await,
-                HttpSessionEvent::Error(HttpSessionError::Rejected)
+                HttpSessionEvent::Error(HttpSessionError::Rejected(None))
             ));
         });
     let rendered = String::from_utf8(logs.lock().unwrap().clone()).unwrap();

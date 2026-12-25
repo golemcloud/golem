@@ -19,10 +19,12 @@ use crate::service::worker::{AcceptedInvocation, AgentBinding, WorkerService};
 use bytes::Bytes;
 use futures::StreamExt;
 use golem_api_grpc::proto::golem::worker::{
-    InvocationContext, InvocationStart, StreamDirection, invocation_session_completion,
-    invocation_session_result, stream_terminal,
+    InvocationAccepted, InvocationContext, InvocationStart, StreamDirection,
+    invocation_session_completion, invocation_session_result, stream_terminal,
 };
 use golem_common::model::agent::{InvocationFreshnessDisposition, ParsedAgentKey};
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::{AgentId, OwnedInvocationId};
 use golem_common::schema::stream::SchemaValueStream;
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaValue, TypedSchemaValue, try_into_schema_graph,
@@ -104,26 +106,10 @@ impl RawHandler {
         )
         .await;
         if let Some(accepted) = accepted {
-            request.accepted_invocation = Some(AcceptedInvocation {
-                id: golem_common::model::OwnedInvocationId::new(
-                    golem_common::model::AgentId::try_from(
-                        accepted
-                            .agent_id
-                            .ok_or(RequestHandlerError::RawBadGateway)?,
-                    )
-                    .map_err(|_| RequestHandlerError::RawBadGateway)?,
-                    accepted
-                        .idempotency_key
-                        .ok_or(RequestHandlerError::RawBadGateway)?
-                        .into(),
-                ),
-                environment_id: accepted
-                    .environment_id
-                    .map(TryInto::try_into)
-                    .transpose()
-                    .map_err(|_| RequestHandlerError::RawBadGateway)?
-                    .unwrap_or(selected.route.environment_id),
-            });
+            request.accepted_invocation = Some(accepted_invocation(
+                accepted,
+                selected.route.environment_id,
+            )?);
         }
         let response_value = response_value?;
         let (status, headers, output_id) = parse_response(response_value)?;
@@ -244,6 +230,32 @@ impl RawHandler {
     }
 }
 
+/// The identity of the invocation that `accepted` names. `route_environment` is its environment
+/// when the acceptance names none.
+pub(super) fn accepted_invocation(
+    accepted: InvocationAccepted,
+    route_environment: EnvironmentId,
+) -> Result<AcceptedInvocation, RequestHandlerError> {
+    Ok(AcceptedInvocation {
+        id: OwnedInvocationId::new(
+            accepted
+                .agent_id
+                .and_then(|agent_id| AgentId::try_from(agent_id).ok())
+                .ok_or(RequestHandlerError::RawBadGateway)?,
+            accepted
+                .idempotency_key
+                .ok_or(RequestHandlerError::RawBadGateway)?
+                .into(),
+        ),
+        environment_id: accepted
+            .environment_id
+            .map(TryInto::try_into)
+            .transpose()
+            .map_err(|_| RequestHandlerError::RawBadGateway)?
+            .unwrap_or(route_environment),
+    })
+}
+
 pub(super) async fn receive_response_head(
     session: &mut HttpSession,
     body: poem::Body,
@@ -252,7 +264,7 @@ pub(super) async fn receive_response_head(
     idle_timeout: std::time::Duration,
     has_request_body: bool,
     version: HttpVersion,
-    accepted: &mut Option<golem_api_grpc::proto::golem::worker::InvocationAccepted>,
+    accepted: &mut Option<InvocationAccepted>,
 ) -> Result<ProtoValue, RequestHandlerError> {
     let mut body = Some(body);
     // Before acceptance nothing polls the body, so the HTTP server does not notice a client
@@ -664,7 +676,9 @@ fn gate_item(state: &mut OutputState, output: GateOutput) -> Option<Result<Bytes
     }
 }
 
-fn map_session_error(error: super::http_session::HttpSessionError) -> RequestHandlerError {
+pub(super) fn map_session_error(
+    error: super::http_session::HttpSessionError,
+) -> RequestHandlerError {
     match error {
         super::http_session::HttpSessionError::MessageTooLarge(error) => {
             RequestHandlerError::RawMessageTooLarge(error)

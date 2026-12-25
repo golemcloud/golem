@@ -899,7 +899,7 @@ Both key and ID mounts can expose files from a durable actor. File requests are 
 
 ## Customizing Durable Stream Routes
 
-Each endpoint can declare `durableStreams`, `plain`, `sse`, or `webSocket` mode. The registry defaults methods with streams, including record-field streams, to `durableStreams`, and methods without streams to `plain`. SDKs leave an omitted mode unset. SSE requires GET, exactly one item-typed output stream, and no input streams. WebSocket requires item-typed streams. Only a stream whose element is `u8` is a byte stream; `list<u8>` and binary elements are item-typed. Shape-valid SSE and WebSocket routes, and plain routes with streams, currently fail deployment with "mode not served yet".
+Each endpoint can declare `durableStreams`, `plain`, `sse`, or `webSocket` mode. The registry defaults methods with streams, including record-field streams, to `durableStreams`, and methods without streams to `plain`. SDKs leave an omitted mode unset. SSE requires GET, exactly one item-typed output stream, and no input streams. WebSocket requires GET and item-typed streams. Only a stream whose element is `u8` is a byte stream; `list<u8>` and binary elements are item-typed. Shape-valid SSE routes, and plain routes with streams, currently fail deployment with "mode not served yet". A `webSocket` endpoint serves [WebSocket connections](#websocket-endpoints).
 
 A `durableStreams` endpoint is exposed as a [Durable Streams](/next/invoke/making-custom-apis/durable-streams) URL family. By default, each URL uses the canonical method parameter name (and `$result` for a direct stream result), JSON streams use `application/json`, and byte streams use `application/octet-stream`. External writes and both deletion operations are enabled and cannot be disabled through endpoint options. Authentication and authorization still apply. Durable Streams options are valid only in this mode.
 
@@ -1051,6 +1051,40 @@ var Events = Agent.Method[EventsIn, golem.AgentStream[byte]]("events",
 
 </Tabs.Tab>
 </Tabs>
+
+## WebSocket Endpoints
+
+A `webSocket` endpoint serves each connection as one invocation of its method. The messages of the client are the items of the method's input streams, and the items of its output streams are messages to the client. Declare the mode on a GET endpoint of a method with item-typed streams.
+
+The handshake is an ordinary GET request. Path and query parameters bind the inputs that are not streams, and the endpoint's authentication applies. Golem authorizes the request and starts the invocation before it accepts the upgrade, and the `101` response has the `Golem-Invocation-Id` and `Golem-Environment-Id` headers. A request with an `Origin` header gets `403 Forbidden` unless a CORS pattern of the endpoint allows the origin, because browsers do not apply CORS to WebSockets. A request without a WebSocket handshake gets `426 Upgrade Required`. Golem selects no subprotocol.
+
+### Messages
+
+With one stream in a direction, each message of that direction is one item:
+
+| Item type | Message |
+| --- | --- |
+| The SDK's `WebSocketMessage` | A text or a binary message, with its content unchanged |
+| Any other type | A text message with the JSON form of the item |
+
+With several streams in a direction, each message of that direction is a text message that names its stream: `{"stream": "events", "item": …}`. The name is the parameter name for an input, and the field name for an output.
+
+A client that sends faster than the actor reads is slowed down: Golem reads the next message only when it has room for it.
+
+### How a connection ends
+
+| Close code | Reason | Meaning |
+| --- | --- | --- |
+| `1000` | empty | The invocation completed and all its output streams finished |
+| `1007` | a short description | A message was not an item of the endpoint, or named an unknown stream |
+| `1009` | a short description | A message was above the size limit, or its item was above 16 MiB |
+| `1011` | `failed`, `trapped`, `cancelled`, `abandoned`, `interrupted` or `resource-exhausted` | An output stream or the invocation failed |
+
+Read the full outcome of the invocation with its ID.
+
+When the client closes the connection, the open input streams finish cleanly. When the connection drops, or Golem closes it, they end with an `interrupted` error. Neither cancels the invocation. A new connection starts a new invocation.
+
+The actor can be suspended while it waits for the next message, and the message resumes it. The invocation is still running, so on a serial actor an open connection holds every other call `pending`.
 
 ## Deployments
 
