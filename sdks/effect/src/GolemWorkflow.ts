@@ -18,8 +18,8 @@
  *   the wake-up time.
  *
  * As in Effect's own engines, an interrupt takes effect when the run suspends: when it next
- * waits for a deferred or a clock, or starts an activity, or at once when it already waits.
- * `interruptUnsafe` interrupts the running body at once.
+ * waits for a deferred, a clock or a child execution, or starts an activity, or at once when it
+ * already waits. `interruptUnsafe` interrupts the running body at once.
  *
  * {@link layer} provides the `WorkflowEngine` that starts, polls, interrupts and resumes
  * workflows from any agent, and that completes their deferreds by token. With it,
@@ -261,6 +261,10 @@ interface Execution {
   readonly deferreds: Map<string, string>
   /** Waits of the current run for deferreds that are not complete yet, by deferred name. */
   readonly waiters: Map<string, Set<Deferred.Deferred<string>>>
+  /** Child executions that a run of this execution called, by `<tag>/<executionId>`. */
+  readonly children: Set<string>
+  /** Waits of the current run for child executions that run on other agents. */
+  readonly childWaits: Set<Deferred.Deferred<void>>
   /**
    * The parent of every run's scope. The scopes of suspended runs stay open under it, so their
    * finalizers and compensations last until the execution completes.
@@ -274,11 +278,21 @@ interface Execution {
   interruptedUnsafe: boolean
   /** The encoded result of the latest run that finished. */
   result: string | undefined
-  /** The run that runs now, and the fiber of its body once it started. */
+  /**
+   * The defect of the latest run, when it died without `CaptureDefects`. Such a run has no
+   * result, but it ran: a duplicate `run` fails with the same defect, and a wake runs the
+   * execution again, as in `layerMemory`.
+   */
+  defect: Cause.Cause<never> | undefined
+  /**
+   * The run that runs now, and the fiber of its body once it started. An unsafe interrupt that
+   * arrives before the body started marks the run, so that the body does not start.
+   */
   current:
     | {
         readonly done: Deferred.Deferred<string>
         fiber: Fiber.Fiber<AnyResult> | undefined
+        interruptedBeforeStart: boolean
       }
     | undefined
   /** The strongest wake that arrived while a run was running. */
@@ -325,6 +339,39 @@ const scheduleOwnResume = (state: Execution, mode: WakeMode) =>
     ),
   ).pipe(Effect.orDie, Effect.asVoid)
 
+/** Whether a wake runs an execution that no run runs now again. */
+const isWakeable = (state: Execution, mode: WakeMode) =>
+  state.defect !== undefined || (state.result !== undefined && !isUnwakeable(state.result, mode))
+
+/**
+ * Wakes the executions that wait for this one, each on its own, so that a failed wake does not
+ * skip the others. A parent whose wake fails stays registered, and the next `run` of this
+ * execution wakes it again.
+ */
+const wakeParents = (state: Execution) =>
+  Effect.forEach(
+    Array.from(state.parents),
+    ([key, parent]) =>
+      Effect.suspend(() => {
+        // A wake that an earlier call of this function still runs, or that succeeded, is not
+        // repeated.
+        if (state.parents.get(key) !== parent) return Effect.void
+        state.parents.delete(key)
+        return Effect.flatMap(
+          Effect.exit(triggerResume(parent.workflow, parent.executionId, "automatic")),
+          (exit) => {
+            if (Exit.isSuccess(exit)) return Effect.void
+            if (!state.parents.has(key)) state.parents.set(key, parent)
+            return Effect.logWarning(
+              `GolemWorkflow: could not wake ${key} after ${executionKey(state.workflow._tag, state.executionId)} ended; the next run call of ${executionKey(state.workflow._tag, state.executionId)} tries again`,
+              exit.cause,
+            )
+          },
+        )
+      }),
+    { discard: true },
+  )
+
 /** Wakes a suspended execution, or records the wake when a run runs now. */
 const wake = (state: Execution, mode: WakeMode) =>
   Effect.suspend(() => {
@@ -332,8 +379,36 @@ const wake = (state: Execution, mode: WakeMode) =>
       state.resumeRequested = mode === "explicit" ? mode : (state.resumeRequested ?? mode)
       return Effect.void
     }
-    if (state.result === undefined || isUnwakeable(state.result, mode)) return Effect.void
+    if (!isWakeable(state, mode)) return Effect.void
     return scheduleOwnResume(state, mode)
+  })
+
+/** Whether the latest run completed the execution or died, so that its callers do not wait. */
+const isSettled = (state: Execution) =>
+  state.defect !== undefined ||
+  (state.result !== undefined && resultInfo(state.result)._tag === "Complete")
+
+/**
+ * Ends the current run after it published its outcome, also when its cleanup failed. A run
+ * that completed the execution or died wakes the executions that wait for it, which then
+ * observe its outcome. A wake that arrived during the run runs the execution again.
+ */
+const settle = (state: Execution) =>
+  Effect.suspend(() => {
+    state.current = undefined
+    const complete = state.result !== undefined && resultInfo(state.result)._tag === "Complete"
+    const requested = state.resumeRequested
+    state.resumeRequested = undefined
+    return Effect.all(
+      [
+        complete ? Deferred.succeed(state.done, undefined) : Effect.void,
+        isSettled(state) ? wakeParents(state) : Effect.void,
+        requested !== undefined && isWakeable(state, requested)
+          ? scheduleOwnResume(state, requested)
+          : Effect.void,
+      ],
+      { discard: true },
+    )
   })
 
 /** The operations of an execution that its agent's methods and its own run share. */
@@ -363,14 +438,29 @@ const operations = (state: Execution) => ({
       if (unsafe) state.interruptedUnsafe = true
       const waiters = Array.from(state.waiters.values(), (set) => Array.from(set)).flat()
       state.waiters.clear()
+      const childWaits = Array.from(state.childWaits)
+      state.childWaits.clear()
       const fiber = unsafe ? state.current?.fiber : undefined
+      // A run that is still in its setup has no body to interrupt yet; it does not start it.
+      if (unsafe && state.current !== undefined && fiber === undefined)
+        state.current.interruptedBeforeStart = true
       return completeWaiters(waiters, InterruptSignal).pipe(
+        Effect.andThen(
+          Effect.forEach(childWaits, (wait) => Deferred.succeed(wait, undefined), {
+            discard: true,
+          }),
+        ),
         Effect.andThen(fiber === undefined ? Effect.void : Fiber.interrupt(fiber)),
         Effect.andThen(wake(state, "explicit")),
       )
     }),
 
-  poll: Effect.sync(() => (state.current === undefined ? (state.result ?? null) : null)),
+  // As in `layerMemory`, polling an execution whose latest run died fails with the defect.
+  poll: Effect.suspend(() => {
+    if (state.current !== undefined) return Effect.succeed(null)
+    if (state.defect !== undefined) return Effect.failCause(state.defect)
+    return Effect.succeed(state.result ?? null)
+  }),
 
   awaitComplete: Deferred.await(state.done),
 
@@ -448,7 +538,31 @@ const makeEngine = (
               yield* agent.run.trigger(input)
               return undefined
             }
-            return yield* decodeWith<AnyResult>(codecsOf(workflow).result, yield* agent.run(input))
+            const decode = (encoded: string) =>
+              decodeWith<AnyResult>(codecsOf(workflow).result, encoded)
+            // The first `run` of a child runs its body, so the call stays open while the child
+            // waits. For a parent that runs on this agent, the wait is a suspension point: an
+            // interrupt of the parent ends it, and the parent suspends to record the interrupt.
+            // Effect's `execute` then interrupts the child from the parent's finalizer.
+            const waiting =
+              parent === undefined ? undefined : localOf(parent.workflow._tag, parent.executionId)
+            if (parent === undefined || waiting === undefined)
+              return yield* decode(yield* agent.run(input))
+            // As for activities, a pending interrupt replays only to rebuild compensations, so it
+            // does not start new children. A child that a run already called answers at once.
+            const child = executionKey(workflow._tag, executionId)
+            if (waiting.interrupted && !parent.interrupted && !waiting.children.has(child))
+              return new Workflow.Suspended({})
+            waiting.children.add(child)
+            const interrupted = Deferred.makeUnsafe<void>()
+            waiting.childWaits.add(interrupted)
+            const encoded = yield* Effect.raceFirst(
+              Effect.map(agent.run(input), Option.some),
+              Effect.as(Deferred.await(interrupted), Option.none<string>()),
+            ).pipe(Effect.ensuring(Effect.sync(() => waiting.childWaits.delete(interrupted))))
+            return Option.isSome(encoded)
+              ? yield* decode(encoded.value)
+              : new Workflow.Suspended({})
           }),
         ) as never,
 
@@ -838,8 +952,9 @@ export const queueWorker = <
  */
 const runOnce = (state: Execution) => {
   const done = Deferred.makeUnsafe<string>()
-  state.current = { done, fiber: undefined }
+  state.current = { done, fiber: undefined, interruptedBeforeStart: false }
   state.result = undefined
+  state.defect = undefined
   return runBody(state, done).pipe(
     // A run that fails before it records a result still ends, so that later runs can start.
     Effect.onExit((exit) =>
@@ -867,74 +982,67 @@ const runBody = (state: Execution, done: Deferred.Deferred<string>) =>
     state.instance = instance
 
     const payload = yield* decodeWith(codecsOf(state.workflow).payload, state.payload!)
-    const fiber = yield* state.body(payload, state.executionId).pipe(
-      Effect.onExit((exit) => {
-        // A safe interrupt takes effect only when the run would suspend; an unsafe interrupt
-        // also takes effect when the run completes.
-        if (
-          !state.interrupted ||
-          (!state.interruptedUnsafe &&
-            !instance.suspended &&
-            !instance.abandoned &&
-            !(
-              Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure) &&
-              Exit.isFailure(exit)
-            ))
-        )
-          return Effect.void
-        instance.interrupted = true
-        instance.suspended = false
-        return Effect.withFiber((self) => Effect.interruptible(Fiber.interrupt(self)))
-      }),
-      Workflow.intoResult,
-      Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
-      Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
-      Effect.provideService(QueueFactory, queueFactory(services)),
-      Effect.forkChild({ startImmediately: true }),
-    )
-    state.current!.fiber = fiber
-    // The run stays current until it publishes its result, so that a `run` or wake that arrives
-    // while the result is encoded does not start the body again.
-    const exit = yield* Fiber.await(fiber)
-
-    if (Exit.isFailure(exit) && state.interruptedUnsafe && Cause.hasInterruptsOnly(exit.cause)) {
-      // An unsafe interrupt stopped the run. The execution runs again to record the interrupt,
-      // and a caller that waits for this run sees it suspended, as `layerMemory` reports a
-      // preempted run. An agent method must not end with an interrupt.
-      yield* Scope.close(executionScope, Exit.void)
-      const encoded = yield* encodeWith(codecsOf(state.workflow).result, new Workflow.Suspended({}))
-      state.result = encoded
-      yield* Deferred.succeed(done, encoded)
-      state.resumeRequested = "explicit"
-    } else if (Exit.isFailure(exit)) {
-      // The run ended with a defect, without `CaptureDefects`.
-      yield* Scope.close(executionScope, Exit.void)
-      yield* Deferred.failCause(done, exit.cause)
-    } else {
-      const encoded = yield* encodeWith(codecsOf(state.workflow).result, exit.value)
-      state.result = encoded
-      yield* Deferred.succeed(done, encoded)
-      if (exit.value._tag === "Complete") yield* Scope.close(executionScope, Exit.void)
-    }
-
-    state.current = undefined
-    // A parent that called `run` while this run was current is in `parents` now, and a later
-    // caller reads the result.
-    if (state.result !== undefined && resultInfo(state.result)._tag === "Complete") {
-      yield* Deferred.succeed(state.done, undefined)
-      yield* Effect.forEach(
-        state.parents.values(),
-        (parent) => triggerResume(parent.workflow, parent.executionId, "automatic"),
-        { discard: true },
+    const current = state.current!
+    // An unsafe interrupt that arrived during the setup above leaves the run without a body, as
+    // if it interrupted the body at once.
+    if (!current.interruptedBeforeStart)
+      current.fiber = yield* state.body(payload, state.executionId).pipe(
+        Effect.onExit((exit) => {
+          // A safe interrupt takes effect only when the run would suspend; an unsafe interrupt
+          // also takes effect when the run completes.
+          if (
+            !state.interrupted ||
+            (!state.interruptedUnsafe &&
+              !instance.suspended &&
+              !instance.abandoned &&
+              !(
+                Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure) &&
+                Exit.isFailure(exit)
+              ))
+          )
+            return Effect.void
+          instance.interrupted = true
+          instance.suspended = false
+          return Effect.withFiber((self) => Effect.interruptible(Fiber.interrupt(self)))
+        }),
+        Workflow.intoResult,
+        Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
+        Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
+        Effect.provideService(QueueFactory, queueFactory(services)),
+        Effect.forkChild({ startImmediately: true }),
       )
-    }
-    const requested = state.resumeRequested
-    state.resumeRequested = undefined
-    if (
-      requested !== undefined &&
-      (state.result === undefined || !isUnwakeable(state.result, requested))
-    )
-      yield* scheduleOwnResume(state, requested)
+    const exit: Exit.Exit<AnyResult> =
+      current.fiber === undefined ? Exit.interrupt() : yield* Fiber.await(current.fiber)
+
+    // The run stays current until it published its outcome, so that a `run` or wake that
+    // arrives meanwhile does not start the body again. The run records its outcome before it
+    // closes the execution scope. A finalizer that dies then fails this invocation, but the
+    // notifications of the outcome still go out.
+    yield* Effect.gen(function* () {
+      if (Exit.isFailure(exit) && state.interruptedUnsafe && Cause.hasInterruptsOnly(exit.cause)) {
+        // An unsafe interrupt stopped the run. The execution runs again to record the
+        // interrupt, and a caller that waits for this run sees it suspended, as `layerMemory`
+        // reports a preempted run. An agent method must not end with an interrupt.
+        const encoded = yield* encodeWith(
+          codecsOf(state.workflow).result,
+          new Workflow.Suspended({}),
+        )
+        state.result = encoded
+        state.resumeRequested = "explicit"
+        yield* Deferred.succeed(done, encoded)
+        yield* Scope.close(executionScope, Exit.void)
+      } else if (Exit.isFailure(exit)) {
+        // The run ended with a defect, without `CaptureDefects`.
+        state.defect = exit.cause as Cause.Cause<never>
+        yield* Deferred.failCause(done, exit.cause)
+        yield* Scope.close(executionScope, Exit.void)
+      } else {
+        const encoded = yield* encodeWith(codecsOf(state.workflow).result, exit.value)
+        state.result = encoded
+        yield* Deferred.succeed(done, encoded)
+        if (exit.value._tag === "Complete") yield* Scope.close(executionScope, Exit.void)
+      }
+    }).pipe(Effect.ensuring(settle(state)))
     return yield* Deferred.await(done)
   })
 
@@ -986,12 +1094,15 @@ export const implement = <
         clocks: new Set(),
         deferreds: new Map(),
         waiters: new Map(),
+        children: new Set(),
+        childWaits: new Set(),
         scope: Scope.makeUnsafe(),
         instance: undefined,
         started: false,
         interrupted: false,
         interruptedUnsafe: false,
         result: undefined,
+        defect: undefined,
         current: undefined,
         resumeRequested: undefined,
         done: Deferred.makeUnsafe(),
@@ -1004,6 +1115,15 @@ export const implement = <
           Effect.suspend(() => {
             state.started = true
             state.payload ??= payload
+            // A completed or died execution answers at once, so its caller does not wait for a
+            // wake. The wakes that failed for earlier parents run again first.
+            if (state.current === undefined && isSettled(state)) {
+              const outcome =
+                state.defect !== undefined
+                  ? Effect.failCause(state.defect)
+                  : Effect.succeed(state.result!)
+              return Effect.andThen(wakeParents(state), outcome)
+            }
             if (parent !== null)
               state.parents.set(executionKey(parent.workflow, parent.executionId), parent)
             // A caller of a running execution gets `Suspended` at once and waits with
@@ -1017,7 +1137,7 @@ export const implement = <
         resume: ({ mode }) =>
           Effect.suspend(() => {
             if (state.current !== undefined) return wake(state, mode)
-            if (state.result === undefined || isUnwakeable(state.result, mode)) return Effect.void
+            if (!isWakeable(state, mode)) return Effect.void
             return Effect.asVoid(runOnce(state))
           }),
         deferredDone: ({ name, exit }) => ops.deferredDone(name, exit),

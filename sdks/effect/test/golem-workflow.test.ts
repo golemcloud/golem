@@ -15,6 +15,7 @@ import {
   __getRecordedRpcOpens,
   __resetRpc,
   __setLookupAgentIdImpl,
+  __setRegisteredAgentTypes,
   __setRpcResponder,
   type RpcResponse,
 } from "./mocks/golem-agent-host.js"
@@ -76,6 +77,7 @@ describe("GolemWorkflow", () => {
   beforeEach(async () => {
     await __resetAgents()
     __resetRpc()
+    __setRegisteredAgentTypes([])
   })
 
   it("does not start the body again while the finished run encodes its result", async () => {
@@ -435,4 +437,198 @@ describe("GolemWorkflow", () => {
       for (let steps = 0; !(yield* scenario(steps)); steps++);
     }).pipe(Effect.provide(GolemWorkflow.layer), Effect.provide(HostLive)),
   )
+
+  it("interrupts a parent that waits for its child, and the child with it", async () => {
+    const Child = Workflow.make("HeldChild", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Child, () => Effect.never)
+    const Parent = Workflow.make("HeldParent", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+    let compensations = 0
+    GolemWorkflow.implement(Parent, () =>
+      Effect.gen(function* () {
+        yield* Activity.make({ name: "reserve", execute: Effect.void }).pipe(
+          Workflow.withCompensation(() => Effect.sync(() => compensations++)),
+        )
+        yield* Child.execute({ id: "child" })
+        return "child succeeded"
+      }),
+    )
+    __setLookupAgentIdImpl(() => ({ uuid: { highBits: 0x3n, lowBits: 0x1n } }))
+    let release: (response: RpcResponse) => void = () => {}
+    const childRun = new Promise<RpcResponse>((resolve) => (release = resolve))
+    __setRpcResponder(({ methodName }) =>
+      methodName === "run" ? childRun : { tag: "ok", val: undefined },
+    )
+    const calls = (methodName: string) =>
+      __getRecordedRpcCalls().filter((call) => call.methodName === methodName)
+    await initialize("HeldParentWorkflow")
+
+    const parent = run()
+    await vi.waitFor(() => expect(calls("run")).toHaveLength(1))
+    await invoke("interrupt", v.bool(false))
+    const result = JSON.parse(text(await parent)) as {
+      readonly _tag: string
+      readonly exit: { readonly _tag: string }
+    }
+    expect(result._tag).toBe("Complete")
+    expect(result.exit._tag).toBe("Failure")
+    expect(compensations).toBe(1)
+    expect(calls("interrupt").map(({ agentTypeName }) => agentTypeName)).toEqual([
+      "HeldChildWorkflow",
+    ])
+    // The child's late success does not change the parent's outcome.
+    release({
+      tag: "ok",
+      val: schemaValueToWit(
+        v.string(JSON.stringify({ _tag: "Complete", exit: { _tag: "Success", value: "late" } })),
+      ),
+    })
+    expect(JSON.parse(text(await run()))).toEqual(result)
+  })
+
+  it("does not start the body after an unsafe interrupt during the run's setup", async () => {
+    const decoding = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    const GatedId = Schema.String.pipe(
+      Schema.decodeTo(Schema.String, {
+        decode: SchemaGetter.transformEffect((value: string) =>
+          Deferred.succeed(decoding, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(value),
+          ),
+        ),
+        encode: SchemaGetter.passthrough(),
+      }),
+    )
+    const Gated = Workflow.make("GatedDecode", {
+      payload: { id: GatedId },
+      idempotencyKey: ({ id }) => id,
+    })
+    let bodyRuns = 0
+    GolemWorkflow.implement(Gated, () =>
+      Effect.andThen(
+        Effect.sync(() => bodyRuns++),
+        Effect.never,
+      ),
+    )
+    __setRpcResponder(() => ({ tag: "ok", val: undefined }))
+    // The agent binds to itself to schedule its own resume.
+    __setRegisteredAgentTypes([{ agentType: { typeName: "GatedDecodeWorkflow" } }])
+    await initialize("GatedDecodeWorkflow")
+
+    const first = run()
+    await Effect.runPromise(Deferred.await(decoding))
+    await invoke("interrupt", v.bool(true))
+    Deferred.doneUnsafe(release, Exit.void)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(bodyRuns).toBe(0)
+    expect(resultTag(await first)).toBe("Suspended")
+    // The execution runs again to record the interrupt.
+    expect(
+      __getRecordedRpcCalls().filter(
+        ({ kind, methodName }) => kind === "schedule" && methodName === "resume",
+      ),
+    ).toHaveLength(1)
+  })
+
+  it("keeps a parent whose wake failed, and wakes it on the next run", async () => {
+    const Gate = DurableDeferred.make("SharedGate")
+    const Shared = Workflow.make("SharedWakes", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Shared, () => Effect.as(DurableDeferred.await(Gate), "done"))
+    __setLookupAgentIdImpl(() => ({ uuid: { highBits: 0x3n, lowBits: 0x2n } }))
+    __setRpcResponder(() => ({ tag: "ok", val: undefined }))
+    const runFor = (parent: string) =>
+      invoke(
+        "run",
+        v.string(JSON.stringify({ id: "a" })),
+        v.option(v.record([v.string(parent), v.string("p")])),
+      )
+    const woken = () =>
+      __getRecordedRpcCalls()
+        .filter(({ methodName }) => methodName === "resume")
+        .map(({ agentTypeName }) => agentTypeName)
+    await initialize("SharedWakesWorkflow")
+
+    const first = runFor("WakeFirst")
+    expect(resultTag(await runFor("WakeSecond"))).toBe("Suspended")
+    // The connection to the first parent fails once.
+    __failConstructorOnce((agentType) =>
+      agentType === "WakeFirstWorkflow"
+        ? { tag: "remote-internal-error", val: "unreachable" }
+        : undefined,
+    )
+    await invoke("deferredDone", v.string("SharedGate"), v.string(encodedVoidExit(Gate)))
+    expect(completedWith(await first)).toBe("done")
+    expect(woken()).toEqual(["WakeSecondWorkflow"])
+
+    expect(completedWith(await run())).toBe("done")
+    expect(woken()).toEqual(["WakeSecondWorkflow", "WakeFirstWorkflow"])
+    expect(completedWith(await run())).toBe("done")
+    expect(woken()).toEqual(["WakeSecondWorkflow", "WakeFirstWorkflow"])
+  })
+
+  it("answers a duplicate run of a died execution with its defect, and reruns it on a wake", async () => {
+    const Dying = Workflow.make("DiesOnce", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    }).annotate(Workflow.CaptureDefects, false)
+    let bodyRuns = 0
+    GolemWorkflow.implement(Dying, () =>
+      Effect.suspend(() => {
+        bodyRuns++
+        return Effect.die(new Error("boom"))
+      }),
+    )
+    await initialize("DiesOnceWorkflow")
+
+    await expect(run()).rejects.toBeDefined()
+    await expect(run()).rejects.toBeDefined()
+    expect(bodyRuns).toBe(1)
+    await expect(invoke("resume", v.enum(0))).rejects.toBeDefined()
+    expect(bodyRuns).toBe(2)
+  })
+
+  it("wakes the parents of a completed execution when a finalizer dies", async () => {
+    const Cleanup = Workflow.make("DyingCleanup", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    }).annotate(Workflow.SuspendOnFailure, true)
+    let bodyRuns = 0
+    GolemWorkflow.implement(Cleanup, () =>
+      Effect.gen(function* () {
+        if (bodyRuns++ > 0) return "done"
+        yield* Workflow.addFinalizer(() => Effect.die(new Error("cleanup failed")))
+        return yield* Effect.fail("retry later")
+      }),
+    )
+    __setLookupAgentIdImpl(() => ({ uuid: { highBits: 0x3n, lowBits: 0x3n } }))
+    __setRpcResponder(() => ({ tag: "ok", val: undefined }))
+    await initialize("DyingCleanupWorkflow")
+
+    const parent = v.option(v.record([v.string("CleanupParent"), v.string("p")]))
+    const first = await invoke("run", v.string(JSON.stringify({ id: "a" })), parent)
+    expect(resultTag(first)).toBe("Suspended")
+    // The resumed run completes, and the finalizer of the first run dies when the execution
+    // scope closes. The invocation reports the failure.
+    await expect(invoke("resume", v.enum(0))).rejects.toBeDefined()
+    expect(
+      __getRecordedRpcCalls()
+        .filter(({ methodName }) => methodName === "resume")
+        .map(({ agentTypeName }) => agentTypeName),
+    ).toEqual(["CleanupParentWorkflow"])
+    expect(outcome(await invoke("awaitComplete"))).toBe("complete")
+    expect(completedWith(await run())).toBe("done")
+  })
 })
