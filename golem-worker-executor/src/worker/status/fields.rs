@@ -351,7 +351,19 @@ pub(super) fn calculate_durable_stream_sessions(
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<DurableStreamSessionIndex, String> {
+    // Missing means unchanged since the checkpoint. None shadows a consumed checkpoint request.
+    let mut pending = HashMap::new();
     for (oplog_idx, entry) in entries {
+        match entry {
+            OplogEntry::PendingAgentInvocation { invocation_id, .. } => {
+                pending.insert(*invocation_id, Some(*oplog_idx));
+            }
+            OplogEntry::AgentInvocationStarted { invocation_id, .. }
+            | OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
+                pending.insert(*invocation_id, None);
+            }
+            _ => {}
+        }
         if !deleted_regions.is_in_deleted_region(*oplog_idx) {
             // Queued methods attach before preparation. The pending entry can belong to the
             // previous checkpoint, or to this batch even when a later Start consumes it.
@@ -368,13 +380,13 @@ pub(super) fn calculate_durable_stream_sessions(
                 let index = attached.pending_invocation_oplog_index;
                 let mut status = sessions.get(&key).cloned().unwrap_or_default();
                 if index < *oplog_idx && !deleted_regions.is_in_deleted_region(index) {
-                    if let Some(entry @ OplogEntry::PendingAgentInvocation { invocation_id, .. }) =
-                        entries.get(&index)
-                        && *invocation_id == key
+                    if pending.get(&key) == Some(&Some(index))
+                        && let Some(entry) = entries.get(&index)
                         && let Some(request) = InvocationPayloadRef::from_entry(entry)
                     {
                         status.apply_pending_request(index, &request);
-                    } else if history.pending_contexts.contains_key(&index)
+                    } else if !pending.contains_key(&key)
+                        && history.pending_contexts.contains_key(&index)
                         && let Some(request) = history.requests.get(&index)
                         && request.invocation_id == key
                     {

@@ -176,6 +176,76 @@ async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
 }
 
 #[test]
+fn a_start_or_cancellation_consumes_pending_attachment_evidence_at_every_split() {
+    let key = InvocationId::new();
+    let case = TestCase::builder(0)
+        .agent_invocation_started("a", vec![], key)
+        .build();
+    let session = StreamInvocationId {
+        callee_environment_id: case.owned_agent_id.environment_id,
+        callee: case.owned_agent_id.agent_id(),
+        callee_fingerprint: AgentFingerprint::new(),
+        idempotency_key: key,
+    };
+    let prepared = crate::services::worker_fork::lineage::tests::prepared(&session);
+    let stream = |record| OplogEntry::StreamSession {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index: None,
+        record: OplogPayload::Inline(Box::new(record)),
+        summary: None,
+    };
+    let idx = OplogIndex::from_u64;
+    for consumed in [
+        case.entries[1].oplog_entry.clone(),
+        OplogEntry::cancel_pending_invocation(key, None, None),
+    ] {
+        for prepare_first in [false, true] {
+            let mut entries = BTreeMap::from([
+                (idx(3), pending_invocation_entry(&key)),
+                (idx(4), consumed.clone()),
+                (
+                    idx(5),
+                    stream(StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+                        format_version: 1,
+                        session_key: key,
+                        acceptance: prepared.acceptance(),
+                        attachment_id: prepared.attempt.attachment_id,
+                        attempt_id: prepared.attempt.attempt_id,
+                        epoch: 1,
+                        pending_invocation_oplog_index: idx(3),
+                    })),
+                ),
+            ]);
+            if prepare_first {
+                entries.insert(
+                    idx(2),
+                    stream(StreamSessionRecord::Prepared(prepared.clone())),
+                );
+            }
+            for split in [3, 4, 5] {
+                let (prefix, suffix) = entries
+                    .clone()
+                    .into_iter()
+                    .partition(|(at, _)| *at <= idx(split));
+                let fold = |status, entries| {
+                    update_status_with_new_entries(
+                        AgentMode::Durable,
+                        status,
+                        entries,
+                        &RetryConfig::default(),
+                    )
+                    .unwrap()
+                };
+                let status = fold(fold(AgentStatusRecord::default(), prefix), suffix);
+                let state = status.durable_stream_sessions.get(&key).unwrap();
+                assert!(state.lifecycle_error.is_some());
+                assert!(state.initial_request.is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_initial_pending_evidence_rejects_attachment() {
     let test_case = TestCase::builder(0).build();
     let key = InvocationId(Uuid::new_v4());
@@ -6820,6 +6890,35 @@ async fn committed_acceptance_retains_attachment_authority_before_and_after_prep
                 assert_eq!(status.lifecycle_error, None);
             }
         }
+        let reader = StatusOplogReader::new(
+            &test_case,
+            &test_case.owned_agent_id,
+            AgentMode::Ephemeral,
+            Some(fixture.oplog.as_ref()),
+            baseline.oplog_idx,
+        );
+        let rebuilt = super::reconstruction::fold_status_with_precomputed_regions(
+            &test_case,
+            &reader,
+            AgentStatusRecord::default(),
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let session = rebuilt
+            .durable_stream_sessions
+            .get(&key.idempotency_key)
+            .unwrap();
+        assert_eq!(
+            session.validated_initial_pending_invocation,
+            Some(OplogIndex::from_u64(2))
+        );
+        assert_eq!(
+            session.initial_request.as_ref().unwrap().invocation_id,
+            key.idempotency_key
+        );
+        assert_eq!(session.attachment_epoch, Some(7));
         fixture.archive.release(3);
         fixture.oplog.retire();
         fixture.oplog.closed().await.unwrap();

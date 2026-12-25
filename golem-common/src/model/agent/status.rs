@@ -1650,6 +1650,15 @@ impl DurableStreamSessionStatus {
         }
     }
 
+    /// Start or cancellation consumes a queued request. Once attached, the request belongs
+    /// to the session and remains evidence of its original acceptance.
+    pub fn consume_pending_request(&mut self) {
+        if self.initial_attachment_epoch.is_none() {
+            self.validated_initial_pending_invocation = None;
+            self.initial_request = None;
+        }
+    }
+
     pub fn apply_invocation_result(&mut self, index: OplogIndex, invocation_id: InvocationId) {
         if self.session_key == Some(invocation_id) {
             self.invocation_result.get_or_insert(index);
@@ -1863,6 +1872,13 @@ impl DurableStreamSessionIndex {
     ) -> Result<(), String> {
         use crate::model::oplog::OplogPayload;
 
+        if let OplogEntry::AgentInvocationStarted { invocation_id, .. }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. } = entry
+            && let Some(mut status) = self.get(invocation_id).cloned()
+        {
+            status.consume_pending_request();
+            self.insert(*invocation_id, status);
+        }
         if let OplogEntry::PendingAgentInvocation { invocation_id, .. } = entry {
             if let Some(status) = self.get(invocation_id).cloned() {
                 let mut status = status;

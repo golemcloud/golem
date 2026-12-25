@@ -85,6 +85,9 @@ impl RawSessionCache {
                 {
                     pending = None;
                     pending_consumed = true;
+                    if let Some(status) = status.as_mut() {
+                        status.consume_pending_request();
+                    }
                     continue;
                 }
                 _ => {}
@@ -150,6 +153,18 @@ impl RawSessionCache {
     }
 
     pub fn apply_entry(&mut self, index: OplogIndex, entry: &OplogEntry) {
+        if let OplogEntry::AgentInvocationStarted { invocation_id, .. }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. } = entry
+        {
+            for (session, (status, _)) in &mut self.entries {
+                if session.idempotency_key == *invocation_id
+                    && let Some(status) = status
+                {
+                    status.consume_pending_request();
+                }
+            }
+            return;
+        }
         if let OplogEntry::PendingAgentInvocation {
             invocation_id: idempotency_key,
             ..

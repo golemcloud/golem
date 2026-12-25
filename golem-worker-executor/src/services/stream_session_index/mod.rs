@@ -1382,6 +1382,23 @@ impl StreamSessionIndexService {
                     {
                         pending.remove(invocation_id);
                         removals.insert(format!("pending:{invocation_id}"));
+                        if metadata.session_invocations.contains(invocation_id)
+                            && let std::collections::hash_map::Entry::Vacant(slot) =
+                                updates.entry(*invocation_id)
+                            && let Some(old) = read_projection(
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read",
+                                "session",
+                                &Self::field(invocation_id),
+                            )
+                            .await?
+                        {
+                            slot.insert(old);
+                        }
+                        if let Some(status) = updates.get_mut(invocation_id) {
+                            status.consume_pending_request();
+                        }
                     }
                     if let OplogEntry::AgentInvocationFailed { invocation_id, .. } = entry {
                         metadata.session_invocations.remove(invocation_id);

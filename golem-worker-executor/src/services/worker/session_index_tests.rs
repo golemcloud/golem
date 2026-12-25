@@ -1412,12 +1412,22 @@ async fn service_with_oplog() -> (
     Arc<InMemoryKeyValueStorage>,
     Arc<PrimaryOplogService>,
 ) {
+    service_with_commit_limit(1).await
+}
+
+async fn service_with_commit_limit(
+    limit: u64,
+) -> (
+    DefaultWorkerService,
+    Arc<InMemoryKeyValueStorage>,
+    Arc<PrimaryOplogService>,
+) {
     let kv = Arc::new(InMemoryKeyValueStorage::new());
     let oplog = Arc::new(
         PrimaryOplogService::new(
             Arc::new(InMemoryIndexedStorage::new()),
             Arc::new(InMemoryBlobStorage::new()),
-            1,
+            limit,
             1,
             100,
             32,
@@ -6836,6 +6846,122 @@ async fn queued_attachment_keeps_the_exact_pending_request_across_index_publicat
     );
 }
 
+#[test]
+async fn buffered_attachment_joins_a_pending_request_on_either_side_of_commit() {
+    for commit_pending in [false, true] {
+        let (_service, _, oplog_service) = service_with_commit_limit(100).await;
+        let id = owned_agent("buffered-attachment");
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = InvocationId::new();
+        let session = session_key(&id, &key);
+        let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+        if commit_pending {
+            oplog.commit(CommitLevel::Always).await.unwrap();
+        }
+        assert!(
+            oplog
+                .raw_durable_stream_session_status(&session)
+                .await
+                .status
+                .unwrap()
+                .is_none()
+        );
+        let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+            unreachable!()
+        };
+        let attached = append_session(
+            oplog.as_ref(),
+            attached_record(
+                session.clone(),
+                prepared.attempt.attachment_id,
+                prepared.attempt.attempt_id,
+                1,
+                pending,
+            ),
+        )
+        .await;
+        assert!(oplog.stream_tail().await.committed < attached);
+        let raw = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.validated_initial_pending_invocation, Some(pending));
+        assert_eq!(raw.initial_request.as_ref().unwrap().invocation_id, key);
+        assert_eq!(raw.attachment_attached, Some(true));
+        append_session(oplog.as_ref(), StreamSessionRecord::Prepared(prepared)).await;
+        let prepared = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.initial_request, raw.initial_request);
+        assert_eq!(prepared.lifecycle_error, None);
+    }
+}
+
+#[test]
+async fn a_consumed_request_cannot_authorize_a_later_attachment() {
+    for (prepare_first, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (service, _, oplog_service) = service_with_commit_limit(100).await;
+        let id = owned_agent("consumed-request");
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = InvocationId::new();
+        let session = session_key(&id, &key);
+        let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+            unreachable!()
+        };
+        let attachment = prepared.attempt.attachment_id;
+        let attempt = prepared.attempt.attempt_id;
+        if prepare_first {
+            append_session(oplog.as_ref(), StreamSessionRecord::Prepared(prepared)).await;
+        }
+        let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let initial = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap();
+        assert_eq!(initial.is_some(), prepare_first);
+        let consumed = if cancel {
+            OplogEntry::cancel_pending_invocation(key, None, None)
+        } else {
+            let mut start = crate::services::oplog::retention::test_oplog::invocation_started();
+            let OplogEntry::AgentInvocationStarted { invocation_id, .. } = &mut start else {
+                unreachable!()
+            };
+            *invocation_id = key;
+            start
+        };
+        oplog.add(consumed).await.unwrap();
+        let attached = append_session(
+            oplog.as_ref(),
+            attached_record(session.clone(), attachment, attempt, 1, pending),
+        )
+        .await;
+        let raw = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert!(raw.lifecycle_error.is_some());
+        assert!(raw.initial_request.is_none());
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let stored = service
+            .stream_session_index
+            .lookup_persisted(&id, AgentMode::Durable, test_fingerprint(), attached, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.lifecycle_error.is_some());
+        assert!(stored.initial_request.is_none());
+    }
+}
+
 /// A pending invocation that a later catch-up folds applies to the session status that an earlier
 /// catch-up stored in the index.
 #[test]
@@ -6900,6 +7026,16 @@ async fn a_later_pending_invocation_applies_to_the_stored_session_status() {
         .unwrap();
     assert_eq!(actual.first_prepared, Some(first));
     assert_eq!(actual.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(actual.initial_request.as_ref().unwrap().invocation_id, key);
+    let earlier = service
+        .stream_session_index
+        .lookup_persisted_offsets(&id, AgentMode::Durable, test_fingerprint(), first, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(earlier.first_prepared, Some(first));
+    assert_eq!(earlier.validated_initial_pending_invocation, None);
+    assert!(earlier.initial_request.is_none());
 }
 
 /// A catch-up whose projection read of the index storage gets no answer returns that read error
