@@ -28,7 +28,7 @@ Every service exports its version, so a query can join any metric with the versi
 | `golem_api_success_seconds` | histogram | `api`, `api_type` | Time of successfully serving an API request (HTTP and gRPC) |
 | `golem_api_failure_seconds` | histogram | `api`, `api_type`, `error` | Time of serving a failed API request (HTTP and gRPC). `error` is `Drop` when the caller went away before the request produced a result |
 | `golem_grpc_api_active_streams` | gauge |  | Open incoming gRPC streams |
-| `golem_http_api_active_streams` | gauge | `kind` | Open long-lived HTTP streams of the worker service. `kind` is `connect` (actor connect WebSockets), `invocation_session` (invocation session WebSockets) or `durable_stream_sse` (durable stream reads with `live=sse`) |
+| `golem_http_api_active_streams` | gauge | `kind` | Open long-lived HTTP streams of the worker service. `kind` is `connect` (actor connect WebSockets), `invocation_session` (invocation session WebSockets), `durable_stream_sse` (durable stream reads with `live=sse`) or `route_sse` (responses of `sse` routes) |
 | `golem_internal_grpc_success_seconds` | histogram | `target`, `op` | Time of a successful internal gRPC call between Golem services |
 | `golem_internal_grpc_failure_total` | counter | `target`, `op`, `status_code` | Internal gRPC calls that failed without a retry or after the retries ran out |
 | `golem_internal_grpc_retry_total` | counter | `target`, `op` | Internal gRPC call attempts retried after a reconnectable error |

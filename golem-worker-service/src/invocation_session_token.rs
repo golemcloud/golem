@@ -41,6 +41,7 @@ pub enum InvocationSessionTokenKind {
     Session = 1,
     Stream = 2,
     Cursor = 3,
+    RouteCursor = 4,
 }
 
 impl InvocationSessionTokenKind {
@@ -49,6 +50,7 @@ impl InvocationSessionTokenKind {
             1 => Ok(Self::Session),
             2 => Ok(Self::Stream),
             3 => Ok(Self::Cursor),
+            4 => Ok(Self::RouteCursor),
             _ => Err(token_invalid("unknown token kind")),
         }
     }
@@ -58,6 +60,7 @@ impl InvocationSessionTokenKind {
             Self::Session => b"session\0",
             Self::Stream => b"stream\0",
             Self::Cursor => b"cursor\0",
+            Self::RouteCursor => b"route-cursor\0",
         }
     }
 }
@@ -276,6 +279,25 @@ pub struct CursorTokenPayload {
     pub durable_offset: Vec<u8>,
 }
 
+/// A reader's position in the output of an invocation that an `sse` route started.
+///
+/// It names no principal, because it is a position and gives no authority: the route decides on
+/// every resume whether the request's caller may read the invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteCursor {
+    /// The path template of the route.
+    pub route: String,
+    /// The deployment revision and the ID that the route had when it started the invocation.
+    pub deployment_revision: u64,
+    pub route_id: u64,
+    pub session: String,
+    pub invocation_id: Uuid,
+    /// The offset of the last item that the reader has; empty before the first one.
+    pub offset: Vec<u8>,
+    /// The reader has the event that ends the stream.
+    pub ended: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvocationSessionTokenPayload {
     Session(SessionTokenPayload),
@@ -363,20 +385,75 @@ impl InvocationSessionTokenKeyring {
         bindings: &InvocationSessionTokenBindings,
         payload: &InvocationSessionTokenPayload,
     ) -> Result<String, InvocationSessionTokenError> {
-        validate_text(&bindings.account)?;
-        validate_text(&bindings.effective_principal)?;
+        self.seal(key_id, payload.kind(), |encoded| {
+            write_text(encoded, FIELD_ACCOUNT, &bindings.account)?;
+            write_text(encoded, FIELD_PRINCIPAL, &bindings.effective_principal)?;
+            write_u64(encoded, FIELD_ISSUED_AT, bindings.issued_at);
+            write_payload_fields(encoded, payload)
+        })
+    }
+
+    pub fn sign_route_cursor(
+        &self,
+        cursor: &RouteCursor,
+    ) -> Result<String, InvocationSessionTokenError> {
+        self.seal(
+            &self.active_key_id,
+            InvocationSessionTokenKind::RouteCursor,
+            |encoded| {
+                write_text(encoded, 64, &cursor.route)?;
+                write_u64(encoded, 65, cursor.deployment_revision);
+                write_u64(encoded, 66, cursor.route_id);
+                write_text(encoded, 67, &cursor.session)?;
+                write_uuid(encoded, 68, cursor.invocation_id);
+                let mut position = vec![u8::from(cursor.ended)];
+                position.extend_from_slice(&cursor.offset);
+                write_field(encoded, 69, &position)
+            },
+        )
+    }
+
+    pub fn verify_route_cursor(
+        &self,
+        token: &str,
+    ) -> Result<RouteCursor, InvocationSessionTokenError> {
+        let (_, fields) = self.open(token, InvocationSessionTokenKind::RouteCursor)?;
+        let (ended, offset) = match read_field(&fields, 69)? {
+            [ended @ (0 | 1), offset @ ..] => (*ended == 1, offset.to_vec()),
+            _ => return Err(token_invalid("invalid route cursor position")),
+        };
+        Ok(RouteCursor {
+            route: read_text(&fields, 64)?.to_string(),
+            deployment_revision: read_u64(&fields, 65)?,
+            route_id: read_u64(&fields, 66)?,
+            session: read_text(&fields, 67)?.to_string(),
+            invocation_id: read_uuid(&fields, 68)?,
+            offset,
+            ended,
+        })
+    }
+
+    /// Encodes and signs a token whose fields after the issuer and the audience come from
+    /// `write_fields`, in ascending field order.
+    fn seal(
+        &self,
+        key_id: &str,
+        kind: InvocationSessionTokenKind,
+        write_fields: impl FnOnce(&mut Vec<u8>) -> Result<(), InvocationSessionTokenError>,
+    ) -> Result<String, InvocationSessionTokenError> {
         let key = self
             .keys
             .get(key_id)
             .ok_or_else(|| token_invalid("token signing key is unavailable"))?;
         let mut encoded = Vec::new();
         encoded.push(FORMAT_VERSION);
-        encoded.push(payload.kind() as u8);
+        encoded.push(kind as u8);
         encoded.push(key_id.len() as u8);
         encoded.extend_from_slice(key_id.as_bytes());
-        write_common_fields(&mut encoded, &self.issuer, bindings)?;
-        write_payload_fields(&mut encoded, payload)?;
-        let signature = signature(key, payload.kind(), &encoded)?;
+        write_text(&mut encoded, FIELD_ISSUER, &self.issuer)?;
+        write_text(&mut encoded, FIELD_AUDIENCE, AUDIENCE)?;
+        write_fields(&mut encoded)?;
+        let signature = signature(key, kind, &encoded)?;
         encoded.extend_from_slice(&signature);
         let token = format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(encoded));
         if token.len() > MAX_TOKEN_SIZE {
@@ -392,6 +469,31 @@ impl InvocationSessionTokenKeyring {
         expected_account: &str,
         expected_principal: &str,
     ) -> Result<VerifiedInvocationSessionToken, InvocationSessionTokenError> {
+        let (key_id, fields) = self.open(token, expected_kind)?;
+        let bindings = parse_common_fields(&fields)?;
+        if bindings.account != expected_account
+            || bindings.effective_principal != expected_principal
+        {
+            return Err(InvocationSessionTokenError {
+                code: PublicErrorCode::Unauthorized,
+                message: "token principal binding does not match",
+            });
+        }
+        let payload = parse_payload_fields(expected_kind, &key_id, &fields)?;
+        Ok(VerifiedInvocationSessionToken {
+            bindings,
+            key_id,
+            payload,
+        })
+    }
+
+    /// Checks the kind, the signature, the issuer and the audience of `token`, and returns the
+    /// ID of its key and its fields.
+    fn open(
+        &self,
+        token: &str,
+        expected_kind: InvocationSessionTokenKind,
+    ) -> Result<(String, BTreeMap<u8, Vec<u8>>), InvocationSessionTokenError> {
         if token.len() > MAX_TOKEN_SIZE {
             return Err(resource_exhausted("token exceeds 8192 bytes"));
         }
@@ -415,26 +517,12 @@ impl InvocationSessionTokenKeyring {
             .ok_or_else(|| token_invalid("token key is unavailable"))?;
         verify_signature(key, header.kind, payload_bytes, signature_bytes)?;
         let fields = parse_fields(&payload_bytes[header.fields_offset..])?;
-        let bindings = parse_common_fields(&fields)?;
         if read_text(&fields, FIELD_ISSUER)? != self.issuer
             || read_text(&fields, FIELD_AUDIENCE)? != AUDIENCE
         {
             return Err(token_invalid("token issuer or audience does not match"));
         }
-        if bindings.account != expected_account
-            || bindings.effective_principal != expected_principal
-        {
-            return Err(InvocationSessionTokenError {
-                code: PublicErrorCode::Unauthorized,
-                message: "token principal binding does not match",
-            });
-        }
-        let payload = parse_payload_fields(header.kind, header.key_id, &fields)?;
-        Ok(VerifiedInvocationSessionToken {
-            bindings,
-            key_id: header.key_id.to_string(),
-            payload,
-        })
+        Ok((header.key_id.to_string(), fields))
     }
 }
 
@@ -480,19 +568,6 @@ fn parse_fields(mut bytes: &[u8]) -> Result<BTreeMap<u8, Vec<u8>>, InvocationSes
         previous = field_id;
     }
     Ok(fields)
-}
-
-fn write_common_fields(
-    output: &mut Vec<u8>,
-    issuer: &str,
-    bindings: &InvocationSessionTokenBindings,
-) -> Result<(), InvocationSessionTokenError> {
-    write_text(output, FIELD_ISSUER, issuer)?;
-    write_text(output, FIELD_AUDIENCE, AUDIENCE)?;
-    write_text(output, FIELD_ACCOUNT, &bindings.account)?;
-    write_text(output, FIELD_PRINCIPAL, &bindings.effective_principal)?;
-    write_u64(output, FIELD_ISSUED_AT, bindings.issued_at);
-    Ok(())
 }
 
 fn write_payload_fields(
@@ -551,6 +626,9 @@ fn parse_payload_fields(
         }
         InvocationSessionTokenKind::Stream => &[1, 2, 3, 4, 5, 32, 33, 34, 35, 36, 37, 38, 39][..],
         InvocationSessionTokenKind::Cursor => &[1, 2, 3, 4, 5, 48, 49, 50][..],
+        InvocationSessionTokenKind::RouteCursor => {
+            return Err(token_invalid("a route cursor has no principal binding"));
+        }
     };
     let legacy_session = &[1, 2, 3, 4, 5, 16, 17, 18, 19, 20, 21, 22, 23][..];
     if fields.keys().copied().ne(expected.iter().copied())
@@ -602,6 +680,9 @@ fn parse_payload_fields(
                 output_durable_stream_id: read_uuid(fields, 49)?,
                 durable_offset: read_field(fields, 50)?.to_vec(),
             }))
+        }
+        InvocationSessionTokenKind::RouteCursor => {
+            unreachable!("a route cursor was rejected above")
         }
     }
 }
@@ -724,13 +805,19 @@ fn resource_exhausted(message: &'static str) -> InvocationSessionTokenError {
     }
 }
 
+/// The keyring of the default configuration.
+#[cfg(test)]
+pub(crate) fn test_keyring() -> std::sync::Arc<InvocationSessionTokenKeyring> {
+    std::sync::Arc::new(InvocationSessionTokenKeyring::new(&Default::default()).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CursorTokenPayload, InvocationSessionTokenBindings, InvocationSessionTokenKeyring,
-        InvocationSessionTokenKind, InvocationSessionTokenPayload, SessionAgentIdentity,
-        SessionInvocationTarget, SessionTokenPayload, StreamTokenPayload, StreamTokenRole,
-        decode_session_agent_identity, encode_session_agent_identity,
+        InvocationSessionTokenKind, InvocationSessionTokenPayload, RouteCursor,
+        SessionAgentIdentity, SessionInvocationTarget, SessionTokenPayload, StreamTokenPayload,
+        StreamTokenRole, decode_session_agent_identity, encode_session_agent_identity,
     };
     use crate::config::{InvocationSessionTokenConfig, InvocationSessionTokenKeyConfig};
     use base64::Engine;
@@ -942,6 +1029,100 @@ mod tests {
                 .unwrap_err()
                 .code,
             PublicErrorCode::TokenInvalid
+        );
+    }
+
+    fn route_cursor() -> RouteCursor {
+        RouteCursor {
+            route: "/chat/{id}/events".to_string(),
+            deployment_revision: 3,
+            route_id: 9,
+            session: "8c4c5a0e-8d3c-4f5e-9a55-0f0f0f0f0f0f".to_string(),
+            invocation_id: uuid("11111111-1111-4111-8111-111111111111"),
+            offset: sequential::<24>(0).to_vec(),
+            ended: false,
+        }
+    }
+
+    #[test]
+    fn route_cursor_round_trips_every_field() {
+        let keyring = keyring(&fixture());
+        for cursor in [
+            route_cursor(),
+            RouteCursor {
+                offset: vec![],
+                ended: true,
+                ..route_cursor()
+            },
+        ] {
+            let token = keyring.sign_route_cursor(&cursor).unwrap();
+            assert_eq!(keyring.verify_route_cursor(&token).unwrap(), cursor);
+        }
+    }
+
+    #[test]
+    fn route_cursor_rejects_changed_bytes_offsets_and_other_tokens() {
+        let fixture = fixture();
+        let keyring = keyring(&fixture);
+        let token = keyring.sign_route_cursor(&route_cursor()).unwrap();
+        let encoding = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let bytes = encoding
+            .decode(token.strip_prefix("gai1_").unwrap())
+            .unwrap();
+        for index in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[index] ^= 1;
+            let changed = format!("gai1_{}", encoding.encode(changed));
+            assert!(
+                keyring.verify_route_cursor(&changed).is_err(),
+                "byte {index}"
+            );
+        }
+        for other in ["", "0", "0000000000000001_0000000000000000"] {
+            assert!(keyring.verify_route_cursor(other).is_err(), "{other:?}");
+        }
+        for vector in &fixture.vectors {
+            assert!(keyring.verify_route_cursor(&vector.token).is_err());
+        }
+        assert!(
+            keyring
+                .verify(
+                    &token,
+                    InvocationSessionTokenKind::Cursor,
+                    "account-123",
+                    "user:account-123"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn route_cursor_stays_valid_while_its_key_only_verifies() {
+        let key = |id: &str, byte| InvocationSessionTokenKeyConfig {
+            id: id.to_string(),
+            key: Base64(vec![byte; 32]),
+        };
+        let keyring = |active_key, verify_only_keys| {
+            InvocationSessionTokenKeyring::new(&InvocationSessionTokenConfig {
+                issuer: "test-deployment".to_string(),
+                active_key,
+                verify_only_keys,
+            })
+            .unwrap()
+        };
+        let token = keyring(key("old", 1), vec![])
+            .sign_route_cursor(&route_cursor())
+            .unwrap();
+        assert_eq!(
+            keyring(key("new", 2), vec![key("old", 1)])
+                .verify_route_cursor(&token)
+                .unwrap(),
+            route_cursor()
+        );
+        assert!(
+            keyring(key("new", 2), vec![])
+                .verify_route_cursor(&token)
+                .is_err()
         );
     }
 

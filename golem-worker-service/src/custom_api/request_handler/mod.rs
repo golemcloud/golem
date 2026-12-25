@@ -203,6 +203,14 @@ impl RequestHandler {
                     .await
                     .or_else(super::durable_streams::error_response)
             }
+            RichRouteBehaviour::CallAgent(behaviour)
+                if behaviour.route_mode == golem_service_base::custom_api::AgentRouteMode::Sse =>
+            {
+                self.durable_streams_handler
+                    .handle_sse(request, resolved_route, behaviour)
+                    .await
+                    .or_else(super::durable_streams::error_response)
+            }
             RichRouteBehaviour::CallAgent(behaviour) => {
                 self.call_agent_handler
                     .handle_call_agent_behaviour(request, resolved_route, behaviour)
@@ -613,6 +621,7 @@ mod mounted_tests {
                     Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
                     &crate::config::DurableStreamsConfig::default(),
                     crate::custom_api::route_authority::test_route_authority(),
+                    crate::invocation_session_token::test_keyring(),
                 )),
                 oidc.clone(),
                 Arc::new(WebhookCallbackHandler::new(
@@ -980,6 +989,7 @@ mod mounted_tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &config,
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let mut route = test_route(
             1,

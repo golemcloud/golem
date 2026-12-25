@@ -31,7 +31,7 @@ use golem_common::base_model::agent::HttpMethod;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_type::{BinaryRestrictions, SchemaType, TextRestrictions};
 use golem_common::schema::unstructured::{UnstructuredKind, unstructured_kind};
-use golem_service_base::custom_api::OpenApiSpecFormat;
+use golem_service_base::custom_api::{AgentRouteMode, OpenApiSpecFormat};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -118,6 +118,28 @@ pub fn get_route_response_schema(
                     content_type: "application/json".into(),
                 },
             );
+        }
+        RichRouteBehaviour::CallAgent(inner) if inner.route_mode == AgentRouteMode::Sse => {
+            responses.insert(
+                200,
+                ResponseBodyOpenApiSchema::Known {
+                    schema: string_schema(),
+                    content_type: "text/event-stream".to_string(),
+                },
+            );
+            // The event stream that `Last-Event-ID` names has ended.
+            responses.insert(204, ResponseBodyOpenApiSchema::NoBody);
+            responses.insert(
+                400,
+                ResponseBodyOpenApiSchema::Known {
+                    schema: request_validation_error_schema(components)?,
+                    content_type: "application/json".to_string(),
+                },
+            );
+            responses.insert(404, ResponseBodyOpenApiSchema::NoBody);
+            responses
+                .insert(429, ResponseBodyOpenApiSchema::NoBody)
+                .header("Retry-After", string_schema(), true);
         }
         RichRouteBehaviour::CallAgent(_) => {
             let response = route_schema.call_agent.as_ref().map(|ca| &ca.response);

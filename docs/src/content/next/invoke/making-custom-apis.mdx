@@ -899,7 +899,24 @@ Both key and ID mounts can expose files from a durable actor. File requests are 
 
 ## Customizing Durable Stream Routes
 
-Each endpoint can declare `durableStreams`, `plain`, `sse`, or `webSocket` mode. The registry defaults methods with streams, including record-field streams, to `durableStreams`, and methods without streams to `plain`. SDKs leave an omitted mode unset. SSE requires GET, exactly one item-typed output stream, and no input streams. WebSocket requires item-typed streams. Only a stream whose element is `u8` is a byte stream; `list<u8>` and binary elements are item-typed. Shape-valid SSE and WebSocket routes, and plain routes with streams, currently fail deployment with "mode not served yet".
+Each endpoint can declare `durableStreams`, `plain`, `sse`, or `webSocket` mode. The registry defaults methods with streams, including record-field streams, to `durableStreams`, and methods without streams to `plain`. SDKs leave an omitted mode unset. SSE requires GET, exactly one item-typed output stream, no input streams, and no input bound to the `Last-Event-ID` header. WebSocket requires item-typed streams. Only a stream whose element is `u8` is a byte stream; `list<u8>` and binary elements are item-typed. Shape-valid WebSocket routes, and plain routes with streams, currently fail deployment with "mode not served yet".
+
+### Server-sent events
+
+An `sse` endpoint serves the method's output stream to a browser's `EventSource`, or to any other server-sent events client, without a Durable Streams client. The stream is the method's result or a direct field of its result record. A `GET` starts one invocation and responds with `text/event-stream`:
+
+| Event | Data |
+| --- | --- |
+| The first event | None. Its ID lets a client that loses the connection before the first item find the invocation again. |
+| One unnamed event for each item | The item as JSON. |
+| `event: end` | Sent after the last item when the invocation completed. `{"outcome":{"kind":"completed"},"result":{...}}`, where `result` holds the fields of the result record other than the stream, and is absent when there are none. |
+| `event: failure` | Sent instead of `end` when the stream or the invocation failed. A `kind` of `failed`, `trapped`, `cancelled`, `abandoned`, `interrupted` or `resource-exhausted`, with the declared `value` or a `message`. |
+
+Every event has an ID. A `GET` with that ID in `Last-Event-ID`, which `EventSource` sends when it reconnects, continues after that event and never starts another invocation. A `GET` with the ID of the `end` or `failure` event returns `204 No Content`, which makes `EventSource` stop reconnecting. The IDs are opaque and signed. An ID that the route did not issue, or whose invocation the caller cannot read, returns `404 Not Found`.
+
+Each `GET` without `Last-Event-ID` starts a new invocation, so a page that reloads and wants the earlier output must keep the last event ID, and send it with a client that can set the header. A slow stream carries comment lines that keep the connection open.
+
+### Durable Streams routes
 
 A `durableStreams` endpoint is exposed as a [Durable Streams](/next/invoke/making-custom-apis/durable-streams) URL family. By default, each URL uses the canonical method parameter name (and `$result` for a direct stream result), JSON streams use `application/json`, and byte streams use `application/octet-stream`. External writes and both deletion operations are enabled and cannot be disabled through endpoint options. Authentication and authorization still apply. Durable Streams options are valid only in this mode.
 

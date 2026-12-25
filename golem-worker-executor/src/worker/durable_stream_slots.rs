@@ -31,7 +31,8 @@ use golem_common::model::durable_stream::{
 };
 use golem_common::model::invocation_session_public::validate_durable_stream_session_id;
 use golem_common::schema::{
-    AgentMethodSchema, FieldSource, OutputSchema, SchemaGraph, SchemaType, SchemaValue,
+    AgentMethodSchema, FieldSource, NamedFieldType, OutputSchema, SchemaGraph, SchemaType,
+    SchemaValue, TypedSchemaValue,
 };
 use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, schema_value};
 use golem_schema::schema::fingerprint::schema_fingerprint_v1;
@@ -89,6 +90,9 @@ pub struct ReadStreamSlotRequest {
     pub wait_millis: u64,
     pub expected_method: String,
     pub admission: StreamSlotReadAdmission,
+    /// Whether a continuation at the end of a closed slot whose stream did not fail also waits
+    /// for the invocation to end, and returns [`ReadStreamSlotResult::value_parts`].
+    pub await_outcome: bool,
 }
 
 pub enum StreamSlotReadAdmission {
@@ -139,6 +143,9 @@ pub struct ReadStreamSlotResult {
     /// The outcome of the session's invocation, once it ended. A recorded success is `Ok`,
     /// also when background work failed after it, because the result stands.
     pub outcome: Option<Result<(), WorkerExecutorError>>,
+    /// The fields of the result record that contain no stream, when the read awaited the outcome
+    /// and the invocation completed.
+    pub value_parts: Option<TypedSchemaValue>,
 }
 
 /// Domain target for cancelling a session or tombstoning one export slot.
@@ -232,6 +239,52 @@ struct Slot {
     bytes: bool,
     source: SlotSource,
     queued: bool,
+    /// The recorded result record that holds the slot's stream in one of its fields.
+    result_record: Option<ResultRecord>,
+}
+
+struct ResultRecord {
+    fields: Vec<NamedFieldType>,
+    encoded: Vec<u8>,
+}
+
+impl ResultRecord {
+    /// The record without its fields that contain a stream; `None` when no field is left.
+    fn value_parts(
+        self,
+        graph: &SchemaGraph,
+    ) -> Result<Option<TypedSchemaValue>, WorkerExecutorError> {
+        let Some(schema_value::Value::RecordValue(record)) = ProtoValue::decode(&*self.encoded)
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+            .value
+        else {
+            return Err(WorkerExecutorError::runtime(
+                "persisted result value is not a record",
+            ));
+        };
+        if record.fields.len() != self.fields.len() {
+            return Err(WorkerExecutorError::runtime(
+                "persisted result record does not match its schema",
+            ));
+        }
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        for (field, value) in self.fields.into_iter().zip(record.fields) {
+            if !golem_common::schema::agent::contains_stream_in_graph(graph, &field.body) {
+                types.push(field);
+                values.push(value.try_into().map_err(WorkerExecutorError::runtime)?);
+            }
+        }
+        Ok((!types.is_empty()).then(|| {
+            TypedSchemaValue::new(
+                SchemaGraph {
+                    defs: graph.defs.clone(),
+                    root: SchemaType::record(types),
+                },
+                SchemaValue::Record { fields: values },
+            )
+        }))
+    }
 }
 
 pub(crate) struct ExportForkSlot {
@@ -941,6 +994,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     cancelled,
                 },
                 queued: true,
+                result_record: None,
             }));
         };
         let StreamSessionRecord::Prepared(prepared) =
@@ -1013,6 +1067,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let tombstoned = status.tombstoned_slots.contains(name)
             || content_status.tombstoned_slots.contains(name);
+        let mut result_record = None;
         let source = if schema.writable {
             let mappings = self
                 .durable_stream_producer()
@@ -1055,15 +1110,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .materialize_bindings(&result.stream_bindings)
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-                SlotSource::Stream(
-                    schema.extract_handle(
-                        &result.value,
-                        &mappings
-                            .into_iter()
-                            .map(|mapping| mapping.handle)
-                            .collect::<Vec<_>>(),
-                    )?,
-                )
+                let handle = schema.extract_handle(
+                    &result.value,
+                    &mappings
+                        .into_iter()
+                        .map(|mapping| mapping.handle)
+                        .collect::<Vec<_>>(),
+                )?;
+                if let OutputSchema::Single(output) = &method.output_schema
+                    && let SchemaType::Record { fields, .. } = agent
+                        .schema
+                        .resolve_ref(output)
+                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                {
+                    result_record = Some(ResultRecord {
+                        fields: fields.clone(),
+                        encoded: result.value,
+                    });
+                }
+                SlotSource::Stream(handle)
             } else {
                 SlotSource::Value {
                     encoded: result.value,
@@ -1123,6 +1188,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             bytes,
             source,
             queued: false,
+            result_record,
         }))
     }
 
@@ -1255,6 +1321,48 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await?;
         }
         Ok(binding)
+    }
+
+    /// The outcome of a session's invocation, once it ended.
+    async fn stream_session_outcome(
+        &self,
+        invocation_key: &InvocationId,
+    ) -> Result<Option<Result<(), WorkerExecutorError>>, WorkerExecutorError> {
+        Ok(
+            match self.try_lookup_invocation_result(invocation_key).await? {
+                LookupResult::Complete(Ok(_)) => Some(Ok(())),
+                LookupResult::Complete(Err(error)) => Some(Err(error)),
+                LookupResult::New | LookupResult::Pending | LookupResult::Interrupted => None,
+            },
+        )
+    }
+
+    /// Waits until a session's invocation ends. `None` when it did not end before `deadline`.
+    async fn wait_for_stream_session_outcome(
+        &self,
+        invocation_key: &InvocationId,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Result<(), WorkerExecutorError>>, WorkerExecutorError> {
+        /// An interrupted invocation ends only after a resume, which publishes no event here.
+        const INTERRUPTED_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+        loop {
+            let subscription = self.events().subscribe();
+            let waited = tokio::time::timeout_at(
+                deadline,
+                self.wait_for_invocation_result(invocation_key, subscription),
+            )
+            .await;
+            // The event may report a failure that is not the recorded outcome, so the answer
+            // comes from the lookup.
+            let outcome = self.stream_session_outcome(invocation_key).await?;
+            if outcome.is_some() || waited.is_err() {
+                return Ok(outcome);
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + INTERRUPTED_RECHECK),
+            )
+            .await;
+        }
     }
 
     /// Reads data and metadata from a slot resolved against the session's pinned schema.
@@ -1439,11 +1547,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let content_key = self
             .stream_session_content_key(&binding.invocation_key)
             .await?;
-        let outcome = match self.try_lookup_invocation_result(&content_key).await? {
-            LookupResult::Complete(Ok(_)) => Some(Ok(())),
-            LookupResult::Complete(Err(error)) => Some(Err(error)),
-            LookupResult::New | LookupResult::Pending | LookupResult::Interrupted => None,
-        };
+        let outcome = self.stream_session_outcome(&content_key).await?;
         let invocation_failed = matches!(outcome, Some(Err(_)));
         let mut response = ReadStreamSlotResult {
             items: Vec::new(),
@@ -1495,7 +1599,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             stream_id,
             terminal: None,
             outcome,
+            value_parts: None,
         };
+        let result_record = slot.result_record;
         match slot.source {
             SlotSource::Stream(handle) => {
                 let read = StreamHandleReadRequest {
@@ -1595,6 +1701,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 response.terminal = read.terminal;
             }
         }
+        if request.await_outcome && response.closed && response.up_to_date {
+            // Items and a failure are returned at once.
+            if response.outcome.is_none()
+                && response.items.is_empty()
+                && !matches!(response.terminal, Some(StreamTerminal::Failed(_)))
+            {
+                response.outcome = self
+                    .wait_for_stream_session_outcome(&content_key, deadline)
+                    .await?;
+            }
+            if let (Some(Ok(())), Some(record), Some(graph)) =
+                (&response.outcome, result_record, &response.element_schema)
+            {
+                response.value_parts = record.value_parts(graph)?;
+            }
+        }
         producer.ensure_healthy().map_err(|error| {
             DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
         })?;
@@ -1629,6 +1751,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     wait_millis: requested_wait_millis,
                     expected_method: request.expected_method,
                     admission: StreamSlotReadAdmission::Continuation(admitted.invocation_key),
+                    await_outcome: request.await_outcome,
                 }))
                 .await;
             }

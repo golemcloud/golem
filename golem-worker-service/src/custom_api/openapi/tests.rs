@@ -1173,6 +1173,48 @@ fn durable_stream_deployment_spec_snapshots() {
 }
 
 #[test]
+fn sse_route_describes_its_event_stream_and_resume_header() {
+    let output = SchemaType::record(vec![
+        field("events", SchemaType::stream(Some(SchemaType::string()))),
+        field("model", SchemaType::string()),
+    ]);
+    let mut route = call_agent_route(
+        Method::GET,
+        vec![PathSegment::Literal {
+            value: "events".into(),
+        }],
+        RequestBodySchema::Unused,
+        vec![],
+        CompiledOutputSchema {
+            graph: SchemaGraph::anonymous(output.clone()),
+            output_schema: OutputSchema::Single(Box::new(output)),
+        },
+        None,
+    );
+    let RichRouteBehaviour::CallAgent(ref mut call) = route.behavior else {
+        panic!()
+    };
+    call.route_mode = golem_service_base::custom_api::AgentRouteMode::Sse;
+    let spec = spec_for(vec![route]);
+    let operation = &spec["paths"]["/events"]["get"];
+    assert_eq!(operation["x-golem-route-mode"], "sse");
+    let responses = operation["responses"].as_object().unwrap();
+    assert_eq!(
+        responses.keys().collect::<Vec<_>>(),
+        ["200", "204", "400", "404", "429", "default"]
+    );
+    assert_eq!(
+        responses["200"]["content"],
+        json!({"text/event-stream": {"schema": {"type": "string"}}})
+    );
+    let parameters = operation["parameters"].as_array().unwrap();
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0]["name"], "Last-Event-ID");
+    assert_eq!(parameters[0]["in"], "header");
+    assert_eq!(parameters[0]["required"], false);
+}
+
+#[test]
 fn durable_stream_routes_do_not_break_rest_openapi() {
     let rest = call_agent_route(
         Method::GET,

@@ -12,12 +12,14 @@ mod fork;
 mod load;
 mod read;
 mod session;
+mod sse;
 
 use super::call_agent::{CallAgentHandler, route_agent_binding, validate_query_parameters};
 use super::error::RequestHandlerError;
 use super::route_resolver::ResolvedRouteEntry;
 use super::{ResponseBody, RichRequest, RouteExecutionResult};
 use crate::config::DurableStreamsConfig;
+use crate::invocation_session_token::InvocationSessionTokenKeyring;
 use crate::service::worker::{AgentBinding, RoutedTarget, WorkerService, WorkerServiceError};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ReadStreamSlotRequest, ReadStreamSlotSuccess,
@@ -46,13 +48,11 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 fn route_family_id(route: &ResolvedRouteEntry) -> golem_service_base::custom_api::RouteId {
     match &route.route.behavior {
-        super::RichRouteBehaviour::CallAgent(behaviour) => {
-            behaviour
-                .durable_streams
-                .as_ref()
-                .expect("Durable Streams handler requires a resolved policy")
-                .family_id
-        }
+        // A route in another mode is one route, not a family.
+        super::RichRouteBehaviour::CallAgent(behaviour) => behaviour
+            .durable_streams
+            .as_ref()
+            .map_or(route.route.route_id, |policy| policy.family_id),
         _ => unreachable!("Durable Streams handler requires an agent route"),
     }
 }
@@ -84,6 +84,7 @@ pub struct DurableStreamsHandler {
     max_append_body_bytes: usize,
     forks: crate::config::DurableStreamsForksConfig,
     route_authority: Arc<super::route_authority::RouteAuthority>,
+    cursor_keys: Arc<InvocationSessionTokenKeyring>,
 }
 
 impl DurableStreamsHandler {
@@ -93,6 +94,7 @@ impl DurableStreamsHandler {
         call_agent: Arc<CallAgentHandler>,
         config: &DurableStreamsConfig,
         route_authority: Arc<super::route_authority::RouteAuthority>,
+        cursor_keys: Arc<InvocationSessionTokenKeyring>,
     ) -> Self {
         Self {
             worker_service,
@@ -102,6 +104,7 @@ impl DurableStreamsHandler {
             max_append_body_bytes: config.max_append_body_bytes,
             forks: config.forks.clone(),
             route_authority,
+            cursor_keys,
         }
     }
 
@@ -200,38 +203,13 @@ impl DurableStreamsHandler {
             return Ok(response(StatusCode::NOT_FOUND));
         }
         let scope = route_scope(route);
-        let session_name = suffix.session.clone().unwrap_or_default();
-        let binding = route_agent_binding(request, route, &behaviour.agent_selection, |_| {
-            AgentBinding::StreamSession {
-                route_scope: scope.clone(),
-                session: session_name.clone(),
-            }
-        })?;
-        let constructor = if matches!(binding, AgentBinding::Id(_)) {
-            None
-        } else {
-            Some(CallAgentHandler::route_constructor(
+        let root = self
+            .session_target(
+                request,
                 route,
-                &behaviour.agent_type,
-                &behaviour.constructor_input,
-                &behaviour.constructor_parameters,
-            )?)
-        };
-        let request_key = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
-            scope: scope.clone(),
-            key: IdempotencyKey::new(session_name),
-        };
-        let (root, _, _) = self
-            .worker_service
-            .bound_invocation_target(
-                behaviour.component_id,
-                &behaviour.agent_type,
-                constructor.as_ref(),
-                binding,
-                &request_key,
-                &behaviour.method_name,
-                &AuthCtx::System,
-                Surface::HttpRoute,
+                behaviour,
+                &scope,
+                suffix.session.as_deref().unwrap_or_default(),
             )
             .await?;
         let target = match suffix.fork.as_deref() {
@@ -309,6 +287,51 @@ impl DurableStreamsHandler {
         }
     }
 
+    /// The agent that the route selects for the invocation of `session` in `scope`.
+    async fn session_target(
+        &self,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
+        scope: &str,
+        session: &str,
+    ) -> Result<RoutedTarget, RequestHandlerError> {
+        let binding = route_agent_binding(request, route, &behaviour.agent_selection, |_| {
+            AgentBinding::StreamSession {
+                route_scope: scope.to_owned(),
+                session: session.to_owned(),
+            }
+        })?;
+        let constructor = if matches!(binding, AgentBinding::Id(_)) {
+            None
+        } else {
+            Some(CallAgentHandler::route_constructor(
+                route,
+                &behaviour.agent_type,
+                &behaviour.constructor_input,
+                &behaviour.constructor_parameters,
+            )?)
+        };
+        let request_key = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
+            scope: scope.to_owned(),
+            key: IdempotencyKey::new(session.to_owned()),
+        };
+        let (target, _, _) = self
+            .worker_service
+            .bound_invocation_target(
+                behaviour.component_id,
+                &behaviour.agent_type,
+                constructor.as_ref(),
+                binding,
+                &request_key,
+                &behaviour.method_name,
+                &AuthCtx::System,
+                Surface::HttpRoute,
+            )
+            .await?;
+        Ok(target)
+    }
+
     /// Reads one slot of a session. The empty slot name addresses the session
     /// itself and returns its slot list. `None` means the agent does not exist.
     async fn read_slot(
@@ -347,28 +370,38 @@ impl DurableStreamsHandler {
         admission: golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission,
         invocation_key: Option<golem_schema::proto::golem::common::Uuid>,
     ) -> Result<Option<ReadStreamSlotSuccess>, RequestHandlerError> {
-        let result = self
+        self.read_slot_request(
+            agent_id,
+            ReadStreamSlotRequest {
+                agent_id: Some((*agent_id).into()),
+                environment_id: Some(route.route.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                route_scope: route_scope(route),
+                session: session.into(),
+                slot: slot.into(),
+                from_offset,
+                max_items,
+                max_bytes: MAX_BYTES,
+                wait_millis,
+                expected_method: route_method(route).to_owned(),
+                admission: admission as i32,
+                invocation_key,
+                await_outcome: false,
+            },
+        )
+        .await
+    }
+
+    async fn read_slot_request(
+        &self,
+        agent_id: &AgentId,
+        request: ReadStreamSlotRequest,
+    ) -> Result<Option<ReadStreamSlotSuccess>, RequestHandlerError> {
+        match self
             .worker_service
-            .read_stream_slot(
-                agent_id,
-                ReadStreamSlotRequest {
-                    agent_id: Some((*agent_id).into()),
-                    environment_id: Some(route.route.environment_id.into()),
-                    auth_ctx: Some(AuthCtx::System.into()),
-                    route_scope: route_scope(route),
-                    session: session.into(),
-                    slot: slot.into(),
-                    from_offset,
-                    max_items,
-                    max_bytes: MAX_BYTES,
-                    wait_millis,
-                    expected_method: route_method(route).to_owned(),
-                    admission: admission as i32,
-                    invocation_key,
-                },
-            )
-            .await;
-        match result {
+            .read_stream_slot(agent_id, request)
+            .await
+        {
             Err(WorkerServiceError::AgentNotFound(_))
             | Err(WorkerServiceError::GolemError(WorkerExecutorError::AgentNotFound { .. })) => {
                 Ok(None)
@@ -686,6 +719,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let mut compiled = test_route(1, "/run", Some("PUT"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -862,6 +896,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let mut compiled = test_route(1, "/run/invocations/{session}", Some("GET"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -1069,6 +1104,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         for (method, path) in [
             ("PUT", "/run"),
@@ -1150,6 +1186,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let valid = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let uppercase = valid.to_uppercase();

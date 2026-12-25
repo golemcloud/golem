@@ -920,6 +920,11 @@ fn collect_allowed_request_headers(compiled_route: &UnboundCompiledRoute) -> BTr
                 .map(|h| (*h).to_owned()),
         );
     }
+    if matches!(&compiled_route.behaviour, RouteBehaviour::CallAgent(agent)
+        if agent.route_mode == AgentRouteMode::Sse)
+    {
+        headers.insert("last-event-id".to_owned());
+    }
     headers
 }
 

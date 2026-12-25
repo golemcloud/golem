@@ -29,6 +29,7 @@ pub mod quota;
 pub mod registry;
 pub mod rpc;
 pub mod secrets;
+pub mod sse;
 
 #[cfg(test)]
 test_r::enable!();

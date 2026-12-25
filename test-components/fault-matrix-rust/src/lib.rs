@@ -65,6 +65,10 @@ pub trait FaultMatrixFixture {
     fn produce(&self, run: u32, count: u32, pause_after: u32, gate: PromiseId) -> AgentStream<u32>;
 
     #[endpoint(put = "/numbered/{run}/{count}?delay_ms={delay_ms}")]
+    #[endpoint(
+        get = "/numbered-events/{run}/{count}?delay_ms={delay_ms}",
+        mode = "sse"
+    )]
     fn produce_paced(&self, run: u32, count: u32, delay_ms: u64) -> AgentStream<u32>;
 
     #[endpoint(put = "/failing/{run}/{fail_after}")]
