@@ -14,8 +14,6 @@
 
 use crate::worker::*;
 
-pub struct DeletionRead(());
-
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// For a caller that pinned this incarnation by its expected fingerprint, an error is
     /// replaced by the answer the deletion of this generation gives, see
@@ -264,20 +262,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             {
                 return Err(self.deletion_step_failed(error.into()).await);
             }
-            let producer = match DurableStreamStore::load_indexed_with_commit(
+            let (producer, dependencies) = match DurableStreamStore::load_for_deletion(
                 self.oplog.clone(),
                 self.owned_agent_id.clone(),
                 self.initial_worker_metadata.fingerprint,
-                Some(
                     self.deps
                         .config()
                         .limits
                         .live_stream_event_broadcast_capacity
                         .get(),
-                ),
                 self.durable_stream_commit(),
-                self.worker_service(),
-                self.agent_mode(),
             )
             .await
             {
@@ -290,7 +284,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let activity = crate::services::activity::ActivityGate::new();
             let guard = activity.try_enter().unwrap();
             let maintenance = std::panic::AssertUnwindSafe(guard.scope(async {
-                self.finalize_durable_stream_consumer_dependencies(&producer)
+                self.finalize_durable_stream_consumer_dependencies(&producer, dependencies)
                     .await?;
                 let config = &self.deps.config().durable_stream;
                 producer
@@ -473,90 +467,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         Ok(())
     }
-    pub(in crate::worker) async fn finalize_durable_stream_consumer_dependencies(
+    async fn finalize_durable_stream_consumer_dependencies(
         &self,
         producer: &DurableStreamStore,
+        dependencies: crate::durable_host::durable_stream::ConsumerDependencies,
     ) -> Result<(), WorkerExecutorError> {
-        let current = self.oplog.current_oplog_index().await;
-        let mut deleting_recorded = false;
-        let mut dependencies = HashMap::new();
-        // Deletion must release even dependencies from a reverted attempt.
-        // A projection of the surviving sessions would omit those attachments.
-        for start in (1..=current.as_u64()).step_by(1024) {
-            for (_, entry) in self
-                .oplog
-                .read_exact(
-                    &DeletionRead(()).into(),
-                    OplogIndex::from_u64(start),
-                    (current.as_u64() - start + 1).min(1024),
-                )
-                .await?
-            {
-                let OplogEntry::StreamSession { record, .. } = entry else {
-                    continue;
-                };
-                let record = self
-                    .oplog
-                    .download_payload(record)
-                    .await
-                    .map_err(WorkerExecutorError::runtime)?;
-                validate_stream_session_record(&record)?;
-                match record {
-                    StreamSessionRecord::ConsumerDeleting(record)
-                        if record.consumer_environment_id == self.owned_agent_id.environment_id
-                            && record.consumer == self.owned_agent_id.agent_id
-                            && record.consumer_fingerprint
-                                == self.initial_worker_metadata.fingerprint =>
-                    {
-                        deleting_recorded = true;
-                    }
-                    StreamSessionRecord::TopologyPrepared(record)
-                        if record.attachment.consumer_environment_id
-                            == self.owned_agent_id.environment_id
-                            && record.attachment.consumer == self.owned_agent_id.agent_id
-                            && record.attachment.expected_consumer_fingerprint
-                                == self.initial_worker_metadata.fingerprint =>
-                    {
-                        let slot = (
-                            record.attachment.producer_environment_id,
-                            record.attachment.producer,
-                            record.attachment.attachment_id,
-                            record.attachment.stream_id,
-                        );
-                        if dependencies.get(&slot).is_none_or(
-                            |(key, _): &(StreamAttachmentKey, StreamSessionMappingRecord)| {
-                                key.epoch <= record.attachment.epoch
-                            },
-                        ) {
-                            dependencies.insert(slot, (record.attachment, record.mapping));
-                        }
-                    }
-                    StreamSessionRecord::TopologyActivated(record)
-                        if record.attachment.consumer_environment_id
-                            == self.owned_agent_id.environment_id
-                            && record.attachment.consumer == self.owned_agent_id.agent_id
-                            && record.attachment.expected_consumer_fingerprint
-                                == self.initial_worker_metadata.fingerprint =>
-                    {
-                        let slot = (
-                            record.attachment.producer_environment_id,
-                            record.attachment.producer,
-                            record.attachment.attachment_id,
-                            record.attachment.stream_id,
-                        );
-                        if dependencies.get(&slot).is_none_or(
-                            |(key, _): &(StreamAttachmentKey, StreamSessionMappingRecord)| {
-                                key.epoch <= record.attachment.epoch
-                            },
-                        ) {
-                            dependencies.insert(slot, (record.attachment, record.mapping));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !deleting_recorded {
+        if !dependencies.deleting() {
             producer
                 .append_session_record(
                     None,
@@ -571,11 +487,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await
                 .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         }
-        if dependencies.is_empty() {
+        let dependencies = dependencies.into_dependencies();
+        if dependencies.len() == 0 {
             return Ok(());
         }
         let auth_ctx = self.durable_stream_consumer_auth_ctx()?;
-        for (key, mapping) in dependencies.into_values() {
+        for (key, mapping) in dependencies {
             let producer = OwnedAgentId::new(key.producer_environment_id, &key.producer);
             let control = RoutedStreamAttachmentControl::new(self.rpc(), mapping, auth_ctx.clone());
             tokio::time::timeout(

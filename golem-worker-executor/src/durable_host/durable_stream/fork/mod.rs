@@ -36,7 +36,7 @@ impl DurableStreamStore {
             &self.producer,
             self.producer_fingerprint,
             horizon,
-            None,
+            crate::durable_host::durable_stream::FoldPurpose::Structural,
         )
         .await?;
         let registration = index
@@ -127,7 +127,7 @@ impl DurableStreamStore {
             &source.0.agent_id,
             source.1,
             cut_index,
-            None,
+            crate::durable_host::durable_stream::FoldPurpose::Structural,
         )
         .await?;
         let selected_stream_id = selected

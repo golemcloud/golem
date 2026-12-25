@@ -884,7 +884,62 @@ pub struct DurableStreamStore {
         std::sync::Mutex<HashMap<StreamSessionKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
+#[derive(Default)]
+pub struct ConsumerDependencies {
+    deleting: bool,
+    slots: HashMap<(EnvironmentId, AgentId, AttachmentId, StreamId), (StreamAttachmentKey, StreamSessionMappingRecord)>,
+}
+
+impl ConsumerDependencies {
+    fn record(&mut self, owner: &OwnedAgentId, fingerprint: AgentFingerprint, record: &StreamSessionRecord) -> Result<(), StreamStoreError> {
+        if !record.has_supported_format() {
+            return Err(StreamStoreError::CorruptHistory("unsupported or malformed durable Stream Session record version".into()));
+        }
+        let (key, mapping) = match record {
+            StreamSessionRecord::ConsumerDeleting(record) => {
+                self.deleting |= record.consumer_environment_id == owner.environment_id
+                    && record.consumer == owner.agent_id && record.consumer_fingerprint == fingerprint;
+                return Ok(());
+            }
+            StreamSessionRecord::TopologyPrepared(record) => (&record.attachment, &record.mapping),
+            StreamSessionRecord::TopologyActivated(record) => (&record.attachment, &record.mapping),
+            _ => return Ok(()),
+        };
+        if key.consumer_environment_id == owner.environment_id && key.consumer == owner.agent_id && key.expected_consumer_fingerprint == fingerprint {
+            let slot = (key.producer_environment_id, key.producer, key.attachment_id, key.stream_id);
+            if self.slots.get(&slot).is_none_or(|(old, _)| old.epoch <= key.epoch) {
+                self.slots.insert(slot, (key.clone(), mapping.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn deleting(&self) -> bool { self.deleting }
+
+    pub fn into_dependencies(self) -> impl ExactSizeIterator<Item = (StreamAttachmentKey, StreamSessionMappingRecord)> {
+        self.slots.into_values()
+    }
+}
+
+enum FoldPurpose<'a> {
+    Structural,
+    Deletion(&'a mut ConsumerDependencies),
+    #[cfg(test)]
+    Registration,
+}
+
 impl DurableStreamStore {
+    pub async fn load_for_deletion(
+        oplog: Arc<dyn Oplog>, owner: OwnedAgentId, fingerprint: AgentFingerprint,
+        capacity: usize, commit: DurableStreamCommit,
+    ) -> Result<(Arc<Self>, ConsumerDependencies), StreamStoreError> {
+        let mut dependencies = ConsumerDependencies::default();
+        let index = Self::read_complete_index(oplog.as_ref(), owner.environment_id, &owner.agent_id, fingerprint,
+            oplog.current_oplog_index().await, FoldPurpose::Deletion(&mut dependencies)).await?;
+        let store = Self::from_index(oplog, owner.environment_id, owner.agent_id, fingerprint, capacity, commit, index)?;
+        Ok((store, dependencies))
+    }
+
     pub(crate) fn qualify_session(
         &self,
         session: &StreamRegistrationInvocation,
@@ -957,7 +1012,7 @@ impl DurableStreamStore {
             &producer,
             producer_fingerprint,
             oplog.current_oplog_index().await,
-            None,
+            FoldPurpose::Structural,
         )
         .await?;
         let store = Self::from_index(
@@ -1042,7 +1097,7 @@ impl DurableStreamStore {
             &producer,
             producer_fingerprint,
             oplog.current_oplog_index().await,
-            Some(16 * 1024 * 1024),
+            FoldPurpose::Registration,
         )
         .await?;
         Self::from_index(
@@ -1062,7 +1117,7 @@ impl DurableStreamStore {
         producer: &AgentId,
         producer_fingerprint: AgentFingerprint,
         current_index: OplogIndex,
-        remaining_inline_result_bytes: Option<usize>,
+        mut purpose: FoldPurpose<'_>,
     ) -> Result<ProducerStreamIndex, StreamStoreError> {
         let owner = OwnedAgentId::new(environment_id, producer);
         let lineage =
@@ -1071,6 +1126,11 @@ impl DurableStreamStore {
                 .map_err(StreamStoreError::from)?;
         let retention = oplog.retention();
         let mut index = ProducerStreamIndex::retained_by(*producer, retention);
+        let remaining_inline_result_bytes = match purpose {
+            #[cfg(test)]
+            FoldPurpose::Registration => Some(16 * 1024 * 1024),
+            _ => None,
+        };
         index.remaining_inline_result_bytes = remaining_inline_result_bytes;
         let mut pending_nested_registrations = Vec::new();
         let mut session_records = HashMap::new();
@@ -1083,6 +1143,13 @@ impl DurableStreamStore {
                     session_records.insert(oplog_index, record.reference());
                 }
                 if lineage.deleted_regions().is_in_deleted_region(oplog_index) {
+                    // A reverted attempt can still own a dependency on a remote producer.
+                    if let FoldPurpose::Deletion(dependencies) = &mut purpose
+                        && let OplogEntry::StreamSession { record, .. } = entry
+                    {
+                        let record = download_history_record(oplog, producer, oplog_index, record).await?;
+                        dependencies.record(&owner, producer_fingerprint, &record)?;
+                    }
                     continue;
                 }
                 match entry {
@@ -1222,6 +1289,9 @@ impl DurableStreamStore {
                         let record =
                             download_history_record(oplog, producer, oplog_index, payload.clone())
                                 .await?;
+                        if let FoldPurpose::Deletion(dependencies) = &mut purpose {
+                            dependencies.record(&owner, producer_fingerprint, &record)?;
+                        }
                         if let Some(original_index) = record.reobserves() {
                             retention.check_agent_from(producer, original_index)?;
                             let original = session_records.get(&original_index).filter(|_| original_index < oplog_index).ok_or_else(|| StreamStoreError::CorruptHistory("consumer re-observation does not reference an earlier session record".into()))?;

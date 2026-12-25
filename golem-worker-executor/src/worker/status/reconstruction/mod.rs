@@ -529,7 +529,6 @@ where
 {
     let owned_agent_id = reader.owned_agent_id;
     let agent_mode = reader.agent_mode;
-    let last_oplog_index = reader.horizon;
     // The fold continues from its baseline and moves no start: a full rebuild reads from index 1,
     // so it fails as expired when the retained start is above 1.
     let start = baseline.oplog_idx.next();

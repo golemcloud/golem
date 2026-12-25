@@ -308,7 +308,7 @@ impl DurableStreamStore {
                 &self.producer,
                 self.producer_fingerprint,
                 self.oplog.current_oplog_index().await,
-                None,
+                crate::durable_host::durable_stream::FoldPurpose::Structural,
             )
             .await?;
             complete.complete_for_deletion = complete.deleting;

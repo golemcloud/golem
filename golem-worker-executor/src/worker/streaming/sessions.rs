@@ -1394,18 +1394,6 @@ pub(crate) fn stream_session_record_reference(
         .map(|_| session.clone())
 }
 
-pub(in crate::worker) fn validate_stream_session_record(
-    record: &StreamSessionRecord,
-) -> Result<(), WorkerExecutorError> {
-    if record.has_supported_format() {
-        Ok(())
-    } else {
-        Err(WorkerExecutorError::runtime(
-            "unsupported or malformed durable Stream Session record version",
-        ))
-    }
-}
-
 /// The control metadata of the stream session `session_key` of `owner`, and the resume offset of
 /// `attempt`: the indexed metadata, folded on with the oplog after it. The fold reads `oplog` from
 /// its retained start at the earliest.

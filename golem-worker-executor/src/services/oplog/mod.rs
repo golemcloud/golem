@@ -173,7 +173,6 @@ read_owners!(
     crate::services::worker::IndexCatchUpRead,
     crate::services::worker_fork::ForkRead,
     crate::worker::cut_point::CutRead,
-    crate::worker::DeletionRead,
     crate::worker::RevertRead,
     crate::worker::status::StatusFoldRead,
 );
