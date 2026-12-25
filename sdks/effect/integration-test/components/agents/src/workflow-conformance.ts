@@ -869,7 +869,9 @@ const SharedChild = Workflow.make("ConfSharedChild", {
   success: Schema.String,
   idempotencyKey: ({ key }) => key,
 })
-GolemWorkflow.implement(SharedChild, () => DurableDeferred.await(SharedChildGate))
+GolemWorkflow.implement(SharedChild, ({ key }) =>
+  Effect.andThen(flagsOf(key).set("child-started", true), DurableDeferred.await(SharedChildGate)),
+)
 
 const SharedChildParent = Workflow.make("ConfSharedChildParent", {
   payload: { key: Schema.String, name: Schema.String },
@@ -878,6 +880,37 @@ const SharedChildParent = Workflow.make("ConfSharedChildParent", {
 })
 GolemWorkflow.implement(SharedChildParent, ({ key, name }) =>
   Effect.map(SharedChild.execute({ key }), (value) => `${name}:${value}`),
+)
+
+// Golem: interrupts a parent that waits in the first run of its child
+const HeldChildGate = DurableDeferred.make("HeldChildGate")
+
+const HeldChild = Workflow.make("ConfHeldChild", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(HeldChild, ({ id }) =>
+  Effect.gen(function* () {
+    const instance = yield* WorkflowEngine.WorkflowInstance
+    yield* Workflow.addFinalizer(() => flagsOf(id).set("child-interrupted", instance.interrupted))
+    yield* flagsOf(id).set("child-started", true)
+    return yield* DurableDeferred.await(HeldChildGate)
+  }),
+)
+
+const HeldParent = Workflow.make("ConfHeldParent", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(HeldParent, ({ id }) =>
+  Effect.gen(function* () {
+    yield* Activity.make({ name: "reserve", execute: Effect.void }).pipe(
+      Workflow.withCompensation(() => flagsOf(id).set("compensated", true)),
+    )
+    yield* HeldChild.execute({ id })
+    return "child succeeded"
+  }),
 )
 
 // keeps a failure-suspended workflow parked when a discarded child completes
@@ -1754,18 +1787,40 @@ const scenarios = {
       yield* expectComplete(yield* pollUntil(DetachedChild, childId, "Complete"), undefined)
     }),
 
-  // wakes every parent awaiting a shared child workflow. Golem: the parents wait for the child
-  // instead of suspending, so the scenario waits until both run.
+  // wakes every parent awaiting a shared child workflow. Golem: a parent that calls a running
+  // child gets `Suspended`, so the scenario opens the gate only after the child runs and both
+  // parents suspended. Each parent then completes only when the child wakes it.
   "shared-child": (id: string) =>
     Effect.gen(function* () {
       const childId = yield* SharedChild.execute({ key: id }, { discard: true })
+      yield* waitFlag(id, "child-started")
       const parentA = yield* SharedChildParent.execute({ key: id, name: "A" }, { discard: true })
       const parentB = yield* SharedChildParent.execute({ key: id, name: "B" }, { discard: true })
-      yield* Effect.sleep("3 seconds")
+      yield* pollUntil(SharedChildParent, parentA, "Suspended")
+      yield* pollUntil(SharedChildParent, parentB, "Suspended")
       yield* succeedGate(SharedChildGate, SharedChild, childId, "done")
       yield* expectComplete(yield* pollUntil(SharedChild, childId, "Complete"), "done")
       yield* expectComplete(yield* pollUntil(SharedChildParent, parentA, "Complete"), "A:done")
       yield* expectComplete(yield* pollUntil(SharedChildParent, parentB, "Complete"), "B:done")
+    }),
+
+  // Golem: a parent waits in the first run of its child, which waits for a deferred. An
+  // interrupt of the parent ends the wait, runs the parent's compensation and interrupts the
+  // child.
+  "interrupt-child-wait": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* HeldParent.execute({ id }, { discard: true })
+      const childId = yield* HeldChild.executionId({ id })
+      yield* waitFlag(id, "child-started")
+      yield* HeldParent.interrupt(executionId)
+      yield* expectInterrupted(yield* pollUntil(HeldParent, executionId, "Complete"))
+      yield* expectEqual(yield* flagsOf(id).get("compensated"), "true", "parent compensation")
+      yield* expectInterrupted(yield* pollUntil(HeldChild, childId, "Complete"))
+      yield* expectEqual(
+        yield* flagsOf(id).get("child-interrupted"),
+        "true",
+        "child workflow finalizer interrupted",
+      )
     }),
 
   // keeps a failure-suspended workflow parked when a discarded child completes
