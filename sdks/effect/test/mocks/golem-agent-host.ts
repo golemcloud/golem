@@ -11,7 +11,7 @@ export const getAllAgentTypes = async (): Promise<Array<any>> => registered
 export const getAgentType = (name: string): any =>
   registered.find((r) => r.agentType.typeName === name)
 
-export const getAgentTypeByAgentId = (_agentId: any): any => registered[0]
+export const getAgentTypeByAgentId = async (_agentId: any): Promise<any> => registered[0]
 
 let lookupAgentIdImpl: (agentTypeName: string, input: any) => any = () => undefined
 
@@ -211,6 +211,11 @@ export class WasmRpc {
 
   static async getById(agentTypeName: string, agentId: any): Promise<WasmRpc> {
     return WasmRpc.open(agentTypeName, { kind: "getById", agentId })
+  }
+
+  /** Binds to the calling agent itself, which the mock records as the `self` agent type. */
+  static async bindSelf(): Promise<[any, WasmRpc]> {
+    return [nextAgentId, WasmRpc.open("self", { kind: "getById", agentId: nextAgentId })]
   }
 
   static async create(agentTypeName: string, constructorValue: any, options: any) {
