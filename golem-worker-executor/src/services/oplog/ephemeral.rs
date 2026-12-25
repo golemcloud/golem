@@ -124,6 +124,10 @@ enum EphemeralJob {
     CurrentIndex {
         done: tokio::sync::oneshot::Sender<OplogIndex>,
     },
+    TrackCalls {
+        request: super::CallTracking,
+        done: tokio::sync::oneshot::Sender<bool>,
+    },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
         done: tokio::sync::oneshot::Sender<RawSessionLookup>,
@@ -176,6 +180,7 @@ struct EphemeralOplogState {
     retained_receipts: VecDeque<BTreeMap<OplogIndex, OplogEntry>>,
     writer_watermark: Arc<AtomicU64>,
     last_added_non_hint_entry: Option<OplogIndex>,
+    tracked_calls: super::TrackedCalls,
     durable_stream_sessions: super::raw_session::RawSessionCache,
     fence: Arc<OnceLock<OplogFence>>,
     /// The archive write the writer task could not store, latched like the fence.
@@ -203,6 +208,8 @@ impl EphemeralOplogState {
         let is_hint = entry.is_hint();
         self.durable_stream_sessions
             .apply_entry(self.last_oplog_idx.next(), &entry);
+        self.tracked_calls
+            .append(self.last_oplog_idx.next(), &entry);
         self.buffer.push_back(entry);
         self.last_oplog_idx = self.last_oplog_idx.next();
         if !is_hint {
@@ -372,6 +379,7 @@ impl EphemeralOplog {
             retained_receipts: VecDeque::new(),
             writer_watermark,
             last_added_non_hint_entry: None,
+            tracked_calls: Default::default(),
             durable_stream_sessions: super::raw_session::RawSessionCache::default(),
             fence: fence.clone(),
             failure,
@@ -513,6 +521,9 @@ impl EphemeralOplog {
                     }
                     EphemeralJob::CurrentIndex { done } => {
                         let _ = done.send(state.last_oplog_idx);
+                    }
+                    EphemeralJob::TrackCalls { request, done } => {
+                        let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
                     }
                     EphemeralJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
@@ -1301,6 +1312,11 @@ impl Oplog for EphemeralOplog {
     async fn current_oplog_index(&self) -> OplogIndex {
         record_oplog_call("current_oplog_index");
         self.run_job(|done| EphemeralJob::CurrentIndex { done })
+            .await
+    }
+
+    async fn track_calls(&self, request: super::CallTracking) -> bool {
+        self.run_job(|done| EphemeralJob::TrackCalls { request, done })
             .await
     }
 

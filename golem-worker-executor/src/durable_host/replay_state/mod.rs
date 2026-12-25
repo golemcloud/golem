@@ -139,9 +139,15 @@ pub struct ClaimedConcurrentStart {
     pub timestamp: Timestamp,
 }
 
+struct SelectedStart {
+    index: OplogIndex,
+    revision: u64,
+    entry: Result<Box<OplogEntry>, WorkerExecutorError>,
+}
 /// Internal claim result. `Missing` is a completed semantic search with no matching `Start`;
 /// payload loading and decoding failures remain errors and must not enter missing-claim recovery.
 enum StartClaimAttempt {
+    Load(OplogIndex, u64),
     Claimed(ReplayCallHandle, Box<OplogEntry>),
     Blocked(BlockedOn),
     Missing,
@@ -425,8 +431,6 @@ struct StreamObservationOwner {
 }
 
 type StreamObservationPositions = std::collections::BTreeMap<OplogIndex, StreamObservationOwner>;
-type StartsByInvocationId =
-    HashMap<DurableInvocationId, std::collections::BTreeMap<OplogIndex, claims::RecordedStart>>;
 type InvocationBoundaries = std::collections::BTreeMap<OplogIndex, RecordedBoundary>;
 /// The visible `FilesystemOrderingPoint` markers, keyed by their anchor `Start` and point.
 type OrderingPoints = HashMap<(OplogIndex, u64), OplogIndex>;
@@ -484,7 +488,7 @@ struct ScannedRecoveryMetadata {
     cancel_deliveries: CancelDeliveries,
     stream_observations: StreamObservationPositions,
     transaction_markers: TransactionMarkers,
-    start_invocation_ids: StartsByInvocationId,
+    claim_delta: cursor::ClaimDelta,
     invocation_boundaries: InvocationBoundaries,
 }
 
@@ -744,6 +748,7 @@ impl ToolAttachmentReconstruction {
 struct ReplayCursor {
     owned_agent_id: OwnedAgentId,
     oplog: Arc<dyn Oplog>,
+    open_calls: Arc<owners::OpenCalls>,
     wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
     quota_credit: std::sync::Mutex<crate::durable_host::quota::types::QuotaReplayState>,
     /// `Some` for a cursor over the bootstrap block of a core initializer: it records no replay
@@ -777,11 +782,6 @@ struct ReplayCursor {
     /// Whether the agent's invocations may overlap in one Store, in each revision replay passes
     /// through.
     overlap: ReplayOverlap,
-    /// The `Start`s recorded under each durable invocation id, in oplog order, including the ones
-    /// in deleted regions. Built by the recovery metadata scan with the delivery markers, and
-    /// extended by the scan of exactly the newly visible range when the replay target grows. A
-    /// claim of an identified call looks its `Start` up here instead of scanning the oplog.
-    start_invocation_ids: std::sync::Mutex<StartsByInvocationId>,
     /// The visible invocation boundaries up to the replay target, with their invocation ids: the
     /// `AgentInvocationStarted` entries, the invocation terminals and the
     /// `AgentInvocationSettled` entries. Built and kept in sync with the
@@ -821,7 +821,7 @@ struct ReplayCursor {
     /// `CompletionDiscarded` prevents replay from delivering the response; `CompletionDelivered`
     /// delays delivery until the cursor reaches the marker's physical position. The marker always
     /// lies after its `End`, so replay scans the visible replayed range (from the execution
-    /// snapshot, if any; see [`cursor::recovery_metadata_floor`]) before resolving any `End`.
+    /// snapshot, if any) before resolving any `End`.
     /// Target growth rescans exactly the newly visible range, and live marker recording extends
     /// the same map.
     ///
@@ -1077,17 +1077,12 @@ struct CursorState {
     /// of that recorded operation and are drained with their terminals while resolving the root.
     /// The host-internal calls of a call that the guest cancelled before it delivered anything are
     /// drained the same way: replay parks the call at its recorded cancellation and never makes
-    /// them again. The map stores every known member index for each root so nested descendants
-    /// can be recognized by parent.
-    custom_subtrees: HashMap<OplogIndex, HashSet<OplogIndex>>,
+    /// them again. Each known member maps directly to its root.
+    custom_subtrees: HashMap<OplogIndex, OplogIndex>,
     /// The lifecycle of every invocation the cursor started, and the owners of the committed
     /// `Start`s.
     owners: owners::OwnerMap,
-    /// The last committed `Start` whose owner a close dropped that a later `Start` named as its
-    /// parent or observational owner. A store task resumed after its spawner settled records
-    /// every request-body chunk under the same such `Start`, so this saves an oplog read per
-    /// chunk. A lowered replay target clears it.
-    pruned_start: Option<OplogIndex>,
+    facts: cursor::ClaimFacts,
 }
 
 /// Whether `entry` is the primary invocation terminal (`AgentInvocationFinished`, or an

@@ -295,7 +295,7 @@ macro_rules! host_payload_pairs {
             ),*
         ];
 
-        #[derive(Debug, Clone, PartialEq, desert_rust::BinaryCodec)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, desert_rust::BinaryCodec)]
         pub enum HostFunctionName {
             Custom(String),
             $(

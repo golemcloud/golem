@@ -73,6 +73,7 @@ impl PrimaryOplog {
             fingerprint,
             last_added_non_hint_entry: None,
             pending_uploads: Vec::new(),
+            tracked_calls: Default::default(),
             durable_stream_sessions: crate::services::oplog::raw_session::RawSessionCache::default(
             ),
         };
@@ -309,6 +310,9 @@ impl PrimaryOplog {
                     }
                     OplogJob::CurrentIndex { done } => {
                         let _ = done.send(state.last_oplog_idx);
+                    }
+                    OplogJob::TrackCalls { request, done } => {
+                        let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
                     }
                     OplogJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
@@ -710,6 +714,11 @@ impl Oplog for PrimaryOplog {
 
     async fn current_oplog_index(&self) -> OplogIndex {
         self.run_job(|done| OplogJob::CurrentIndex { done }).await
+    }
+
+    async fn track_calls(&self, request: super::super::CallTracking) -> bool {
+        self.run_job(|done| OplogJob::TrackCalls { request, done })
+            .await
     }
 
     async fn try_current_oplog_index(&self) -> Result<OplogIndex, String> {

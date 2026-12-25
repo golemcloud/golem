@@ -10960,7 +10960,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
         "a later sibling must not be mistaken for historical entity-body work"
     );
 
-    let owned_child = replay_state_over(vec![
+    let (owned_child, oplog) = replay_state_and_oplog_over(vec![
         OplogEntry::RecoverySucceeded {
             timestamp: Timestamp::now_utc(),
         },
@@ -10969,6 +10969,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
         end_for(3, 41),
     ])
     .await;
+    let reads = oplog.reads.lock().unwrap().clone();
     assert!(
         owned_child
             .has_visible_scope_descendant(OplogIndex::from_u64(2))
@@ -10976,6 +10977,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
             .unwrap(),
         "a nested Start proves the historical entity body began execution"
     );
+    assert_eq!(*oplog.reads.lock().unwrap(), reads);
 
     let owned_session_read = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -16700,18 +16702,25 @@ fn anchored_start(anchor: u64, ordinal: u64) -> OplogEntry {
 
 #[test]
 async fn stopped_settlement_requires_terminals_of_the_exact_recorded_owner() {
-    let (replay, oplog) = replay_state_and_oplog_over(vec![
-        OplogEntry::RecoverySucceeded {
-            timestamp: Timestamp::now_utc(),
-        },
-        invocation_started(unpinned_wallet_pin()),
-        custom_start("scope", 1, None, 0),
-        invocation_started_for(other_invocation_id(), unpinned_wallet_pin()),
-        anchored_start(4, 0),
-        custom_end(3, 1),
-        observational_start_now(3, None),
-    ])
+    let (owner, oplog) = cursor::open_primary_oplog("stopped-settlement").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started(unpinned_wallet_pin()),
+            custom_start("scope", 1, None, 0),
+            invocation_started_for(other_invocation_id(), unpinned_wallet_pin()),
+            anchored_start(4, 0),
+            custom_end(3, 1),
+            observational_start_now(3, None),
+        ],
+    )
     .await;
+    let replay = test_replay_state(owner.clone(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
     let anchor = OplogIndex::from_u64(2);
     assert!(
         replay
@@ -16759,27 +16768,42 @@ async fn stopped_settlement_requires_terminals_of_the_exact_recorded_owner() {
         "an anchor with the wrong invocation id is not a proof"
     );
 
-    *oplog.fail_next_read_at.lock().unwrap() = Some(OplogIndex::INITIAL);
+    let replacement = test_replay_state(owner, oplog, DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    assert!(
+        !replacement
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
     assert!(
         replay
             .has_open_calls_of(anchor, replayed_invocation_id())
             .await
-            .is_err(),
-        "a storage read failure is not evidence of completion"
+            .unwrap(),
+        "a replaced generation cannot certify the current horizon"
     );
 }
 
 #[test]
 async fn stopped_settlement_fails_closed_on_an_unknown_owner() {
-    let replay = replay_state_over(vec![
-        OplogEntry::RecoverySucceeded {
-            timestamp: Timestamp::now_utc(),
-        },
-        invocation_started(unpinned_wallet_pin()),
-        owned_start_now(1),
-        custom_end(3, 0),
-    ])
+    let (owner, oplog) = cursor::open_primary_oplog("unknown-owner").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started(unpinned_wallet_pin()),
+            owned_start_now(1),
+            custom_end(3, 0),
+        ],
+    )
     .await;
+    let replay = test_replay_state(owner, oplog, DeletedRegions::new(), None)
+        .await
+        .unwrap();
     assert!(
         replay
             .has_open_calls_of(OplogIndex::from_u64(2), replayed_invocation_id())

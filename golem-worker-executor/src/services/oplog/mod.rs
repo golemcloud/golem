@@ -481,6 +481,53 @@ pub enum CommitLevel {
 /// after its owner dropped it.
 pub(crate) type AutoCommitCallback = dyn Fn() + Send + Sync;
 
+/// The append actor orders both updates and settlement proofs with its index assignments.
+/// Only the current replay generation can certify a stopped invocation.
+pub trait CallTracker: Debug + Send + Sync {
+    fn append(&self, index: OplogIndex, entry: &OplogEntry);
+    fn has_open_calls(
+        &self,
+        horizon: OplogIndex,
+        anchor: OplogIndex,
+        invocation: golem_common::model::InvocationId,
+    ) -> bool;
+}
+
+pub enum CallTracking {
+    Install(Weak<dyn CallTracker>),
+    Check(
+        Weak<dyn CallTracker>,
+        OplogIndex,
+        golem_common::model::InvocationId,
+    ),
+}
+
+#[derive(Default, Debug)]
+pub struct TrackedCalls(Option<Weak<dyn CallTracker>>);
+
+impl TrackedCalls {
+    pub fn append(&self, index: OplogIndex, entry: &OplogEntry) {
+        if let Some(tracker) = self.0.as_ref().and_then(Weak::upgrade) {
+            tracker.append(index, entry);
+        }
+    }
+
+    pub fn apply(&mut self, request: CallTracking, horizon: OplogIndex) -> bool {
+        match request {
+            CallTracking::Install(tracker) => {
+                self.0 = Some(tracker);
+                true
+            }
+            CallTracking::Check(tracker, anchor, invocation) => self
+                .0
+                .as_ref()
+                .filter(|current| current.ptr_eq(&tracker))
+                .and_then(Weak::upgrade)
+                .is_none_or(|current| current.has_open_calls(horizon, anchor, invocation)),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct AutoCommitListener(Arc<std::sync::Mutex<Option<Weak<AutoCommitCallback>>>>);
 
@@ -925,6 +972,14 @@ pub trait Oplog: Any + Debug + Send + Sync {
     fn set_auto_commit_listener(&self, listener: Weak<AutoCommitCallback>) {
         if let Some(inner) = self.inner() {
             inner.set_auto_commit_listener(listener);
+        }
+    }
+
+    /// A missing tracker cannot prove settlement.
+    async fn track_calls(&self, request: CallTracking) -> bool {
+        match self.inner() {
+            Some(inner) => inner.track_calls(request).await,
+            None => true,
         }
     }
 

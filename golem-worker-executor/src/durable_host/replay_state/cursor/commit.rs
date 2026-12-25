@@ -127,12 +127,8 @@ impl CursorTx<'_> {
     }
 
     /// The owner of `entry` at `read_idx` when it is a `Start`, validated against the recorded
-    /// prefix without changing any state but [`Self::is_committed_start`]'s cache. A reader that
-    /// changes state for a `Start` before it commits it validates the owner first, so a divergent
-    /// `Start` leaves no state behind and every later read reports the same divergence. An oplog
-    /// read that fails while it decides whether a reference is pruned fails the read as any cursor
-    /// read does: a transient failure requires recovery, any other fails the oplog.
-    pub(super) async fn validate_start_owner(
+    /// prefix without mutating the owner map. A pruned Start remains in the visible index.
+    pub(super) fn validate_start_owner(
         &mut self,
         read_idx: OplogIndex,
         entry: &OplogEntry,
@@ -141,10 +137,14 @@ impl CursorTx<'_> {
         if !matches!(entry, OplogEntry::Start { .. }) {
             return Ok(None);
         }
-        let pruned = match self.st.owners.unresolved_reference(read_idx, entry) {
-            Some(reference) => self.is_committed_start(reference).await?,
-            None => false,
-        };
+        let pruned = self
+            .st
+            .owners
+            .unresolved_reference(read_idx, entry)
+            .is_some_and(|reference| {
+                reference <= self.cursor.last_replayed_index()
+                    && self.st.facts.starts.contains_key(&reference)
+            });
         self.st
             .owners
             .validate_start(read_idx, entry, pruned)
@@ -160,31 +160,6 @@ impl CursorTx<'_> {
             })
     }
 
-    /// Whether the earlier entry at `index` is a `Start` the cursor committed: a visible entry
-    /// that the recorded prefix holds as a `Start`. The cursor commits every visible entry it
-    /// passes, so the owner map dropped the owner of such a `Start` when it does not hold it. The
-    /// last `Start` confirmed this way is cached (`CursorState::pruned_start`).
-    async fn is_committed_start(&mut self, index: OplogIndex) -> Result<bool, WorkerExecutorError> {
-        if self.st.pruned_start == Some(index) {
-            return Ok(true);
-        }
-        if index > self.cursor.last_replayed_index()
-            || index > self.cursor.replay_target()
-            || self.st.skipped_regions.is_in_deleted_region(index)
-        {
-            return Ok(false);
-        }
-        let entries = self.cursor.read_oplog(index, 1).await?;
-        let committed = matches!(
-            entries.first(),
-            Some((read, OplogEntry::Start { .. })) if *read == index
-        );
-        if committed {
-            self.st.pruned_start = Some(index);
-        }
-        Ok(committed)
-    }
-
     async fn commit_entry_inner(
         &mut self,
         read_idx: OplogIndex,
@@ -196,7 +171,7 @@ impl CursorTx<'_> {
         // resolver routing / progress signalling below never run — a partial-publish on the error
         // path. None of these effects depend on the cursor position. The owner of a `Start` is
         // validated first, so a divergent `Start` changes nothing.
-        let owner = self.validate_start_owner(read_idx, entry).await?;
+        let owner = self.validate_start_owner(read_idx, entry)?;
         self.apply_commit_effects(read_idx, entry).await?;
         if let Some(start) = terminal_start_index(entry)
             && self.retaining_for == Some((start, read_idx))
@@ -209,6 +184,7 @@ impl CursorTx<'_> {
                 Some((read_idx, entry.clone()));
         }
         if let Some(owner) = owner {
+            self.st.facts.spend(read_idx);
             self.st.owners.record_start(read_idx, entry, owner);
         } else if let Some(start) = terminal_start_index(entry) {
             self.st.owners.commit_terminal(start, entry);
@@ -424,6 +400,9 @@ impl CursorTx<'_> {
                 },
             );
         }
+        if let Some(event) = wallet_event(oplog_entry) {
+            self.record_wallet_replay_event(read_idx, event);
+        }
         match oplog_entry {
             OplogEntry::AgentInvocationStarted {
                 invocation_id,
@@ -441,33 +420,12 @@ impl CursorTx<'_> {
                     },
                 );
             }
-            OplogEntry::CardInstalled {
-                card,
-                wallet_generation,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardInstalled {
-                        card: card.as_ref().clone(),
-                        wallet_generation: *wallet_generation,
-                    },
-                );
-            }
             OplogEntry::CardDerived {
                 card,
-                wallet_generation,
                 entity_parent_start_index,
                 transfer_id,
                 ..
             } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardDerived {
-                        card: card.as_ref().clone(),
-                        wallet_generation: *wallet_generation,
-                    },
-                );
                 // Only the runtime-card creation that recorded an audit consumes it. The child
                 // card of a template transfer is read from the agent status, never from an audit.
                 if transfer_id.is_none()
@@ -498,102 +456,6 @@ impl CursorTx<'_> {
                 {
                     wallet.finish_replayed_invocation();
                 }
-            }
-            OplogEntry::CardTransferStarted {
-                transfer_id,
-                card_id,
-                source_holder,
-                target_holder,
-                source_wallet_generation,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardTransferStarted {
-                        transfer_id: *transfer_id,
-                        card_id: *card_id,
-                        source_holder: source_holder.clone(),
-                        target_holder: target_holder.clone(),
-                        source_wallet_generation: *source_wallet_generation,
-                    },
-                );
-            }
-            OplogEntry::CardTransferred {
-                transfer_id,
-                source_card_id,
-                installed_card_id,
-                target_holder,
-                card,
-                target_wallet_generation,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardTransferred {
-                        transfer_id: *transfer_id,
-                        source_card_id: *source_card_id,
-                        installed_card_id: *installed_card_id,
-                        target_holder: target_holder.clone(),
-                        card: card.as_ref().clone(),
-                        target_wallet_generation: *target_wallet_generation,
-                    },
-                );
-            }
-            OplogEntry::CardTransferConfirmed {
-                transfer_id,
-                source_card_id,
-                installed_card_id,
-                target_holder,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardTransferConfirmed {
-                        transfer_id: *transfer_id,
-                        source_card_id: *source_card_id,
-                        installed_card_id: *installed_card_id,
-                        target_holder: target_holder.clone(),
-                    },
-                );
-            }
-            OplogEntry::CardRevokedCascade {
-                revoked_card_ids,
-                local_wallet_generation,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardRevokedCascade {
-                        card_ids: revoked_card_ids.clone(),
-                        local_wallet_generation: *local_wallet_generation,
-                    },
-                );
-            }
-            OplogEntry::CardRevoked {
-                card_id,
-                wallet_generation,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardRevoked {
-                        card_id: *card_id,
-                        wallet_generation: *wallet_generation,
-                    },
-                );
-            }
-            OplogEntry::CardExpired {
-                card_id,
-                wallet_generation,
-                ..
-            } => {
-                self.record_wallet_replay_event(
-                    read_idx,
-                    ReplayEvent::CardExpired {
-                        card_id: *card_id,
-                        wallet_generation: *wallet_generation,
-                    },
-                );
             }
             _ => {}
         }
@@ -667,7 +529,7 @@ impl CursorTx<'_> {
                         None => Some(region),
                     };
                     if let Some(events_region) = events_region {
-                        self.record_card_events_in_region(&events_region).await?;
+                        self.record_card_events_in_region(&events_region);
                     }
 
                     // The lookup must start *after* the just-jumped region: `find_next_deleted_region`
@@ -686,133 +548,11 @@ impl CursorTx<'_> {
         Ok(())
     }
 
-    async fn record_card_events_in_region(
-        &mut self,
-        region: &OplogRegion,
-    ) -> Result<(), UnreadableOplog> {
-        let mut next = region.start;
-        while next <= region.end {
-            let remaining = region.end.as_u64() - next.as_u64() + 1;
-            let entries = self
-                .cursor
-                .oplog
-                .read_exact(next, CHUNK_SIZE.min(remaining))
-                .await?;
-            let last_read = *entries.last_key_value().unwrap().0;
-            for (index, entry) in entries {
-                match entry {
-                    OplogEntry::CardInstalled {
-                        card,
-                        wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardInstalled {
-                            card: *card,
-                            wallet_generation,
-                        },
-                    ),
-                    OplogEntry::CardDerived {
-                        card,
-                        wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardDerived {
-                            card: *card,
-                            wallet_generation,
-                        },
-                    ),
-                    OplogEntry::CardTransferStarted {
-                        transfer_id,
-                        card_id,
-                        source_holder,
-                        target_holder,
-                        source_wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardTransferStarted {
-                            transfer_id,
-                            card_id,
-                            source_holder,
-                            target_holder,
-                            source_wallet_generation,
-                        },
-                    ),
-                    OplogEntry::CardTransferred {
-                        transfer_id,
-                        source_card_id,
-                        installed_card_id,
-                        target_holder,
-                        card,
-                        target_wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardTransferred {
-                            transfer_id,
-                            source_card_id,
-                            installed_card_id,
-                            target_holder,
-                            card: *card,
-                            target_wallet_generation,
-                        },
-                    ),
-                    OplogEntry::CardTransferConfirmed {
-                        transfer_id,
-                        source_card_id,
-                        installed_card_id,
-                        target_holder,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardTransferConfirmed {
-                            transfer_id,
-                            source_card_id,
-                            installed_card_id,
-                            target_holder,
-                        },
-                    ),
-                    OplogEntry::CardRevokedCascade {
-                        revoked_card_ids,
-                        local_wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardRevokedCascade {
-                            card_ids: revoked_card_ids,
-                            local_wallet_generation,
-                        },
-                    ),
-                    OplogEntry::CardRevoked {
-                        card_id,
-                        wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardRevoked {
-                            card_id,
-                            wallet_generation,
-                        },
-                    ),
-                    OplogEntry::CardExpired {
-                        card_id,
-                        wallet_generation,
-                        ..
-                    } => self.record_wallet_replay_event(
-                        index,
-                        ReplayEvent::CardExpired {
-                            card_id,
-                            wallet_generation,
-                        },
-                    ),
-                    _ => {}
-                }
-            }
-            next = last_read.next();
+    fn record_card_events_in_region(&mut self, region: &OplogRegion) {
+        while let Some((&index, _)) = self.st.facts.wallet.range(region.start..=region.end).next() {
+            let event = self.st.facts.wallet.remove(&index).unwrap();
+            self.record_wallet_replay_event(index, event);
         }
-        Ok(())
     }
 
     /// Feeds the concurrent replay resolver when an `End`/`Cancelled` entry is *committed*
@@ -930,4 +670,92 @@ impl ReplayState {
                 _ => None,
             })
     }
+}
+
+pub fn wallet_event(entry: &OplogEntry) -> Option<ReplayEvent> {
+    Some(match entry {
+        OplogEntry::CardInstalled {
+            card,
+            wallet_generation,
+            ..
+        } => ReplayEvent::CardInstalled {
+            card: card.as_ref().clone(),
+            wallet_generation: *wallet_generation,
+        },
+        OplogEntry::CardDerived {
+            card,
+            wallet_generation,
+            ..
+        } => ReplayEvent::CardDerived {
+            card: card.as_ref().clone(),
+            wallet_generation: *wallet_generation,
+        },
+        OplogEntry::CardTransferStarted {
+            transfer_id,
+            card_id,
+            source_holder,
+            target_holder,
+            source_wallet_generation,
+            ..
+        } => ReplayEvent::CardTransferStarted {
+            transfer_id: *transfer_id,
+            card_id: *card_id,
+            source_holder: source_holder.clone(),
+            target_holder: target_holder.clone(),
+            source_wallet_generation: *source_wallet_generation,
+        },
+        OplogEntry::CardTransferred {
+            transfer_id,
+            source_card_id,
+            installed_card_id,
+            target_holder,
+            card,
+            target_wallet_generation,
+            ..
+        } => ReplayEvent::CardTransferred {
+            transfer_id: *transfer_id,
+            source_card_id: *source_card_id,
+            installed_card_id: *installed_card_id,
+            target_holder: target_holder.clone(),
+            card: card.as_ref().clone(),
+            target_wallet_generation: *target_wallet_generation,
+        },
+        OplogEntry::CardTransferConfirmed {
+            transfer_id,
+            source_card_id,
+            installed_card_id,
+            target_holder,
+            ..
+        } => ReplayEvent::CardTransferConfirmed {
+            transfer_id: *transfer_id,
+            source_card_id: *source_card_id,
+            installed_card_id: *installed_card_id,
+            target_holder: target_holder.clone(),
+        },
+        OplogEntry::CardRevokedCascade {
+            revoked_card_ids,
+            local_wallet_generation,
+            ..
+        } => ReplayEvent::CardRevokedCascade {
+            card_ids: revoked_card_ids.clone(),
+            local_wallet_generation: *local_wallet_generation,
+        },
+        OplogEntry::CardRevoked {
+            card_id,
+            wallet_generation,
+            ..
+        } => ReplayEvent::CardRevoked {
+            card_id: *card_id,
+            wallet_generation: *wallet_generation,
+        },
+        OplogEntry::CardExpired {
+            card_id,
+            wallet_generation,
+            ..
+        } => ReplayEvent::CardExpired {
+            card_id: *card_id,
+            wallet_generation: *wallet_generation,
+        },
+        _ => return None,
+    })
 }

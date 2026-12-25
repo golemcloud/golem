@@ -86,27 +86,6 @@ fn recorded_positional_invocation(entry: &OplogEntry) -> Option<OplogIndex> {
     }
 }
 
-pub(super) fn is_active_stream_observation(
-    cursor: &ReplayCursor,
-    state: &CursorState,
-    index: OplogIndex,
-) -> bool {
-    cursor
-        .stream_observations
-        .lock()
-        .unwrap()
-        .get(&index)
-        .is_some_and(|owner| {
-            owner.parent.is_none_or(|parent| {
-                !state.skipped_regions.is_in_deleted_region(parent)
-                    && !state
-                        .custom_subtrees
-                        .values()
-                        .any(|members| members.contains(&parent))
-            })
-        })
-}
-
 impl CursorTx<'_> {
     /// The single cursor transaction body.
     ///
@@ -236,17 +215,8 @@ impl CursorTx<'_> {
                 // A native read waits for every earlier retained Start of its invocation,
                 // including host-internal children. Live host calls run those children eagerly
                 // before the guest can observe the read; reserving an import is not enough.
-                let unreached_guest_call = guest_order.is_some_and(|order| {
-                    self.st
-                        .starts
-                        .retained_iter()
-                        .take_while(|(index, _)| **index < read_idx)
-                        .any(|(_, retained)| {
-                            matches!(&retained.entry, OplogEntry::Start {
-                            invocation_id: Some(id), ..
-                        } if id.anchor == order.anchor)
-                        })
-                });
+                let unreached_guest_call = guest_order
+                    .is_some_and(|order| self.st.starts.retained_before(order.anchor, read_idx));
                 if expected_delivery == Some((None, read_idx)) && !unreached_guest_call {
                     self.commit_consumed_entry(read_idx, &entry).await?;
                     return Ok(Some((read_idx, entry)));
@@ -383,7 +353,7 @@ impl CursorTx<'_> {
                 // stays reserved even if registration failed or was explicitly removed. Consume
                 // its position without changing any remaining terminal obligation; it must never
                 // be handed to a positional reader.
-                self.validate_start_owner(read_idx, &entry).await?;
+                self.validate_start_owner(read_idx, &entry)?;
                 self.st.starts.consume_claimed_start(&read_idx);
                 self.commit_consumed_entry(read_idx, &entry).await?;
                 continue;
@@ -402,11 +372,7 @@ impl CursorTx<'_> {
                 if let Some(wallet) = &self.cursor.wallet {
                     wallet.finish_replayed_entity(read_idx);
                 }
-                self.st
-                    .custom_subtrees
-                    .get_mut(&root)
-                    .expect("custom subtree root disappeared while consuming an observational call")
-                    .insert(read_idx);
+                self.st.mark_inert(read_idx, root);
                 continue;
             }
 
@@ -423,11 +389,7 @@ impl CursorTx<'_> {
                 if let Some(wallet) = &self.cursor.wallet {
                     wallet.finish_replayed_entity(read_idx);
                 }
-                self.st
-                    .custom_subtrees
-                    .get_mut(&root)
-                    .expect("custom subtree root disappeared while consuming a descendant")
-                    .insert(read_idx);
+                self.st.mark_inert(read_idx, root);
                 continue;
             }
 
@@ -469,7 +431,7 @@ impl CursorTx<'_> {
                 // still need the Store this reader holds). Commit past it and retain it for the
                 // owner's claim; the terminal that closes it is attached above when reached. The
                 // non-hint position stays where the owner will observe it at its `begin_function`.
-                self.validate_start_owner(read_idx, &entry).await?;
+                self.validate_start_owner(read_idx, &entry)?;
                 self.retain_start(read_idx, entry.clone());
                 self.commit_retained_entry(read_idx, &entry).await?;
                 continue;
@@ -761,27 +723,9 @@ impl CursorState {
         }
         let next = cursor.last_replayed_index().next();
         let end = terminal_index.min(cursor.replay_target().next());
-        let remaining = cursor
-            .scan_oplog(
-                next,
-                end,
-                &self.skipped_regions,
-                self.skipped_regions.find_next_deleted_region(next),
-                OplogIndex::NONE,
-                |entry, _, _| {
-                    positional_reader_accepts(
-                        Some(owner),
-                        PositionalInvocation::OUTSIDE_INVOCATIONS,
-                    )(entry)
-                        && !entry.is_hint()
-                        && !matches!(entry, OplogEntry::End { .. } | OplogEntry::Cancelled { .. })
-                },
-                |_, _, _| true,
-            )
-            .await?;
         // Any earlier positional record wins, including a different kind that must still
         // produce ordinary positional divergence rather than being hidden by the refusal.
-        Ok(matches!(remaining, OplogEntryLookupResult::NotFound { .. }).then_some(expected))
+        Ok((!self.facts.has_positional(owner, next, end)).then_some(expected))
     }
 }
 
@@ -882,51 +826,8 @@ impl ReplayState {
         &self,
         start_index: OplogIndex,
     ) -> Result<bool, WorkerExecutorError> {
-        let replay_target = self.replay_target();
-        if start_index >= replay_target {
-            return Ok(false);
-        }
-        let skipped_regions = {
-            let state = self.cursor.state.lock().await;
-            state.skipped_regions.clone()
-        };
-        if self
-            .cursor
-            .stream_observations
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(index, owner)| {
-                owner.parent == Some(start_index)
-                    && *index <= replay_target
-                    && !skipped_regions.is_in_deleted_region(*index)
-            })
-        {
-            return Ok(true);
-        }
-        let mut projection = OplogScopeProjection::new(start_index);
-        let mut next = start_index.next();
-        while next <= replay_target {
-            let available = u64::from(replay_target) - u64::from(next) + 1;
-            let entries = self
-                .cursor
-                .oplog
-                .read_exact(next, CHUNK_SIZE.min(available))
-                .await?;
-            let last_read = *entries.last_key_value().unwrap().0;
-            for (index, entry) in entries {
-                if index > replay_target {
-                    break;
-                }
-                if !skipped_regions.is_in_deleted_region(index)
-                    && projection.includes(index, &entry)
-                {
-                    return Ok(true);
-                }
-            }
-            next = last_read.next();
-        }
-        Ok(false)
+        let state = self.cursor.state.lock().await;
+        Ok(start_index < self.replay_target() && state.facts.has_descendant(start_index))
     }
 
     /// Returns the replay-visible terminal for `start_index` without advancing the positional
@@ -1022,82 +923,7 @@ impl ReplayState {
                 return Ok(None);
             }
 
-            let mut projection = OplogScopeProjection::new(root);
-            let mut parents = HashMap::new();
-            let mut next = root;
-            while next <= head {
-                let available = u64::from(head) - u64::from(next) + 1;
-                let entries = cursor
-                    .oplog
-                    .read_exact(next, CHUNK_SIZE.min(available))
-                    .await?;
-                let last_read = *entries.last_key_value().unwrap().0;
-
-                for (index, entry) in entries {
-                    if index > head {
-                        break;
-                    }
-                    if st.skipped_regions.is_in_deleted_region(index) {
-                        continue;
-                    }
-                    let included = projection.includes(index, &entry);
-                    if included
-                        && let OplogEntry::Start {
-                            parent_start_index, ..
-                        } = &entry
-                        && let Some(parent) = parent_start_index
-                    {
-                        parents.insert(index, *parent);
-                    }
-
-                    if index == head {
-                        if !included {
-                            return Ok(None);
-                        }
-                        if is_auto_skippable_hint(&entry)
-                            && !is_active_stream_observation(cursor, &st, index)
-                        {
-                            return Ok(None);
-                        }
-                        if terminal_start_index(&entry)
-                            .is_some_and(|start_index| st.starts.owns_terminal(start_index, index))
-                            || custom_subtree_entry_is_drainable(&st, &entry)
-                        {
-                            return Ok(None);
-                        }
-                        let owner = scope_entry_owner(index, &entry);
-                        if owner.is_some_and(|mut owner| {
-                            while owner != root {
-                                if active_entity_bodies.contains(&owner) {
-                                    return true;
-                                }
-                                let Some(parent) = parents.get(&owner) else {
-                                    break;
-                                };
-                                owner = *parent;
-                            }
-                            false
-                        }) {
-                            return Ok(None);
-                        }
-                        if matches!(entry, OplogEntry::Start { .. })
-                            && st.starts.is_claimed_ahead(&index)
-                        {
-                            return Ok(None);
-                        }
-                        if owner.is_some_and(|owner| owner != root && st.starts.is_awaited(owner)) {
-                            return Ok(None);
-                        }
-                        if terminal_start_index(&entry) == Some(root) && st.starts.is_awaited(root)
-                        {
-                            return Ok(None);
-                        }
-                        return Ok(Some(index));
-                    }
-                }
-                next = last_read.next();
-            }
-            Ok(None)
+            Ok(st.stalled_at(root, head, &active_entity_bodies))
         })
         .await
     }

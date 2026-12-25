@@ -1,5 +1,6 @@
 mod attachments;
 mod commit;
+mod facts;
 mod io;
 mod metadata;
 mod reads;
@@ -8,9 +9,10 @@ mod selection;
 mod settling;
 
 pub(super) use commit::is_auto_skippable_hint;
-pub use metadata::recovery_metadata_floor;
-use reads::is_active_stream_observation;
-use retained::{custom_subtree_entry_is_drainable, host_internal_calls_are_replay_inert};
+pub use facts::{ClaimDelta, ClaimFacts};
+#[cfg(test)]
+pub use metadata::read_error_tests::{append, open_primary_oplog};
+use retained::host_internal_calls_are_replay_inert;
 pub(super) use selection::{
     head_owner, is_custom_invocation_start, is_entity_invocation_start, scope_entry_owner,
     start_parent, terminal_kind, terminal_start_index,
@@ -32,9 +34,8 @@ use super::{
     QuotaClass, RecordedBoundary, ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent,
     ReplayOverlap, ReplayStarts, ReplayState, ReplayStep, ReplayToLiveOutcome,
     ReplayTransitionPhase, Resolution, RetainedStart, RetainedStartCounts, ScannedRecoveryMetadata,
-    SettledAt, StartClaimAttempt, StartsByInvocationId, StreamObservationOwner,
-    StreamObservationPositions, TerminalRead, ToolAttachmentReconstruction, TransactionMarkers,
-    VecDeque, WorkerExecutorError, debug, warn,
+    SettledAt, StartClaimAttempt, StreamObservationOwner, StreamObservationPositions, TerminalRead,
+    ToolAttachmentReconstruction, TransactionMarkers, VecDeque, WorkerExecutorError, debug, warn,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use super::{CardId, StoredCard};

@@ -1,4 +1,6 @@
+use super::super::owners::OpenCalls;
 use super::*;
+use crate::services::oplog::{CallTracker, CallTracking};
 
 /// The first oplog index whose recovery metadata a new replay generation can need.
 ///
@@ -136,13 +138,19 @@ impl ReplayState {
         let next_skipped_region = skipped_regions.find_next_deleted_region(OplogIndex::NONE);
         let mut tool_attachment_reconstruction = ToolAttachmentReconstruction::default();
         let metadata_floor = recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end);
+        let open_calls = Arc::new(OpenCalls::new(skipped_regions.clone(), metadata_floor));
+        if bootstrap.is_none() && !never_live {
+            oplog
+                .track_calls(CallTracking::Install(open_calls.tracker()))
+                .await;
+        }
         let ScannedRecoveryMetadata {
             completion_markers,
             ordering_points,
             cancel_deliveries,
             stream_observations,
             transaction_markers,
-            start_invocation_ids,
+            claim_delta,
             invocation_boundaries,
         } = Self::scan_completion_markers(
             &oplog,
@@ -151,6 +159,7 @@ impl ReplayState {
             last_oplog_index,
             &skipped_regions,
             &mut tool_attachment_reconstruction,
+            bootstrap.is_none().then_some(&open_calls),
         )
         .await?;
         crate::metrics::workers::record_replay_metadata_scan(
@@ -161,12 +170,21 @@ impl ReplayState {
             },
             (last_oplog_index.as_u64() + 1).saturating_sub(metadata_floor.as_u64()),
         );
+        let mut facts = facts::ClaimFacts::default();
+        facts.extend(
+            claim_delta,
+            &invocation_boundaries,
+            &stream_observations,
+            &skipped_regions,
+            &HashMap::new(),
+        );
         let starts = ReplayStarts::default();
         let reconstruction_claims = starts.reconstruction_claims();
         let invocation_overlap = overlap.initial();
         let cursor = ReplayCursor {
             owned_agent_id,
             oplog,
+            open_calls,
             wallet,
             quota_credit: Default::default(),
             bootstrap,
@@ -179,7 +197,6 @@ impl ReplayState {
             delivery_failure: std::sync::Mutex::new(None),
             stream_observations: std::sync::Mutex::new(stream_observations),
             overlap,
-            start_invocation_ids: std::sync::Mutex::new(start_invocation_ids),
             invocation_boundaries: std::sync::Mutex::new(invocation_boundaries),
             position: PublishedPosition {
                 last_replayed_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
@@ -204,7 +221,7 @@ impl ReplayState {
                 starts,
                 custom_subtrees: HashMap::new(),
                 owners: Default::default(),
-                pruned_start: None,
+                facts,
             }),
             unclaimed_retained_starts: RetainedStartCounts::default(),
             reconstruction_claims,
@@ -253,6 +270,7 @@ impl ReplayState {
         to: OplogIndex,
         skipped_regions: &DeletedRegions,
         attachments: &mut ToolAttachmentReconstruction,
+        open_calls: Option<&OpenCalls>,
     ) -> Result<ScannedRecoveryMetadata, WorkerExecutorError> {
         const CHUNK_SIZE: u64 = 1024;
         let mut markers = CompletionMarkers::default();
@@ -260,7 +278,7 @@ impl ReplayState {
         let mut cancel_deliveries = CancelDeliveries::new();
         let mut stream_observations = StreamObservationPositions::new();
         let mut transaction_markers = TransactionMarkers::new();
-        let mut start_invocation_ids = StartsByInvocationId::new();
+        let mut claim_delta = facts::ClaimDelta::default();
         let mut invocation_boundaries = InvocationBoundaries::new();
         let mut next = from;
         while next <= to {
@@ -271,6 +289,14 @@ impl ReplayState {
                 if marker_idx > to {
                     break;
                 }
+                if let Some(calls) = open_calls {
+                    calls.append(marker_idx, &entry);
+                }
+                claim_delta.record(
+                    marker_idx,
+                    &entry,
+                    skipped_regions.is_in_deleted_region(marker_idx),
+                );
                 if let OplogEntry::ToolAttachmentRead {
                     observation,
                     payload,
@@ -315,8 +341,6 @@ impl ReplayState {
                         None
                     }
                     entry @ OplogEntry::Start { .. } => {
-                        let recorded = RecordedStart::of(&entry)
-                            .expect("a Start entry has a recorded identity");
                         let OplogEntry::Start {
                             function_name,
                             parent_start_index,
@@ -328,12 +352,6 @@ impl ReplayState {
                         else {
                             unreachable!("matched a Start entry");
                         };
-                        if let Some(invocation_id) = invocation_id {
-                            start_invocation_ids
-                                .entry(invocation_id)
-                                .or_default()
-                                .insert(marker_idx, recorded);
-                        }
                         let attachment_write = matches!(
                             function_name,
                             HostFunctionName::GolemToolOutputWrite
@@ -729,7 +747,7 @@ impl ReplayState {
             cancel_deliveries,
             stream_observations,
             transaction_markers,
-            start_invocation_ids,
+            claim_delta,
             invocation_boundaries,
         })
     }
@@ -891,7 +909,8 @@ impl ReplayState {
                     tx.st.quota_starts.retain(|index, _| *index <= new_target);
                     tx.prune_retained_starts(|idx| idx > new_target);
                     tx.st.owners.truncate_after(new_target);
-                    tx.st.pruned_start = None;
+                    tx.st.facts.truncate(new_target);
+                    tx.st.custom_subtrees.retain(|member, root| *member <= new_target && *root <= new_target);
                     cursor
                         .completion_markers
                         .lock()
@@ -900,10 +919,6 @@ impl ReplayState {
                     cursor.ordering_points.lock().unwrap().retain(|_, index| *index <= new_target);
                     cursor.cancel_deliveries.lock().unwrap().retain(|_, index| *index <= new_target);
                     cursor.stream_observations.lock().unwrap().retain(|index, _| *index <= new_target);
-                    cursor.start_invocation_ids.lock().unwrap().retain(|_, starts| {
-                        starts.retain(|index, _| *index <= new_target);
-                        !starts.is_empty()
-                    });
                     cursor.transaction_markers.lock().unwrap().retain(|_, entries| {
                         entries.retain(|index, _| *index <= new_target);
                         !entries.is_empty()
@@ -920,7 +935,7 @@ impl ReplayState {
                         cancel_deliveries,
                         stream_observations,
                         transaction_markers,
-                        start_invocation_ids,
+                        claim_delta,
                         invocation_boundaries,
                     } = Self::scan_completion_markers(
                         &cursor.oplog,
@@ -929,6 +944,7 @@ impl ReplayState {
                         new_target,
                         &tx.st.skipped_regions,
                         &mut attachments,
+                        cursor.bootstrap.is_none().then_some(&cursor.open_calls),
                     )
                     .await?;
                     if !additions.is_empty() {
@@ -984,13 +1000,9 @@ impl ReplayState {
                             }
                         }
                     }
+                    let st = &mut *tx.st;
+                    st.facts.extend(claim_delta, &invocation_boundaries, &stream_observations, &st.skipped_regions, &st.custom_subtrees);
                     cursor.stream_observations.lock().unwrap().extend(stream_observations);
-                    {
-                        let mut current = cursor.start_invocation_ids.lock().unwrap();
-                        for (invocation_id, starts) in start_invocation_ids {
-                            current.entry(invocation_id).or_default().extend(starts);
-                        }
-                    }
                     {
                         let mut current = cursor.transaction_markers.lock().unwrap();
                         for (owner, entries) in transaction_markers {
@@ -1043,34 +1055,6 @@ fn started_invocation(
 }
 
 impl ReplayCursor {
-    /// The first visible terminal (an `AgentInvocationFinished` or an invocation-local
-    /// `AgentInvocationFailed`) of the invocation started at `anchor`, after the cursor and before
-    /// `end`. Reads only the scanned invocation boundaries.
-    pub(in crate::durable_host::replay_state) fn invocation_terminal_ahead(
-        &self,
-        anchor: OplogIndex,
-        end: OplogIndex,
-        skipped_regions: &DeletedRegions,
-    ) -> Option<OplogIndex> {
-        let next = self.last_replayed_index().next().max(anchor.next());
-        if next >= end {
-            return None;
-        }
-        let boundaries = self.invocation_boundaries.lock().unwrap();
-        let invocation_id = started_invocation(&boundaries, anchor)?;
-        boundaries
-            .range(next..end)
-            .find(|(index, boundary)| {
-                boundary.invocation_id == invocation_id
-                    && matches!(
-                        boundary.kind,
-                        BoundaryKind::Finished | BoundaryKind::LocalFailure
-                    )
-                    && !skipped_regions.is_in_deleted_region(**index)
-            })
-            .map(|(index, _)| *index)
-    }
-
     /// The index of the first `AgentInvocationSettled` after `anchor` that the cursor passed,
     /// of the invocation `invocation_id`, or of any invocation without it.
     pub(in crate::durable_host::replay_state) fn settled_after(
@@ -1112,13 +1096,11 @@ pub(super) mod read_error_tests {
     use test_r::test;
 
     /// An empty durable primary oplog in memory. Its first added entry has the index 1.
-    pub(in crate::durable_host::replay_state) async fn open_primary_oplog(
-        name: &str,
-    ) -> (OwnedAgentId, Arc<dyn Oplog>) {
+    pub async fn open_primary_oplog(name: &str) -> (OwnedAgentId, Arc<dyn Oplog>) {
         let service = PrimaryOplogService::new(
             Arc::new(InMemoryIndexedStorage::new()),
             Arc::new(InMemoryBlobStorage::new()),
-            1,
+            100,
             1,
             100,
             32,
@@ -1145,10 +1127,7 @@ pub(super) mod read_error_tests {
     }
 
     /// Appends `entries` from the index 1 and commits them.
-    pub(in crate::durable_host::replay_state) async fn append(
-        oplog: &Arc<dyn Oplog>,
-        entries: Vec<OplogEntry>,
-    ) {
+    pub async fn append(oplog: &Arc<dyn Oplog>, entries: Vec<OplogEntry>) {
         futures::StreamExt::for_each(futures::stream::iter(entries), |entry| async move {
             oplog.add(entry).await.unwrap();
         })
@@ -1213,6 +1192,7 @@ pub(super) mod read_error_tests {
             OplogIndex::from_u64(7),
             &DeletedRegions::new(),
             &mut ToolAttachmentReconstruction::default(),
+            None,
         )
         .await
         .err()

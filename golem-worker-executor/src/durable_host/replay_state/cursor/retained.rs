@@ -36,28 +36,6 @@ pub(super) async fn host_internal_calls_are_replay_inert(
     Ok(abandon_if_incomplete)
 }
 
-pub(super) fn custom_subtree_entry_is_drainable(state: &CursorState, entry: &OplogEntry) -> bool {
-    let custom_root = |member| {
-        state
-            .custom_subtrees
-            .iter()
-            .find_map(|(root, members)| members.contains(&member).then_some(*root))
-    };
-    match entry {
-        OplogEntry::Start {
-            observational_owner,
-            parent_start_index,
-            ..
-        } => observational_owner
-            .and_then(custom_root)
-            .or_else(|| parent_start_index.and_then(custom_root))
-            .is_some(),
-        entry => terminal_start_index(entry)
-            .and_then(custom_root)
-            .is_some_and(|root| terminal_start_index(entry) != Some(root)),
-    }
-}
-
 impl CursorTx<'_> {
     pub(in crate::durable_host::replay_state) fn retained_claims(&mut self) -> RetainedClaims<'_> {
         RetainedClaims {
@@ -89,31 +67,9 @@ impl RetainedClaims<'_> {
         &mut self,
         root: OplogIndex,
     ) {
-        let mut members = HashSet::from([root]);
-        let adopted: Vec<OplogIndex> = self
-            .st
-            .starts
-            .retained_iter()
-            .filter_map(|(idx, retained)| {
-                let OplogEntry::Start {
-                    observational_owner,
-                    parent_start_index,
-                    ..
-                } = &retained.entry
-                else {
-                    unreachable!("only Start entries are retained");
-                };
-                // Retained entries are visited in oplog order and a parent always precedes its
-                // children, so one pass adopts whole retained chains.
-                let member = observational_owner.is_some_and(|owner| members.contains(&owner))
-                    || parent_start_index.is_some_and(|parent| members.contains(&parent));
-                member.then(|| {
-                    members.insert(*idx);
-                    *idx
-                })
-            })
-            .collect();
-        for idx in adopted {
+        self.st.mark_inert(root, root);
+        for idx in self.st.starts.retained_descendants(root) {
+            self.st.mark_inert(idx, root);
             let retained = self
                 .st
                 .starts
@@ -132,7 +88,6 @@ impl RetainedClaims<'_> {
             }
         }
         self.publish_retained_count();
-        self.st.custom_subtrees.insert(root, members);
         *self.notify_progress = true;
     }
 }
@@ -286,20 +241,16 @@ impl CursorTx<'_> {
         Ok(())
     }
 
-    /// Claims the first retained `Start` (in oplog order, outside deleted regions) whose identity
-    /// `matches_identity` accepts and — when the claim pins a request payload — whose recorded
-    /// request equals `expected_request` (the payload may need blob I/O, hence the async body).
+    /// Claims the earliest retained occurrence of either accepted identity.
     /// A claimed `Start` is registered with the resolver like any other claim; when its terminal
     /// was already committed the registration is resolved immediately, otherwise the caller
     /// awaits the terminal through the ordinary cursor drain (or gets `Incomplete` at the replay
     /// tail).
     pub(in crate::durable_host::replay_state) async fn claim_retained_start(
         &mut self,
-        matches_identity: &(dyn Fn(&OplogEntry) -> bool + Sync),
+        claim: &StartClaim,
     ) -> Result<Option<(ReplayCallHandle, Box<OplogEntry>)>, WorkerExecutorError> {
-        self.retained_claims()
-            .claim_retained_start(matches_identity)
-            .await
+        self.retained_claims().claim_retained_start(claim).await
     }
 }
 
@@ -356,10 +307,7 @@ impl RetainedClaims<'_> {
         &mut self,
         claim: &StartClaim,
     ) -> Result<Option<(ReplayCallHandle, Box<OplogEntry>)>, WorkerExecutorError> {
-        let Some((mut handle, entry)) = self
-            .claim_retained_start(&|entry| claim.matches_start_identity(entry))
-            .await?
-        else {
+        let Some((mut handle, entry)) = self.claim_retained_start(claim).await? else {
             return Ok(None);
         };
         if claim.is_reconstruction_claim() {
@@ -386,27 +334,14 @@ impl RetainedClaims<'_> {
 
     pub(super) async fn claim_retained_start(
         &mut self,
-        matches_identity: &(dyn Fn(&OplogEntry) -> bool + Sync),
+        claim: &StartClaim,
     ) -> Result<Option<(ReplayCallHandle, Box<OplogEntry>)>, WorkerExecutorError> {
-        let candidates: Vec<OplogIndex> = self
+        if let Some(idx) = self
             .st
             .starts
-            .retained_keys()
-            .copied()
-            .filter(|idx| !self.st.skipped_regions.is_in_deleted_region(*idx))
-            .collect();
-        for idx in candidates {
-            let accepted = {
-                let retained = self
-                    .st
-                    .starts
-                    .get_retained(&idx)
-                    .expect("retained Start candidates are taken from the retained map");
-                matches_identity(&retained.entry)
-            };
-            if !accepted {
-                continue;
-            }
+            .retained_candidates
+            .first(claim, OplogIndex::INITIAL)
+        {
             let retained = self
                 .st
                 .starts

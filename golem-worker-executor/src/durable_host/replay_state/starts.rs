@@ -17,6 +17,7 @@ pub(crate) struct ReplayStarts {
     entries: BTreeMap<OplogIndex, ReplayStart>,
     /// Derived index containing only the keys of `Retained` entries.
     retained_indices: BTreeSet<OplogIndex>,
+    pub retained_candidates: super::claims::Candidates,
     retained_summary: RetainedSummary,
     reconstruction_claims: Arc<ReconstructionClaimState>,
 }
@@ -28,6 +29,8 @@ pub(super) struct RetainedSummary {
     pub(super) http: usize,
     pub(super) rpc: usize,
     pub(super) entities: HashMap<OplogIndex, usize>,
+    children: HashMap<OplogIndex, BTreeSet<OplogIndex>>,
+    anchors: HashMap<OplogIndex, BTreeSet<OplogIndex>>,
 }
 
 impl RetainedSummary {
@@ -42,7 +45,21 @@ impl RetainedSummary {
         }
     }
 
-    fn add(&mut self, retained: &RetainedStart) {
+    fn add(&mut self, index: OplogIndex, retained: &RetainedStart) {
+        if let OplogEntry::Start {
+            invocation_id,
+            parent_start_index,
+            observational_owner,
+            ..
+        } = &retained.entry
+        {
+            if let Some(id) = invocation_id {
+                self.anchors.entry(id.anchor).or_default().insert(index);
+            }
+            for parent in parent_start_index.iter().chain(observational_owner) {
+                self.children.entry(*parent).or_default().insert(index);
+            }
+        }
         self.total += 1;
         if let Some(count) = self.quota_count(retained) {
             *count += 1;
@@ -52,7 +69,29 @@ impl RetainedSummary {
         }
     }
 
-    fn remove(&mut self, retained: &RetainedStart) {
+    fn remove(&mut self, index: OplogIndex, retained: &RetainedStart) {
+        let remove = |map: &mut HashMap<_, BTreeSet<_>>, key: &OplogIndex| {
+            if let Some(indices) = map.get_mut(key) {
+                indices.remove(&index);
+                if indices.is_empty() {
+                    map.remove(key);
+                }
+            }
+        };
+        if let OplogEntry::Start {
+            invocation_id,
+            parent_start_index,
+            observational_owner,
+            ..
+        } = &retained.entry
+        {
+            if let Some(id) = invocation_id {
+                remove(&mut self.anchors, &id.anchor);
+            }
+            for parent in parent_start_index.iter().chain(observational_owner) {
+                remove(&mut self.children, parent);
+            }
+        }
         self.total -= 1;
         if let Some(count) = self.quota_count(retained) {
             *count -= 1;
@@ -381,12 +420,39 @@ impl ReplayStarts {
         }
     }
 
+    pub fn retained_before(&self, anchor: OplogIndex, end: OplogIndex) -> bool {
+        self.retained_summary
+            .anchors
+            .get(&anchor)
+            .and_then(BTreeSet::first)
+            .is_some_and(|idx| *idx < end)
+    }
+
+    pub fn retained_descendants(&self, root: OplogIndex) -> BTreeSet<OplogIndex> {
+        let mut descendants = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(parent) = pending.pop() {
+            if let Some(children) = self.retained_summary.children.get(&parent) {
+                for &child in children.range(parent.next()..) {
+                    if descendants.insert(child) {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+        descendants
+    }
+
     pub(super) fn insert_retained(&mut self, index: OplogIndex, retained: RetainedStart) {
         assert!(
             !self.entries.contains_key(&index),
             "retained Start at {index} already exists"
         );
-        self.retained_summary.add(&retained);
+        self.retained_candidates.insert(
+            index,
+            super::claims::RecordedStart::of(&retained.entry).unwrap(),
+        );
+        self.retained_summary.add(index, &retained);
         self.entries
             .insert(index, ReplayStart::Retained(Box::new(retained)));
         self.retained_indices.insert(index);
@@ -399,7 +465,11 @@ impl ReplayStarts {
         let Some(ReplayStart::Retained(retained)) = self.entries.remove(index) else {
             unreachable!("retained index contains only Retained keys");
         };
-        self.retained_summary.remove(&retained);
+        self.retained_summary.remove(*index, &retained);
+        self.retained_candidates.remove(
+            *index,
+            &super::claims::RecordedStart::of(&retained.entry).unwrap(),
+        );
         Some(*retained)
     }
 
@@ -412,10 +482,14 @@ impl ReplayStarts {
             let Some(ReplayStart::Retained(retained)) = self.entries.get_mut(&index) else {
                 unreachable!("retained index contains only Retained keys");
             };
-            self.retained_summary.remove(retained);
+            self.retained_summary.remove(index, retained);
             if keep(&index, retained) {
-                self.retained_summary.add(retained);
+                self.retained_summary.add(index, retained);
             } else {
+                self.retained_candidates.remove(
+                    index,
+                    &super::claims::RecordedStart::of(&retained.entry).unwrap(),
+                );
                 self.retained_indices.remove(&index);
                 self.entries.remove(&index);
             }
@@ -424,6 +498,7 @@ impl ReplayStarts {
 
     pub(super) fn take_retained(&mut self) -> BTreeMap<OplogIndex, RetainedStart> {
         let indices = std::mem::take(&mut self.retained_indices);
+        self.retained_candidates = Default::default();
         self.retained_summary = RetainedSummary::default();
         indices
             .into_iter()
