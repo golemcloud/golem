@@ -160,6 +160,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
                         .map(|(_, marker)| SchemaValue::String((*marker).into()))
                         .collect(),
                 }),
+                oauth: None,
             },
             Vec::new(),
             &system,
@@ -175,6 +176,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
                 path: AgentSecretPath(vec!["scalar".into()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(SchemaValue::String(KEYS[1].1.into())),
+                oauth: None,
             },
             Vec::new(),
             &system,

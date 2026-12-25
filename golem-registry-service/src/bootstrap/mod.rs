@@ -43,6 +43,7 @@ use crate::repo::installation::{DbInstallationRepo, InstallationRepo};
 use crate::repo::limit::{DbLimitRepo, LimitRepo};
 use crate::repo::mcp_deployment::{DbMcpDeploymentRepo, McpDeploymentRepo};
 use crate::repo::mcp_oauth::{DbMcpOAuthGrantRepo, McpOAuthGrantRepo};
+use crate::repo::oauth_secret::{DbOAuthSecretRepo, OAuthSecretRepo};
 use crate::repo::oauth2_token::{DbOAuth2TokenRepo, OAuth2TokenRepo};
 use crate::repo::oauth2_webflow_state::{DbOAuth2WebflowStateRepo, OAuth2WebflowStateRepo};
 use crate::repo::permission_share::{DbPermissionShareRepo, PermissionShareRepo};
@@ -198,6 +199,7 @@ struct Repos {
     installation_repo: Arc<dyn InstallationRepo>,
     mcp_deployment_repo: Arc<dyn McpDeploymentRepo>,
     mcp_oauth_grant_repo: Arc<dyn McpOAuthGrantRepo>,
+    oauth_secret_repo: Arc<dyn OAuthSecretRepo>,
     oauth2_token_repo: Arc<dyn OAuth2TokenRepo>,
     oauth2_webflow_state_repo: Arc<dyn OAuth2WebflowStateRepo>,
     permission_share_repo: Arc<dyn PermissionShareRepo>,
@@ -571,6 +573,7 @@ impl Services {
 
         let agent_secret_service = Arc::new(AgentSecretService::new(
             repos.agent_secret_repo.clone(),
+            repos.oauth_secret_repo.clone(),
             environment_service.clone(),
             registry_change_notifier.clone(),
             decisions.clone(),
@@ -792,6 +795,7 @@ impl From<PostgresPool> for Repos {
         let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
         let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
         let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
+        let oauth_secret_repo = Arc::new(DbOAuthSecretRepo::new(db_pool.clone()));
         let registry_change_repo = Arc::new(DbRegistryChangeRepo::new(db_pool.clone()));
         let resource_definition_repo = Arc::new(DbResourceDefinitionRepo::logged(db_pool.clone()));
         let retry_policy_repo = Arc::new(DbRetryPolicyRepo::logged(db_pool.clone()));
@@ -819,6 +823,7 @@ impl From<PostgresPool> for Repos {
             installation_repo,
             mcp_deployment_repo,
             mcp_oauth_grant_repo,
+            oauth_secret_repo,
             oauth2_token_repo,
             oauth2_webflow_state_repo,
             permission_share_repo,

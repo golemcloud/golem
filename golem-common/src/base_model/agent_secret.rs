@@ -357,6 +357,48 @@ pub struct SecretSelector {
     pub path: String,
 }
 
+#[cfg(feature = "full")]
+impl OAuthDefinition {
+    /// The path of the secret in the same environment that holds the client secret.
+    pub fn client_secret_path(&self) -> Result<Option<CanonicalAgentSecretPath>, String> {
+        self.client_secret
+            .as_ref()
+            .map(|selector| {
+                crate::schema::config::parse_catalog_path(&selector.path)
+                    .map(CanonicalAgentSecretPath)
+            })
+            .transpose()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.authorization_server.is_empty()
+            || self.client_id.is_empty()
+            || self.resource.is_empty()
+            || self.scopes.iter().any(String::is_empty)
+        {
+            return Err("OAuth names, resource and scopes must not be empty".to_string());
+        }
+        self.client_secret_path().map(|_| ())
+    }
+
+    /// Whether consent for one definition also covers the other. The order of scopes has no
+    /// meaning.
+    pub fn is_equivalent(&self, other: &Self) -> bool {
+        let scopes = |definition: &Self| {
+            definition
+                .scopes
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        self.authorization_server == other.authorization_server
+            && self.client_id == other.client_id
+            && self.client_secret == other.client_secret
+            && self.resource == other.resource
+            && scopes(self) == scopes(other)
+    }
+}
+
 /// Accepts a missing field but not an explicit null.
 pub(crate) fn supplied_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
@@ -394,11 +436,13 @@ declare_structs! {
         pub path: AgentSecretPath,
         pub secret_type: SchemaGraph,
         pub secret_value: Option<SchemaValue>,
+        pub oauth: Option<OAuthDefinition>,
     }
 
     pub struct AgentSecretUpdate {
         pub current_revision: AgentSecretRevision,
-        pub secret_value: OptionalFieldUpdate<SchemaValue>
+        pub secret_value: OptionalFieldUpdate<SchemaValue>,
+        pub oauth: Option<OAuthDefinition>,
     }
 }
 

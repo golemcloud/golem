@@ -1699,6 +1699,9 @@ impl From<AgentSecretError> for ApiError {
             AgentSecretError::AgentSecretValueDoesNotMatchType { .. } => {
                 Self::bad_request(api::error_code::AGENT_SECRET_VALUE_TYPE_MISMATCH, error)
             }
+            AgentSecretError::InvalidOAuthSecret(_) => {
+                Self::bad_request(api::error_code::AGENT_SECRET_INVALID_OAUTH, error)
+            }
             AgentSecretError::AgentSecretNotFound(_)
             | AgentSecretError::AgentSecretByPathNotFound { .. } => {
                 Self::not_found(api::error_code::AGENT_SECRET_NOT_FOUND, error)

@@ -240,19 +240,9 @@ fn validate_entries(
                         }
                     }
                     SecretDefinition::OAuth(oauth) => {
-                        if oauth.authorization_server.is_empty()
-                            || oauth.client_id.is_empty()
-                            || oauth.resource.is_empty()
-                            || oauth.scopes.iter().any(String::is_empty)
-                        {
-                            return Err(origin
-                                .child("$oauth")
-                                .error("OAuth names, resource and scopes must not be empty"));
-                        }
-                        if let Some(selector) = &oauth.client_secret {
-                            parse_catalog_path(&selector.path)
-                                .map_err(|error| origin.child("$oauth").error(error))?;
-                        }
+                        oauth
+                            .validate()
+                            .map_err(|error| origin.child("$oauth").error(error))?;
                     }
                 }
             }

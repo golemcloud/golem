@@ -2000,6 +2000,11 @@ async fn oauth_secret_reads_carry_the_oauth_state(#[dimension(postgres_variant)]
 }
 
 #[test]
+async fn oauth_secret_service_manages_definitions(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::oauth_secret::service_manages_definitions(deps).await;
+}
+
+#[test]
 async fn oauth_secret_deleted_environment_keeps_the_grant(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {

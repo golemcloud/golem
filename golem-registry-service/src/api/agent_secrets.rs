@@ -368,6 +368,7 @@ mod tests {
                 resolved_at: Timestamp::new(0, 0).unwrap(),
                 category: None,
             })),
+            oauth: None,
         };
 
         let json = serde_json::to_value(creation).unwrap();

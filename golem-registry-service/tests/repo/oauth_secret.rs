@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Deps, NoopRegistryChangeNotifier, TestDb};
+use super::{Deps, NoopRegistryChangeNotifier, TestDb, common};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
-    CanonicalAgentSecretPath, OAuthDefinition, OAuthSecretStatus, SecretDestination,
+    AgentSecretCreation, AgentSecretId, AgentSecretOwner, AgentSecretPath, AgentSecretReadMode,
+    AgentSecretRevisionSelector, AgentSecretUpdate, CanonicalAgentSecretPath, OAuthDefinition,
+    OAuthSecretStatus, SecretDestination, SecretSelector,
 };
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
 use golem_mcp_import::oauth::AuthorizationServerMetadata;
 use golem_registry_service::repo::model::agent_secrets::{
@@ -33,9 +35,11 @@ use golem_registry_service::repo::model::oauth_secret::{
     OAuthSecretConsent, OAuthSecretGrant, OAuthSecretState, OAuthSecretToken,
 };
 use golem_registry_service::repo::registry_change::RequiresNotificationSignal;
+use golem_registry_service::services::agent_secret::{AgentSecretError, AgentSecretService};
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::model::agent_secret::AgentSecret;
+use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::repo::{Blob, SqlDateTime};
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
@@ -738,6 +742,185 @@ pub async fn secret_reads_carry_the_oauth_state(deps: &Deps) {
         assert_eq!((read.revision, &read.secret_value), (first, &access));
         assert_eq!(read.oauth.as_ref(), Some(&state));
     }
+}
+
+fn secret_service(deps: &Deps) -> AgentSecretService {
+    let decisions = match &deps.test_db {
+        TestDb::Postgres(pool) => super::test_decisions(pool.clone()),
+        TestDb::Sqlite(pool) => super::test_decisions(pool.clone()),
+    };
+    common::agent_secret_service(deps, &common::environment_service_deps(deps), decisions)
+}
+
+fn creation(path: &str, oauth: Option<OAuthDefinition>) -> AgentSecretCreation {
+    AgentSecretCreation {
+        path: AgentSecretPath(vec![path.into()]),
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: None,
+        oauth,
+    }
+}
+
+fn redefinition(secret: &AgentSecret, definition: OAuthDefinition) -> AgentSecretUpdate {
+    AgentSecretUpdate {
+        current_revision: secret.revision,
+        secret_value: OptionalFieldUpdate::NoChange,
+        oauth: Some(definition),
+    }
+}
+
+pub async fn service_manages_definitions(deps: &Deps) {
+    let mut fixture = Fixture::new(deps).await;
+    let environment = EnvironmentId(fixture.env.revision.environment_id);
+    let service = secret_service(deps);
+    let auth = AuthCtx::system();
+    let access = SchemaValue::String("mine".into());
+    let valid = || OAuthDefinition {
+        scopes: vec!["read".into(), "write".into()],
+        ..definition("client")
+    };
+
+    for invalid in [
+        AgentSecretCreation {
+            secret_value: Some(access.clone()),
+            ..creation("github", Some(valid()))
+        },
+        AgentSecretCreation {
+            secret_type: SchemaGraph::anonymous(SchemaType::bool()),
+            ..creation("github", Some(valid()))
+        },
+        creation(
+            "github",
+            Some(OAuthDefinition {
+                resource: "http://api.example.com".into(),
+                ..valid()
+            }),
+        ),
+        creation(
+            "github",
+            Some(OAuthDefinition {
+                authorization_server: "login.example.com".into(),
+                ..valid()
+            }),
+        ),
+        creation(
+            "github",
+            Some(OAuthDefinition {
+                client_secret: Some(SecretSelector {
+                    path: "not a path".into(),
+                }),
+                ..valid()
+            }),
+        ),
+    ] {
+        let error = service.create(environment, invalid, vec![], &auth).await;
+        assert!(matches!(
+            error,
+            Err(AgentSecretError::InvalidOAuthSecret(_))
+        ));
+    }
+
+    let a: SecretDestination = "https://a.example.com".parse().unwrap();
+    let b: SecretDestination = "https://b.example.com".parse().unwrap();
+    let created = service
+        .create(
+            environment,
+            creation("github", Some(valid())),
+            vec![a.clone()],
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.secret_value, None);
+    let state = created.oauth.as_ref().unwrap();
+    assert_eq!(state.status, OAuthSecretStatus::PendingConsent);
+    assert_eq!(state.definition, valid());
+
+    fixture.id = created.id.0;
+    assert!(fixture.consent("access-0", "refresh-0").await);
+    let granted = service.get(created.id, &auth).await.unwrap();
+    for secret_value in [
+        OptionalFieldUpdate::Set(access.clone()),
+        OptionalFieldUpdate::Unset,
+    ] {
+        let update = AgentSecretUpdate {
+            current_revision: granted.revision,
+            secret_value,
+            oauth: None,
+        };
+        let error = service.update(created.id, update, None, &auth).await;
+        assert!(matches!(
+            error,
+            Err(AgentSecretError::InvalidOAuthSecret(_))
+        ));
+    }
+
+    // The order of scopes has no meaning, so this must not end the grant.
+    let reordered = OAuthDefinition {
+        scopes: vec!["write".into(), "read".into()],
+        ..valid()
+    };
+    let same = service
+        .update(created.id, redefinition(&granted, reordered), None, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        (same.revision, &same.oauth),
+        (granted.revision, &granted.oauth)
+    );
+
+    let edited = service
+        .update_destinations(created.id, granted.revision, vec![b.clone()], &auth)
+        .await
+        .unwrap();
+    assert_eq!(edited.revision, granted.revision.next().unwrap());
+    assert_eq!(edited.destinations, std::slice::from_ref(&b));
+    assert_eq!(
+        edited.secret_value,
+        Some(SchemaValue::String("access-0".into()))
+    );
+    assert_eq!(edited.oauth, granted.oauth);
+
+    let insecure = OAuthDefinition {
+        resource: "http://api.example.com".into(),
+        ..valid()
+    };
+    let error = service.update(created.id, redefinition(&edited, insecure), None, &auth);
+    assert!(matches!(
+        error.await,
+        Err(AgentSecretError::InvalidOAuthSecret(_))
+    ));
+    assert_eq!(fixture.state().await.status, OAuthSecretStatus::Granted);
+
+    let redefined = service
+        .update(
+            created.id,
+            redefinition(&edited, definition("other")),
+            Some(vec![a.clone()]),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(redefined.revision, edited.revision.next().unwrap());
+    assert_eq!(redefined.destinations, [a]);
+    assert_eq!(redefined.secret_value, None);
+    let state = redefined.oauth.unwrap();
+    assert_eq!(state.status, OAuthSecretStatus::PendingConsent);
+    assert_eq!(state.definition, definition("other"));
+
+    let plain = AgentSecretCreation {
+        secret_value: Some(access),
+        ..creation("plain", None)
+    };
+    let plain = service
+        .create(environment, plain, vec![], &auth)
+        .await
+        .unwrap();
+    let error = service.update(plain.id, redefinition(&plain, valid()), None, &auth);
+    assert!(matches!(
+        error.await,
+        Err(AgentSecretError::InvalidOAuthSecret(_))
+    ));
 }
 
 pub async fn deleted_environment_keeps_the_grant(deps: &Deps) {

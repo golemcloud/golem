@@ -1084,6 +1084,11 @@ async fn oauth_secret_reads_carry_the_oauth_state(deps: &Deps) {
 }
 
 #[test]
+async fn oauth_secret_service_manages_definitions(deps: &Deps) {
+    crate::repo::oauth_secret::service_manages_definitions(deps).await;
+}
+
+#[test]
 async fn oauth_secret_deleted_environment_keeps_the_grant(deps: &Deps) {
     crate::repo::oauth_secret::deleted_environment_keeps_the_grant(deps).await;
 }

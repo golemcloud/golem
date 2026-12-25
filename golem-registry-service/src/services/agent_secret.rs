@@ -20,12 +20,14 @@ use crate::repo::model::agent_secrets::{
     AgentSecretRepoError, AgentSecretRevisionRecord,
 };
 use crate::repo::model::audit::DeletableRevisionAuditFields;
+use crate::repo::oauth_secret::OAuthSecretRepo;
 use crate::services::decision::{Decisions, environment_target};
 use golem_common::model::account::AccountEmail;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent_secret::{
     AgentSecretCreation, AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
-    AgentSecretRevisionSelector, AgentSecretUpdate, CanonicalAgentSecretPath, SecretDestination,
+    AgentSecretRevisionSelector, AgentSecretUpdate, CanonicalAgentSecretPath, OAuthDefinition,
+    SecretDestination,
 };
 use golem_common::model::application::ApplicationId;
 use golem_common::model::application::ApplicationName;
@@ -44,6 +46,7 @@ use golem_common::schema::metadata::TypeId;
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::validation::{validate_graph, validate_value};
 use golem_common::{SafeDisplay, error_forwarding};
+use golem_mcp_import::oauth;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use std::collections::HashSet;
@@ -53,6 +56,8 @@ use std::sync::Arc;
 pub enum AgentSecretError {
     #[error("Agent secret value does not match type: [{rendered_errors}]", rendered_errors = errors.join(", "))]
     AgentSecretValueDoesNotMatchType { errors: Vec<String> },
+    #[error("Invalid OAuth-backed secret: {0}")]
+    InvalidOAuthSecret(String),
     #[error("Agent secret for path {path} already exists in environment")]
     AgentSecretForPathAlreadyExists { path: CanonicalAgentSecretPath },
     #[error("Environment {0} not found")]
@@ -178,6 +183,16 @@ fn validate_agent_secret_value(
             errors: vec!["value does not conform to the declared secret type".to_string()],
         },
     )
+}
+
+fn validate_oauth_definition(definition: &OAuthDefinition) -> Result<(), AgentSecretError> {
+    definition
+        .validate()
+        .map_err(AgentSecretError::InvalidOAuthSecret)?;
+    oauth::authorization_metadata_urls(&definition.authorization_server)
+        .and_then(|_| oauth::https_url(&definition.resource))
+        .map_err(|error| AgentSecretError::InvalidOAuthSecret(error.to_string()))?;
+    Ok(())
 }
 
 fn validate_plaintext_agent_secret_type(
@@ -369,6 +384,7 @@ impl SafeDisplay for AgentSecretError {
     fn to_safe_string(&self) -> String {
         match self {
             Self::AgentSecretValueDoesNotMatchType { .. } => self.to_string(),
+            Self::InvalidOAuthSecret(_) => self.to_string(),
             Self::AgentSecretForPathAlreadyExists { .. } => self.to_string(),
             Self::ParentEnvironmentNotFound(_) => self.to_string(),
             Self::AgentSecretNotFound(_) => self.to_string(),
@@ -384,6 +400,7 @@ error_forwarding!(AgentSecretError, EnvironmentError, AgentSecretRepoError);
 
 pub struct AgentSecretService {
     agent_secret_repo: Arc<dyn AgentSecretRepo>,
+    oauth_secret_repo: Arc<dyn OAuthSecretRepo>,
     environment_service: Arc<EnvironmentService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     decisions: Decisions,
@@ -392,12 +409,14 @@ pub struct AgentSecretService {
 impl AgentSecretService {
     pub fn new(
         agent_secret_repo: Arc<dyn AgentSecretRepo>,
+        oauth_secret_repo: Arc<dyn OAuthSecretRepo>,
         environment_service: Arc<EnvironmentService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         decisions: Decisions,
     ) -> Self {
         Self {
             agent_secret_repo,
+            oauth_secret_repo,
             environment_service,
             registry_change_notifier,
             decisions,
@@ -496,21 +515,38 @@ impl AgentSecretService {
             )?;
         }
 
-        let id = AgentSecretId::new();
+        if let Some(definition) = &data.oauth {
+            if secret_value.is_some() {
+                return Err(AgentSecretError::InvalidOAuthSecret(
+                    "it gets its value by consent, so a value cannot be set".to_string(),
+                ));
+            }
+            if !matches!(
+                resolve_schema_ref(&secret_type_graph, &secret_type_graph.root),
+                SchemaType::String { .. }
+            ) {
+                return Err(AgentSecretError::InvalidOAuthSecret(
+                    "its type must be string".to_string(),
+                ));
+            }
+            validate_oauth_definition(definition)?;
+        }
 
-        let stored_agent_secret = self
-            .agent_secret_repo
-            .create(AgentSecretCreationRecord::new(
-                id,
-                environment_id,
-                AgentSecretOwner::Environment,
-                agent_secret_path.clone(),
-                secret_type_graph,
-                secret_value,
-                destinations,
-                auth.actor_account_id(),
-            ))
-            .await
+        let record = AgentSecretCreationRecord::new(
+            AgentSecretId::new(),
+            environment_id,
+            AgentSecretOwner::Environment,
+            agent_secret_path.clone(),
+            secret_type_graph,
+            secret_value,
+            destinations,
+            auth.actor_account_id(),
+        );
+        let created = match data.oauth {
+            Some(definition) => self.oauth_secret_repo.create(record, definition).await,
+            None => self.agent_secret_repo.create(record).await,
+        };
+        let stored_agent_secret = created
             .map_err(|err| match err {
                 AgentSecretRepoError::SecretViolatesUniqueness => {
                     AgentSecretError::AgentSecretForPathAlreadyExists {
@@ -546,8 +582,29 @@ impl AgentSecretService {
             return Err(AgentSecretError::ConcurrentModification);
         };
 
+        let new_definition = match (&agent_secret.oauth, update.oauth) {
+            (None, Some(_)) => {
+                return Err(AgentSecretError::InvalidOAuthSecret(
+                    "a secret with a plain value cannot become OAuth-backed; delete it and create it again"
+                        .to_string(),
+                ));
+            }
+            (Some(_), _) if !matches!(update.secret_value, OptionalFieldUpdate::NoChange) => {
+                return Err(AgentSecretError::InvalidOAuthSecret(
+                    "it gets its value by consent, so its value cannot be set or removed"
+                        .to_string(),
+                ));
+            }
+            (Some(oauth), Some(definition)) if !oauth.definition.is_equivalent(&definition) => {
+                validate_oauth_definition(&definition)?;
+                Some(definition)
+            }
+            _ => None,
+        };
+
         let destinations = destinations.map(normalize_destinations).transpose()?;
         if matches!(update.secret_value, OptionalFieldUpdate::NoChange)
+            && new_definition.is_none()
             && destinations
                 .as_ref()
                 .is_none_or(|destinations| destinations == &agent_secret.destinations)
@@ -576,10 +633,11 @@ impl AgentSecretService {
             revision.destinations = AgentSecretDestinations::Set(destinations);
         }
 
-        let stored_agent_secret = self
-            .agent_secret_repo
-            .update(revision)
-            .await
+        let updated = match new_definition {
+            Some(definition) => self.oauth_secret_repo.redefine(revision, definition).await,
+            None => self.agent_secret_repo.update(revision).await,
+        };
+        let stored_agent_secret = updated
             .map_err(|err| match err {
                 AgentSecretRepoError::ConcurrentModification => {
                     AgentSecretError::ConcurrentModification
@@ -604,6 +662,7 @@ impl AgentSecretService {
             AgentSecretUpdate {
                 current_revision,
                 secret_value: OptionalFieldUpdate::NoChange,
+                oauth: None,
             },
             Some(destinations),
             auth,

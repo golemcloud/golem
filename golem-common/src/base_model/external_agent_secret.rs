@@ -43,6 +43,7 @@ impl From<AgentSecretCreation> for DomainAgentSecretCreation {
             path: value.path,
             secret_type: value.secret_type,
             secret_value: value.secret_value.map(ExternalSchemaValue::into_inner),
+            oauth: None,
         }
     }
 }
@@ -71,6 +72,7 @@ impl From<AgentSecretUpdate> for DomainAgentSecretUpdate {
                 OptionalFieldUpdate::Unset => OptionalFieldUpdate::Unset,
                 OptionalFieldUpdate::NoChange => OptionalFieldUpdate::NoChange,
             },
+            oauth: None,
         }
     }
 }

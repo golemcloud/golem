@@ -890,6 +890,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
                 path: AgentSecretPath(path.0.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(SchemaValue::String("original".to_string())),
+                oauth: None,
             },
             vec!["HTTPS://A.EXAMPLE.COM.:443/".parse().unwrap(), a.clone()],
             &auth,
@@ -953,6 +954,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
             AgentSecretUpdate {
                 current_revision: r2.revision,
                 secret_value: OptionalFieldUpdate::Set(SchemaValue::String("rotated".to_string())),
+                oauth: None,
             },
             None,
             &auth,
@@ -966,6 +968,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
             AgentSecretUpdate {
                 current_revision: r3.revision,
                 secret_value: OptionalFieldUpdate::Set(SchemaValue::String("combined".to_string())),
+                oauth: None,
             },
             Some(vec![a.clone()]),
             &writer,
@@ -1087,7 +1090,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
         );
         assert!(matches!(service.update(id, AgentSecretUpdate {
             current_revision: AgentSecretRevision::INITIAL,
-            secret_value: OptionalFieldUpdate::Unset,
+            secret_value: OptionalFieldUpdate::Unset, oauth: None,
         }, None, &auth).await, Err(AgentSecretError::AgentSecretNotFound(found)) if found == id));
         assert!(
             matches!(service.update_destinations(id, AgentSecretRevision::INITIAL, vec![], &auth).await,
