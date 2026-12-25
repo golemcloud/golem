@@ -40,6 +40,7 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CreateStreamSessionRequest, CreateStreamSessionSuccess, DurableStreamAttachmentControlRequest,
     ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotSuccess,
+    StreamSlotReadAdmission,
 };
 use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
@@ -1030,6 +1031,20 @@ pub struct WorkerService {
     /// builds do not compile this field.
     #[cfg(test)]
     decisions: Arc<std::sync::Mutex<Vec<AuthorizationRequest>>>,
+}
+
+/// One page of a [`WorkerService::read_invocation_stream_slot`] read.
+pub struct InvocationStreamSlotRead {
+    /// The method that the invocation called. A read of another method's invocation finds
+    /// nothing.
+    pub method: String,
+    pub slot: String,
+    /// The encoded offset to read after, or empty to read from the start.
+    pub from_offset: Vec<u8>,
+    pub max_items: u32,
+    pub max_bytes: u64,
+    /// How long to wait for a new item. `0` returns the committed items at once.
+    pub wait_millis: u64,
 }
 
 pub struct PublicAgentSessionStart {
@@ -4077,6 +4092,36 @@ impl WorkerService {
             .map_err(AuthServiceError::Unauthorized)?;
 
         self.worker_client.read_stream_slot(agent_id, request).await
+    }
+
+    /// Reads one page of a stream slot of the invocation `invocation_id`, without a public
+    /// Durable Streams session. The read neither starts the agent nor changes any session. It
+    /// runs as the system and authorizes nothing, so its caller must decide the read first.
+    pub async fn read_invocation_stream_slot(
+        &self,
+        agent_id: &OwnedAgentId,
+        invocation_id: InvocationId,
+        read: InvocationStreamSlotRead,
+    ) -> WorkerResult<Option<ReadStreamSlotSuccess>> {
+        self.read_stream_slot(
+            &agent_id.agent_id,
+            ReadStreamSlotRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                environment_id: Some(agent_id.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                session: String::new(),
+                route_scope: String::new(),
+                slot: read.slot,
+                from_offset: read.from_offset,
+                max_items: read.max_items,
+                max_bytes: read.max_bytes,
+                wait_millis: read.wait_millis,
+                expected_method: read.method,
+                admission: StreamSlotReadAdmission::Invocation as i32,
+                invocation_key: Some(invocation_id.into()),
+            },
+        )
+        .await
     }
 
     pub async fn fork_stream_slot(

@@ -33,7 +33,7 @@ use golem_common::model::invocation_session_public::validate_durable_stream_sess
 use golem_common::schema::{
     AgentMethodSchema, FieldSource, OutputSchema, SchemaGraph, SchemaType, SchemaValue,
 };
-use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, schema_value};
+use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, result_value, schema_value};
 use golem_schema::schema::fingerprint::schema_fingerprint_v1;
 use golem_schema::schema::validation::{ValueError, validate_value};
 use prost::Message;
@@ -80,7 +80,9 @@ impl StreamSessionCreationAdmission {
 
 /// Domain request for reading one invocation stream slot.
 pub struct ReadStreamSlotRequest {
-    pub session: String,
+    /// The public session. Every admission requires it except [`StreamSlotReadAdmission::Invocation`],
+    /// which has none.
+    pub session: Option<String>,
     pub route_scope: String,
     pub slot: String,
     pub from_offset: Option<StreamOffset>,
@@ -98,6 +100,11 @@ pub enum StreamSlotReadAdmission {
     Head,
     WaitReady,
     Continuation(InvocationId),
+    /// A read of the stream session of the given invocation, for a caller that has no public
+    /// session. It reads the invocation's committed items from the oplog and the stream index,
+    /// and it neither checks nor changes a public session: the items of an invocation whose
+    /// public session expired stay readable, marked cancelled.
+    Invocation(InvocationId),
 }
 
 /// One domain item returned by a stream-slot read.
@@ -262,9 +269,20 @@ enum SlotSource {
 #[derive(Debug, PartialEq)]
 struct SlotSchema {
     element: SchemaType,
-    field_index: Option<usize>,
+    path: SlotPath,
     writable: bool,
     is_stream: bool,
+}
+
+/// Where a slot's value is in the persisted input or result value.
+#[derive(Debug, PartialEq)]
+enum SlotPath {
+    /// The whole value.
+    Whole,
+    /// A field of the record value.
+    Field(usize),
+    /// The `ok` case of the result value. An `err` case has no stream.
+    Ok,
 }
 
 fn append_error(error: StreamStoreError) -> WorkerExecutorError {
@@ -308,7 +326,7 @@ impl SlotSchema {
             {
                 return Ok(Some(Self {
                     element: (**element).clone(),
-                    field_index: Some(index),
+                    path: SlotPath::Field(index),
                     writable: true,
                     is_stream: true,
                 }));
@@ -323,10 +341,25 @@ impl SlotSchema {
                 ..
             } if name == "$result" => Ok(Some(Self {
                 element: (**element).clone(),
-                field_index: None,
+                path: SlotPath::Whole,
                 writable: false,
                 is_stream: true,
             })),
+            SchemaType::Result { spec, .. }
+                if name == "$result"
+                    && let Some(ok) = spec.ok.as_deref()
+                    && let SchemaType::Stream {
+                        inner: Some(element),
+                        ..
+                    } = resolve(ok)? =>
+            {
+                Ok(Some(Self {
+                    element: (**element).clone(),
+                    path: SlotPath::Ok,
+                    writable: false,
+                    is_stream: true,
+                }))
+            }
             SchemaType::Record { fields, .. } => {
                 if let Some((index, field)) = fields
                     .iter()
@@ -339,7 +372,7 @@ impl SlotSchema {
                 {
                     return Ok(Some(Self {
                         element: (**element).clone(),
-                        field_index: Some(index),
+                        path: SlotPath::Field(index),
                         writable: false,
                         is_stream: true,
                     }));
@@ -349,7 +382,7 @@ impl SlotSchema {
                 {
                     Ok(Some(Self {
                         element: (**output).clone(),
-                        field_index: None,
+                        path: SlotPath::Whole,
                         writable: false,
                         is_stream: false,
                     }))
@@ -362,7 +395,7 @@ impl SlotSchema {
             {
                 Ok(Some(Self {
                     element: (**output).clone(),
-                    field_index: None,
+                    path: SlotPath::Whole,
                     writable: false,
                     is_stream: false,
                 }))
@@ -371,24 +404,45 @@ impl SlotSchema {
         }
     }
 
-    /// Extracts this slot's canonical durable handle from a persisted value.
+    /// Extracts this slot's canonical durable handle from a persisted value, or `None` when the
+    /// value is the `err` case of a result whose `ok` case is the slot's stream.
     fn extract_handle(
         &self,
         encoded: &[u8],
         handles: &[DurableStreamHandle],
-    ) -> Result<DurableStreamHandle, WorkerExecutorError> {
+    ) -> Result<Option<DurableStreamHandle>, WorkerExecutorError> {
         let mut value = ProtoValue::decode(encoded)
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-        if let Some(index) = self.field_index {
-            let Some(schema_value::Value::RecordValue(record)) = value.value else {
-                return Err(WorkerExecutorError::runtime(
-                    "persisted slot value is not a record",
-                ));
-            };
-            value =
-                record.fields.get(index).cloned().ok_or_else(|| {
+        match self.path {
+            SlotPath::Whole => {}
+            SlotPath::Field(index) => {
+                let Some(schema_value::Value::RecordValue(record)) = value.value else {
+                    return Err(WorkerExecutorError::runtime(
+                        "persisted slot value is not a record",
+                    ));
+                };
+                value = record.fields.get(index).cloned().ok_or_else(|| {
                     WorkerExecutorError::runtime("persisted slot field is missing")
                 })?;
+            }
+            SlotPath::Ok => {
+                let Some(schema_value::Value::ResultValue(result)) = value.value else {
+                    return Err(WorkerExecutorError::runtime(
+                        "persisted slot value is not a result",
+                    ));
+                };
+                match result.result {
+                    Some(result_value::Result::Ok(ok)) => value = *ok,
+                    Some(result_value::Result::Err(_) | result_value::Result::ErrUnit(_)) => {
+                        return Ok(None);
+                    }
+                    _ => {
+                        return Err(WorkerExecutorError::runtime(
+                            "persisted slot result has no stream",
+                        ));
+                    }
+                }
+            }
         }
         let Some(schema_value::Value::StreamReference(reference)) = value.value else {
             return Err(WorkerExecutorError::runtime(
@@ -399,6 +453,7 @@ impl SlotSchema {
             .ok()
             .and_then(|index| handles.get(index))
             .cloned()
+            .map(Some)
             .ok_or_else(|| WorkerExecutorError::runtime("persisted slot has no durable handle"))
     }
 }
@@ -1027,13 +1082,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .value
             .ok_or_else(|| WorkerExecutorError::runtime("persisted invocation input is missing"))?;
             SlotSource::Stream(
-                schema.extract_handle(
-                    &input.encode_to_vec(),
-                    &mappings
-                        .into_iter()
-                        .map(|mapping| mapping.handle)
-                        .collect::<Vec<_>>(),
-                )?,
+                schema
+                    .extract_handle(
+                        &input.encode_to_vec(),
+                        &mappings
+                            .into_iter()
+                            .map(|mapping| mapping.handle)
+                            .collect::<Vec<_>>(),
+                    )?
+                    .ok_or_else(|| WorkerExecutorError::runtime("an input slot has no stream"))?,
             )
         } else if let Some(result_index) = content_status.invocation_result {
             let result = self
@@ -1055,15 +1112,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .materialize_bindings(&result.stream_bindings)
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-                SlotSource::Stream(
-                    schema.extract_handle(
-                        &result.value,
-                        &mappings
-                            .into_iter()
-                            .map(|mapping| mapping.handle)
-                            .collect::<Vec<_>>(),
-                    )?,
-                )
+                // A result that is the `err` case has no stream, so the slot names nothing.
+                let Some(handle) = schema.extract_handle(
+                    &result.value,
+                    &mappings
+                        .into_iter()
+                        .map(|mapping| mapping.handle)
+                        .collect::<Vec<_>>(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                SlotSource::Stream(handle)
             } else {
                 SlotSource::Value {
                     encoded: result.value,
@@ -1258,14 +1318,32 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// Reads data and metadata from a slot resolved against the session's pinned schema.
+    ///
+    /// The `$result` slot of a `result<stream, E>` output is the stream in its `ok` case. When the
+    /// invocation returns the `err` case, the slot names nothing and the read is not found.
     pub async fn read_stream_slot(
         self: &Arc<Self>,
         request: ReadStreamSlotRequest,
     ) -> Result<Option<ReadStreamSlotResult>, DurableStreamRemoteError<WorkerExecutorError>> {
-        golem_common::model::durable_stream::validate_durable_stream_route_scope(
-            &request.route_scope,
-        )
-        .map_err(WorkerExecutorError::invalid_request)?;
+        let invocation_read = matches!(request.admission, StreamSlotReadAdmission::Invocation(_));
+        let session = match (request.session.as_deref(), invocation_read) {
+            (None, true) => "",
+            (Some(session), false) => {
+                golem_common::model::durable_stream::validate_durable_stream_route_scope(
+                    &request.route_scope,
+                )
+                .map_err(WorkerExecutorError::invalid_request)?;
+                validate_durable_stream_session_id(session)
+                    .map_err(WorkerExecutorError::invalid_request)?;
+                session
+            }
+            _ => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "an invocation stream read has no session, and every other read requires one",
+                )
+                .into());
+            }
+        };
         let requested_wait_millis = request.wait_millis;
         let touching = matches!(
             &request.admission,
@@ -1281,8 +1359,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let producer = self.load_durable_stream_producer().await.map_err(|error| {
             DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
         })?;
-        validate_durable_stream_session_id(&request.session)
-            .map_err(WorkerExecutorError::invalid_request)?;
         // A head read is the lookup that runs before the caller's access decision, so it changes
         // nothing: it treats a due session as absent and leaves the expiry to the scheduler or
         // to a decided operation. A touching read commits a due expiry only once the session
@@ -1291,7 +1367,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if matches!(request.admission, StreamSlotReadAdmission::WaitReady) {
             self.expire_public_stream_session_if_due(
                 &request.route_scope,
-                &request.session,
+                session,
                 &request.expected_method,
             )
             .await?;
@@ -1303,7 +1379,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let Some(binding) = self
                     .resolve_public_stream_session_binding(
                         &request.route_scope,
-                        &request.session,
+                        session,
                         &request.expected_method,
                     )
                     .await?
@@ -1328,14 +1404,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if touching && due {
                     self.expire_public_stream_session_if_due(
                         &request.route_scope,
-                        &request.session,
+                        session,
                         &request.expected_method,
                     )
                     .await?;
                     match self
                         .resolve_public_stream_session_binding(
                             &request.route_scope,
-                            &request.session,
+                            session,
                             &request.expected_method,
                         )
                         .await?
@@ -1353,13 +1429,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let Some(status) = self.durable_stream_session_status(invocation_key).await? else {
                     return Ok(None);
                 };
-                if status.public_session_id.as_deref() != Some(&request.session)
+                if status.public_session_id.as_deref() != Some(session)
                     || status.route_scope.as_deref() != Some(&request.route_scope)
                 {
                     return Ok(None);
                 }
                 PublicStreamSessionBinding {
                     route_scope: request.route_scope.clone(),
+                    invocation_key: *invocation_key,
+                    expiry_policy: status.expiry_policy,
+                    expiry_deadline_millis: status.expiry_deadline_millis,
+                }
+            }
+            // The invocation names its stream session directly. The read neither resolves nor
+            // checks a public session, and it skips the public-session admission after the read,
+            // so it changes no session expiry and creates no attachment.
+            StreamSlotReadAdmission::Invocation(invocation_key) => {
+                let Some(status) = self.durable_stream_session_status(invocation_key).await? else {
+                    return Ok(None);
+                };
+                PublicStreamSessionBinding {
+                    route_scope: String::new(),
                     invocation_key: *invocation_key,
                     expiry_policy: status.expiry_policy,
                     expiry_deadline_millis: status.expiry_deadline_millis,
@@ -1598,16 +1688,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         producer.ensure_healthy().map_err(|error| {
             DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
         })?;
-        if !matches!(request.admission, StreamSlotReadAdmission::Continuation(_)) {
+        if !matches!(
+            request.admission,
+            StreamSlotReadAdmission::Continuation(_) | StreamSlotReadAdmission::Invocation(_)
+        ) {
             let refresh = touching && (!response.tombstoned || request.slot.is_empty());
             let Some(admitted) = self
-                .admit_public_stream_read(
-                    &producer,
-                    request.session.clone(),
-                    binding,
-                    refresh,
-                    !head,
-                )
+                .admit_public_stream_read(&producer, session.to_owned(), binding, refresh, !head)
                 .await?
             else {
                 return Ok(None);
@@ -2131,7 +2218,7 @@ fn queued_slot_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::schema::{InputSchema, NamedField, NamedFieldType};
+    use golem_common::schema::{InputSchema, NamedField, NamedFieldType, ResultSpec};
     use test_r::test;
     use uuid::Uuid;
 
@@ -2226,7 +2313,7 @@ mod tests {
             SlotSchema::lookup(&graph, &method, "input").unwrap(),
             Some(SlotSchema {
                 element: SchemaType::string(),
-                field_index: Some(1),
+                path: SlotPath::Field(1),
                 writable: true,
                 is_stream: true
             })
@@ -2235,7 +2322,7 @@ mod tests {
             SlotSchema::lookup(&graph, &method, "bytes").unwrap(),
             Some(SlotSchema {
                 element: SchemaType::u8(),
-                field_index: Some(1),
+                path: SlotPath::Field(1),
                 writable: false,
                 is_stream: true
             })
@@ -2248,7 +2335,7 @@ mod tests {
             SlotSchema::lookup(&graph, &method, "bytes").unwrap(),
             Some(SlotSchema {
                 element: SchemaType::u8(),
-                field_index: Some(1),
+                path: SlotPath::Field(1),
                 writable: false,
                 is_stream: true
             })
@@ -2263,10 +2350,32 @@ mod tests {
             SlotSchema::lookup(&graph, &method, "$result").unwrap(),
             Some(SlotSchema {
                 element: SchemaType::u64(),
-                field_index: None,
+                path: SlotPath::Whole,
                 writable: false,
                 is_stream: false
             })
+        );
+        method.output_schema = OutputSchema::Single(Box::new(SchemaType::result(ResultSpec {
+            ok: Some(Box::new(SchemaType::stream(Some(SchemaType::string())))),
+            err: Some(Box::new(SchemaType::string())),
+        })));
+        assert_eq!(
+            SlotSchema::lookup(&graph, &method, "$result").unwrap(),
+            Some(SlotSchema {
+                element: SchemaType::string(),
+                path: SlotPath::Ok,
+                writable: false,
+                is_stream: true
+            })
+        );
+        method.output_schema = OutputSchema::Single(Box::new(SchemaType::result(ResultSpec {
+            ok: Some(Box::new(SchemaType::u64())),
+            err: Some(Box::new(SchemaType::stream(Some(SchemaType::u8())))),
+        })));
+        assert_eq!(
+            SlotSchema::lookup(&graph, &method, "$result").unwrap(),
+            None,
+            "a stream in the `err` case is no slot"
         );
         method.output_schema =
             OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::u8()))));
@@ -2274,7 +2383,7 @@ mod tests {
             SlotSchema::lookup(&graph, &method, "$result").unwrap(),
             Some(SlotSchema {
                 element: SchemaType::u8(),
-                field_index: None,
+                path: SlotPath::Whole,
                 writable: false,
                 is_stream: true
             })
@@ -2322,34 +2431,71 @@ mod tests {
         assert_eq!(
             SlotSchema {
                 element: SchemaType::u8(),
-                field_index: Some(0),
+                path: SlotPath::Field(0),
                 writable: false,
                 is_stream: true
             }
             .extract_handle(&record.encode_to_vec(), &[first.clone(), second.clone()])
             .unwrap(),
-            second
+            Some(second.clone())
         );
         assert_eq!(
             SlotSchema {
                 element: SchemaType::u8(),
-                field_index: None,
+                path: SlotPath::Whole,
                 writable: false,
                 is_stream: true
             }
             .extract_handle(&reference.encode_to_vec(), &[first.clone(), second.clone()])
             .unwrap(),
-            second
+            Some(second.clone())
         );
         assert!(
             SlotSchema {
                 element: SchemaType::u8(),
-                field_index: Some(0),
+                path: SlotPath::Field(0),
                 writable: false,
                 is_stream: true
             }
-            .extract_handle(&record.encode_to_vec(), &[first])
+            .extract_handle(&record.encode_to_vec(), std::slice::from_ref(&first))
             .is_err()
+        );
+        let result = |result| ProtoValue {
+            value: Some(schema_value::Value::ResultValue(Box::new(
+                golem_schema::proto::golem::schema::ResultValue {
+                    result: Some(result),
+                },
+            ))),
+        };
+        let ok_slot = SlotSchema {
+            element: SchemaType::u8(),
+            path: SlotPath::Ok,
+            writable: false,
+            is_stream: true,
+        };
+        assert_eq!(
+            ok_slot
+                .extract_handle(
+                    &result(result_value::Result::Ok(Box::new(reference.clone()))).encode_to_vec(),
+                    &[first.clone(), second.clone()]
+                )
+                .unwrap(),
+            Some(second)
+        );
+        assert_eq!(
+            ok_slot
+                .extract_handle(
+                    &result(result_value::Result::Err(Box::new(reference.clone()))).encode_to_vec(),
+                    std::slice::from_ref(&first)
+                )
+                .unwrap(),
+            None,
+            "an `err` case has no stream, even when it holds a stream reference"
+        );
+        assert!(
+            ok_slot
+                .extract_handle(&reference.encode_to_vec(), &[first])
+                .is_err()
         );
     }
 }

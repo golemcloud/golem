@@ -81,8 +81,63 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
                     .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?,
             )
         };
+        let admission = match proto::StreamSlotReadAdmission::try_from(request.admission) {
+            Ok(proto::StreamSlotReadAdmission::TouchingOriginGet) => {
+                worker::StreamSlotReadAdmission::TouchingOriginGet(
+                    request
+                        .invocation_key
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "a touching stream read requires an invocation key",
+                            )
+                        })?
+                        .into(),
+                )
+            }
+            Ok(proto::StreamSlotReadAdmission::Head) if request.invocation_key.is_none() => {
+                worker::StreamSlotReadAdmission::Head
+            }
+            Ok(proto::StreamSlotReadAdmission::WaitReady) if request.invocation_key.is_none() => {
+                worker::StreamSlotReadAdmission::WaitReady
+            }
+            Ok(proto::StreamSlotReadAdmission::Continuation) => {
+                worker::StreamSlotReadAdmission::Continuation(
+                    request
+                        .invocation_key
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "stream read continuation requires an invocation key",
+                            )
+                        })?
+                        .into(),
+                )
+            }
+            Ok(proto::StreamSlotReadAdmission::Invocation)
+                if request.session.is_empty() && request.route_scope.is_empty() =>
+            {
+                worker::StreamSlotReadAdmission::Invocation(
+                    request
+                        .invocation_key
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "an invocation stream read requires an invocation key",
+                            )
+                        })?
+                        .into(),
+                )
+            }
+            _ => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "invalid stream read admission",
+                ));
+            }
+        };
+        let session = match admission {
+            worker::StreamSlotReadAdmission::Invocation(_) => None,
+            _ => Some(request.session),
+        };
         Ok(Self {
-            session: request.session,
+            session,
             route_scope: request.route_scope,
             slot: request.slot,
             from_offset,
@@ -90,45 +145,7 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
             max_bytes: request.max_bytes,
             wait_millis: request.wait_millis,
             expected_method: request.expected_method,
-            admission: match proto::StreamSlotReadAdmission::try_from(request.admission) {
-                Ok(proto::StreamSlotReadAdmission::TouchingOriginGet) => {
-                    worker::StreamSlotReadAdmission::TouchingOriginGet(
-                        request
-                            .invocation_key
-                            .ok_or_else(|| {
-                                WorkerExecutorError::invalid_request(
-                                    "a touching stream read requires an invocation key",
-                                )
-                            })?
-                            .into(),
-                    )
-                }
-                Ok(proto::StreamSlotReadAdmission::Head) if request.invocation_key.is_none() => {
-                    worker::StreamSlotReadAdmission::Head
-                }
-                Ok(proto::StreamSlotReadAdmission::WaitReady)
-                    if request.invocation_key.is_none() =>
-                {
-                    worker::StreamSlotReadAdmission::WaitReady
-                }
-                Ok(proto::StreamSlotReadAdmission::Continuation) => {
-                    worker::StreamSlotReadAdmission::Continuation(
-                        request
-                            .invocation_key
-                            .ok_or_else(|| {
-                                WorkerExecutorError::invalid_request(
-                                    "stream read continuation requires an invocation key",
-                                )
-                            })?
-                            .into(),
-                    )
-                }
-                _ => {
-                    return Err(WorkerExecutorError::invalid_request(
-                        "invalid stream read admission",
-                    ));
-                }
-            },
+            admission,
         })
     }
 }
@@ -525,7 +542,7 @@ mod tests {
         };
         let domain = worker::ReadStreamSlotRequest::try_from(request.clone()).unwrap();
         assert_eq!(domain.from_offset, Some(offset));
-        assert_eq!(domain.session, "session-1");
+        assert_eq!(domain.session.as_deref(), Some("session-1"));
         assert_eq!(domain.route_scope, request.route_scope);
         assert_eq!(domain.slot, "input");
         assert_eq!(domain.expected_method, "run");
@@ -571,10 +588,44 @@ mod tests {
         assert!(
             worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
                 invocation_key: Some(key.0.into()),
-                ..request
+                ..request.clone()
             })
             .is_err()
         );
+
+        // An invocation read names its invocation and carries no session and no route scope.
+        let invocation_read = proto::ReadStreamSlotRequest {
+            admission: proto::StreamSlotReadAdmission::Invocation as i32,
+            session: String::new(),
+            route_scope: String::new(),
+            invocation_key: Some(key.0.into()),
+            ..request
+        };
+        let domain = worker::ReadStreamSlotRequest::try_from(invocation_read.clone()).unwrap();
+        assert!(matches!(
+            domain.admission,
+            worker::StreamSlotReadAdmission::Invocation(read) if read == key
+        ));
+        assert_eq!(domain.session, None);
+        for invalid in [
+            proto::ReadStreamSlotRequest {
+                invocation_key: None,
+                ..invocation_read.clone()
+            },
+            proto::ReadStreamSlotRequest {
+                session: "session-1".into(),
+                ..invocation_read.clone()
+            },
+            proto::ReadStreamSlotRequest {
+                route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+                ..invocation_read
+            },
+        ] {
+            assert!(
+                worker::ReadStreamSlotRequest::try_from(invalid).is_err(),
+                "an invocation read without a key, or with a session or route scope, is invalid"
+            );
+        }
     }
 
     #[test]
