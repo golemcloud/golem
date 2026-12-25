@@ -33,6 +33,8 @@ use crate::service::worker::{
 };
 use test_r::{test, timeout as test_timeout};
 
+mod connection;
+
 type ResponseSender = mpsc::Sender<Result<InvocationResponse, Status>>;
 
 enum Call {

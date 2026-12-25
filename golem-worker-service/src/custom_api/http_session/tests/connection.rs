@@ -1,0 +1,292 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Sessions of a client connection: the loss of the connection never cancels the invocation.
+
+use super::*;
+use test_r::test;
+
+const SECOND_INPUT: u64 = 2;
+
+fn connect(h: &Harness, start: InvocationStart) -> HttpSession {
+    HttpSession::run(
+        SessionOwner::Connection,
+        start,
+        h.transport.clone(),
+        limits(),
+    )
+    .unwrap()
+}
+
+fn item(value: u32) -> SchemaValue {
+    SchemaValue {
+        value: Some(schema_value::Value::U8Value(value)),
+    }
+}
+
+async fn request(tail: &mut InvocationRequestStream) -> invocation_request::Request {
+    input(
+        timeout(Duration::from_secs(1), tail.next())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+}
+
+/// The stream, sequence and value of an input item.
+async fn sent_item(tail: &mut InvocationRequestStream) -> (u64, u64, SchemaValue) {
+    let invocation_request::Request::InputItem(item) = request(tail).await else {
+        panic!("expected an input item")
+    };
+    let Some(input_stream_item::Payload::Value(value)) = item.payload else {
+        panic!("expected a value")
+    };
+    (item.transport_stream_id, item.sequence, value)
+}
+
+/// The stream, sequence and terminal of an input end.
+async fn sent_end(tail: &mut InvocationRequestStream) -> (u64, u64, StreamTerminal) {
+    let invocation_request::Request::StreamEnd(end) = request(tail).await else {
+        panic!("expected a stream end")
+    };
+    assert_eq!(end.direction(), StreamDirection::Input);
+    (
+        end.transport_stream_id,
+        end.producer_sequence,
+        end.outcome.unwrap().try_into().unwrap(),
+    )
+}
+
+async fn assert_detached(h: &mut Harness, tail: &mut InvocationRequestStream) {
+    assert!(
+        timeout(Duration::from_secs(1), tail.next())
+            .await
+            .unwrap()
+            .is_none(),
+        "the session sends nothing more and closes its request stream"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        h.cleanups.try_recv().is_err(),
+        "the invocation is not cancelled"
+    );
+}
+
+fn edit_accepted(
+    mut response: InvocationResponse,
+    edit: impl FnOnce(&mut InvocationAccepted),
+) -> InvocationResponse {
+    let Some(invocation_response::Response::Accepted(accepted)) = response.response.as_mut() else {
+        unreachable!()
+    };
+    edit(accepted);
+    response
+}
+
+fn queued(accepted: InvocationResponse) -> InvocationResponse {
+    edit_accepted(accepted, |accepted| {
+        accepted.component_revision = None;
+        accepted.stream_mappings.clear();
+    })
+}
+
+fn ready(accepted: InvocationResponse) -> InvocationResponse {
+    let Some(invocation_response::Response::Accepted(accepted)) = accepted.response else {
+        unreachable!()
+    };
+    response(invocation_response::Response::Ready(accepted))
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_lost_connection_delivers_its_items_then_interrupts_the_input_and_detaches() {
+    let mut h = harness(1);
+    let mut session = connect(&h, start());
+    let Call::Start(_, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::Accepted(_)
+    ));
+    send(&h.response_txs[0], stream_result()).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::Result(_)
+    ));
+    session
+        .input
+        .send_item(INPUT_STREAM_ID, item(7))
+        .await
+        .unwrap();
+    drop(session);
+
+    assert_eq!(sent_item(&mut tail).await, (INPUT_STREAM_ID, 0, item(7)));
+    // Output that nobody receives does not hold back the end of the input.
+    for sequence in 0..4 {
+        send(&h.response_txs[0], output_bytes(sequence, b"late", 1)).await;
+    }
+    send(&h.response_txs[0], ack(0, 1)).await;
+    let (stream, sequence, terminal) = sent_end(&mut tail).await;
+    assert_eq!((stream, sequence), (INPUT_STREAM_ID, 1));
+    assert!(matches!(
+        terminal,
+        StreamTerminal::Failed(StreamError::Interrupted(_))
+    ));
+    send(&h.response_txs[0], ack(1, 1)).await;
+    assert_detached(&mut h, &mut tail).await;
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_finished_input_stays_finished_when_the_connection_goes() {
+    let mut h = harness(1);
+    let mut session = connect(&h, start());
+    let Call::Start(_, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    event(&mut session).await;
+    session.input.finish_stream(INPUT_STREAM_ID).await.unwrap();
+    drop(session);
+
+    let (_, sequence, terminal) = sent_end(&mut tail).await;
+    assert_eq!(sequence, 0);
+    assert!(matches!(terminal, StreamTerminal::Finished));
+    send(&h.response_txs[0], ack(0, 1)).await;
+    assert_detached(&mut h, &mut tail).await;
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_resume_replays_only_the_unacknowledged_items_of_each_input() {
+    let two_inputs = |accepted: &mut InvocationAccepted| {
+        let mut second = mapping(None);
+        second.transport_stream_id = SECOND_INPUT;
+        second.handle.as_mut().unwrap().stream_id = Some(uuid(102));
+        accepted.stream_mappings.push(second);
+    };
+    let mut two_input_start = start();
+    two_input_start.input = Some(SchemaValue {
+        value: Some(schema_value::Value::ListValue(ListValue {
+            elements: vec![stream_value(INPUT_STREAM_ID), stream_value(SECOND_INPUT)],
+        })),
+    });
+    let mut h = harness(2);
+    let mut session = connect(&h, two_input_start);
+    let Call::Start(_, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(
+        &h.response_txs[0],
+        edit_accepted(accepted(1, None), two_inputs),
+    )
+    .await;
+    event(&mut session).await;
+    for (stream, value) in [
+        (INPUT_STREAM_ID, 1),
+        (SECOND_INPUT, 2),
+        (INPUT_STREAM_ID, 3),
+    ] {
+        session.input.send_item(stream, item(value)).await.unwrap();
+        sent_item(&mut tail).await;
+    }
+
+    // The executor persisted the first item of the first input; every acknowledgement was lost.
+    drop(h.response_txs.remove(0));
+    let Call::Resume(resume, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(
+        &h.response_txs[0],
+        edit_accepted(resumed_accepted(&resume, Some(0)), two_inputs),
+    )
+    .await;
+    let mut replayed = [sent_item(&mut tail).await, sent_item(&mut tail).await];
+    replayed.sort_by_key(|(stream, sequence, _)| (*stream, *sequence));
+    assert_eq!(
+        replayed,
+        [(INPUT_STREAM_ID, 1, item(3)), (SECOND_INPUT, 0, item(2))]
+    );
+    assert!(
+        timeout(Duration::from_millis(50), tail.next())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_queued_session_resumes_and_becomes_ready() {
+    let mut h = harness(2);
+    let mut session = connect(&h, start());
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], queued(accepted(1, None))).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::QueuedAccepted(_)
+    ));
+    drop(h.response_txs.remove(0));
+
+    let Call::Resume(resume, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    assert_eq!(resume.expected_epoch, 1);
+    send(&h.response_txs[0], queued(resumed_accepted(&resume, None))).await;
+    send(&h.response_txs[0], ready(resumed_accepted(&resume, None))).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::Accepted(_)
+    ));
+    session
+        .input
+        .send_item(INPUT_STREAM_ID, item(9))
+        .await
+        .unwrap();
+    assert_eq!(sent_item(&mut tail).await, (INPUT_STREAM_ID, 0, item(9)));
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_connection_outlives_more_executor_losses_than_one_exchange_may() {
+    let losses = limits().max_resume_attempts + 2;
+    let mut h = harness(losses + 1);
+    let mut session = connect(&h, start());
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    event(&mut session).await;
+    for _ in 0..losses {
+        drop(h.response_txs.remove(0));
+        let Call::Resume(resume, mut tail) = call(&mut h.calls).await else {
+            panic!()
+        };
+        send(&h.response_txs[0], resumed_accepted(&resume, None)).await;
+        // The session is attached again when the executor receives a new item.
+        let sequence = resume.expected_epoch - 1;
+        session
+            .input
+            .send_item(INPUT_STREAM_ID, item(1))
+            .await
+            .unwrap();
+        for replayed in 0..=sequence {
+            assert_eq!(sent_item(&mut tail).await.1, replayed);
+        }
+    }
+    assert!(session.events.failure().is_none());
+}

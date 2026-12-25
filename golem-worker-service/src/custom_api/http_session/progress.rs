@@ -18,6 +18,7 @@ use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
+use tracing::debug;
 
 use super::driver::{output_cancel_request, request_end_sequence, uuid_pair};
 use super::{HttpSessionError, HttpSessionLimits};
@@ -234,6 +235,13 @@ impl InputStreams {
         self.0.values().all(|input| input.terminal)
     }
 
+    /// Whether every input has ended and the executor has acknowledged all of it.
+    pub(super) fn all_settled(&self) -> bool {
+        self.0
+            .values()
+            .all(|input| input.terminal && input.retained.is_empty())
+    }
+
     fn retained_frames(&self) -> usize {
         self.0.values().map(|input| input.retained.len()).sum()
     }
@@ -373,4 +381,23 @@ pub(super) struct RecoveryProgress {
     /// The executor may commit this attempt before its acceptance reaches us. Transport loss is
     /// therefore ambiguous: replay the exact request until an acceptance or definite rejection.
     pub(super) pending: Option<ResumeAttach>,
+}
+
+impl RecoveryProgress {
+    /// Ends the recovery, if one runs, because the executor accepted the attachment.
+    pub(super) fn finish(&mut self) {
+        if self.deadline.take().is_none() {
+            return;
+        }
+        self.pending = None;
+        crate::metrics::record_http_session_reattach_outcome(
+            "accepted",
+            self.started.take().unwrap_or_else(Instant::now).elapsed(),
+        );
+        debug!(
+            attempts = self.attempts,
+            outcome = "accepted",
+            "HTTP session reattach finished"
+        );
+    }
 }

@@ -35,12 +35,13 @@ use tracing::debug;
 
 use super::progress::{Command, InputProgress, InputStreams, OutputProgress, RecoveryProgress};
 use super::transport::SessionTransport;
-use super::{HttpSessionError, HttpSessionEvent, HttpSessionLimits, SessionOutput};
+use super::{HttpSessionError, HttpSessionEvent, HttpSessionLimits, SessionOutput, SessionOwner};
 use crate::service::worker::{
     CallWorkerExecutorError, InvocationRequestStream, InvocationResponseStream, WorkerServiceError,
 };
 
 pub(super) async fn run_session(
+    owner: SessionOwner,
     start: InvocationStart,
     transport: Arc<dyn SessionTransport>,
     limits: HttpSessionLimits,
@@ -68,6 +69,8 @@ pub(super) async fn run_session(
         let tail: InvocationRequestStream =
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(request_rx));
         let first_request;
+        // Each resume that the executor accepts raises the attachment epoch by one.
+        let mut epoch_step = u64::from(!first);
         let call = if first {
             first = false;
             first_request = InvocationRequest {
@@ -83,7 +86,10 @@ pub(super) async fn run_session(
                 .deadline
                 .get_or_insert_with(|| Instant::now() + limits.retry_deadline);
             let started = *recovery.started.get_or_insert_with(Instant::now);
-            if recovery.attempts >= limits.max_resume_attempts || Instant::now() >= deadline {
+            // A connection can outlive many executors, so only the deadline bounds its recovery.
+            let attempts_exhausted =
+                owner == SessionOwner::Exchange && recovery.attempts >= limits.max_resume_attempts;
+            if attempts_exhausted || Instant::now() >= deadline {
                 crate::metrics::record_http_session_reattach_outcome(
                     "exhausted",
                     started.elapsed(),
@@ -253,10 +259,29 @@ pub(super) async fn run_session(
                 HttpSessionEvent::QueuedAccepted(current.clone()),
             )
             .await
+                && owner == SessionOwner::Exchange
             {
                 cancelled.cancel();
                 return;
             }
+        }
+        if owner == SessionOwner::Connection && current.component_revision.is_none() {
+            // The executor keeps a queued session, so the connection can resume it.
+            if accepted
+                .as_ref()
+                .is_some_and(|expected| !continues(expected, &current, epoch_step))
+            {
+                crate::metrics::record_http_session_stale_fencing();
+                send_error(
+                    &events,
+                    HttpSessionError::Protocol("resume acceptance identity changed".into()),
+                )
+                .await;
+                return;
+            }
+            recovery.finish();
+            accepted = Some(current.clone());
+            epoch_step = 0;
         }
         while current.component_revision.is_none() {
             let response = tokio::select! {
@@ -264,6 +289,9 @@ pub(super) async fn run_session(
                 response = responses.next() => response,
             };
             let Some(Ok(response)) = response else {
+                if owner == SessionOwner::Connection {
+                    continue 'attempts;
+                }
                 send_error(&events, HttpSessionError::TransportUnavailable).await;
                 return;
             };
@@ -273,19 +301,22 @@ pub(super) async fn run_session(
             }
             match response.response {
                 Some(invocation_response::Response::Ready(ready)) => current = ready,
+                Some(invocation_response::Response::AttachmentRevoked(_))
+                    if owner == SessionOwner::Connection =>
+                {
+                    continue 'attempts;
+                }
                 _ => {
                     send_error(&events, HttpSessionError::Rejected).await;
                     return;
                 }
             }
         }
+        let was_ready = accepted
+            .as_ref()
+            .is_some_and(|accepted| accepted.component_revision.is_some());
         if let Some(expected) = accepted.as_ref() {
-            if current.agent_id != expected.agent_id
-                || current.component_revision != expected.component_revision
-                || current.callee_fingerprint != expected.callee_fingerprint
-                || current.attachment_id != expected.attachment_id
-                || current.epoch != expected.epoch + 1
-            {
+            if !continues(expected, &current, epoch_step) {
                 crate::metrics::record_http_session_stale_fencing();
                 send_error(
                     &events,
@@ -303,7 +334,8 @@ pub(super) async fn run_session(
             )
             .await;
             return;
-        } else {
+        }
+        if !was_ready {
             match accepted_identity(&current) {
                 Ok(identity) => {
                     let _ = cleanup_identity.set(identity);
@@ -319,26 +351,12 @@ pub(super) async fn run_session(
                 HttpSessionEvent::Accepted(current.clone()),
             )
             .await
+                && owner == SessionOwner::Exchange
             {
                 cancelled.cancel();
             }
         }
-        if recovery.deadline.take().is_some() {
-            recovery.pending = None;
-            crate::metrics::record_http_session_reattach_outcome(
-                "accepted",
-                recovery
-                    .started
-                    .take()
-                    .unwrap_or_else(Instant::now)
-                    .elapsed(),
-            );
-            debug!(
-                attempts = recovery.attempts,
-                outcome = "accepted",
-                "HTTP session reattach finished"
-            );
-        }
+        recovery.finish();
         // A resumed attachment may have persisted frames whose acknowledgements were lost.
         if let Err(error) = inputs.attach(&current) {
             send_error(&events, error).await;
@@ -383,6 +401,16 @@ pub(super) async fn run_session(
         }
 
         loop {
+            // A connection that is gone has no more items once its queued commands are sent. Its
+            // open inputs then end, and the session detaches when the executor has it all.
+            if owner == SessionOwner::Connection && events.sender.is_closed() && !commands_open {
+                for (_, input) in inputs.iter_mut() {
+                    input.disposal_pending = !input.terminal;
+                }
+                if inputs.all_settled() {
+                    return;
+                }
+            }
             // The executor may close its request side before delivering its final responses.
             // Keep draining them; only response loss requires another attachment.
             let disposals = inputs
@@ -415,13 +443,18 @@ pub(super) async fn run_session(
                 }
             }
             let can_read_input = inputs.can_read(&limits) || inputs.all_terminal();
+            // Nobody receives the events of a connection that is gone, so they are discarded.
+            let discard_events = owner == SessionOwner::Connection && events.sender.is_closed();
             tokio::select! {
+                _ = events.closed(), if owner == SessionOwner::Connection && !discard_events => {
+                    continue;
+                }
                 _ = async {
                     tokio::select! {
                         _ = cancelled.cancelled() => {},
                         _ = events.closed() => { cancelled.cancel(); },
                     }
-                } => {
+                }, if owner == SessionOwner::Exchange => {
                     commands.close();
                     controls.close();
                     cancel_and_drain(
@@ -431,10 +464,14 @@ pub(super) async fn run_session(
                     return;
                 }
                 response = async {
-                    let permit = match events.sender.clone().reserve_owned().await {
-                        Ok(permit) => permit,
-                        // Owner drop must go through the cancellation branch, not detach.
-                        Err(_) => std::future::pending().await,
+                    let permit = if discard_events {
+                        None
+                    } else {
+                        match events.sender.clone().reserve_owned().await {
+                            Ok(permit) => Some(permit),
+                            // Owner drop must go through its own branch, not detach.
+                            Err(_) => std::future::pending().await,
+                        }
                     };
                     (permit, responses.next().await)
                 } => {
@@ -470,7 +507,7 @@ pub(super) async fn run_session(
                             if output.pending_disposals.contains(&item.transport_stream_id) {
                                 continue;
                             }
-                            permit.send(HttpSessionEvent::OutputItem(item));
+                            deliver(permit, HttpSessionEvent::OutputItem(item));
                         }
                         invocation_response::Response::StreamEnd(end) => {
                             match end.direction() {
@@ -505,7 +542,7 @@ pub(super) async fn run_session(
                                     return;
                                 }
                             }
-                            permit.send(HttpSessionEvent::StreamEnd(Box::new(end)));
+                            deliver(permit, HttpSessionEvent::StreamEnd(Box::new(end)));
                         }
                         invocation_response::Response::Result(result) => {
                             output.discover_result_streams(&result.new_stream_mappings);
@@ -517,7 +554,7 @@ pub(super) async fn run_session(
                                 continue;
                             }
                             output.result_value = Some(result.result.clone());
-                            permit.send(HttpSessionEvent::Result(Box::new(result)));
+                            deliver(permit, HttpSessionEvent::Result(Box::new(result)));
                         }
                         invocation_response::Response::Finished(finished) => {
                             completed.store(true, Ordering::Release);
@@ -533,7 +570,7 @@ pub(super) async fn run_session(
                             let category = if matches!(finished.outcome, Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Success(_))) { "success" } else { "invocation_failure" };
                             debug!(category, "HTTP session terminated");
                             crate::metrics::record_http_session_terminal_cause(category);
-                            permit.send(HttpSessionEvent::Finished(finished));
+                            deliver(permit, HttpSessionEvent::Finished(finished));
                             return;
                         }
                         invocation_response::Response::AttachmentRevoked(_) => {
@@ -696,6 +733,17 @@ pub(super) fn validate_prepared_start(start: &InvocationStart) -> Result<(), Htt
     Ok(())
 }
 
+/// Whether `current` is an acceptance of the attachment that `expected` describes. A queued
+/// acceptance has no component revision yet, so the acceptance after it names the first one.
+fn continues(expected: &InvocationAccepted, current: &InvocationAccepted, epoch_step: u64) -> bool {
+    current.agent_id == expected.agent_id
+        && (expected.component_revision.is_none()
+            || current.component_revision == expected.component_revision)
+        && current.callee_fingerprint == expected.callee_fingerprint
+        && current.attachment_id == expected.attachment_id
+        && current.epoch == expected.epoch + epoch_step
+}
+
 fn accepted_identity(
     accepted: &InvocationAccepted,
 ) -> Result<(OwnedAgentId, InvocationId), HttpSessionError> {
@@ -834,6 +882,12 @@ pub(super) fn request_end_sequence(request: &InvocationRequest) -> u64 {
 
 pub(super) fn uuid_pair(uuid: &golem_schema::proto::golem::common::Uuid) -> (u64, u64) {
     (uuid.high_bits, uuid.low_bits)
+}
+
+fn deliver(permit: Option<mpsc::OwnedPermit<HttpSessionEvent>>, event: HttpSessionEvent) {
+    if let Some(permit) = permit {
+        permit.send(event);
+    }
 }
 
 async fn send_event(
