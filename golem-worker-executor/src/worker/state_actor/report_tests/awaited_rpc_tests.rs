@@ -16,6 +16,8 @@ struct Fixture {
     shutdown: crate::services::shutdown::Shutdown,
     _tasks: tokio::task::JoinSet<anyhow::Result<()>>,
     binding: Box<AwaitedRpcBinding>,
+    /// The `Start` request of the last bound source call.
+    request: Box<golem_common::model::oplog::HostRequest>,
     invocation: AgentInvocation,
     mode: AgentMode,
 }
@@ -174,6 +176,9 @@ impl Fixture {
             shutdown,
             _tasks: tasks,
             binding,
+            request: Box::new(golem_common::model::oplog::HostRequest::NoInput(
+                golem_common::model::oplog::HostRequestNoInput {},
+            )),
             invocation,
             mode,
         }
@@ -259,9 +264,10 @@ impl Fixture {
         fixture.binding.source.start_index = start_index;
         fixture.binding.source_request_digest =
             AwaitedRpcBinding::request_digest(&request).unwrap();
+        *fixture.request = request;
         fixture
             .actor
-            .bind_awaited_rpc(fixture.binding.clone())
+            .bind_awaited_rpc(fixture.binding.clone(), fixture.request.clone())
             .await
             .unwrap()
     }
@@ -580,8 +586,8 @@ async fn awaited_rpc_source_revert_serializes_with_ack_and_rediscovery() {
         .worker_service()
         .cancellation_recovery_index()
         .lock(
-            &pending.proof.source.owner,
-            pending.proof.source.fingerprint,
+            &pending.proof.binding.source.owner,
+            pending.proof.binding.source.fingerprint,
             ShardId::new(0),
             ShardEpoch(0),
         )
@@ -628,8 +634,8 @@ async fn awaited_rpc_source_revert_serializes_with_ack_and_rediscovery() {
     assert_eq!(
         index.members(ShardId::new(0), ShardEpoch(0)).await.unwrap(),
         vec![(
-            pending.proof.source.owner.clone(),
-            pending.proof.source.fingerprint
+            pending.proof.binding.source.owner.clone(),
+            pending.proof.binding.source.fingerprint
         )],
         "removing only the ack restores durable rediscovery"
     );
@@ -692,17 +698,9 @@ async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable
         Some(&bound)
     );
     let source = &fixture.binding.source;
-    let fresh = crate::worker::status::read_awaited_rpc_history(
-        &fixture.deps,
-        &source.owner,
-        source.fingerprint,
-    )
-    .await
-    .unwrap()
-    .unwrap();
     assert_eq!(
-        fresh.state.pending_cancellations,
-        published.awaited_rpc.pending_cancellations
+        fixture.cold_state(&source.owner).await,
+        published.awaited_rpc
     );
     assert!(matches!(
         fixture.deps.oplog_service().read_exact(
@@ -763,7 +761,7 @@ async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
                 "terminal" => wrong.proof.cancelled_index = wrong.proof.cancelled_index.next(),
                 "epoch" => wrong.proof.source_epoch = ShardEpoch(1),
                 "target" => {
-                    wrong.binding.target_fingerprint = AgentFingerprint(uuid::Uuid::new_v4())
+                    wrong.proof.binding.target_fingerprint = AgentFingerprint(uuid::Uuid::new_v4())
                 }
                 _ => unreachable!(),
             }
@@ -779,8 +777,8 @@ async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
         let index = fixture.deps.worker_service().cancellation_recovery_index();
         let guard = index
             .lock(
-                &pending.proof.source.owner,
-                pending.proof.source.fingerprint,
+                &pending.proof.binding.source.owner,
+                pending.proof.binding.source.fingerprint,
                 ShardId::new(0),
                 ShardEpoch(0),
             )
@@ -794,22 +792,27 @@ async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
         drop(acknowledgement);
         drop(guard);
         let status = fixture.actor.repaired_status().await.unwrap();
+        let start_index = pending.proof.binding.source.start_index;
         assert_eq!(
             status.awaited_rpc,
-            AwaitedRpcState::default(),
-            "an acknowledged call leaves nothing in the status"
+            AwaitedRpcState {
+                acknowledgements: im::OrdMap::unit(
+                    start_index,
+                    golem_common::model::oplog::AwaitedRpcAcknowledgement {
+                        cancelled_index: pending.proof.cancelled_index,
+                        binding_index: bound,
+                        disposition,
+                    },
+                ),
+                ..AwaitedRpcState::default()
+            },
+            "an acknowledged call leaves only its acknowledgement in the status"
         );
-        let history = crate::worker::status::read_awaited_rpc_history(
-            &fixture.deps,
-            &pending.proof.source.owner,
-            pending.proof.source.fingerprint,
-        )
-        .await
-        .unwrap()
-        .unwrap();
         assert_eq!(
-            history.acknowledgements.get(&pending.proof.cancelled_index),
-            Some(&(bound, disposition))
+            fixture
+                .cold_state(&pending.proof.binding.source.owner)
+                .await,
+            status.awaited_rpc
         );
         let committed = fixture.oplog.current_oplog_index().await;
         assert_eq!(committed, before.next());
@@ -975,7 +978,7 @@ async fn reverting_a_recorded_end_restores_the_binding_of_its_call() {
     assert_eq!(
         fixture
             .actor
-            .bind_awaited_rpc(fixture.binding.clone())
+            .bind_awaited_rpc(fixture.binding.clone(), fixture.request.clone())
             .await
             .unwrap(),
         bound,
@@ -989,7 +992,7 @@ async fn reverting_a_recorded_end_restores_the_binding_of_its_call() {
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].binding, fixture.binding);
+    assert_eq!(pending[0].proof.binding, fixture.binding);
     fixture.close().await;
 }
 
@@ -1014,11 +1017,16 @@ async fn finished_source_calls_leave_nothing_in_the_status() {
     fixture.end_call().await;
     for _ in 0..8 {
         fixture.bind_call(large_value()).await;
-        let open = fixture.actor.status().await.awaited_rpc.clone();
+        let mut open = fixture.actor.status().await.awaited_rpc.clone();
         assert_eq!(open.bindings.len(), 1);
+        assert_eq!(
+            open.binding(fixture.binding.source.start_index),
+            Some(fixture.binding.as_ref())
+        );
+        open.binding_records.clear();
         assert!(
             serialized_len(&open) < MAX_STATUS_BYTES_PER_CALL,
-            "an open call keeps no input in the status"
+            "an open call keeps its input only in its binding record"
         );
         fixture.end_call().await;
         assert_eq!(

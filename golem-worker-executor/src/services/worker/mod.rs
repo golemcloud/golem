@@ -180,6 +180,10 @@ struct SplitStatusParts {
     finished_targets: FinishedTargets,
     awaited_rpc_reservations:
         im::OrdMap<InvocationId, golem_common::model::oplog::AwaitedRpcReservation>,
+    awaited_rpc_binding_records:
+        im::OrdMap<OplogIndex, golem_common::model::oplog::AwaitedRpcBinding>,
+    awaited_rpc_acknowledgements:
+        im::OrdMap<OplogIndex, golem_common::model::oplog::AwaitedRpcAcknowledgement>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,14 +228,6 @@ pub type OnStale<'a> = &'a (dyn Fn(&OwnedAgentId, AgentFingerprint) + Send + Syn
 pub trait WorkerService: Send + Sync {
     /// Persistent discovery and serialization for outbound cancellation obligations.
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex>;
-
-    /// Protects the history needed to reconstruct this incarnation's awaited RPC protocol.
-    async fn protect_awaited_rpc_history(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-    ) -> Result<(), WorkerExecutorError>;
 
     /// Loads the worker's initial metadata and last known cached status.
     ///

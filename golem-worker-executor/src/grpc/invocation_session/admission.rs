@@ -36,6 +36,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof> = request
             .awaited_rpc_proof
+            .clone()
             .map(TryInto::try_into)
             .transpose()
             .map_err(WorkerExecutorError::invalid_request)?;

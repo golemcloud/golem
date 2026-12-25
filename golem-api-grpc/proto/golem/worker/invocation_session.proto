@@ -64,31 +64,29 @@ message InvocationStart {
   // The call-tree ancestry of the invocation. Accepted only from trusted internal callers; the
   // worker service clears it for any other caller.
   golem.worker.InvocationAncestors ancestors = 27;
-  // Committed source evidence for an executor-authored awaited dispatch. A receiver validates
-  // the evidence against retained storage; this pointer does not grant invocation authority.
+  // The committed source binding of an executor-authored awaited dispatch. A receiver checks
+  // the source's shard epoch and its own reservation; the proof grants no invocation authority.
   AwaitedRpcProof awaited_rpc_proof = 28;
 }
 
+// The serialized `AwaitedRpcBinding` that the source committed at `binding_index` before it
+// sent the call. The receiver trusts the source shard owner at `source_epoch` for it.
 message AwaitedRpcProof {
-  golem.common.EnvironmentId source_environment_id = 1;
-  golem.worker.AgentId source_agent_id = 2;
-  golem.common.UUID source_fingerprint = 3;
-  uint64 start_index = 4;
-  uint64 binding_index = 5;
-  uint64 source_epoch = 6;
+  bytes binding = 1;
+  uint64 binding_index = 2;
+  uint64 source_epoch = 3;
 }
 
+// The serialized `AwaitedRpcBinding` of a source call that the source cancelled at
+// `cancelled_index`, trusted like `AwaitedRpcProof`.
 message DroppedRpcCancelProof {
-  golem.common.EnvironmentId source_environment_id = 1;
-  golem.worker.AgentId source_agent_id = 2;
-  golem.common.UUID source_fingerprint = 3;
-  uint64 start_index = 4;
-  uint64 cancelled_index = 5;
-  uint64 source_epoch = 6;
+  bytes binding = 1;
+  uint64 cancelled_index = 2;
+  uint64 source_epoch = 3;
 }
 
-// The target is a routing envelope only. The receiver derives authority and the exact
-// target from retained source evidence and compares the envelope before acquisition.
+// The target is a routing envelope only. The receiver takes the exact target from the
+// binding in the proof and compares the envelope with it before acquisition.
 message AwaitedRpcRelayRequest {
   golem.common.EnvironmentId environment_id = 1;
   golem.worker.AgentId agent_id = 2;

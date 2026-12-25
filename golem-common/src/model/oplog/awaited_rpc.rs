@@ -65,10 +65,11 @@ impl AwaitedRpcBinding {
     }
 }
 
-/// A pointer to committed evidence, not a credential or a claim about target authority.
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+/// The binding the source committed before it sent the call. The target trusts the source shard
+/// owner of `source_epoch` for it, and reads none of the source's history.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct AwaitedRpcProof {
-    pub source: AwaitedRpcSource,
+    pub binding: Box<AwaitedRpcBinding>,
     pub binding_index: OplogIndex,
     pub source_epoch: ShardEpoch,
 }
@@ -76,10 +77,8 @@ pub struct AwaitedRpcProof {
 impl From<AwaitedRpcProof> for golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
     fn from(proof: AwaitedRpcProof) -> Self {
         Self {
-            source_environment_id: Some(proof.source.owner.environment_id.into()),
-            source_agent_id: Some(proof.source.owner.agent_id.into()),
-            source_fingerprint: Some(proof.source.fingerprint.0.into()),
-            start_index: proof.source.start_index.as_u64(),
+            binding: crate::serialization::serialize(proof.binding.as_ref())
+                .expect("an awaited RPC binding serializes"),
             binding_index: proof.binding_index.as_u64(),
             source_epoch: proof.source_epoch.0,
         }
@@ -92,38 +91,34 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AwaitedRpcProof> for AwaitedR
     fn try_from(
         proof: golem_api_grpc::proto::golem::worker::AwaitedRpcProof,
     ) -> Result<Self, String> {
-        if proof.start_index == 0 || proof.binding_index <= proof.start_index {
+        let binding = decode_binding(&proof.binding, "awaited RPC proof")?;
+        let start_index = binding.source.start_index.as_u64();
+        if start_index == 0 || proof.binding_index <= start_index {
             return Err("awaited RPC proof has invalid source indexes".into());
         }
-        let environment_id = proof
-            .source_environment_id
-            .ok_or("awaited RPC proof has no source environment")?
-            .try_into()?;
-        let agent_id = proof
-            .source_agent_id
-            .ok_or("awaited RPC proof has no source agent")?
-            .try_into()?;
         Ok(Self {
-            source: AwaitedRpcSource {
-                owner: OwnedAgentId::new(environment_id, &agent_id),
-                fingerprint: AgentFingerprint(
-                    proof
-                        .source_fingerprint
-                        .ok_or("awaited RPC proof has no source fingerprint")?
-                        .into(),
-                ),
-                start_index: OplogIndex::from_u64(proof.start_index),
-            },
+            binding,
             binding_index: OplogIndex::from_u64(proof.binding_index),
             source_epoch: ShardEpoch(proof.source_epoch),
         })
     }
 }
 
-/// A relay derives its target and starter from these source records, never from wire assertions.
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+fn decode_binding(bytes: &[u8], what: &str) -> Result<Box<AwaitedRpcBinding>, String> {
+    if bytes.is_empty() {
+        return Err(format!("{what} has no binding"));
+    }
+    crate::serialization::deserialize(bytes)
+        .map(Box::new)
+        .map_err(|error| format!("{what} has an invalid binding: {error}"))
+}
+
+/// The cancellation of a bound call that the source committed at `cancelled_index`, with the
+/// binding the target reserved for. Like [`AwaitedRpcProof`], it is trusted for the source shard
+/// owner of `source_epoch`.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct DroppedRpcCancelProof {
-    pub source: AwaitedRpcSource,
+    pub binding: Box<AwaitedRpcBinding>,
     pub cancelled_index: OplogIndex,
     pub source_epoch: ShardEpoch,
 }
@@ -131,10 +126,8 @@ pub struct DroppedRpcCancelProof {
 impl From<DroppedRpcCancelProof> for golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof {
     fn from(proof: DroppedRpcCancelProof) -> Self {
         Self {
-            source_environment_id: Some(proof.source.owner.environment_id.into()),
-            source_agent_id: Some(proof.source.owner.agent_id.into()),
-            source_fingerprint: Some(proof.source.fingerprint.0.into()),
-            start_index: proof.source.start_index.as_u64(),
+            binding: crate::serialization::serialize(proof.binding.as_ref())
+                .expect("an awaited RPC binding serializes"),
             cancelled_index: proof.cancelled_index.as_u64(),
             source_epoch: proof.source_epoch.0,
         }
@@ -149,28 +142,13 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof>
     fn try_from(
         proof: golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof,
     ) -> Result<Self, String> {
-        if proof.start_index == 0 || proof.cancelled_index <= proof.start_index {
+        let binding = decode_binding(&proof.binding, "dropped RPC proof")?;
+        let start_index = binding.source.start_index.as_u64();
+        if start_index == 0 || proof.cancelled_index <= start_index {
             return Err("dropped RPC proof has invalid source indexes".into());
         }
-        let environment_id = proof
-            .source_environment_id
-            .ok_or("dropped RPC proof has no source environment")?
-            .try_into()?;
-        let agent_id = proof
-            .source_agent_id
-            .ok_or("dropped RPC proof has no source agent")?
-            .try_into()?;
         Ok(Self {
-            source: AwaitedRpcSource {
-                owner: OwnedAgentId::new(environment_id, &agent_id),
-                fingerprint: AgentFingerprint(
-                    proof
-                        .source_fingerprint
-                        .ok_or("dropped RPC proof has no source fingerprint")?
-                        .into(),
-                ),
-                start_index: OplogIndex::from_u64(proof.start_index),
-            },
+            binding,
             cancelled_index: OplogIndex::from_u64(proof.cancelled_index),
             source_epoch: ShardEpoch(proof.source_epoch),
         })
@@ -279,7 +257,8 @@ pub struct AwaitedRpcReservation {
     pub observation: Option<OplogIndex>,
 }
 
-/// The committed binding of a source call. The binding itself stays in its `Bound` entry.
+/// The committed binding of a source call. The binding itself is in
+/// [`AwaitedRpcState::binding_records`].
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct AwaitedRpcBindingRef {
     /// The `Bound` entry.
@@ -288,10 +267,20 @@ pub struct AwaitedRpcBindingRef {
     pub invocation_id: InvocationId,
 }
 
-/// The awaited RPC part of the agent status. It holds references, never inputs or outputs. It
-/// forgets finished source calls, so only [`AwaitedRpcHistory`] detects a second terminal or a
-/// binding that follows its call's terminal.
-#[derive(Clone, Debug, Default, PartialEq, Eq, BinaryCodec)]
+/// The target's answer to the cancellation of a bound source call, as the source recorded it.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct AwaitedRpcAcknowledgement {
+    /// The `Cancelled` entry.
+    pub cancelled_index: OplogIndex,
+    /// The `Bound` entry.
+    pub binding_index: OplogIndex,
+    pub disposition: DroppedRpcCancelDisposition,
+}
+
+/// The awaited RPC part of the agent status. It holds no outputs: an observation stays in its
+/// `Observed` entry. The input of an open source call is in `binding_records`, which the status
+/// cache keeps outside its core, one field for each call.
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
 pub struct AwaitedRpcState {
     /// The reservations this target made. They protect against delayed dispatches, so only a
     /// revert removes them. It carries forward the answers to dropped calls and the reservations
@@ -300,67 +289,27 @@ pub struct AwaitedRpcState {
     /// The bound source calls, by `Start` index, that have no terminal or whose cancellation is
     /// not acknowledged.
     pub bindings: BTreeMap<OplogIndex, AwaitedRpcBindingRef>,
+    /// The binding of each entry of `bindings`, by the same `Start` index.
+    pub binding_records: OrdMap<OplogIndex, AwaitedRpcBinding>,
     /// Intent-bearing Cancelled index to its immutable binding index.
     pub pending_cancellations: BTreeMap<OplogIndex, OplogIndex>,
-}
-
-/// The state together with the facts about finished source calls. It grows with the history, so
-/// it is folded on demand and never becomes part of the agent status.
-#[derive(Clone, Debug, Default)]
-pub struct AwaitedRpcHistory {
-    pub state: AwaitedRpcState,
-    /// The terminal index of each bound source call, independently of guest replay skips.
-    pub source_terminals: BTreeMap<OplogIndex, OplogIndex>,
-    pub acknowledgements: BTreeMap<OplogIndex, (OplogIndex, DroppedRpcCancelDisposition)>,
-}
-
-impl AwaitedRpcHistory {
-    pub fn apply_entry(
-        &mut self,
-        index: OplogIndex,
-        entry: &super::OplogEntry,
-    ) -> Result<(), String> {
-        match entry {
-            super::OplogEntry::End { start_index, .. }
-            | super::OplogEntry::Cancelled { start_index, .. } => {
-                if self.source_terminals.contains_key(start_index) {
-                    return Err(format!("duplicate bound call terminal at {index}"));
-                }
-                if self.state.bindings.contains_key(start_index) {
-                    self.source_terminals.insert(*start_index, index);
-                }
-            }
-            super::OplogEntry::AwaitedRpc {
-                record: super::OplogPayload::Inline(record),
-                ..
-            } => match record.as_ref() {
-                AwaitedRpcRecord::Bound { binding }
-                    if self
-                        .source_terminals
-                        .contains_key(&binding.source.start_index) =>
-                {
-                    return Err(format!(
-                        "awaited RPC binding at {index} follows its call's terminal"
-                    ));
-                }
-                AwaitedRpcRecord::Acknowledged {
-                    cancelled_index,
-                    binding_index,
-                    disposition,
-                    ..
-                } => {
-                    self.acknowledgements
-                        .insert(*cancelled_index, (*binding_index, *disposition));
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        self.state.apply_entry(index, entry)
-    }
+    /// The acknowledged cancellations of bound source calls, by `Start` index. Such a call has
+    /// left `bindings`, and this keeps it from getting another terminal or a different answer.
+    /// The status cache keeps each one in a field of its own.
+    pub acknowledgements: OrdMap<OplogIndex, AwaitedRpcAcknowledgement>,
 }
 
 impl AwaitedRpcState {
+    /// The binding of the open source call that started at `start_index`.
+    pub fn binding(&self, start_index: OplogIndex) -> Option<&AwaitedRpcBinding> {
+        self.binding_records.get(&start_index)
+    }
+
+    fn remove_binding(&mut self, start_index: &OplogIndex) {
+        self.bindings.remove(start_index);
+        self.binding_records.remove(start_index);
+    }
+
     /// The `Start` index and the reference of the binding committed at `binding_index`.
     pub fn binding_at(
         &self,
@@ -387,11 +336,13 @@ impl AwaitedRpcState {
             super::OplogEntry::End { start_index, .. }
             | super::OplogEntry::Cancelled { start_index, .. } => {
                 let bound_at = self.bindings.get(start_index).map(|binding| binding.index);
-                if bound_at.is_some_and(|bound_at| {
-                    self.pending_cancellations
-                        .values()
-                        .any(|cancelled| *cancelled == bound_at)
-                }) {
+                if self.acknowledgements.contains_key(start_index)
+                    || bound_at.is_some_and(|bound_at| {
+                        self.pending_cancellations
+                            .values()
+                            .any(|cancelled| *cancelled == bound_at)
+                    })
+                {
                     return Err(format!("duplicate bound call terminal at {index}"));
                 }
                 if let super::OplogEntry::Cancelled {
@@ -407,7 +358,7 @@ impl AwaitedRpcState {
                     // The relay still needs the binding, until the target's answer is recorded.
                     self.pending_cancellations.insert(index, *binding_index);
                 } else {
-                    self.bindings.remove(start_index);
+                    self.remove_binding(start_index);
                 }
                 Ok(())
             }
@@ -434,7 +385,11 @@ impl AwaitedRpcState {
                 );
             }
             AwaitedRpcRecord::Bound { binding } => {
-                if self.bindings.contains_key(&binding.source.start_index) {
+                if self.bindings.contains_key(&binding.source.start_index)
+                    || self
+                        .acknowledgements
+                        .contains_key(&binding.source.start_index)
+                {
                     return Err(format!("duplicate awaited RPC binding at {index}"));
                 }
                 self.bindings.insert(
@@ -445,6 +400,8 @@ impl AwaitedRpcState {
                         invocation_id: binding.invocation_id(),
                     },
                 );
+                self.binding_records
+                    .insert(binding.source.start_index, binding.as_ref().clone());
             }
             AwaitedRpcRecord::Disposition {
                 invocation_id,
@@ -489,7 +446,7 @@ impl AwaitedRpcState {
                 invocation_id,
                 cancelled_index,
                 binding_index,
-                ..
+                disposition,
             } => {
                 let start_index = self
                     .binding_at(*binding_index)
@@ -503,7 +460,15 @@ impl AwaitedRpcState {
                         format!("awaited RPC acknowledgement at {index} has no intent")
                     })?;
                 self.pending_cancellations.remove(cancelled_index);
-                self.bindings.remove(&start_index);
+                self.remove_binding(&start_index);
+                self.acknowledgements.insert(
+                    start_index,
+                    AwaitedRpcAcknowledgement {
+                        cancelled_index: *cancelled_index,
+                        binding_index: *binding_index,
+                        disposition: *disposition,
+                    },
+                );
             }
             AwaitedRpcRecord::Forked { .. } => {}
             AwaitedRpcRecord::CarriedReservation {
@@ -573,57 +538,67 @@ mod tests {
     use prost::Message;
     use test_r::test;
 
-    #[test]
-    fn awaited_rpc_proof_wire_roundtrip_preserves_zero_epoch_and_identity() {
-        let proof = AwaitedRpcProof {
+    fn binding(start_index: u64) -> Box<AwaitedRpcBinding> {
+        let environment_id = EnvironmentId::new();
+        Box::new(AwaitedRpcBinding {
             source: AwaitedRpcSource {
-                owner: OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(72, 13)),
+                owner: OwnedAgentId::new(environment_id, &AgentId::from_parts(72, 13)),
                 fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
-                start_index: OplogIndex::from_u64(19),
+                start_index: OplogIndex::from_u64(start_index),
             },
+            target: OwnedAgentId::new(environment_id, &AgentId::from_parts(73, 17)),
+            target_fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
+            request_key: InvocationRequestKey::Internal(crate::model::IdempotencyKey::new(
+                "awaited-rpc-proof".to_string(),
+            )),
+            method_name: "run".to_string(),
+            payload: StoredAgentInvocationPayload::SaveSnapshot {
+                caller: crate::base_model::caller::Caller::anonymous(),
+            },
+            source_request_digest: [7; 32],
+            logical_streaming_origin: None,
+        })
+    }
+
+    #[test]
+    fn awaited_rpc_proof_wire_roundtrip_preserves_the_binding_and_zero_epoch() {
+        use golem_api_grpc::proto::golem::worker::AwaitedRpcProof as Wire;
+        let proof = AwaitedRpcProof {
+            binding: binding(19),
             binding_index: OplogIndex::from_u64(23),
             source_epoch: ShardEpoch(0),
         };
-        let wire: golem_api_grpc::proto::golem::worker::AwaitedRpcProof = proof.clone().into();
-        let decoded = golem_api_grpc::proto::golem::worker::AwaitedRpcProof::decode(
-            wire.encode_to_vec().as_slice(),
-        )
-        .unwrap();
+        let wire: Wire = proof.clone().into();
+        let decoded = Wire::decode(wire.encode_to_vec().as_slice()).unwrap();
         assert_eq!(AwaitedRpcProof::try_from(decoded).unwrap(), proof);
 
-        let mut missing_environment = wire;
-        missing_environment.source_environment_id = None;
-        let mut missing_agent = wire;
-        missing_agent.source_agent_id = None;
-        let mut missing_fingerprint = wire;
-        missing_fingerprint.source_fingerprint = None;
-        let mut missing_start = wire;
-        missing_start.start_index = 0;
-        let mut same_index = wire;
-        same_index.binding_index = wire.start_index;
-        let mut reversed_indexes = wire;
-        reversed_indexes.binding_index = wire.start_index - 1;
+        let mut missing_binding = wire.clone();
+        missing_binding.binding.clear();
+        let mut truncated_binding = wire.clone();
+        truncated_binding.binding.truncate(wire.binding.len() / 2);
+        let mut same_index = wire.clone();
+        same_index.binding_index = 19;
+        let mut reversed_indexes = wire.clone();
+        reversed_indexes.binding_index = 18;
+        let mut zero_start = wire;
+        zero_start.binding = crate::serialization::serialize(binding(0).as_ref()).unwrap();
+        zero_start.binding_index = 1;
         for malformed in [
-            missing_environment,
-            missing_agent,
-            missing_fingerprint,
-            missing_start,
+            missing_binding,
+            truncated_binding,
             same_index,
             reversed_indexes,
+            zero_start,
         ] {
             assert!(AwaitedRpcProof::try_from(malformed).is_err());
         }
     }
 
     #[test]
-    fn dropped_rpc_proof_wire_roundtrip_keeps_the_terminal_distinct_from_a_binding() {
+    fn dropped_rpc_proof_wire_roundtrip_keeps_the_terminal_distinct_from_the_start() {
         use golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof as Wire;
         let proof = DroppedRpcCancelProof {
-            source: AwaitedRpcSource {
-                owner: OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(73, 17)),
-                fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
-                start_index: OplogIndex::from_u64(19),
-            },
+            binding: binding(19),
             cancelled_index: OplogIndex::from_u64(29),
             source_epoch: ShardEpoch(0),
         };
@@ -633,9 +608,12 @@ mod tests {
                 .unwrap(),
             proof
         );
-        let mut missing_environment = wire;
-        missing_environment.source_environment_id = None;
-        assert!(DroppedRpcCancelProof::try_from(missing_environment).is_err());
+        let mut missing_binding = wire.clone();
+        missing_binding.binding.clear();
+        assert!(DroppedRpcCancelProof::try_from(missing_binding).is_err());
+        let mut at_start = wire;
+        at_start.cancelled_index = 19;
+        assert!(DroppedRpcCancelProof::try_from(at_start).is_err());
         for disposition in [
             DroppedRpcCancelDisposition::Fenced,
             DroppedRpcCancelDisposition::Withdrawn,

@@ -1476,7 +1476,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         self.call_worker_executor(
             agent_id,
             "relay_awaited_rpc",
-            move |client| Box::pin(client.relay_awaited_rpc(request)),
+            move |client| Box::pin(client.relay_awaited_rpc(request.clone())),
             |response: tonic::Response<AwaitedRpcRelayResponse>| match response.into_inner().result
             {
                 Some(RelayResult::Failure(error)) => Err(error.into()),

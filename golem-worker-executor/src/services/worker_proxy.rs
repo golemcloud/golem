@@ -462,7 +462,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         let response = self
             .worker_service_client
             .call("relay_awaited_rpc", move |client| {
-                Box::pin(client.relay_awaited_rpc(request))
+                Box::pin(client.relay_awaited_rpc(request.clone()))
             })
             .await?
             .into_inner();
@@ -2635,7 +2635,9 @@ mod tests {
     #[test]
     #[test_r::timeout("30s")]
     async fn proof_scalar_transport_loss_returns_to_retry_without_losing_the_binding() {
-        use golem_common::model::oplog::{AwaitedRpcProof, AwaitedRpcSource, OplogIndex};
+        use golem_common::model::oplog::{
+            AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcSource, OplogIndex,
+        };
         let service = FlakyWorkerService::default();
         let requests = service.streaming_requests.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2668,11 +2670,22 @@ mod tests {
         let fingerprint = AgentFingerprint::new();
         let key = IdempotencyKey::fresh();
         let proof = AwaitedRpcProof {
-            source: AwaitedRpcSource {
-                owner: OwnedAgentId::new(target.environment_id, &caller),
-                fingerprint: AgentFingerprint::new(),
-                start_index: OplogIndex::from_u64(12),
-            },
+            binding: Box::new(AwaitedRpcBinding {
+                source: AwaitedRpcSource {
+                    owner: OwnedAgentId::new(target.environment_id, &caller),
+                    fingerprint: AgentFingerprint::new(),
+                    start_index: OplogIndex::from_u64(12),
+                },
+                target: target.clone(),
+                target_fingerprint: fingerprint,
+                request_key: golem_common::model::InvocationRequestKey::Internal(key.clone()),
+                method_name: "run".into(),
+                payload: golem_common::model::StoredAgentInvocationPayload::SaveSnapshot {
+                    caller: Caller::anonymous(),
+                },
+                source_request_digest: [5; 32],
+                logical_streaming_origin: None,
+            }),
             binding_index: OplogIndex::from_u64(19),
             source_epoch: golem_common::model::ShardEpoch(0),
         };

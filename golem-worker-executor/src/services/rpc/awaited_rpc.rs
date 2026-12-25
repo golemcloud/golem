@@ -12,61 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::services::oplog::{Oplog, OplogOps, OplogServiceOps};
-use crate::services::{HasOplogService, HasShardManagerService, HasShardService};
-use crate::worker::status::read_retained_oplog_evidence;
+use crate::services::oplog::{Oplog, OplogOps};
+use crate::services::{HasShardManagerService, HasShardService};
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::OplogIndex;
-use golem_common::model::ShardId;
-use golem_common::model::agent::AgentMode;
 use golem_common::model::durable_stream::StreamInvocationId;
-use golem_common::model::oplog::payload::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcRecord, AwaitedRpcSource, DroppedRpcCancelProof,
-    HostRequest, OplogEntry,
+    AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcRecord, DroppedRpcCancelProof, HostRequest,
+    OplogEntry,
 };
+use golem_common::model::{ShardEpoch, ShardId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use std::collections::BTreeMap;
 
-/// The binding in the committed `Bound` entry at `index` of the source's own oplog.
-pub async fn read_binding(
-    oplog: &dyn Oplog,
-    index: OplogIndex,
-) -> Result<Box<AwaitedRpcBinding>, WorkerExecutorError> {
-    match read_record(oplog, index).await? {
-        AwaitedRpcRecord::Bound { binding } => Ok(binding),
-        _ => Err(WorkerExecutorError::runtime(format!(
-            "oplog entry {index} is not an awaited RPC binding"
-        ))),
-    }
-}
-
-/// The output in the committed `Observed` entry at `index` of the target's own oplog.
+/// The output in the committed `Observed` entry at `index` of the target's own oplog. The
+/// status folds the index, as it folds the index of an invocation result, and the output is
+/// read on demand.
 pub async fn read_observation(
     oplog: &dyn Oplog,
     index: OplogIndex,
 ) -> Result<Box<AgentInvocationOutput>, WorkerExecutorError> {
-    match read_record(oplog, index).await? {
-        AwaitedRpcRecord::Observed { output, .. } => Ok(output),
-        _ => Err(WorkerExecutorError::runtime(format!(
-            "oplog entry {index} is not an awaited RPC observation"
-        ))),
-    }
-}
-
-async fn read_record(
-    oplog: &dyn Oplog,
-    index: OplogIndex,
-) -> Result<AwaitedRpcRecord, WorkerExecutorError> {
     let OplogEntry::AwaitedRpc { record, .. } = oplog.read(index).await? else {
         return Err(WorkerExecutorError::runtime(format!(
             "oplog entry {index} is not an awaited RPC record"
         )));
     };
-    oplog
+    match oplog
         .download_payload(record)
         .await
-        .map_err(WorkerExecutorError::runtime)
+        .map_err(WorkerExecutorError::runtime)?
+    {
+        AwaitedRpcRecord::Observed { output, .. } => Ok(output),
+        _ => Err(WorkerExecutorError::runtime(format!(
+            "oplog entry {index} is not an awaited RPC observation"
+        ))),
+    }
 }
 
 pub fn relay_target(
@@ -97,17 +76,20 @@ pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
     let envelope = relay_target(&request)?;
     let (binding, cancellation) = match request.operation {
         Some(Operation::Reserve(proof)) => {
-            let proof = proof
+            let proof: AwaitedRpcProof = proof
                 .try_into()
                 .map_err(WorkerExecutorError::invalid_request)?;
-            let verified = validate_reservation(deps, &proof).await?;
-            (verified.binding, None)
+            check_source_epoch(deps, &proof.binding, proof.source_epoch).await?;
+            (proof.binding, None)
         }
         Some(Operation::Cancel(proof)) => {
-            let proof = proof
+            let proof: DroppedRpcCancelProof = proof
                 .try_into()
                 .map_err(WorkerExecutorError::invalid_request)?;
-            let verified = validate_cancellation(deps, &proof).await?;
+            check_source_epoch(deps, &proof.binding, proof.source_epoch).await?;
+            let verified = VerifiedDroppedRpc {
+                binding: proof.binding,
+            };
             (verified.binding.clone(), Some(verified))
         }
         None => {
@@ -118,7 +100,7 @@ pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
     };
     if envelope != binding.target {
         return Err(WorkerExecutorError::invalid_request(
-            "awaited RPC target envelope does not match retained binding",
+            "awaited RPC target envelope does not match the binding",
         ));
     }
     deps.shard_manager_service()
@@ -164,188 +146,83 @@ pub async fn relay<Ctx: crate::workerctx::WorkerCtx>(
     }
 }
 
-/// Evidence captured from committed storage between two authoritative epoch reads.
-/// Construction stays here; target admission must still check its current reservation.
-/// An epoch mismatch is retryable: the source's shard may be moving.
+/// A binding that the source shard owner of the proof's epoch committed before it sent the call.
+/// Target admission must still check its current reservation.
 pub struct VerifiedAwaitedRpc {
     pub binding: Box<AwaitedRpcBinding>,
 }
 
-/// A retained source cancellation authorizes protection of only this exact dispatch.
+/// A cancelled source call, from the source shard owner of the proof's epoch. It authorizes
+/// protection of only this exact dispatch.
 pub struct VerifiedDroppedRpc {
     pub binding: Box<AwaitedRpcBinding>,
 }
 
 fn invalid_proof() -> WorkerExecutorError {
-    WorkerExecutorError::invalid_request(
-        "Awaited RPC proof does not match retained source evidence",
-    )
+    WorkerExecutorError::invalid_request("Awaited RPC proof does not match its dispatch")
 }
 
 pub async fn validate_dispatch(
-    deps: &(impl HasOplogService + HasShardManagerService + HasShardService + Sync),
+    deps: &(impl HasShardManagerService + HasShardService + Sync),
     proof: &AwaitedRpcProof,
     origin: Option<&StreamInvocationId>,
 ) -> Result<VerifiedAwaitedRpc, WorkerExecutorError> {
-    let verified = validate_reservation(deps, proof).await?;
-    if verified.binding.logical_streaming_origin.as_ref() != origin {
+    if proof.binding.logical_streaming_origin.as_ref() != origin {
         return Err(invalid_proof());
     }
-    Ok(verified)
+    check_source_epoch(deps, &proof.binding, proof.source_epoch).await?;
+    Ok(VerifiedAwaitedRpc {
+        binding: proof.binding.clone(),
+    })
 }
 
-async fn validate_reservation(
-    deps: &(impl HasOplogService + HasShardManagerService + HasShardService + Sync),
-    proof: &AwaitedRpcProof,
-) -> Result<VerifiedAwaitedRpc, WorkerExecutorError> {
+/// The source commits its binding before it sends a proof, so the proof is the source's own as
+/// long as the source's shard still has the epoch of the proof. A mismatch is retryable: the
+/// source's shard may be moving.
+async fn check_source_epoch(
+    deps: &(impl HasShardManagerService + HasShardService + Sync),
+    binding: &AwaitedRpcBinding,
+    epoch: ShardEpoch,
+) -> Result<(), WorkerExecutorError> {
+    if binding.target.environment_id != binding.source.owner.environment_id {
+        return Err(invalid_proof());
+    }
     let assignment = deps.shard_service().current_assignment()?;
-    let shard = ShardId::from_agent_id(&proof.source.owner.agent_id, assignment.number_of_shards);
-    let manager = deps.shard_manager_service();
-    let before = manager
+    let shard = ShardId::from_agent_id(&binding.source.owner.agent_id, assignment.number_of_shards);
+    let live = deps
+        .shard_manager_service()
         .get_live_shard_epoch(shard)
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    if before != Some(proof.source_epoch) {
+    if live != Some(epoch) {
         return Err(WorkerExecutorError::ShardingNotReady);
     }
-    let entries = read_retained_oplog_evidence(
-        deps,
-        &proof.source.owner,
-        proof.source.fingerprint,
-        &[proof.source.start_index, proof.binding_index],
-    )
-    .await?
-    .ok_or_else(invalid_proof)?;
-    let binding =
-        validate_retained_binding(deps, &proof.source, proof.binding_index, &entries).await?;
-    let after = manager
-        .get_live_shard_epoch(shard)
-        .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    if after != before {
-        return Err(WorkerExecutorError::ShardingNotReady);
-    }
-    Ok(VerifiedAwaitedRpc { binding })
+    Ok(())
 }
 
-async fn validate_cancellation(
-    deps: &(impl HasOplogService + HasShardManagerService + HasShardService + Sync),
-    proof: &DroppedRpcCancelProof,
-) -> Result<VerifiedDroppedRpc, WorkerExecutorError> {
-    let assignment = deps.shard_service().current_assignment()?;
-    let shard = ShardId::from_agent_id(&proof.source.owner.agent_id, assignment.number_of_shards);
-    let manager = deps.shard_manager_service();
-    let before = manager
-        .get_live_shard_epoch(shard)
-        .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    if before != Some(proof.source_epoch) {
-        return Err(WorkerExecutorError::ShardingNotReady);
-    }
-    let pointer = read_retained_oplog_evidence(
-        deps,
-        &proof.source.owner,
-        proof.source.fingerprint,
-        &[proof.cancelled_index],
-    )
-    .await?
-    .ok_or_else(invalid_proof)?;
-    let Some(OplogEntry::Cancelled {
-        awaited_rpc_binding: Some(binding_index),
-        ..
-    }) = pointer.get(&proof.cancelled_index)
-    else {
-        return Err(invalid_proof());
+/// Checks a binding against the `Start` request of its source call, before the source commits it.
+pub fn check_binding_request(
+    binding: &AwaitedRpcBinding,
+    request: &HostRequest,
+) -> Result<(), WorkerExecutorError> {
+    let HostRequest::GolemRpcInvoke(requested) = request else {
+        return Err(WorkerExecutorError::invalid_request(
+            "Awaited RPC binding has no RPC request",
+        ));
     };
-    let binding_index = *binding_index;
-    if binding_index <= proof.source.start_index || proof.cancelled_index <= binding_index {
-        return Err(invalid_proof());
-    }
-    // The first lookup supplies only a pointer. All authority comes from this retained view.
-    let entries = read_retained_oplog_evidence(
-        deps,
-        &proof.source.owner,
-        proof.source.fingerprint,
-        &[
-            proof.source.start_index,
-            binding_index,
-            proof.cancelled_index,
-        ],
-    )
-    .await?
-    .ok_or_else(invalid_proof)?;
-    let Some(OplogEntry::Cancelled {
-        start_index,
-        awaited_rpc_binding: Some(retained_binding),
-        ..
-    }) = entries.get(&proof.cancelled_index)
-    else {
-        return Err(invalid_proof());
-    };
-    if *start_index != proof.source.start_index || *retained_binding != binding_index {
-        return Err(invalid_proof());
-    }
-    let binding = validate_retained_binding(deps, &proof.source, binding_index, &entries).await?;
-    let after = manager
-        .get_live_shard_epoch(shard)
-        .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    if after != before {
-        return Err(WorkerExecutorError::ShardingNotReady);
-    }
-    Ok(VerifiedDroppedRpc { binding })
-}
-
-pub async fn validate_retained_binding(
-    deps: &(impl HasOplogService + Sync),
-    source: &AwaitedRpcSource,
-    binding_index: OplogIndex,
-    entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> Result<Box<AwaitedRpcBinding>, WorkerExecutorError> {
-    if binding_index <= source.start_index {
-        return Err(invalid_proof());
-    }
-    let OplogEntry::Start {
-        function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
-        request: Some(request),
-        denial: None,
-        ..
-    } = entries.get(&source.start_index).ok_or_else(invalid_proof)?
-    else {
-        return Err(invalid_proof());
-    };
-    let OplogEntry::AwaitedRpc { record, .. } =
-        entries.get(&binding_index).ok_or_else(invalid_proof)?
-    else {
-        return Err(invalid_proof());
-    };
-    let service = deps.oplog_service();
-    let request = service
-        .download_payload(&source.owner, AgentMode::Durable, request.clone())
-        .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    let record = service
-        .download_payload(&source.owner, AgentMode::Durable, record.clone())
-        .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    let AwaitedRpcRecord::Bound { binding } = record else {
-        return Err(invalid_proof());
-    };
-    let HostRequest::GolemRpcInvoke(requested) = &request else {
-        return Err(invalid_proof());
-    };
-    if binding.source != *source
-        || binding.target.environment_id != source.owner.environment_id
+    if binding.target.environment_id != binding.source.owner.environment_id
         || binding.target.agent_id != requested.remote_agent_id
         || binding.method_name != requested.method_name
         || binding.request_key != requested.request_key
         || binding.logical_streaming_origin != requested.logical_streaming_origin
         || binding.source_request_digest
-            != AwaitedRpcBinding::request_digest(&request).map_err(WorkerExecutorError::runtime)?
+            != AwaitedRpcBinding::request_digest(request).map_err(WorkerExecutorError::runtime)?
     {
-        return Err(invalid_proof());
+        return Err(WorkerExecutorError::invalid_request(
+            "Awaited RPC binding differs from its call's request",
+        ));
     }
-    Ok(binding)
+    Ok(())
 }
 
 #[cfg(test)]

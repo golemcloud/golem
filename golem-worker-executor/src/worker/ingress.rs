@@ -98,8 +98,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub async fn bind_awaited_rpc(
         &self,
         binding: Box<golem_common::model::oplog::AwaitedRpcBinding>,
+        request: Box<golem_common::model::oplog::HostRequest>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
-        self.state_actor.bind_awaited_rpc(binding).await
+        self.state_actor.bind_awaited_rpc(binding, request).await
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(agent_id = %self.owned_agent_id.agent_id, epoch = ?epoch))]
@@ -121,7 +122,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    /// `None` resolves the binding, if the call has one, from retained history.
+    /// `None` resolves the binding, if the call has one, from the status.
     pub fn rpc_cancellation_recorder(
         self: &Arc<Self>,
         expected_binding: Option<OplogIndex>,
