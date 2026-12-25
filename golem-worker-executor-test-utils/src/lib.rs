@@ -185,7 +185,7 @@ use golem_worker_executor::services::key_value::{DefaultKeyValueService, KeyValu
 use golem_worker_executor::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
     OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, UnreadableOplog,
+    ReservedRawStartBuilder, TEST_READ, UnreadableOplog,
 };
 use golem_worker_executor::services::promise::PromiseService;
 use golem_worker_executor::services::quota::QuotaService;
@@ -839,7 +839,13 @@ impl TestWorkerExecutor {
             .as_ref()
             .expect("test service graph is captured")
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1014,6 +1020,7 @@ impl TestWorkerExecutor {
             .expect("the oplog of the test agent reads");
         oplog
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 agent_mode,
                 OplogIndex::INITIAL,
@@ -1080,6 +1087,7 @@ impl TestWorkerExecutor {
             .oplog_service();
         let entries = oplog
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 AgentMode::Durable,
                 OplogIndex::INITIAL,
@@ -1740,7 +1748,13 @@ impl TestWorkerExecutor {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
         let create = services
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1806,7 +1820,7 @@ impl TestWorkerExecutor {
             .expect("test service graph is captured")
             .oplog_service();
         let entries = oplog
-            .read_exact(&owned_agent_id, AgentMode::Durable, end_index, 1)
+            .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, end_index, 1)
             .await?;
         match entries.get(&end_index) {
             Some(OplogEntry::End {
@@ -1908,7 +1922,7 @@ impl TestWorkerExecutor {
             .await
             .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
         let entry = golem_worker_executor::services::HasOplog::oplog(worker.as_ref())
-            .read(snapshot_index)
+            .read(TEST_READ, snapshot_index)
             .await?;
         match entry {
             OplogEntry::Snapshot { .. } => {}

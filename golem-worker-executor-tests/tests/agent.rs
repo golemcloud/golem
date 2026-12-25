@@ -59,7 +59,7 @@ use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
-use golem_worker_executor::services::oplog::CommitLevel;
+use golem_worker_executor::services::oplog::{CommitLevel, TEST_READ};
 use golem_worker_executor::services::resource_limits::{
     AtomicResourceEntry, ResourceLimits, ResourceLimitsGrpc,
 };
@@ -361,8 +361,9 @@ fn create_params(oplog: &[PublicOplogEntryWithIndex]) -> &CreateParams {
 
 /// The parameters of the stored `Create` entry of `worker`.
 async fn stored_create(worker: &Worker<TestWorkerCtx>) -> anyhow::Result<Box<CreateParameters>> {
-    let OplogEntry::Create { parameters, .. } =
-        HasOplog::oplog(worker).read(OplogIndex::INITIAL).await?
+    let OplogEntry::Create { parameters, .. } = HasOplog::oplog(worker)
+        .read(TEST_READ, OplogIndex::INITIAL)
+        .await?
     else {
         panic!("expected stored Create");
     };
@@ -561,6 +562,7 @@ async fn a_stop_after_a_method_error_settles_without_repeating_its_mutation(
             let entries = worker
                 .oplog()
                 .read_exact(
+                    TEST_READ,
                     OplogIndex::INITIAL,
                     worker.oplog().current_oplog_index().await.as_u64(),
                 )

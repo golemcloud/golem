@@ -99,8 +99,8 @@ use golem_worker_executor::services::card::{
     CardRevokeResult, CardService, CardState, RuntimeCardCreation,
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
-use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
+use golem_worker_executor::services::oplog::{OplogOps, TEST_READ};
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -1981,7 +1981,7 @@ async fn read_whole_oplog(
     let oplog = owner.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap()
 }

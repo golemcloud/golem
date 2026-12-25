@@ -1,5 +1,6 @@
 use super::*;
 use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until};
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor::workerctx::default::Context as WorkerContext;
 
@@ -85,7 +86,7 @@ mod completed_history {
         let original_tip = worker.oplog().current_oplog_index().await;
         let original = worker
             .oplog()
-            .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, original_tip.as_u64())
             .await?;
         let original_raw = executor.stored_oplog(&id.agent_id).await;
         let starts = stored_key_starts(&original, &stored_key);
@@ -147,7 +148,7 @@ mod completed_history {
         assert_eq!(
             worker
                 .oplog()
-                .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
+                .read_exact(TEST_READ, OplogIndex::INITIAL, original_tip.as_u64())
                 .await?,
             original
         );
@@ -175,7 +176,7 @@ mod completed_history {
         assert_eq!(
             worker
                 .oplog()
-                .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
+                .read_exact(TEST_READ, OplogIndex::INITIAL, original_tip.as_u64())
                 .await?,
             original
         );
@@ -263,7 +264,7 @@ mod completed_history {
         assert_eq!(
             worker
                 .oplog()
-                .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
+                .read_exact(TEST_READ, OplogIndex::INITIAL, original_tip.as_u64())
                 .await?,
             original
         );
@@ -587,7 +588,7 @@ mod post_export {
                 let observed_tip = oplog.current_oplog_index().await;
                 oplog.commit(CommitLevel::Always).await?;
                 let entries = oplog
-                    .read_exact(OplogIndex::INITIAL, observed_tip.as_u64())
+                    .read_exact(TEST_READ, OplogIndex::INITIAL, observed_tip.as_u64())
                     .await?;
                 let starts = stored_key_starts(&entries, key);
                 if let [started] = starts.as_slice() {
