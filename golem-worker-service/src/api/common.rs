@@ -413,6 +413,12 @@ impl From<WorkerExecutorError> for ApiEndpointError {
             WorkerExecutorError::AgentKeyCollision { .. } => {
                 Self::conflict(api::error_code::AGENT_KEY_COLLISION, error)
             }
+            WorkerExecutorError::DeploymentRevisionMismatch { .. } => {
+                Self::conflict(api::error_code::DEPLOYMENT_REVISION_MISMATCH, error)
+            }
+            WorkerExecutorError::ToolProvisionsFiles { .. } => {
+                Self::conflict(api::error_code::TOOL_PROVISIONS_FILES, error)
+            }
             WorkerExecutorError::AgentNeverLive { .. } => {
                 Self::conflict(api::error_code::AGENT_NEVER_LIVE, error)
             }
@@ -696,6 +702,7 @@ impl From<RequestHandlerError> for ApiEndpointError {
 mod tests {
     use super::*;
     use crate::service::worker::{CallWorkerExecutorError, WorkerServiceError};
+    use golem_common::model::deployment::DeploymentRevision;
     use poem::IntoResponse;
     use test_r::test;
     use tonic::{Code, Status};
@@ -722,6 +729,21 @@ mod tests {
                 },
                 StatusCode::CONFLICT,
                 api::error_code::AGENT_KEY_COLLISION,
+            ),
+            (
+                WorkerExecutorError::DeploymentRevisionMismatch {
+                    expected: DeploymentRevision::new(3).unwrap(),
+                    actual: DeploymentRevision::new(4).unwrap(),
+                },
+                StatusCode::CONFLICT,
+                api::error_code::DEPLOYMENT_REVISION_MISMATCH,
+            ),
+            (
+                WorkerExecutorError::ToolProvisionsFiles {
+                    tool_name: "reader".to_string(),
+                },
+                StatusCode::CONFLICT,
+                api::error_code::TOOL_PROVISIONS_FILES,
             ),
             (
                 WorkerExecutorError::CreateIdempotencyKeyConflict { agent_id },

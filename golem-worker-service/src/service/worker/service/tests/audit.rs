@@ -995,6 +995,7 @@ async fn harness_with_a_hidden_older_registration(
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![current.clone(), older.clone()],
         tool_state: None,
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });

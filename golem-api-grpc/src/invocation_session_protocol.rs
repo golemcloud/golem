@@ -4905,6 +4905,7 @@ mod tests {
                     expected_deployment_revision: None,
                     env_overlay: Default::default(),
                     admitted_activation: None,
+                    refuse_provisioned_files: false,
                 }),
                 ..Default::default()
             }));

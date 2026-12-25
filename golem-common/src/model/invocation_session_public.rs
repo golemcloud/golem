@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use uuid::Uuid;
 
+use crate::model::deployment::DeploymentRevision;
 use crate::model::{AgentFingerprint, AgentId, InvocationId};
 use crate::schema::SchemaGraph;
 
@@ -99,6 +100,12 @@ pub enum PublicErrorCode {
     /// request, and a client that retries reaches the new owner - which is why this is not
     /// `InternalError`.
     RoutingMiss,
+    /// A tool start expected another deployment revision than the one that admission selected
+    /// the tool from. Nothing was accepted.
+    DeploymentRevisionMismatch,
+    /// A tool start refused provisioned files, and the tool that admission selected, or a
+    /// middleware in its chain, provisions files. Nothing was accepted.
+    ToolProvisionsFiles,
     InternalError,
 }
 
@@ -132,6 +139,8 @@ impl PublicErrorCode {
             Self::InvocationFailed => "invocation-failed",
             Self::PreviousInvocationFailed => "previous-invocation-failed",
             Self::RoutingMiss => "routing-miss",
+            Self::DeploymentRevisionMismatch => "deployment-revision-mismatch",
+            Self::ToolProvisionsFiles => "tool-provisions-files",
             Self::InternalError => "internal-error",
         }
     }
@@ -188,6 +197,8 @@ const ALL_ERROR_CODES: &[PublicErrorCode] = &[
     PublicErrorCode::InvocationFailed,
     PublicErrorCode::PreviousInvocationFailed,
     PublicErrorCode::RoutingMiss,
+    PublicErrorCode::DeploymentRevisionMismatch,
+    PublicErrorCode::ToolProvisionsFiles,
     PublicErrorCode::InternalError,
 ];
 
@@ -283,7 +294,13 @@ pub enum PublicAgentTarget {
     deny_unknown_fields
 )]
 pub enum PublicNativeToolTarget {
-    Agent { agent_id: AgentId },
+    Agent {
+        agent_id: AgentId,
+        /// The incarnation that the invocation must run on. Another incarnation with the same
+        /// ID is not found.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_fingerprint: Option<AgentFingerprint>,
+    },
     Standalone {},
 }
 
@@ -450,6 +467,22 @@ pub enum PublicClientMessage {
             skip_serializing_if = "BTreeMap::is_empty"
         )]
         env_overlay: BTreeMap<String, String>,
+        /// The deployment revision that the start expects admission to select the tool from.
+        /// Another revision rejects the start with `deployment-revision-mismatch`.
+        #[serde(
+            rename = "expectedDeploymentRevision",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_deployment_revision: Option<DeploymentRevision>,
+        /// Rejects the start with `tool-provisions-files` when the tool, or a middleware in its
+        /// chain, provisions files.
+        #[serde(
+            rename = "refuseProvisionedFiles",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        refuse_provisioned_files: bool,
         version: u8,
     },
     #[serde(rename = "resumeAttach")]
@@ -958,6 +991,17 @@ pub fn decode_client_text(bytes: &[u8]) -> Result<PublicClientMessage, PublicPro
                 .transpose()
                 .map_err(|_| invalid_client_message())?
                 .unwrap_or_default(),
+            expected_deployment_revision: fields
+                .remove("expectedDeploymentRevision")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid_client_message())?,
+            refuse_provisioned_files: fields
+                .remove("refuseProvisionedFiles")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid_client_message())?
+                .unwrap_or_default(),
             version: take_client_field(&mut fields, "version")?,
         },
         "resumeAttach" => PublicClientMessage::ResumeAttach {
@@ -1435,7 +1479,7 @@ fn validate_client_message(message: &PublicClientMessage) -> Result<(), PublicPr
                     "tool start names, command path segments, and idempotency key must not be empty",
                 ));
             }
-            if let PublicNativeToolTarget::Agent { agent_id } = target
+            if let PublicNativeToolTarget::Agent { agent_id, .. } = target
                 && (!agent_id.is_issued() || agent_id.type_id().is_none())
             {
                 return Err(PublicProtocolError::new(
@@ -1886,6 +1930,7 @@ mod tests {
         validate_durable_stream_fork_name, validate_durable_stream_session_id,
         validate_message_size,
     };
+    use crate::model::deployment::DeploymentRevision;
     use crate::schema::{SchemaGraph, SchemaType};
     use serde::Deserialize;
     use serde_json::Value;
@@ -2404,6 +2449,8 @@ mod tests {
             stdout: true,
             stderr: true,
             env_overlay: std::collections::BTreeMap::new(),
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             version: 1,
         };
         let encoded = encode_text(&message).unwrap();
@@ -2441,6 +2488,21 @@ mod tests {
             PublicClientMessage::ToolStart { env_overlay, .. }
                 if env_overlay == std::collections::BTreeMap::from([("COLUMNS".to_string(), "132".to_string())])
         ));
+        let mut pinned = message.clone();
+        let PublicClientMessage::ToolStart {
+            expected_deployment_revision,
+            refuse_provisioned_files,
+            ..
+        } = &mut pinned
+        else {
+            unreachable!()
+        };
+        *expected_deployment_revision = Some(DeploymentRevision::new(7).unwrap());
+        *refuse_provisioned_files = true;
+        let encoded = encode_text(&pinned).unwrap();
+        assert!(encoded.contains("\"expectedDeploymentRevision\":7"));
+        assert!(encoded.contains("\"refuseProvisionedFiles\":true"));
+        assert_eq!(decode_client_text(encoded.as_bytes()).unwrap(), pinned);
         for invalid in ["", "A=B"] {
             assert_eq!(
                 decode_client_text(with_overlay(invalid).as_bytes())

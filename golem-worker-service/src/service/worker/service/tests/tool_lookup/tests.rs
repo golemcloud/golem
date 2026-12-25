@@ -568,6 +568,7 @@ async fn lookup_accepts_the_command_exposed_by_declaration_middleware() {
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![component.clone()],
         tool_state: Some(state.clone()),
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -611,6 +612,7 @@ async fn lookup_accepts_the_command_exposed_by_declaration_middleware() {
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![component],
         tool_state: None,
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });

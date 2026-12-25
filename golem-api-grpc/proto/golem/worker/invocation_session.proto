@@ -129,6 +129,9 @@ message ExternalToolInvocation {
   // Internal admission proof: a serialized (EnvironmentIdentity, ToolActivationSnapshot).
   // The worker service replaces client input with the exact target it authorized.
   optional bytes admitted_activation = 10;
+  // Refuses the invocation before acceptance when the selected tool or any middleware in its
+  // chain provisions files.
+  bool refuse_provisioned_files = 11;
 }
 
 message ResumeAttach {
@@ -352,6 +355,11 @@ enum InvocationRejectionReason {
   INVOCATION_REJECTION_REASON_RESOURCE_EXHAUSTED = 14;
   INVOCATION_REJECTION_REASON_PENDING_BOUND_FULL = 15;
   INVOCATION_REJECTION_REASON_REENTRANT_CALL = 16;
+  // The start expected another deployment revision than the one admission selected the tool from.
+  INVOCATION_REJECTION_REASON_DEPLOYMENT_REVISION_MISMATCH = 17;
+  // The start refused provisioned files, and the selected tool or a middleware in its chain
+  // provisions files.
+  INVOCATION_REJECTION_REASON_TOOL_PROVISIONS_FILES = 18;
 }
 
 message InvocationRejected {

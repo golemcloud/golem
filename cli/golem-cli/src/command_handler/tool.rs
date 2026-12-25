@@ -409,6 +409,8 @@ impl ToolCommandHandler {
                     stdout: args.stdout,
                     stderr: args.stderr,
                     env_overlay: Default::default(),
+                    expected_deployment_revision: None,
+                    refuse_provisioned_files: false,
                     version: INVOCATION_SESSION_VERSION,
                 }),
                 session_token: None,
@@ -482,6 +484,7 @@ impl ToolCommandHandler {
                 target: accepted.agent_id().map_or(public_target, |agent_id| {
                     PublicNativeToolTarget::Agent {
                         agent_id: *agent_id,
+                        expected_fingerprint: None,
                     }
                 }),
                 idempotency_key: accepted.id(),
@@ -631,6 +634,9 @@ impl ToolCommandHandler {
                     input,
                     mode,
                     schedule_at,
+                    expected_fingerprint: None,
+                    expected_deployment_revision: None,
+                    refuse_provisioned_files: None,
                     env_overlay: Default::default(),
                 },
             )
@@ -880,6 +886,7 @@ pub(crate) fn public_target(owner: &ToolOwner) -> PublicNativeToolTarget {
     match &owner.agent_id {
         Some(agent_id) => PublicNativeToolTarget::Agent {
             agent_id: *agent_id,
+            expected_fingerprint: None,
         },
         None => PublicNativeToolTarget::Standalone {},
     }

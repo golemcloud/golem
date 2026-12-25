@@ -162,7 +162,8 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
 
 #[test]
 async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
-    for named in [false, true] {
+    // A pin of the current deployment, which the MCP server always sends, adds no discovery.
+    for (named, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut harness, registry) = mcp_description_harness(false, false).await;
         let sink = TestAuditSink::keeping();
         harness.worker_service.audit = audit_into(sink.clone());
@@ -286,6 +287,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
         let key = RestHarness::tool_key();
         let mut request = harness.tool_request();
         request.command_path = if named { vec!["now".into()] } else { vec![] };
+        request.expected_deployment_revision = pinned.then_some(DeploymentRevision::INITIAL);
         let decisions = || harness.worker_service.decisions.lock().unwrap().len();
         let before = decisions();
         harness
@@ -610,6 +612,27 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
             records_before_retry,
             "allowed retries are not audited"
         );
+        let mut invoke_only = auth.clone();
+        let AuthCtx::Agent(caller) = &mut invoke_only else {
+            unreachable!()
+        };
+        caller.effective_surface.lower[0]
+            .positive
+            .retain(|target| !matches!(target, PermissionTarget::Environment(_)));
+        let retry = harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request.clone(),
+                Some(key.clone()),
+                invoke_only,
+                Surface::Rest,
+            )
+            .await;
+        assert!(
+            retry.is_ok(),
+            "the same-key retry needs no environment grant: {retry:?}"
+        );
         assert_eq!(registry.mcp_requests().len(), discovery_requests);
         {
             let starts = harness
@@ -617,7 +640,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                 .invocation_session_starts
                 .lock()
                 .unwrap();
-            assert_eq!(starts.len(), 3);
+            assert_eq!(starts.len(), 4);
             for (retry_owner, retry) in &starts[1..] {
                 assert_eq!(*retry_owner, owner);
                 assert_eq!(retry.idempotency_key, accepted.idempotency_key);
@@ -684,7 +707,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                 .lock()
                 .unwrap()
                 .len(),
-            3
+            4
         );
     }
 }
@@ -755,6 +778,7 @@ async fn a_previous_canonical_command_uses_its_current_alias_target() {
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components,
         tool_state: Some(state),
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -828,6 +852,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components,
         tool_state: Some(state),
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });

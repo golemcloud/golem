@@ -8009,6 +8009,25 @@ components:
         scheduleAt:
           type: string
           format: date-time
+        expectedFingerprint:
+          type: string
+          format: uuid
+          description: |-
+            The incarnation of the `agentId` agent that the invocation must run on. Another
+            incarnation with the same ID is not found. Only an `agentId` target takes it.
+        expectedDeploymentRevision:
+          type: integer
+          format: uint64
+          description: |-
+            The deployment revision that admission must select the tool from. Another revision
+            refuses the invocation with `409 DEPLOYMENT_REVISION_MISMATCH` before it is accepted.
+        refuseProvisionedFiles:
+          type: boolean
+          description: |-
+            Refuses the invocation with `409 TOOL_PROVISIONS_FILES` before it is accepted when the
+            tool, or a middleware in its chain, provisions files. A tool call that the invocation
+            makes is checked against its own activation, not this flag.
+          default: false
         envOverlay:
           type: object
           description: |-

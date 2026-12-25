@@ -488,6 +488,11 @@ pub(crate) enum NativeSessions {
     /// As [`Self::Hold`], but the session answers with a successful tool result when the test
     /// calls [`InvocationHarness::release_native_session`].
     HoldUntilReleased,
+    /// The executor rejects the start: it selected the tool from another deployment revision.
+    RejectDeploymentRevision,
+    /// The session is refused before it opens, because the tool lookup after authorization
+    /// found another deployment revision.
+    RefuseDeploymentRevision,
 }
 
 /// The invocation sessions that the recording worker client received.
@@ -1089,6 +1094,16 @@ impl WorkerClient for RecordingWorkerClient {
                     "invocation session refused".to_string(),
                 ));
             }
+            NativeSessions::RefuseDeploymentRevision => {
+                log.opened.send_modify(|opened| *opened += 1);
+                return Err(golem_service_base::error::worker_executor::WorkerExecutorError::DeploymentRevisionMismatch {
+                    expected: golem_common::model::deployment::DeploymentRevision::INITIAL,
+                    actual: golem_common::model::deployment::DeploymentRevision::INITIAL
+                        .next()
+                        .unwrap(),
+                }
+                .into());
+            }
             NativeSessions::Hold => {
                 log.tails.push_back(tail);
                 Box::pin(futures::stream::pending())
@@ -1104,6 +1119,28 @@ impl WorkerClient for RecordingWorkerClient {
                         futures::stream::iter(answer.into_iter().flatten().map(Ok))
                     },
                 )))
+            }
+            NativeSessions::RejectDeploymentRevision => {
+                let error = golem_service_base::error::worker_executor::WorkerExecutorError::DeploymentRevisionMismatch {
+                    expected: golem_common::model::deployment::DeploymentRevision::INITIAL,
+                    actual: golem_common::model::deployment::DeploymentRevision::INITIAL
+                        .next()
+                        .unwrap(),
+                };
+                Box::pin(futures::stream::iter([Ok(
+                    golem_api_grpc::proto::golem::worker::InvocationResponse {
+                        response: Some(
+                            golem_api_grpc::proto::golem::worker::invocation_response::Response::Rejected(
+                                golem_api_grpc::proto::golem::worker::InvocationRejected {
+                                    reason: golem_api_grpc::proto::golem::worker::InvocationRejectionReason::DeploymentRevisionMismatch as i32,
+                                    error: error.to_string(),
+                                    worker_error: Some(error.into()),
+                                    ..Default::default()
+                                },
+                            ),
+                        ),
+                    },
+                )]))
             }
         };
         log.opened.send_modify(|opened| *opened += 1);

@@ -833,9 +833,107 @@ fn external_tool_deployment_revision_fence_is_optional_and_exact() {
     assert!(require_expected_tool_deployment_revision(Some(listed), listed).is_ok());
     let error = require_expected_tool_deployment_revision(Some(listed), changed).unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "Invalid request: external tool deployment revision does not match"
+        error,
+        WorkerExecutorError::DeploymentRevisionMismatch {
+            expected: listed,
+            actual: changed,
+        }
     );
+}
+
+#[test]
+fn provisioned_files_of_the_tool_or_any_middleware_are_refused_on_request() {
+    use golem_common::model::account::AccountId;
+    use golem_common::model::agent::AgentFileContentHash;
+    use golem_common::model::component::{
+        AgentFilePath, AgentFilePermissions, ComponentRevision, InitialAgentFile,
+    };
+    use golem_common::model::tool::{ToolBindingOwner, ToolFilesystemAccess, ToolSource};
+    use golem_common::model::tool_middleware::{
+        CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
+        ToolMiddlewareSource,
+    };
+    use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
+    use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph};
+
+    let tool_name = ToolName::try_from("reader").unwrap();
+    let component_id = ComponentId(Uuid::from_u128(0x101));
+    let plain = crate::test_tools::tool_activation(
+        tool_name.clone(),
+        ToolSource::Component {
+            component_id,
+            component_revision: ComponentRevision::INITIAL,
+            component_name: "test:reader".try_into().unwrap(),
+        },
+        ToolBindingOwner::ComponentBaseline { component_id },
+        AccountId(Uuid::from_u128(0x102)),
+    );
+    let files = vec![InitialAgentFile {
+        content_hash: AgentFileContentHash(Default::default()),
+        path: AgentFilePath::from_abs_str("/config/settings.txt").unwrap(),
+        permissions: AgentFilePermissions::ReadOnly,
+        size: 1,
+    }];
+    let mut tool_files = plain.clone();
+    tool_files.registered_tool.configuration.provision.files = files.clone();
+    let binding = plain.binding.clone();
+    let definition = plain.registered_tool.definition.clone();
+    let occurrence = |files: Vec<InitialAgentFile>| CompiledToolMiddlewareOccurrence {
+        middleware: RegisteredToolMiddleware {
+            deployment_revision: binding.deployment_revision,
+            release_id: None,
+            definition: ToolMiddleware {
+                name: "audit".to_string(),
+                version: "1.0.0".to_string(),
+                aliases: vec![],
+                doc: Default::default(),
+                scope: ToolMiddlewareScope::Universal,
+                parameter_schema: SchemaGraph::empty(),
+            },
+            provision: Default::default(),
+            source: ToolMiddlewareSource::Component {
+                component_id: ComponentId(Uuid::from_u128(0x103)),
+                component_revision: ComponentRevision::INITIAL,
+                component_name: "test:audit".try_into().unwrap(),
+            },
+            owner_account_id: binding.account_id,
+            owner_account_email: binding.account_email.clone(),
+            metadata_version: String::new(),
+            metadata_digest: Default::default(),
+        },
+        parameters: 0u32.into_typed_schema_value().unwrap(),
+        provision: golem_common::model::tool::ToolProvisionConfig {
+            files,
+            ..Default::default()
+        },
+        config_keys_readable: Default::default(),
+        secret_keys_readable: Default::default(),
+        secret_keys_revealable: Default::default(),
+        filesystem_access: ToolFilesystemAccess::Denied,
+        expected_definition: None,
+        presented_definition: None,
+        next_effective_definition: definition.clone(),
+        compatibility: None,
+    };
+    let mut middleware_files = plain.clone();
+    middleware_files.middleware_chain = Some(CompiledToolMiddlewareChain {
+        deployment_revision: binding.deployment_revision,
+        owner: binding.owner.clone(),
+        tool_name: tool_name.clone(),
+        effective_definition: definition.clone(),
+        occurrences: vec![occurrence(Vec::new()), occurrence(files.clone())],
+    });
+
+    assert!(require_no_provisioned_files(true, &plain, &tool_name).is_ok());
+    for activation in [&tool_files, &middleware_files] {
+        assert!(require_no_provisioned_files(false, activation, &tool_name).is_ok());
+        assert_eq!(
+            require_no_provisioned_files(true, activation, &tool_name).unwrap_err(),
+            WorkerExecutorError::ToolProvisionsFiles {
+                tool_name: tool_name.to_string(),
+            }
+        );
+    }
 }
 
 #[test]

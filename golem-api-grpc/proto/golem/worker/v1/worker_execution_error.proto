@@ -51,6 +51,8 @@ message WorkerExecutionError {
     PendingBoundFull pending_bound_full = 40;
     ReentrantCall reentrant_call = 41;
     AwaitedRpcReservationLost awaited_rpc_reservation_lost = 42;
+    DeploymentRevisionMismatch deployment_revision_mismatch = 43;
+    ToolProvisionsFiles tool_provisions_files = 44;
   }
 }
 
@@ -70,6 +72,19 @@ message ReentrantCall {
 // accepted it. The caller may reserve and dispatch the call again.
 message AwaitedRpcReservationLost {
   AgentId agent_id = 1;
+}
+
+// A tool invocation named the deployment revision that it expects, and admission selected the
+// tool from another deployment revision. Nothing was accepted.
+message DeploymentRevisionMismatch {
+  uint64 expected = 1;
+  uint64 actual = 2;
+}
+
+// A tool invocation refused provisioned files, and the tool that admission selected, or a
+// middleware in its chain, provisions files. Nothing was accepted.
+message ToolProvisionsFiles {
+  string tool_name = 1;
 }
 
 message NotAnAgent {

@@ -1055,6 +1055,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub refuse_provisioned_files: bool,
     pub env_overlay: EnvOverlay,
 }
 
@@ -3911,6 +3912,10 @@ impl WorkerService {
                     &tool.tool_name,
                     &tool.command_path,
                     &input,
+                    tool.expected_deployment_revision
+                        .map(DeploymentRevision::new)
+                        .transpose()
+                        .map_err(|error| WorkerServiceError::TypeChecker(error.to_string()))?,
                     &request_key,
                     &access,
                     &auth_ctx,
@@ -4572,9 +4577,12 @@ impl WorkerService {
         let env_name = EnvironmentName::try_from(start.environment)
             .map_err(WorkerServiceError::TypeChecker)?;
         let idempotency_key = IdempotencyKey::new(start.idempotency_key);
-        let agent_id = match start.target {
-            PublicNativeToolTarget::Agent { agent_id } => Some(agent_id),
-            PublicNativeToolTarget::Standalone {} => None,
+        let (agent_id, expected_fingerprint) = match start.target {
+            PublicNativeToolTarget::Agent {
+                agent_id,
+                expected_fingerprint,
+            } => (Some(agent_id), expected_fingerprint),
+            PublicNativeToolTarget::Standalone {} => (None, None),
         };
         let input_schema = start.input.graph;
         let value = decode_public_json_schema_value(
@@ -4598,10 +4606,12 @@ impl WorkerService {
             .tool_target(
                 start.environment_id,
                 agent_id,
+                expected_fingerprint,
                 &request_key,
                 &start.tool_name,
                 &start.command_path,
                 &typed_input,
+                start.expected_deployment_revision,
                 AgentVerb::Invoke,
                 &auth,
                 surface,
@@ -4673,6 +4683,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                refuse_provisioned_files: start.refuse_provisioned_files,
                 env_overlay: start.env_overlay.into_iter().collect(),
                 admitted_activation,
             }),

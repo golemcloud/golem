@@ -548,17 +548,6 @@ pub trait EnvironmentStateService: Send + Sync {
         })
     }
 
-    async fn get_tool_activation(
-        &self,
-        _environment_id: EnvironmentId,
-        _component_id: ComponentId,
-        _component_revision: ComponentRevision,
-        _owner: &ToolBindingOwner,
-        _tool_name: &ToolName,
-    ) -> Result<ToolActivationOutcome, ToolDiscoveryError> {
-        Ok(ToolActivationOutcome::NotRegistered)
-    }
-
     async fn get_accessible_tools(
         &self,
         _environment_id: EnvironmentId,
@@ -859,30 +848,6 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
                 },
             )
             .await
-    }
-
-    async fn get_tool_activation(
-        &self,
-        environment_id: EnvironmentId,
-        component_id: ComponentId,
-        component_revision: ComponentRevision,
-        owner: &ToolBindingOwner,
-        tool_name: &ToolName,
-    ) -> Result<ToolActivationOutcome, ToolDiscoveryError> {
-        let snapshot = self
-            .get_tool_deployment_snapshot(environment_id, component_id, component_revision)
-            .await?;
-        let Some(snapshot) = snapshot else {
-            return Ok(ToolActivationOutcome::NotRegistered);
-        };
-        snapshot
-            .state
-            .declaration_activation(tool_name, owner)
-            .map(|activation| match activation {
-                Some(activation) => ToolActivationOutcome::Ready(Box::new(activation)),
-                None => ToolActivationOutcome::NotRegistered,
-            })
-            .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })
     }
 
     async fn get_accessible_tools(

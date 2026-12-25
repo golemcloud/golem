@@ -234,6 +234,22 @@ impl RegistryService for TestRegistryService {
         })
     }
 
+    /// Allocates the type ID of a tool that has none yet, as for an imported tool.
+    async fn allocate_imported_tool_type_id(
+        &self,
+        _invocation: &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation,
+        _auth: &AuthCtx,
+    ) -> Result<
+        golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation,
+        RegistryServiceError,
+    > {
+        Ok(
+            golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Allowed(
+                45u32.try_into().unwrap(),
+            ),
+        )
+    }
+
     async fn resolve_mcp_import(
         &self,
         _: &golem_common::model::mcp_import::McpImportSource,
@@ -550,6 +566,8 @@ impl RegistryService for TestRegistryService {
 struct StaticComponentService {
     components: Vec<Component>,
     tool_state: Option<golem_common::model::tool::ToolDeploymentState>,
+    /// Deployments that are not current, which only a read at their revision returns.
+    other_tool_states: Vec<golem_common::model::tool::ToolDeploymentState>,
     tool_queries: Mutex<Vec<(EnvironmentId, ComponentId, ComponentRevision)>>,
     revision_gate: Mutex<Option<Arc<crate::service::component::tests::LookupGate>>>,
 }
@@ -571,6 +589,21 @@ impl ComponentService for StaticComponentService {
             .unwrap()
             .push((environment_id, component_id, revision));
         Ok(self.tool_state.clone().map(Arc::new))
+    }
+
+    async fn get_tool_deployment_state_at_revision(
+        &self,
+        _environment_id: EnvironmentId,
+        deployment_revision: DeploymentRevision,
+    ) -> Result<Option<Arc<golem_common::model::tool::ToolDeploymentState>>, ComponentServiceError>
+    {
+        Ok(self
+            .tool_state
+            .iter()
+            .chain(&self.other_tool_states)
+            .find(|state| state.deployment_revision == deployment_revision)
+            .cloned()
+            .map(Arc::new))
     }
 
     async fn get_current_by_id_in_cache(&self, component_id: ComponentId) -> Option<Component> {
@@ -2122,6 +2155,7 @@ impl RestHarness {
                 Arc::new(StaticComponentService {
                     components: vec![component],
                     tool_state: Some(tool_state),
+                    other_tool_states: Vec::new(),
                     tool_queries: Mutex::new(vec![]),
                     revision_gate: Mutex::new(None),
                 }),
@@ -2221,6 +2255,7 @@ impl RestHarness {
                 Arc::new(StaticComponentService {
                     components: vec![pinned_component, latest_component],
                     tool_state: None,
+                    other_tool_states: Vec::new(),
                     tool_queries: Mutex::new(vec![]),
                     revision_gate: Mutex::new(None),
                 }),
@@ -2330,6 +2365,9 @@ impl RestHarness {
             input: Some(empty_constructor_parameters().try_into().unwrap()),
             mode: NativeToolInvocationMode::Await,
             schedule_at: None,
+            expected_fingerprint: None,
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             env_overlay: Default::default(),
         }
     }
@@ -2736,6 +2774,7 @@ async fn component_selection_uses_each_agents_recorded_owner_and_preserves_the_c
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![current_component, previous_component],
         tool_state: None,
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -2823,6 +2862,7 @@ async fn a_listing_keeps_only_the_rows_that_the_callers_card_allows() {
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![current_component, previous_component],
         tool_state: None,
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -4038,6 +4078,7 @@ async fn mounted_files_lookup_existing_key_and_id_without_creation() {
                 harness.worker_service.component_service = Arc::new(StaticComponentService {
                     components: vec![original, current],
                     tool_state: None,
+                    other_tool_states: Vec::new(),
                     tool_queries: Mutex::new(vec![]),
                     revision_gate: Mutex::new(None),
                 });
@@ -4221,6 +4262,7 @@ async fn mounted_create_keeps_its_resolved_component_across_a_deployment_change(
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![original.clone(), replacement.clone()],
         tool_state: None,
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(Vec::new()),
         revision_gate: Mutex::new(Some(gate.clone())),
     });
@@ -7443,10 +7485,12 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                     .tool_target(
                         agent.environment_id,
                         Some(agent.agent_id),
+                        None,
                         &InvocationRequestKey::external(None, Some(&key)),
                         "weather",
                         &[],
                         &empty_constructor_parameters(),
+                        None,
                         AgentVerb::Invoke,
                         &auth,
                         Surface::Rest,
@@ -7836,6 +7880,7 @@ async fn tool_description_harness() -> (RestHarness, Arc<StaticComponentService>
     let service = Arc::new(StaticComponentService {
         components,
         tool_state: Some(state),
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -8397,6 +8442,7 @@ async fn standalone_tool_retries_use_the_retained_consumer_pin_after_declaration
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![],
         tool_state: None,
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -8454,6 +8500,7 @@ async fn standalone_tools_route_in_the_consumer_without_loading_an_implementatio
         harness.worker_service.component_service = Arc::new(StaticComponentService {
             components: vec![],
             tool_state: None,
+            other_tool_states: Vec::new(),
             tool_queries: Mutex::new(vec![]),
             revision_gate: Mutex::new(None),
         });
@@ -8594,6 +8641,7 @@ async fn describe_tool_rejects_unauthorized_and_reserved_but_allows_unreachable_
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: components.components.clone(),
         tool_state: Some(state),
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -8922,26 +8970,40 @@ async fn mcp_description_and_canonicalization_apply_declaration_middleware() {
     let service = &harness.worker_service;
     assert_eq!(
         service
-            .canonical_tool_command_path(&component, &agent, "weather", &["run".into()], &auth,)
+            .canonical_tool_command_path(
+                &component,
+                &agent,
+                "weather",
+                &["run".into()],
+                None,
+                &auth,
+            )
             .await
             .unwrap(),
         vec!["execute".to_string()]
     );
     assert!(
         service
-            .canonical_tool_command_path(&component, &agent, "weather", &[], &auth,)
+            .canonical_tool_command_path(&component, &agent, "weather", &[], None, &auth,)
             .await
             .is_err()
     );
     assert!(
         service
-            .canonical_tool_command_path(&component, &baseline, "weather", &[], &auth,)
+            .canonical_tool_command_path(&component, &baseline, "weather", &[], None, &auth,)
             .await
             .is_err()
     );
     assert_eq!(
         service
-            .canonical_tool_command_path(&component, &baseline, "weather", &["run".into()], &auth,)
+            .canonical_tool_command_path(
+                &component,
+                &baseline,
+                "weather",
+                &["run".into()],
+                None,
+                &auth,
+            )
             .await
             .unwrap(),
         vec!["execute".to_string()]
@@ -9101,6 +9163,7 @@ async fn authorized_hosted_tool_invocation_does_not_require_guest_reachability()
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components,
         tool_state: Some(state),
+        other_tool_states: Vec::new(),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
@@ -9126,6 +9189,46 @@ async fn authorized_hosted_tool_invocation_does_not_require_guest_reachability()
     let tool = start.external_tool.as_ref().unwrap();
     assert_eq!(tool.command_path, ["current"]);
     assert!(!tool.fresh_owner);
+}
+
+/// A caller that is not authorized for the tool learns nothing from a stale deployment pin:
+/// the error is the one of the same request without the pin, also for a command that the
+/// current deployment does not have.
+#[test]
+async fn a_stale_deployment_pin_discloses_nothing_before_authorization() {
+    let harness = RestHarness::new(AgentMode::Durable);
+    let denied = auth_ctx_with_permissions(vec![]);
+    for command in ["current", "absent"] {
+        let mut errors = Vec::new();
+        for pin in [None, Some(DeploymentRevision::new(999).unwrap())] {
+            let mut request = harness.tool_request();
+            request.command_path = vec![command.to_string()];
+            request.expected_deployment_revision = pin;
+            errors.push(
+                harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        request,
+                        Some(RestHarness::tool_key()),
+                        denied.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            );
+        }
+        assert_eq!(errors[0], errors[1], "command {command}");
+    }
+    assert!(
+        harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -9249,6 +9352,329 @@ async fn native_tool_existing_owner_requires_metadata_and_pins_fingerprint() {
         golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32
     );
     assert!(!start.external_tool.as_ref().unwrap().fresh_owner);
+}
+
+/// Makes the service see a deployment newer than `DeploymentRevision::INITIAL`. The tool
+/// `tool_name` has the commands `current` and `forecast` in both, but its alias `now` names
+/// `current` in the initial deployment and `forecast` in the newer one.
+async fn reassign_the_alias_after_the_initial_deployment(
+    harness: &mut RestHarness,
+    tool_name: &str,
+) {
+    let (component, initial, newer) = alias_reassignment(harness, tool_name).await;
+    harness.set_tool_deployment(newer.clone());
+    harness.worker_service.component_service = Arc::new(StaticComponentService {
+        components: vec![component],
+        tool_state: Some(newer),
+        other_tool_states: vec![initial],
+        tool_queries: Mutex::new(vec![]),
+        revision_gate: Mutex::new(None),
+    });
+}
+
+/// The harness's component, and the initial and the newer deployment of
+/// [`reassign_the_alias_after_the_initial_deployment`].
+async fn alias_reassignment(
+    harness: &RestHarness,
+    tool_name: &str,
+) -> (
+    Component,
+    golem_common::model::tool::ToolDeploymentState,
+    golem_common::model::tool::ToolDeploymentState,
+) {
+    let component = harness
+        .worker_service
+        .component_service
+        .get_revision(harness.component_id, harness.component_revision)
+        .await
+        .unwrap();
+    let state = |now_names: &str| {
+        let mut tool = weather_tool_definition();
+        let mut forecast = tool.commands.nodes[1].clone();
+        forecast.name = "forecast".into();
+        tool.commands.nodes.push(forecast);
+        tool.commands.nodes[0]
+            .subcommands
+            .push(golem_common::schema::tool::CommandIndex(2));
+        for node in &mut tool.commands.nodes[1..] {
+            node.aliases = if node.name == now_names {
+                vec!["now".into()]
+            } else {
+                vec![]
+            };
+        }
+        crate::service::component::tests::tool_deployment_state(
+            &component,
+            tool_name,
+            tool,
+            [
+                ToolBindingOwner::ComponentBaseline {
+                    component_id: harness.component_id,
+                },
+                ToolBindingOwner::AgentType {
+                    agent_type_name: harness.agent_type_name.clone(),
+                },
+            ],
+        )
+    };
+    let initial = state("current");
+    let newer = at_deployment_revision(state("forecast"), DeploymentRevision::new(1).unwrap());
+    (component, initial, newer)
+}
+
+/// `state` as the deployment with `revision`, whose declarations and their middleware chains
+/// belong to it.
+fn at_deployment_revision(
+    mut state: ToolDeploymentState,
+    revision: DeploymentRevision,
+) -> ToolDeploymentState {
+    state.deployment_revision = revision;
+    for registered in state.registered_tools.values_mut() {
+        registered.registration.deployment_revision = revision;
+    }
+    for chain in state.tool_declaration_middleware_chains.values_mut() {
+        chain.deployment_revision = revision;
+    }
+    state
+}
+
+/// A request that pins a deployment resolves an alias in that deployment, although the
+/// service already sees a newer one: the executor checks the command against the pinned
+/// deployment, where the newer meaning of the alias can be another valid command.
+#[test]
+async fn a_pinned_hosted_tool_request_resolves_an_alias_in_the_pinned_deployment() {
+    let mut harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    reassign_the_alias_after_the_initial_deployment(&mut harness, "weather").await;
+    for pin in [Some(DeploymentRevision::INITIAL), None] {
+        let mut request = harness.tool_request();
+        request.agent_id = Some(harness.keyed_agent_id());
+        request.mode = NativeToolInvocationMode::Schedule;
+        request.command_path = vec!["now".to_string()];
+        request.expected_deployment_revision = pin;
+        harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(IdempotencyKey::fresh()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+    }
+    let paths = harness
+        .worker_client
+        .invocation_session_starts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, start)| start.external_tool.as_ref().unwrap().command_path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, [["current"], ["forecast"]]);
+}
+
+/// A fresh standalone tool owner takes its identity from the current deployment before
+/// authorization. When the alias names another command in the deployment that the request
+/// pins, the request fails with the revision mismatch and reaches no executor. This holds for
+/// a tool with a retained type ID and for one whose type ID the request allocates.
+#[test]
+async fn a_pinned_standalone_tool_request_refuses_an_alias_that_the_pin_resolves_otherwise() {
+    for tool_name in ["weather", "imported-weather"] {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        reassign_the_alias_after_the_initial_deployment(&mut harness, tool_name).await;
+        let newer = DeploymentRevision::new(1).unwrap();
+        let invoke = |pin| {
+            let mut request = harness.tool_request();
+            request.tool_name = tool_name.to_string();
+            request.mode = NativeToolInvocationMode::Schedule;
+            request.command_path = vec!["now".to_string()];
+            request.expected_deployment_revision = Some(pin);
+            harness.worker_service.invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(IdempotencyKey::fresh()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+        };
+        let error = invoke(DeploymentRevision::INITIAL).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WorkerServiceError::GolemError(
+                    WorkerExecutorError::DeploymentRevisionMismatch { expected, actual }
+                ) if expected == DeploymentRevision::INITIAL && actual == newer
+            ),
+            "{tool_name}: {error:?}"
+        );
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{tool_name}"
+        );
+        invoke(newer).await.unwrap();
+        let starts = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap();
+        let tool = starts[0].1.external_tool.as_ref().unwrap();
+        assert_eq!(tool.tool_name, tool_name);
+        assert_eq!(tool.command_path, ["forecast"], "{tool_name}");
+    }
+}
+
+/// The root of a tool has no aliases, so a fresh standalone root request of an imported tool,
+/// whose type ID the request allocates, reads no pinned deployment when it pins an older one:
+/// it reaches the executor with its pin, which the executor checks. The fake has no state of
+/// the pinned deployment, so a read of it fails the request.
+#[test]
+async fn a_stale_pin_of_an_imported_standalone_root_reads_no_pinned_deployment() {
+    let tool_name = "imported-weather";
+    let mut harness = RestHarness::new(AgentMode::Durable);
+    let component = harness
+        .worker_service
+        .component_service
+        .get_revision(harness.component_id, harness.component_revision)
+        .await
+        .unwrap();
+    let mut definition = weather_tool_definition();
+    definition.commands.nodes[0].body = definition.commands.nodes[1].body.take();
+    definition.commands.nodes[0].subcommands.clear();
+    definition.commands.nodes.truncate(1);
+    let current = crate::service::component::tests::tool_deployment_state(
+        &component,
+        tool_name,
+        definition,
+        [
+            ToolBindingOwner::ComponentBaseline {
+                component_id: harness.component_id,
+            },
+            ToolBindingOwner::AgentType {
+                agent_type_name: harness.agent_type_name.clone(),
+            },
+        ],
+    );
+    let current = at_deployment_revision(current, DeploymentRevision::new(1).unwrap());
+    harness.set_tool_deployment(current.clone());
+    harness.worker_service.component_service = Arc::new(StaticComponentService {
+        components: vec![component],
+        tool_state: Some(current),
+        other_tool_states: vec![],
+        tool_queries: Mutex::new(vec![]),
+        revision_gate: Mutex::new(None),
+    });
+    let mut request = harness.tool_request();
+    request.tool_name = tool_name.to_string();
+    request.mode = NativeToolInvocationMode::Schedule;
+    request.command_path.clear();
+    request.expected_deployment_revision = Some(DeploymentRevision::INITIAL);
+    harness
+        .worker_service
+        .invoke_tool_rest(
+            harness.environment_id,
+            request,
+            Some(IdempotencyKey::fresh()),
+            AuthCtx::system(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    let starts = harness
+        .worker_client
+        .invocation_session_starts
+        .lock()
+        .unwrap();
+    let tool = starts[0].1.external_tool.as_ref().unwrap();
+    assert_eq!(
+        (
+            tool.tool_name.as_str(),
+            tool.command_path.is_empty(),
+            tool.expected_deployment_revision
+        ),
+        (tool_name, true, Some(0)),
+        "the root reaches the executor with its pin"
+    );
+}
+
+/// The owner of a standalone tool request comes from the current meaning of its path. A
+/// pinned replay reaches a retained owner only when the path names the owner's command in
+/// the pinned deployment too: otherwise the owner ran another command than the request names.
+/// A path that names the same command in both deployments reaches the owner with the old pin.
+#[test]
+async fn a_pinned_standalone_replay_refuses_an_owner_of_another_command() {
+    let mut harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    reassign_the_alias_after_the_initial_deployment(&mut harness, "weather").await;
+    let newer = DeploymentRevision::new(1).unwrap();
+    let auth = scoped_invocation_auth();
+    let invoke = |path: &str, pin| {
+        let mut request = harness.tool_request();
+        request.mode = NativeToolInvocationMode::Schedule;
+        request.command_path = vec![path.to_string()];
+        request.expected_deployment_revision = Some(pin);
+        harness.worker_service.invoke_tool_rest(
+            harness.environment_id,
+            request,
+            Some(RestHarness::tool_key()),
+            auth.clone(),
+            Surface::Rest,
+        )
+    };
+    invoke("now", newer).await.unwrap();
+    invoke("now", newer).await.unwrap();
+    let error = invoke("now", DeploymentRevision::INITIAL)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WorkerServiceError::GolemError(WorkerExecutorError::DeploymentRevisionMismatch {
+                expected,
+                actual,
+            }) if expected == DeploymentRevision::INITIAL && actual == newer
+        ),
+        "{error:?}"
+    );
+    invoke("forecast", DeploymentRevision::INITIAL)
+        .await
+        .unwrap();
+    let starts = harness
+        .worker_client
+        .invocation_session_starts
+        .lock()
+        .unwrap();
+    let targets = starts.iter().map(|(target, _)| *target).collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        [targets[0], targets[0], targets[0]],
+        "the replays with the current pin and the old pin of the same command reach the owner, \
+         the old pin of another command reaches nothing"
+    );
+    let keys = starts
+        .iter()
+        .map(|(_, start)| start.idempotency_key.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(keys, [keys[0].clone(), keys[0].clone(), keys[0].clone()]);
+    let tool = starts[2].1.external_tool.as_ref().unwrap();
+    assert_eq!(
+        (
+            tool.command_path.as_slice(),
+            tool.expected_deployment_revision
+        ),
+        (["forecast".to_string()].as_slice(), Some(0)),
+        "the replay keeps its old pin"
+    );
 }
 
 #[test]
@@ -10083,6 +10509,7 @@ async fn scalar_receipts_roundtrip_to_the_same_invocation() {
                 harness.worker_service.component_service = Arc::new(StaticComponentService {
                     components,
                     tool_state: Some(state),
+                    other_tool_states: Vec::new(),
                     tool_queries: Mutex::new(vec![]),
                     revision_gate: Mutex::new(None),
                 });

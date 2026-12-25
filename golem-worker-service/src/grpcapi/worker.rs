@@ -666,6 +666,12 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
                     error if error.is_not_found() => InvocationRejectionReason::NotFound,
                     WorkerServiceError::TypeChecker(_) => InvocationRejectionReason::Validation,
+                    WorkerServiceError::GolemError(
+                        golem_service_base::error::worker_executor::WorkerExecutorError::DeploymentRevisionMismatch { .. },
+                    ) => InvocationRejectionReason::DeploymentRevisionMismatch,
+                    WorkerServiceError::GolemError(
+                        golem_service_base::error::worker_executor::WorkerExecutorError::ToolProvisionsFiles { .. },
+                    ) => InvocationRejectionReason::ToolProvisionsFiles,
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,
                 };
