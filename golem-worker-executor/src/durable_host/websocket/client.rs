@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::WebSocketConnectionPool;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::websocket_target;
+use crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation;
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, LeaveIncompleteOnDrop,
-    NotCancellable, access_invocation_id, authorize_live_permissions_at_serialized_access,
+    AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, DurableCallSession,
+    LeaveIncompleteOnDrop, NotCancellable, access_invocation_id,
+};
+use crate::durable_host::http::egress::{
+    ResolvedRequest, StandInOccurrence, SubstitutionValues, recheck_recorded_request,
+    resolve_new_request, scan_request_head,
 };
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::websocket::client::{
@@ -29,26 +34,34 @@ use futures::future::Either;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt, pin_mut};
 use golem_common::model::InterruptKind;
+use golem_common::model::card::network_target::NormalizedHttpTarget;
 use golem_common::model::oplog::host_functions;
+use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
 use golem_common::model::oplog::payload::types::{
-    SerializableWebsocketCloseInfo, SerializableWebsocketError, SerializableWebsocketMessage,
-    SerializableWebsocketReconstructionPolicy,
+    SecretSubstitution, SerializableHttpErrorCode, SerializableHttpMethod,
+    SerializableP3HttpClientSend, SerializableWebsocketCloseInfo, SerializableWebsocketError,
+    SerializableWebsocketMessage, SerializableWebsocketReconstructionPolicy,
 };
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequestWebsocketClose, HostRequestWebsocketConnect,
     HostRequestWebsocketReceive, HostRequestWebsocketReceiveWithTimeout, HostRequestWebsocketSend,
     HostResponseWebsocketCloseResponse, HostResponseWebsocketConnectResponse,
     HostResponseWebsocketReceiveResponse, HostResponseWebsocketReceiveWithTimeoutResponse,
-    HostResponseWebsocketSendResponse, OplogIndex,
+    HostResponseWebsocketSendResponse,
 };
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{MaybeTlsStream, connect_async};
+use tracing::instrument::WithSubscriber;
+use tracing::subscriber::NoSubscriber;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime_wasi::IoView;
+use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
 
 type WsStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -99,15 +112,8 @@ pub struct WebSocketConnectionEntry(Arc<WebSocketConnection>);
 
 struct WebSocketConnection {
     state: std::sync::Mutex<WebSocketConnectionState>,
-    request: std::sync::Mutex<ConnectRequest>,
-}
-
-/// The connect request of a connection. A repaired connect holds the substitution metadata that
-/// its `Start` recorded. A replayed connect does not read its `Start` request; it keeps the
-/// `Start` index and loads the metadata only when it reconnects.
-struct ConnectRequest {
+    /// What the guest asked for, with its secret stand-ins. A reconnect resolves them again.
     request: HostRequestWebsocketConnect,
-    recorded_start: Option<OplogIndex>,
 }
 
 enum WebSocketConnectionState {
@@ -122,10 +128,10 @@ enum WebSocketConnectionState {
 }
 
 impl WebSocketConnectionEntry {
-    fn new(state: WebSocketConnectionState, request: ConnectRequest) -> Self {
+    fn new(state: WebSocketConnectionState, request: HostRequestWebsocketConnect) -> Self {
         Self(Arc::new(WebSocketConnection {
             state: std::sync::Mutex::new(state),
-            request: std::sync::Mutex::new(request),
+            request,
         }))
     }
 
@@ -189,129 +195,132 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
         let task_headers = headers;
         let (send, receive) = tokio::sync::oneshot::channel();
         accessor.spawn(async move |accessor| {
-            captured.run(async move {
-                let _activity = activity;
-                let result = async {
-                    let mut request = HostRequestWebsocketConnect {
-                        url: task_url.clone(),
-                        headers: task_headers.clone(),
-                        reconstruction_policy,
-                        substitutions: Vec::new(),
-                    };
-                    let initial_request = request.clone();
-                    let live_denial = Arc::new(std::sync::Mutex::new(None));
-                    let live_denial_for_start = Arc::clone(&live_denial);
-                    let target_url = task_url.clone();
-                    let mut call = DurableCallSession::<
-                        host_functions::WebsocketClientConnect,
-                        NotCancellable,
-                    >::start_access_with_options_and_builder(
-                        accessor,
-                        accessor.getter(),
-                        DurableFunctionType::WriteRemote,
-                        AccessClaimOptions { invocation_id, ..Default::default() },
-                        move |start, mut access| {
-                            Box::pin(async move {
-                                if start.is_live {
-                                    let denied = match websocket_target(&target_url) {
-                                        Ok(normalized) => crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(
-                                            &mut access,
-                                            &[normalized.permission],
-                                        ).await?.is_err(),
-                                        Err(_) => true,
-                                    };
-                                    *live_denial_for_start.lock().unwrap() = Some(denied);
-                                }
-                                Ok(initial_request)
-                            })
-                        },
-                    ).await?;
-                    let mut denied = live_denial.lock().unwrap().take();
-                    if !call.is_live() {
-                        let start_index = call.start_index();
-                        match call.replay_access_deferred(accessor, accessor.getter()).await? {
-                            DeferredCallReplayOutcome::Replayed(response, delivery) => {
-                                let response: HostResponseWebsocketConnectResponse = response;
-                                let result = response.result.map(|()| {
-                                    WebSocketConnectionState::Replay(Arc::new(Mutex::new(())))
-                                }).map_err(serializable_error_to_error);
-                                let request = ConnectRequest {
-                                    request,
-                                    recorded_start: Some(start_index),
-                                };
-                                return Ok((result, request, delivery));
-                            }
-                            DeferredCallReplayOutcome::Incomplete(live) => {
-                                call = live;
-                                request.substitutions = call
-                                    .recorded_request_access(accessor, accessor.getter())
-                                    .await
-                                    .map_err(|error| call.trap(error))?
-                                    .substitutions;
-                            }
-                        }
-                    }
-                    if denied.is_none() {
-                        denied = Some(match websocket_target(&task_url) {
-                            Ok(normalized) => match authorize_live_permissions_at_serialized_access(
-                                accessor,
-                                accessor.getter(),
-                                &[normalized.permission],
-                            ).await {
-                                Ok(result) => result.is_err(),
-                                Err(error) => return Err(call.trap(error)),
+            captured
+                .run(async move {
+                    let _activity = activity;
+                    let result = async {
+                        let request = HostRequestWebsocketConnect {
+                            url: task_url,
+                            headers: task_headers,
+                            reconstruction_policy,
+                            substitutions: Vec::new(),
+                        };
+                        let handshake = Handshake::new(&request);
+                        let mut initial_request = request.clone();
+                        let target = websocket_target(&request.url).ok();
+                        let stand_ins = handshake
+                            .as_ref()
+                            .map(|handshake| handshake.stand_ins.clone())
+                            .unwrap_or_default();
+                        let live_decision = Arc::new(std::sync::Mutex::new(None));
+                        let live_decision_for_start = Arc::clone(&live_decision);
+                        let mut call = DurableCallSession::<
+                            host_functions::WebsocketClientConnect,
+                            NotCancellable,
+                        >::start_access_with_options_and_builder(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
                             },
-                            Err(_) => true,
-                        });
+                            move |start, mut access| {
+                                Box::pin(async move {
+                                    if start.is_live {
+                                        let decision = decide_with_current_revision(
+                                            &mut access,
+                                            target,
+                                            stand_ins,
+                                        )
+                                        .await?;
+                                        let decision = decision.map(|resolved| {
+                                            initial_request.substitutions = resolved.substitutions;
+                                            resolved.values
+                                        });
+                                        *live_decision_for_start.lock().unwrap() = Some(decision);
+                                    }
+                                    Ok(initial_request)
+                                })
+                            },
+                        )
+                        .await?;
+                        let secrets = if call.is_live() {
+                            live_decision
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("a live connect is decided in its initiation")
+                                .map(HandshakeSecrets::Resolved)
+                        } else {
+                            match call
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    let response: HostResponseWebsocketConnectResponse = response;
+                                    let result = response
+                                        .result
+                                        .map(|()| {
+                                            WebSocketConnectionState::Replay(Arc::new(Mutex::new(
+                                                (),
+                                            )))
+                                        })
+                                        .map_err(serializable_error_to_error);
+                                    return Ok((result, request, delivery));
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => {
+                                    call = live;
+                                    let recorded = call
+                                        .recorded_request_access(accessor, accessor.getter())
+                                        .await
+                                        .map_err(|error| call.trap(error))?;
+                                    Ok(HandshakeSecrets::Recorded(recorded.substitutions))
+                                }
+                            }
+                        };
+                        let result = 'connect: {
+                            let secrets = match secrets {
+                                Ok(secrets) => secrets,
+                                Err(refused) => break 'connect Err(refused),
+                            };
+                            let handshake = match handshake {
+                                Ok(handshake) => handshake,
+                                Err(error) => break 'connect Err(Error::ConnectionFailure(error)),
+                            };
+                            let interrupt = with_import_access(accessor, |mut access| {
+                                access.get().create_interrupt_signal()
+                            });
+                            match wait_or_interrupt(
+                                open_connection(accessor, &request.url, handshake, secrets),
+                                interrupt,
+                            )
+                            .await
+                            {
+                                Ok(Ok(opened)) => opened
+                                    .map(|live| WebSocketConnectionState::Live(Arc::new(live))),
+                                Ok(Err(error)) => return Err(call.trap(error)),
+                                Err(interrupt) => {
+                                    call.abandon_for_trap();
+                                    return Err(interrupt.into());
+                                }
+                            }
+                        };
+                        let response = HostResponseWebsocketConnectResponse {
+                            result: result.as_ref().map(|_| ()).map_err(error_to_serializable),
+                        };
+                        let (_, delivery) = call
+                            .complete_access_deferred(accessor, accessor.getter(), response)
+                            .await?;
+                        Ok((result, request, delivery))
                     }
-                    let result = 'connect: {
-                        if denied == Some(true) {
-                            break 'connect Err(Error::Other("permission denied".into()));
-                        }
-                        let request = match build_request(&task_url, task_headers.as_deref()) {
-                            Ok(request) => request,
-                            Err(error) => break 'connect Err(Error::ConnectionFailure(error)),
-                        };
-                        let pool = with_import_access(accessor, |mut access| access.get().websocket_connection_pool.clone());
-                        let interrupt = with_import_access(accessor, |mut access| access.get().create_interrupt_signal());
-                        let permit = match acquire_websocket_connection_or_interrupt(&pool, interrupt).await {
-                            Ok(Ok(permit)) => permit,
-                            Err(error) => return Err(call.trap(error)),
-                            Ok(Err(interrupt)) => {
-                                call.abandon_for_trap();
-                                return Err(interrupt.into());
-                            }
-                        };
-                        let interrupt = with_import_access(accessor, |mut access| access.get().create_interrupt_signal());
-                        let connect = connect_async(request);
-                        pin_mut!(connect);
-                        match futures::future::select(connect, interrupt).await {
-                            Either::Left((Ok((stream, _)), _)) => Ok(WebSocketConnectionState::Live(
-                                Arc::new(LiveWebSocketConnection::new(stream, permit)),
-                            )),
-                            Either::Left((Err(error), _)) => Err(Error::ConnectionFailure(error.to_string())),
-                            Either::Right((interrupt, _)) => {
-                                tracing::info!("Interrupted while waiting for WebSocket connect");
-                                call.abandon_for_trap();
-                                return Err(interrupt.into());
-                            }
-                        }
-                    };
-                    let response = HostResponseWebsocketConnectResponse {
-                        result: result.as_ref().map(|_| ()).map_err(error_to_serializable),
-                    };
-                    let (_, delivery) = call.complete_access_deferred(accessor, accessor.getter(), response).await?;
-                    let request = ConnectRequest {
-                        request,
-                        recorded_start: None,
-                    };
-                    Ok((result, request, delivery))
-                }.await;
-                match send.send(result) {
-                    Ok(()) | Err(Ok(_)) => Ok(()),
-                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
-                }
-            }).await
+                    .await;
+                    match send.send(result) {
+                        Ok(()) | Err(Ok(_)) => Ok(()),
+                        Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                    }
+                })
+                .await
         })?;
         let (result, request, delivery) = receive.await.map_err(|_| {
             golem_service_base::error::worker_executor::WorkerExecutorError::runtime(
@@ -891,7 +900,7 @@ async fn wait_or_interrupt<T>(
     match futures::future::select(wait, interrupt_signal).await {
         Either::Left((result, _)) => Ok(result),
         Either::Right((interrupt_kind, _)) => {
-            tracing::info!("Interrupted while waiting for WebSocket reconnect coordination");
+            tracing::info!("Interrupted while waiting for a WebSocket operation");
             Err(interrupt_kind)
         }
     }
@@ -985,10 +994,7 @@ async fn ensure_websocket_connection_live_access<U: Send + 'static, Ctx: WorkerC
         }
     }
 
-    let (info, recorded_start) = {
-        let request = connection.0.request.lock().unwrap();
-        (request.request.clone(), request.recorded_start)
-    };
+    let info = &connection.0.request;
     if info.reconstruction_policy == SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
     {
         mark_websocket_reconnect_failure_terminal(
@@ -999,22 +1005,11 @@ async fn ensure_websocket_connection_live_access<U: Send + 'static, Ctx: WorkerC
         return Ok(Err(Error::SessionLost));
     }
 
-    if let Some(start_index) = recorded_start {
-        let recorded = DurableCallSession::<
-            host_functions::WebsocketClientConnect,
-            NotCancellable,
-        >::recorded_request_at_access(start_index, accessor, accessor.getter())
-        .await?;
-        let mut request = connection.0.request.lock().unwrap();
-        request.request.substitutions = recorded.substitutions;
-        request.recorded_start = None;
-    }
-
     // The read-only side-effect trap fires earlier: every caller of this helper goes through
     // `DurableCallSession::start_access` with `WriteRemote` first, which routes through
     // `DurabilityHost::begin_durable_function` — the single central read-only guard.
-    let request = match build_request(&info.url, info.headers.as_deref()) {
-        Ok(request) => request,
+    let handshake = match Handshake::new(info) {
+        Ok(handshake) => handshake,
         Err(err) => {
             let error = Error::ConnectionFailure(err.clone());
             mark_websocket_reconnect_failure_terminal(
@@ -1026,51 +1021,27 @@ async fn ensure_websocket_connection_live_access<U: Send + 'static, Ctx: WorkerC
         }
     };
 
-    let pool = with_import_access(accessor, |mut access| {
-        access.get().websocket_connection_pool.clone()
-    });
-    let acquire = pool.acquire();
-    let interrupt_signal = with_import_access(accessor, |mut access| {
-        access.get().create_interrupt_signal()
-    });
-    let permit =
-        match acquire_websocket_connection_or_interrupt_future(acquire, interrupt_signal).await? {
-            Ok(permit) => permit,
-            Err(interrupt_kind) => {
-                tracing::info!("Interrupted while waiting for WebSocket reconnect pool");
-                return Err(interrupt_kind.into());
+    let opened = wait_or_interrupt(
+        open_connection(accessor, &info.url, handshake, HandshakeSecrets::Current),
+        with_import_access(accessor, |mut access| {
+            access.get().create_interrupt_signal()
+        }),
+    )
+    .await
+    .map_err(anyhow::Error::from)??;
+    let live = match opened {
+        Ok(live) => live,
+        Err(error) => {
+            // A refused reconnect stays reconnectable, so the next call decides it again.
+            // Replay of the recorded error leaves the handle in the same state.
+            if let Some(terminal_error) = terminal_websocket_error(&error) {
+                mark_websocket_reconnect_failure_terminal(connection, &gate, terminal_error);
             }
-        };
-    let interrupt_signal = with_import_access(accessor, |mut access| {
-        access.get().create_interrupt_signal()
-    });
-
-    let connect_fut = connect_async(request);
-    pin_mut!(connect_fut);
-    let connect_result = match futures::future::select(connect_fut, interrupt_signal).await {
-        Either::Left((result, _)) => result,
-        Either::Right((interrupt_kind, _)) => {
-            tracing::info!("Interrupted while waiting for WebSocket reconnect");
-            return Err(interrupt_kind.into());
-        }
-    };
-
-    let (ws_stream, _) = match connect_result {
-        Ok(result) => result,
-        Err(err) => {
-            let reason = err.to_string();
-            let error = Error::ConnectionFailure(reason.clone());
-            mark_websocket_reconnect_failure_terminal(
-                connection,
-                &gate,
-                TerminalWebSocketError::ConnectionFailure(reason),
-            );
             return Ok(Err(error));
         }
     };
 
-    let new_entry =
-        WebSocketConnectionState::Live(Arc::new(LiveWebSocketConnection::new(ws_stream, permit)));
+    let new_entry = WebSocketConnectionState::Live(Arc::new(live));
     let published = {
         let mut entry = connection.0.state.lock().unwrap();
         let action = classify_reconnect_entry(&entry, &gate);
@@ -1112,44 +1083,208 @@ fn mark_websocket_reconnect_failure_terminal(
     }
 }
 
-async fn acquire_websocket_connection_or_interrupt(
-    pool: &WebSocketConnectionPool,
-    interrupt_signal: impl Future<Output = golem_common::model::InterruptKind>,
-) -> anyhow::Result<Result<tokio::sync::OwnedSemaphorePermit, golem_common::model::InterruptKind>> {
-    acquire_websocket_connection_or_interrupt_future(pool.acquire(), interrupt_signal).await
+/// The handshake request of a connect, with its secret stand-ins still in place.
+struct Handshake {
+    request: tungstenite::http::Request<()>,
+    /// The request head that is scanned for stand-ins. It leaves out `Host`, which names a server
+    /// and never carries a secret.
+    head: SerializableP3HttpClientSend,
+    stand_ins: HandshakeStandIns,
 }
 
-async fn acquire_websocket_connection_or_interrupt_future(
-    acquire: impl Future<Output = anyhow::Result<tokio::sync::OwnedSemaphorePermit>>,
-    interrupt_signal: impl Future<Output = golem_common::model::InterruptKind>,
-) -> anyhow::Result<Result<tokio::sync::OwnedSemaphorePermit, golem_common::model::InterruptKind>> {
-    pin_mut!(acquire, interrupt_signal);
-    match futures::future::select(acquire, interrupt_signal).await {
-        Either::Left((result, _)) => result.map(Ok),
-        Either::Right((interrupt, _)) => Ok(Err(interrupt)),
-    }
+#[derive(Clone, Default)]
+struct HandshakeStandIns {
+    occurrences: Vec<StandInOccurrence>,
+    /// Whether the guest set a `Host` that differs from the URL's. A shared front end routes by
+    /// `Host`, so such a handshake can reach a server that is not the checked destination.
+    foreign_host: bool,
 }
 
-fn build_request(
-    url: &str,
-    headers: Option<&[(String, String)]>,
-) -> Result<tungstenite::http::Request<()>, String> {
-    use tungstenite::client::IntoClientRequest;
+impl Handshake {
+    fn new(connect: &HostRequestWebsocketConnect) -> Result<Self, String> {
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::http::header::{HOST, HeaderName, HeaderValue};
 
-    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
-
-    if let Some(headers) = headers {
-        let req_headers = request.headers_mut();
-        for (name, value) in headers {
-            let header_name = tungstenite::http::header::HeaderName::try_from(name.as_str())
+        let mut request = connect
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        let host_of = |request: &tungstenite::http::Request<()>| {
+            request
+                .headers()
+                .get(HOST)
+                .map(|host| host.as_bytes().to_ascii_lowercase())
+        };
+        let url_host = host_of(&request);
+        for (name, value) in connect.headers.iter().flatten() {
+            let header_name = HeaderName::try_from(name.as_str())
                 .map_err(|e| format!("invalid websocket header name {name:?}: {e}"))?;
-            let header_value = tungstenite::http::header::HeaderValue::try_from(value.as_str())
+            let header_value = HeaderValue::try_from(value.as_str())
                 .map_err(|e| format!("invalid websocket header value for {name:?}: {e}"))?;
-            req_headers.insert(header_name, header_value);
+            request.headers_mut().insert(header_name, header_value);
         }
-    }
 
-    Ok(request)
+        let foreign_host = host_of(&request) != url_host;
+        let mut headers: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+        for (name, value) in request.headers().iter().filter(|(name, _)| *name != HOST) {
+            headers
+                .entry(name.to_string())
+                .or_default()
+                .push(value.as_bytes().to_vec());
+        }
+        let head = SerializableP3HttpClientSend {
+            method: SerializableHttpMethod::Get,
+            scheme: None,
+            authority: None,
+            path_with_query: request.uri().path_and_query().map(ToString::to_string),
+            headers,
+            options: None,
+            substitutions: Vec::new(),
+        };
+        let stand_ins = HandshakeStandIns {
+            occurrences: scan_request_head(&head),
+            foreign_host,
+        };
+        Ok(Self {
+            request,
+            head,
+            stand_ins,
+        })
+    }
+}
+
+/// Where the secret values of a handshake come from.
+enum HandshakeSecrets {
+    /// The connect was decided when its `Start` was recorded.
+    Resolved(SubstitutionValues),
+    /// A repaired connect is decided again with the revisions that its `Start` recorded.
+    Recorded(Vec<SecretSubstitution>),
+    /// A reconnect is decided again with the current revisions.
+    Current,
+}
+
+/// Decides a handshake with the current revision of each secret.
+async fn decide_with_current_revision<Ctx: WorkerCtx>(
+    access: &mut (impl InitiationAccess<Ctx> + ?Sized),
+    target: Option<NormalizedHttpTarget>,
+    stand_ins: HandshakeStandIns,
+) -> Result<Result<ResolvedRequest, Error>, WorkerExecutorError> {
+    let destination = match decide_destination(access, target, &stand_ins).await? {
+        Ok(destination) => destination,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    if stand_ins.occurrences.is_empty() {
+        return Ok(Ok(ResolvedRequest::default()));
+    }
+    Ok(
+        resolve_new_request(access, stand_ins.occurrences, destination)
+            .await?
+            .map_err(egress_error),
+    )
+}
+
+/// Decides the network permission of a handshake, and that it goes to the server its URL names.
+async fn decide_destination<Ctx: WorkerCtx>(
+    access: &mut (impl InitiationAccess<Ctx> + ?Sized),
+    target: Option<NormalizedHttpTarget>,
+    stand_ins: &HandshakeStandIns,
+) -> Result<Result<NormalizedHttpTarget, Error>, WorkerExecutorError> {
+    let permission_denied = || Error::Other("permission denied".into());
+    let Some(target) = target else {
+        return Ok(Err(permission_denied()));
+    };
+    let has_stand_ins = !stand_ins.occurrences.is_empty();
+    let decision = authorize_live_permissions_at_serialized_initiation(
+        access,
+        std::slice::from_ref(&target.permission),
+    )
+    .await?;
+    Ok(match decision {
+        Err(_) if has_stand_ins => Err(Error::EgressAuth(EgressAuthKind::Network.into())),
+        Err(_) => Err(permission_denied()),
+        Ok(_) if has_stand_ins && stand_ins.foreign_host => {
+            Err(Error::EgressAuth(EgressAuthKind::Destination.into()))
+        }
+        Ok(_) => Ok(target),
+    })
+}
+
+fn egress_error(error: SerializableHttpErrorCode) -> Error {
+    match (EgressAuthKind::from_http_error(&error), error) {
+        (Some(kind), _) => Error::EgressAuth(kind.into()),
+        (None, SerializableHttpErrorCode::InternalError(Some(reason))) => {
+            Error::ConnectionFailure(reason)
+        }
+        (None, error) => Error::ConnectionFailure(format!("{error:?}")),
+    }
+}
+
+/// Opens the physical connection of a connect or reconnect: takes a pool permit, decides the
+/// handshake unless its `Start` already did, substitutes the stand-ins and performs the
+/// handshake once. Dropping the future at any point leaves no connection behind.
+async fn open_connection<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    url: &str,
+    handshake: Handshake,
+    secrets: HandshakeSecrets,
+) -> anyhow::Result<Result<LiveWebSocketConnection, Error>> {
+    let pool = with_import_access(accessor, |mut access| {
+        access.get().websocket_connection_pool.clone()
+    });
+    let permit = pool.acquire().await?;
+
+    let Handshake {
+        mut request,
+        mut head,
+        stand_ins,
+    } = handshake;
+    let target = websocket_target(url).ok();
+    let mut context = AccessorContext::new(accessor, accessor.getter());
+    let mut access = InlineInitiationAccess::new(&mut context);
+    let decision = match secrets {
+        HandshakeSecrets::Resolved(values) => Ok(values),
+        HandshakeSecrets::Current => decide_with_current_revision(&mut access, target, stand_ins)
+            .await?
+            .map(|resolved| resolved.values),
+        HandshakeSecrets::Recorded(substitutions) => {
+            match decide_destination(&mut access, target, &stand_ins).await? {
+                Ok(destination) => {
+                    head.substitutions = substitutions;
+                    recheck_recorded_request(accessor, accessor.getter(), &head, Ok(destination))
+                        .await?
+                        .map_err(egress_error)
+                }
+                Err(refused) => Err(refused),
+            }
+        }
+    };
+    let values = match decision {
+        Ok(values) => values,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    if let Err(invalid) = values.substitute_head(&mut request) {
+        let reason = match invalid.error_code() {
+            ErrorCode::InternalError(Some(reason)) => reason,
+            error => error.to_string(),
+        };
+        return Ok(Err(Error::ConnectionFailure(reason)));
+    }
+    Ok(match perform_handshake(request).await {
+        Ok(stream) => Ok(LiveWebSocketConnection::new(stream, permit)),
+        Err(error) => Err(Error::ConnectionFailure(error.to_string())),
+    })
+}
+
+/// Performs a handshake whose request can hold secret values. `tungstenite` logs the whole
+/// request at TRACE, sensitive headers included, so nothing is logged while it runs.
+async fn perform_handshake(
+    request: tungstenite::http::Request<()>,
+) -> Result<WsStream, tungstenite::Error> {
+    let (stream, _) = connect_async(request)
+        .with_subscriber(NoSubscriber::default())
+        .await?;
+    Ok(stream)
 }
 
 fn to_tungstenite_message(message: Message) -> tungstenite::Message {
@@ -1277,7 +1412,79 @@ fn serializable_error_to_error(e: SerializableWebsocketError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable_host::websocket::WebSocketConnectionPool;
+    use std::io::Write;
     use test_r::{test, timeout};
+    use tokio::net::TcpListener;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn take(&self) -> String {
+            String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+        }
+    }
+
+    #[test]
+    #[timeout("30s")]
+    async fn a_handshake_never_logs_its_request() {
+        const SECRET: &str = "v-handshake-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio_tungstenite::accept_async(stream).await.unwrap();
+                }
+            }
+            .with_subscriber(NoSubscriber::default()),
+        ));
+        let request = || {
+            let mut request = Handshake::new(&HostRequestWebsocketConnect {
+                url: format!("ws://{address}/?key={SECRET}"),
+                headers: Some(vec![("authorization".into(), SECRET.into())]),
+                reconstruction_policy:
+                    SerializableWebsocketReconstructionPolicy::ReportConnectionLoss,
+                substitutions: Vec::new(),
+            })
+            .unwrap()
+            .request;
+            let credential = request.headers_mut().get_mut("authorization");
+            credential.unwrap().set_sensitive(true);
+            request
+        };
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        // `set_default` also routes the `log` records of `tungstenite` to this subscriber.
+        let _guard = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish()
+            .set_default();
+
+        connect_async(request()).await.unwrap();
+        assert!(
+            log.take().contains(SECRET),
+            "an unguarded handshake logs its request, so this test can see a leak"
+        );
+
+        perform_handshake(request()).await.unwrap();
+        let logged = log.take();
+        assert!(!logged.contains(SECRET), "{logged}");
+    }
 
     #[test]
     fn egress_auth_websocket_is_a_typed_guest_and_oplog_error() {
@@ -1308,26 +1515,23 @@ mod tests {
         let held = pool.acquire().await.unwrap();
         let deadline = std::future::ready(InterruptKind::Interrupt(Timestamp::now_utc()));
         assert!(matches!(
-            acquire_websocket_connection_or_interrupt(&pool, deadline)
-                .await
-                .unwrap(),
+            wait_or_interrupt(pool.acquire(), deadline).await,
             Err(InterruptKind::Interrupt(_))
         ));
 
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         assert!(matches!(
-            acquire_websocket_connection_or_interrupt(&pool, async move {
+            wait_or_interrupt(pool.acquire(), async move {
                 cancellation.cancelled().await;
                 InterruptKind::Interrupt(Timestamp::now_utc())
             })
-            .await
-            .unwrap(),
+            .await,
             Err(InterruptKind::Interrupt(_))
         ));
         drop(held);
         assert!(
-            acquire_websocket_connection_or_interrupt(&pool, std::future::pending())
+            wait_or_interrupt(pool.acquire(), std::future::pending())
                 .await
                 .unwrap()
                 .is_ok()
