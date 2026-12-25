@@ -190,7 +190,7 @@ impl AgentSecretCreationRecord {
             revision: AgentSecretRevisionRecord {
                 agent_secret_id: id.0,
                 revision_id: AgentSecretRevision::INITIAL.into(),
-                agent_secret_revision_data: Blob::new(AgentSecretRevisionData { secret_value }),
+                agent_secret_revision_data: Blob::new(AgentSecretRevisionData::Value(secret_value)),
                 destinations: AgentSecretDestinations::Set(destinations),
                 audit: DeletableRevisionAuditFields::new(actor.0),
             },
@@ -206,8 +206,22 @@ pub struct AgentSecretData {
 
 #[derive(Debug, Clone, PartialEq, BinaryCodec)]
 #[desert(evolution())]
-pub struct AgentSecretRevisionData {
-    pub secret_value: Option<SchemaValue>,
+pub enum AgentSecretRevisionData {
+    Value(Option<SchemaValue>),
+    /// An OAuth-backed secret with no access token yet.
+    OAuthPending,
+    /// The access token of an OAuth-backed secret. The refresh token is never in a revision.
+    OAuthToken(String),
+}
+
+impl AgentSecretRevisionData {
+    pub fn into_secret_value(self) -> Option<SchemaValue> {
+        match self {
+            Self::Value(value) => value,
+            Self::OAuthPending => None,
+            Self::OAuthToken(token) => Some(SchemaValue::String(token)),
+        }
+    }
 }
 
 #[derive(FromRow, Debug, Clone, PartialEq)]
@@ -244,9 +258,9 @@ impl AgentSecretRevisionRecord {
         Self {
             agent_secret_id: value.id.0,
             revision_id: value.revision.into(),
-            agent_secret_revision_data: Blob::new(AgentSecretRevisionData {
-                secret_value: value.secret_value,
-            }),
+            agent_secret_revision_data: Blob::new(AgentSecretRevisionData::Value(
+                value.secret_value,
+            )),
             destinations: if audit.deleted {
                 AgentSecretDestinations::Set(vec![])
             } else {
@@ -264,7 +278,7 @@ impl AgentSecretRevisionRecord {
         Ok(Self {
             agent_secret_id: id.0,
             revision_id: current_revision.next()?.into(),
-            agent_secret_revision_data: Blob::new(AgentSecretRevisionData { secret_value: None }),
+            agent_secret_revision_data: Blob::new(AgentSecretRevisionData::Value(None)),
             destinations: AgentSecretDestinations::Set(vec![]),
             audit: DeletableRevisionAuditFields::deletion(actor.0),
         })
@@ -318,7 +332,7 @@ impl TryFrom<AgentSecretExtRevisionRecord> for AgentSecret {
                 .revision
                 .agent_secret_revision_data
                 .into_value()
-                .secret_value,
+                .into_secret_value(),
         })
     }
 }

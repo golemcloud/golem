@@ -33,6 +33,7 @@ pub mod mcp_deployment;
 pub mod mcp_oauth;
 pub mod oauth2_token;
 pub mod oauth2_webflow_state;
+pub mod oauth_secret;
 pub mod permission_share;
 pub mod plan;
 pub mod plan_storage;

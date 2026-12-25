@@ -4759,9 +4759,9 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
     revision.revision_id += 1;
     revision.destinations = AgentSecretDestinations::Copy;
     revision.agent_secret_revision_data = Blob::new(
-        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData {
-            secret_value: Some(SchemaValue::String("changed".to_string())),
-        },
+        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData::Value(Some(
+            SchemaValue::String("changed".to_string()),
+        )),
     );
     let _ = deps
         .agent_secret_repo
@@ -4799,7 +4799,8 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
                 .revision
                 .agent_secret_revision_data
                 .value()
-                .secret_value
+                .clone()
+                .into_secret_value()
                 == Some(SchemaValue::String(value.to_string()))
         );
     }
@@ -4863,7 +4864,11 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
         if mode == AgentSecretReadMode::Historical {
             let old = old.unwrap();
             assert_eq!(
-                old.revision.agent_secret_revision_data.value().secret_value,
+                old.revision
+                    .agent_secret_revision_data
+                    .value()
+                    .clone()
+                    .into_secret_value(),
                 Some(SchemaValue::String("original".to_string()))
             );
             assert_eq!(
@@ -5090,7 +5095,8 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
                             .revision
                             .agent_secret_revision_data
                             .value()
-                            .secret_value
+                            .clone()
+                            .into_secret_value()
                             == Some(SchemaValue::String("original".to_string()))
                     );
                     assert_eq!(

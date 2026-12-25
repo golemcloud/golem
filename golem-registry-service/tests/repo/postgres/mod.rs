@@ -49,6 +49,7 @@ use golem_registry_service::repo::model::environment_tool_middleware_grant::Envi
 use golem_registry_service::repo::model::hash::SqlBlake3Hash;
 use golem_registry_service::repo::model::new_repo_uuid;
 use golem_registry_service::repo::model::tool_middleware_release::ToolMiddlewareReleaseRecord;
+use golem_registry_service::repo::oauth_secret::DbOAuthSecretRepo;
 use golem_registry_service::repo::plan::DbPlanRepo;
 use golem_registry_service::repo::plan_storage::DbPlanStorageRepo;
 use golem_registry_service::repo::plugin::DbPluginRepo;
@@ -274,6 +275,7 @@ async fn make_deps(pool: PostgresPool, routing_test_pool: PostgresPool) -> Deps 
         account_tree_repo: std::sync::Arc::new(DbAccountTreeRepo::logged(pool.clone())),
         plan_storage_repo: std::sync::Arc::new(DbPlanStorageRepo::logged(pool.clone())),
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(pool.clone())),
+        oauth_secret_repo: Box::new(DbOAuthSecretRepo::new(pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(pool.clone())),
         installation_repo: Box::new(DbInstallationRepo::logged(pool.clone())),
         audit_staging_repo: Box::new(DbAuditStagingRepo::logged(pool.clone())),
@@ -1948,4 +1950,53 @@ async fn test_notifier_resets_cache_after_journal_gap(db: &PostgresDb) {
 #[test]
 async fn test_notifier_resets_cache_after_journal_expiry(db: &PostgresDb) {
     crate::repo::notifier_reconnect::test_notifier_resets_cache_after_journal_expiry(db).await;
+}
+
+#[test]
+async fn oauth_secret_consent_is_single_use_and_keeps_a_working_grant(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::consent_is_single_use_and_keeps_a_working_grant(deps).await;
+}
+
+#[test]
+async fn oauth_secret_refresh_claims_are_fenced_and_save_once(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::refresh_claims_are_fenced_and_save_once(deps).await;
+}
+
+#[test]
+async fn oauth_secret_reports_expire_only_the_current_unexpired_revision(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::reports_expire_only_the_current_unexpired_revision(deps).await;
+}
+
+#[test]
+async fn oauth_secret_ended_grants_fence_running_refreshes(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::ended_grants_fence_running_refreshes(deps).await;
+}
+
+#[test]
+async fn oauth_secret_refresh_races_with_secret_changes(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::refresh_races_with_secret_changes(deps).await;
+}
+
+#[test]
+async fn oauth_secret_redefinition_races_with_ended_grants(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::redefinition_races_with_ended_grants(deps).await;
+}
+
+#[test]
+async fn oauth_secret_deleted_environment_keeps_the_grant(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::deleted_environment_keeps_the_grant(deps).await;
 }

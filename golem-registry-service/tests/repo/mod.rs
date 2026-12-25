@@ -49,6 +49,7 @@ use golem_registry_service::repo::model::environment::{
 };
 use golem_registry_service::repo::model::new_repo_uuid;
 use golem_registry_service::repo::model::plan::PlanRecord;
+use golem_registry_service::repo::oauth_secret::OAuthSecretRepo;
 use golem_registry_service::repo::oauth2_token::{DbOAuth2TokenRepo, OAuth2TokenRepo};
 use golem_registry_service::repo::oauth2_webflow_state::{
     DbOAuth2WebflowStateRepo, OAuth2WebflowStateRepo,
@@ -90,6 +91,7 @@ use uuid::Uuid;
 pub mod account_tree;
 pub mod common;
 pub mod notifier_reconnect;
+mod oauth_secret;
 pub mod permission_share;
 pub mod plan_storage;
 pub mod postgres;
@@ -109,6 +111,7 @@ pub struct Deps {
     pub account_tree_repo: Arc<dyn AccountTreeRepo>,
     pub plan_storage_repo: Arc<dyn PlanStorageRepo>,
     pub agent_secret_repo: Box<dyn AgentSecretRepo>,
+    pub oauth_secret_repo: Box<dyn OAuthSecretRepo>,
     pub retry_policy_repo: Box<dyn RetryPolicyRepo>,
     pub installation_repo: Box<dyn InstallationRepo>,
     pub audit_staging_repo: Box<dyn AuditStagingRepo>,

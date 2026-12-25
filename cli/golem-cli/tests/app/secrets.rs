@@ -72,10 +72,13 @@ fn assert_metadata(secret: &serde_json::Value, has_value: bool, destinations: &[
 
 // The management API deliberately has no value read operation. Read the internal revision
 // payload from the test server's SQLite database to verify that updates preserve the value.
-#[derive(BinaryCodec)]
+#[derive(Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
-struct StoredSecretRevision {
-    secret_value: Option<SchemaValue>,
+#[allow(dead_code)]
+enum StoredSecretRevision {
+    Value(Option<SchemaValue>),
+    OAuthPending,
+    OAuthToken(String),
 }
 
 async fn assert_stored_value(
@@ -99,7 +102,7 @@ async fn assert_stored_value(
     .await
     .unwrap();
     let stored: StoredSecretRevision = desert_rust::deserialize(&bytes).unwrap();
-    assert_eq!(stored.secret_value, expected);
+    assert_eq!(stored, StoredSecretRevision::Value(expected));
 }
 
 #[test]

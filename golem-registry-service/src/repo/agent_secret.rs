@@ -20,6 +20,7 @@ use super::registry_change::{RequiresNotificationSignal, RequiresSignalExt};
 use crate::repo::model::BindFields;
 pub use crate::repo::model::account::AccountRecord;
 use crate::repo::model::agent_secrets::AgentSecretRecord;
+use crate::repo::oauth_secret::DbOAuthSecretRepo;
 use crate::repo::registry_change::{DbRegistryChangeRepo, NewRegistryChangeEvent};
 use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
@@ -253,6 +254,22 @@ impl<DBP: Pool> DbAgentSecretRepo<DBP> {
 
 #[trait_gen(PostgresPool -> PostgresPool, SqlitePool)]
 impl DbAgentSecretRepo<PostgresPool> {
+    /// Locks the secret until the transaction ends. An update that changes nothing takes the
+    /// row lock on both databases.
+    pub(crate) async fn lock_in_tx(
+        tx: &mut PoolLabelledTransaction<PostgresPool>,
+        agent_secret_id: Uuid,
+    ) -> Result<(), AgentSecretRepoError> {
+        tx.execute(
+            sqlx::query(
+                "UPDATE agent_secrets SET modified_by = modified_by WHERE agent_secret_id = $1",
+            )
+            .bind(agent_secret_id),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn insert_revision(
         tx: &mut PoolLabelledTransaction<PostgresPool>,
         revision: AgentSecretRevisionRecord,
@@ -367,6 +384,7 @@ impl DbAgentSecretRepo<PostgresPool> {
         tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
         revision: AgentSecretRevisionRecord,
     ) -> Result<AgentSecretExtRevisionRecord, AgentSecretRepoError> {
+        Self::lock_in_tx(tx, revision.agent_secret_id).await?;
         let revision = Self::insert_revision(tx, revision).await?;
 
         let agent_secret_record: AgentSecretRecord = tx
@@ -406,7 +424,10 @@ impl DbAgentSecretRepo<PostgresPool> {
         tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
         revision: AgentSecretRevisionRecord,
     ) -> Result<AgentSecretExtRevisionRecord, AgentSecretRepoError> {
+        Self::lock_in_tx(tx, revision.agent_secret_id).await?;
         let revision = Self::insert_revision(tx, revision.clone()).await?;
+        DbOAuthSecretRepo::<PostgresPool>::clear_within_transaction(tx, revision.agent_secret_id)
+            .await?;
 
         let agent_secret_record: AgentSecretRecord = tx
             .fetch_optional_as(
