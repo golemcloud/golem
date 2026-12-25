@@ -333,6 +333,7 @@ fn native_tool_definition() -> golem_common::schema::tool::Tool {
                 subcommands: vec![],
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals::default(),
                     options: vec![],
                     flags: vec![],

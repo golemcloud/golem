@@ -22,7 +22,7 @@ use crate::schema::tool::canonical::CanonicalSurfaceRef;
 use crate::schema::tool::validation::validate_tool;
 use crate::schema::tool::wit::decode_tool;
 use crate::schema::tool::{
-    CommandBody, Constraint, Doc, FlagShape, OptionShape, OptionSpec, Ref, Tool,
+    CommandBody, Constraint, Doc, FlagShape, OptionShape, OptionSpec, Ref, ResourceReadSpec, Tool,
 };
 use crate::schema::validation::subtyping::is_equivalent_cross_graph;
 use crate::schema::{SchemaGraph, SchemaValue, TypedSchemaValue};
@@ -449,6 +449,9 @@ impl ToolCommand {
             .body
             .as_ref()
             .expect("resolved body")
+    }
+    pub fn resource_read(&self) -> Option<&ResourceReadSpec> {
+        self.body().resource_read.as_ref()
     }
     pub fn doc(&self) -> &Doc {
         &self.tool.definition.commands.nodes[self.index].doc
@@ -1398,6 +1401,7 @@ mod tests {
         };
         let body = CommandBody {
             prompt_hint: None,
+            resource_read: None,
             positionals: Positionals {
                 fixed: vec![Positional {
                     name: "message".to_string(),
@@ -1466,6 +1470,35 @@ mod tests {
             }),
             schema,
             implemented_by: crate::ComponentId::new(crate::Uuid::nil()),
+        }
+    }
+
+    #[test]
+    fn resource_read_reflection_preserves_selection_without_changing_output() {
+        use crate::schema::tool::{ResourcePayload, ResourceReadSpec};
+
+        let mut tool = sample_with_outputs(true, false);
+        assert!(tool.command(&["run"]).unwrap().resource_read().is_none());
+        for payload in [
+            ResourcePayload::Stream("stdout".to_string()),
+            ResourcePayload::Result,
+        ] {
+            let expected = ResourceReadSpec {
+                payload,
+                not_found: None,
+            };
+            Arc::make_mut(&mut tool.definition).commands.nodes[1]
+                .body
+                .as_mut()
+                .unwrap()
+                .resource_read = Some(expected.clone());
+            let command = tool.command(&["r"]).unwrap();
+            assert_eq!(command.resource_read(), Some(&expected));
+            assert_eq!(
+                command.body().result.as_ref().unwrap().type_,
+                SchemaType::s32()
+            );
+            assert!(command.output_schema().is_some());
         }
     }
 

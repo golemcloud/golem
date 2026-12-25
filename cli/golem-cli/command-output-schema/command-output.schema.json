@@ -7694,9 +7694,10 @@
     },
     "CommandBody": {
       "type": "object",
-      "required": ["prompt_hint", "positionals", "options", "flags", "constraints", "stdin", "stdout", "stderr", "result", "errors", "annotations"],
+      "required": ["prompt_hint", "resource_read", "positionals", "options", "flags", "constraints", "stdin", "stdout", "stderr", "result", "errors", "annotations"],
       "properties": {
         "prompt_hint": { "type": ["string", "null"] },
+        "resource_read": { "oneOf": [{ "$ref": "#/definitions/ToolResourceReadSpec" }, { "type": "null" }] },
         "positionals": { "$ref": "#/definitions/ToolPositionals" },
         "options": { "type": "array", "items": { "$ref": "#/definitions/ToolOptionSpec" } },
         "flags": { "type": "array", "items": { "$ref": "#/definitions/ToolFlagSpec" } },
@@ -7709,6 +7710,34 @@
         "annotations": { "oneOf": [{ "$ref": "#/definitions/CommandAnnotations" }, { "type": "null" }] }
       },
       "additionalProperties": false
+    },
+    "ToolResourceReadSpec": {
+      "type": "object",
+      "required": ["payload", "not_found"],
+      "properties": {
+        "payload": { "$ref": "#/definitions/ToolResourcePayload" },
+        "not_found": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "ToolResourcePayload": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "result" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": { "const": "stream" },
+            "value": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "CommandAnnotations": {
       "type": "object",

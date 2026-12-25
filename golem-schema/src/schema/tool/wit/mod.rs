@@ -596,6 +596,7 @@ fn encode_command_body(
             .collect::<Result<Vec<_>, _>>()?,
         annotations: b.annotations.as_ref().map(wire::CommandAnnotations::from),
         prompt_hint: b.prompt_hint.clone(),
+        resource_read: b.resource_read.as_ref().map(wire::ResourceReadSpec::from),
     })
 }
 
@@ -813,7 +814,32 @@ fn decode_command_body(
             .collect::<Result<Vec<_>, _>>()?,
         annotations: b.annotations.as_ref().map(CommandAnnotations::from),
         prompt_hint: b.prompt_hint.clone(),
+        resource_read: b.resource_read.as_ref().map(ResourceReadSpec::from),
     })
+}
+
+impl From<&ResourceReadSpec> for wire::ResourceReadSpec {
+    fn from(value: &ResourceReadSpec) -> Self {
+        Self {
+            payload: match &value.payload {
+                ResourcePayload::Result => wire::ResourcePayload::Result,
+                ResourcePayload::Stream(name) => wire::ResourcePayload::Stream(name.clone()),
+            },
+            not_found: value.not_found.clone(),
+        }
+    }
+}
+
+impl From<&wire::ResourceReadSpec> for ResourceReadSpec {
+    fn from(value: &wire::ResourceReadSpec) -> Self {
+        Self {
+            payload: match &value.payload {
+                wire::ResourcePayload::Result => ResourcePayload::Result,
+                wire::ResourcePayload::Stream(name) => ResourcePayload::Stream(name.clone()),
+            },
+            not_found: value.not_found.clone(),
+        }
+    }
 }
 
 fn decode_positionals(

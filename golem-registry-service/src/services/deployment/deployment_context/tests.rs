@@ -1852,6 +1852,7 @@ fn executable_test_tool(root: &str, command: &str) -> Tool {
     };
     let body = CommandBody {
         prompt_hint: None,
+        resource_read: None,
         positionals: Positionals::default(),
         options: Vec::new(),
         flags: Vec::new(),

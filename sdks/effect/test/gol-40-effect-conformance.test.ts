@@ -44,6 +44,30 @@ describe("GOL-40 Effect conformance fixture", () => {
     installArtifactProvider(observations)
   })
 
+  it("preserves asymmetric resource-read metadata and ordinary command contracts", () => {
+    const wire = compileDefinition(artifactDefinition).wire
+    const reflected = new ToolType({
+      lookupName: "artifact",
+      definition: wire,
+      implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
+    })
+    const execute = reflected.client.command(["render", "execute"])
+    const status = reflected.client.command(["render", "status"])
+    expect(execute.resourceRead).toEqual({
+      payload: { tag: "stream", val: "stdout" },
+      notFound: "render-failed",
+    })
+    expect(status.resourceRead).toEqual({ payload: { tag: "result" }, notFound: undefined })
+    expect(reflected.command(["render"])?.resourceRead).toBeUndefined()
+    expect(execute.result).toBeDefined()
+    expect(execute.stdout).toBeDefined()
+    expect(execute.stderr).toBeDefined()
+    expect(execute.errors.map((error) => error.name)).toEqual(["invalid-request", "render-failed"])
+    expect(execute.annotations).toBeUndefined()
+    expect(status.stdout).toBeUndefined()
+    expect(status.result).toBeDefined()
+  })
+
   it("matches definition-owned and generated clients for asymmetric success and subcommands", async () => {
     let proxyStdout = ""
     let proxyStderr: Uint8Array[] = []
@@ -117,69 +141,75 @@ describe("GOL-40 Effect conformance fixture", () => {
     ])
   })
 
-  it("matches generated and reflected typed errors, principal, streams, and cleanup", async () => {
-    const invalid = { ...input, request: { ...input.request, source: "invalid" } }
-    const generated = GeneratedArtifactClient.create()
-    const generatedCall = await Effect.runPromise(
-      generated
-        .execute(invalid, stdin())
-        .pipe(
+  it.each([
+    { source: "invalid", error: "invalid-request" },
+    { source: "missing", error: "render-failed" },
+  ])(
+    "matches generated and reflected $error without remapping resource-read errors",
+    async ({ source, error }) => {
+      const invalid = { ...input, request: { ...input.request, source } }
+      const generated = GeneratedArtifactClient.create()
+      const generatedCall = await Effect.runPromise(
+        generated
+          .execute(invalid, stdin())
+          .pipe(
+            Effect.provideService(ToolTransport, transport),
+            Effect.provideService(ToolClient, noHost),
+            Effect.scoped,
+          ),
+      )
+      const generatedExit = await Effect.runPromise(
+        Effect.exit(
+          Effect.all(
+            [
+              generatedCall.result,
+              Stream.runCollect(generatedCall.stdout!),
+              Stream.runCollect(generatedCall.stderr!),
+            ],
+            { concurrency: "unbounded" },
+          ),
+        ),
+      )
+
+      const registration = {
+        lookupName: "artifact",
+        definition: compileDefinition(artifactDefinition).wire,
+        implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
+      }
+      const reflected = new ToolType(registration).client.command(["render", "execute"])
+      const reflectedExit = await Effect.runPromise(
+        Effect.exit(
+          Effect.scoped(
+            reflected
+              .startJson(
+                {
+                  ...invalid,
+                  request: {
+                    ...invalid.request,
+                    labels: [...invalid.request.labels],
+                  },
+                },
+                stdin(),
+              )
+              .pipe(
+                Effect.flatMap((started) => started.collect),
+                Effect.map(({ result }) => result.pipe(Result.getOrThrow)),
+              ),
+          ),
+        ).pipe(
           Effect.provideService(ToolTransport, transport),
           Effect.provideService(ToolClient, noHost),
-          Effect.scoped,
         ),
-    )
-    const generatedExit = await Effect.runPromise(
-      Effect.exit(
-        Effect.all(
-          [
-            generatedCall.result,
-            Stream.runCollect(generatedCall.stdout!),
-            Stream.runCollect(generatedCall.stderr!),
-          ],
-          { concurrency: "unbounded" },
-        ),
-      ),
-    )
+      )
 
-    const registration = {
-      lookupName: "artifact",
-      definition: compileDefinition(artifactDefinition).wire,
-      implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
-    }
-    const reflected = new ToolType(registration).client.command(["render", "execute"])
-    const reflectedExit = await Effect.runPromise(
-      Effect.exit(
-        Effect.scoped(
-          reflected
-            .startJson(
-              {
-                ...invalid,
-                request: {
-                  ...invalid.request,
-                  labels: [...invalid.request.labels],
-                },
-              },
-              stdin(),
-            )
-            .pipe(
-              Effect.flatMap((started) => started.collect),
-              Effect.map(({ result }) => result.pipe(Result.getOrThrow)),
-            ),
-        ),
-      ).pipe(
-        Effect.provideService(ToolTransport, transport),
-        Effect.provideService(ToolClient, noHost),
-      ),
-    )
-
-    expect(generatedExit._tag).toBe("Failure")
-    expect(reflectedExit._tag).toBe("Failure")
-    expect(String(generatedExit)).toContain("invalid-request")
-    expect(String(reflectedExit)).toContain("invalid-request")
-    expect(observations).toHaveLength(2)
-    expect(observations.every((entry) => entry.caller === callerText && entry.stdinClosed)).toBe(
-      true,
-    )
-  })
+      expect(generatedExit._tag).toBe("Failure")
+      expect(reflectedExit._tag).toBe("Failure")
+      expect(String(generatedExit)).toContain(error)
+      expect(String(reflectedExit)).toContain(error)
+      expect(observations).toHaveLength(2)
+      expect(observations.every((entry) => entry.caller === callerText && entry.stdinClosed)).toBe(
+        true,
+      )
+    },
+  )
 })

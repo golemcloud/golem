@@ -1986,6 +1986,7 @@ fn weather_tool_definition() -> golem_common::schema::tool::Tool {
     };
     let body = CommandBody {
         prompt_hint: None,
+        resource_read: None,
         positionals: Default::default(),
         options: vec![],
         flags: vec![],

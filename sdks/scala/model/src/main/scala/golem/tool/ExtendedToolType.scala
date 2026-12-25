@@ -240,7 +240,8 @@ final case class ExtendedCommandBody(
    * ignored by canonical conversion.
    */
   positionalPlan: List[PositionalCandidate] = Nil,
-  promptHint: Option[String] = None
+  promptHint: Option[String] = None,
+  resourceRead: Option[ResourceReadSpec] = None
 )
 
 /**

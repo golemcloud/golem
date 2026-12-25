@@ -2236,6 +2236,7 @@ fn echo_tool() -> Tool {
                 subcommands: vec![],
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "message".to_string(),

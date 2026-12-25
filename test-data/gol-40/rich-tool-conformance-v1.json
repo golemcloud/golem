@@ -222,7 +222,8 @@
                 "doc": { "summary": "Renderer failed", "description": "", "examples": [] }
               }
             ],
-            "annotations": { "readOnly": false, "destructive": false, "idempotent": true, "openWorld": false }
+            "annotations": { "readOnly": false, "destructive": false, "idempotent": true, "openWorld": false },
+            "resourceRead": { "payload": { "kind": "stream", "value": "stdout" }, "notFound": "render-failed" }
           },
           "subcommands": [
             {
@@ -240,7 +241,8 @@
                 "stderr": null,
                 "result": { "type": { "kind": "enum", "cases": ["queued", "ready", "failed"] }, "formatters": [{ "name": "json", "doc": { "summary": "JSON status", "description": "", "examples": [] } }], "defaultFormatter": "json", "doc": { "summary": "Current status", "description": "", "examples": [] } },
                 "errors": [],
-                "annotations": { "readOnly": true, "destructive": false, "idempotent": true, "openWorld": false }
+                "annotations": { "readOnly": true, "destructive": false, "idempotent": true, "openWorld": false },
+                "resourceRead": { "payload": { "kind": "result" }, "notFound": null }
               },
               "subcommands": []
             }

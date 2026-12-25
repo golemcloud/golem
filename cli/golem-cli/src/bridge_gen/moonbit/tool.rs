@@ -1043,6 +1043,7 @@ mod tests {
     fn body() -> CommandBody {
         CommandBody {
             prompt_hint: None,
+            resource_read: None,
             positionals: Positionals::default(),
             options: vec![],
             flags: vec![],

@@ -153,6 +153,7 @@ struct ArtifactRender {}
 #derive.constraint("implies", lhs_value_is="profile=release", rhs="tag", rhs_quant="any")
 #derive.constraint("forbids", lhs_value_is="format=text", lhs_quant="any", rhs="define")
 #derive.result("json", formatter="table", default="json", doc="Artifact report", formatter_doc="json=JSON report", formatter_doc="table=Tabular report")
+#derive.resource(payload="stdout", not_found="render-failed")
 pub async fn ArtifactRender::artifact_render(
   profile : Profile,
   request : ArtifactRequest,
@@ -189,6 +190,7 @@ pub async fn ArtifactRender::artifact_render(
 #derive.command(alias="show", read_only=true, destructive=false, idempotent=true, open_world=false)
 #derive.arg("artifactId", scope="positional", name="artifact-id", value_name="ID", doc="Artifact identifier")
 #derive.result("json", default="json", doc="Current status", formatter_doc="json=JSON status")
+#derive.resource(payload="result")
 pub fn ArtifactRender::status(artifactId : UInt64) -> ArtifactStatus {
   ignore(artifactId)
   Ready

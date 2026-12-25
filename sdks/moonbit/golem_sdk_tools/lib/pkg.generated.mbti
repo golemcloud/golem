@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk_tools/lib"
 
 import {
@@ -468,6 +468,7 @@ pub(all) struct ToolCommandInfo {
   error_via_result : Bool
   errors : Array[ToolErrorCaseInfo]
   result : ToolResultInfo?
+  resource_read : ToolResourceInfo?
   constraints : Array[ToolConstraintInfo]
   examples : Array[ToolExample]
   description : String
@@ -592,6 +593,13 @@ pub(all) enum ToolParamType {
   LabelledHidden(ToolHiddenType)
   OptionalHidden(ToolHiddenType)
   LabelledOptionalHidden(ToolHiddenType)
+}
+
+#alias(FunctionResourceInfo)
+#derive(Eq, @debug.Debug)
+pub(all) struct ToolResourceInfo {
+  payload : String
+  not_found : String?
 }
 
 #alias(FunctionResultInfo)

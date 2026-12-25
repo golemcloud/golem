@@ -415,7 +415,12 @@ fn visit_command<const VALUES: bool>(
     in_scope.push(&node.globals);
 
     if let Some(body) = &node.body {
-        check_body::<VALUES>(body, &in_scope, graph_check)?;
+        check_body::<VALUES>(body, &in_scope, graph_check).map_err(|error| match error {
+            ToolBuildError::InvalidResourceRead(detail) => {
+                ToolBuildError::InvalidResourceRead(format!("command {:?}: {detail}", node.name))
+            }
+            error => error,
+        })?;
     }
     check_subcommand_uniqueness(tool, node)?;
 
@@ -580,6 +585,20 @@ fn check_body<const VALUES: bool>(
     in_scope: &[&ExtendedGlobals],
     graph_check: ToolGraphCheck,
 ) -> Result<(), ToolBuildError> {
+    if let Some(spec) = &body.resource_read {
+        golem_schema::schema::tool::validation::validate_resource_read(
+            spec,
+            body.result.is_some(),
+            [
+                body.stdout.as_ref().map(|_| "stdout"),
+                body.stderr.as_ref().map(|_| "stderr"),
+            ]
+            .into_iter()
+            .flatten(),
+            body.errors.iter().map(|error| error.name.as_str()),
+        )
+        .map_err(ToolBuildError::InvalidResourceRead)?;
+    }
     // In-scope global tokens (for uniqueness) and resolution scope (for refs).
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut shorts: BTreeSet<char> = BTreeSet::new();

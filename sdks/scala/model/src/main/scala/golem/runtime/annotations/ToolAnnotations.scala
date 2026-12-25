@@ -63,6 +63,12 @@ final class internalToolMiddlewareField(
 final class internalToolMiddlewareParameters() extends StaticAnnotation
 
 /**
+ * Selects an existing output and optional canonical error case for resource
+ * reads.
+ */
+final class resource(val payload: String, val notFound: String = "") extends StaticAnnotation
+
+/**
  * Overrides a tool method's command name and declares command aliases. On a
  * subtree method the `name` also renames the grafted child root.
  */

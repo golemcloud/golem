@@ -372,6 +372,10 @@ pub using @tool-core {type RepeatableListShapeDef}
 
 pub using @tool-core {type RepeatableMapShapeDef}
 
+pub using @common {type ResourcePayload}
+
+pub using @common {type ResourceReadSpec}
+
 pub using @tool-core {type ResultSpecDef}
 
 pub using @tool-core {type TailPositionalDef}

@@ -68,4 +68,7 @@ pub type FunctionParamType = ToolParamType
 pub type FunctionResultInfo = ToolResultInfo
 
 ///|
+pub type FunctionResourceInfo = ToolResourceInfo
+
+///|
 pub type UniversalFunctionMiddlewareInfo = UniversalToolMiddlewareInfo

@@ -132,6 +132,7 @@ export interface BodyModel<
   readonly stderr?: StreamOptions
   readonly annotations?: CommandAnnotations
   readonly promptHint?: string
+  readonly resourceRead?: ToolCommon.ResourceReadSpec
 }
 
 export class BodyBuilder<
@@ -325,16 +326,27 @@ type ModelServices<M extends CommandModel> =
       : { [K in keyof M["children"]]: ModelServices<M["children"][K]> }[keyof M["children"]])
 export interface CommandModel {
   readonly name: string
+  readonly resourceRead?: ResourceReadOptions
   readonly http?: ToolCommon.CommandHttp
   readonly aliases: readonly string[]
   readonly doc?: DocInput
   readonly body?: BodyModel
   readonly children: Readonly<Record<string, CommandModel>>
 }
+/** Select an existing result or output stream for resource reads. @since 1.6.0 @category models */
+export interface ResourceReadOptions {
+  readonly payload: "result" | "stdout" | "stderr"
+  readonly notFound?: string
+}
+
 export class CommandBuilder<M extends CommandModel = CommandModel> {
   readonly version: string = "0.1.0"
   readonly requiresFilesystem = false
   constructor(readonly model: M) {}
+  /** Declare static resource-read metadata without changing invocation. @since 1.6.0 @category constructors */
+  resource(spec: ResourceReadOptions): CommandBuilder<M> {
+    return new CommandBuilder({ ...this.model, resourceRead: { ...spec } })
+  }
   declare readonly name: M["name"]
   /** Declare this command's HTTP endpoint or prefix. @since 1.6.0 @category constructors */
   http(spec: EndpointDef<string> | PrefixDef): CommandBuilder<M> {
@@ -451,6 +463,10 @@ export const toolDefinition = <N extends string>(
     httpMount: options.http ? compileToolMount(options.http) : undefined,
     http: (spec: EndpointDef<string> | PrefixDef) => {
       model = { ...model, http: compileToolHttp(spec) }
+      return definition
+    },
+    resource: (spec: ResourceReadOptions) => {
+      model = { ...model, resourceRead: { ...spec } }
       return definition
     },
     body: (build: (body: BodyBuilder) => BodyBuilder<any, any, any>) => {
@@ -608,7 +624,18 @@ export function compileDefinition(
         return { spec, codec }
       })
       cb = {
-        model: m.body,
+        model: {
+          ...m.body,
+          resourceRead: m.resourceRead
+            ? {
+                payload:
+                  m.resourceRead.payload === "result"
+                    ? { tag: "result" }
+                    : { tag: "stream", val: m.resourceRead.payload },
+                notFound: m.resourceRead.notFound,
+              }
+            : undefined,
+        },
         args,
         input,
         output,
@@ -782,6 +809,7 @@ export function compileDefinition(
         exitCode: spec.options.exitCode ?? 1,
         payload: indexFor(codec),
       })),
+      resourceRead: b.model.resourceRead,
       annotations: b.model.annotations
         ? {
             readOnly: b.model.annotations.readOnly ?? false,
@@ -846,6 +874,25 @@ function validateDefinition(root: CommandModel): void {
     inheritedShorts: Set<string>,
   ) => {
     if (!identifier.test(command.name)) throw new Error(`invalid command name '${command.name}'`)
+    const resource = command.resourceRead
+    if (resource) {
+      const fail = (message: string): never => {
+        throw new Error(`command '${command.name}' resource-read ${message}`)
+      }
+      if (!command.body) fail("requires a command body")
+      if (
+        resource.payload === "result"
+          ? !command.body?.output
+          : (resource.payload !== "stdout" && resource.payload !== "stderr") ||
+            !command.body?.[resource.payload]
+      )
+        fail(`payload '${resource.payload}' references an undeclared result or output stream`)
+      if (
+        resource.notFound !== undefined &&
+        command.body?.errors.filter((error) => error.name === resource.notFound).length !== 1
+      )
+        fail(`notFound must name one declared error '${resource.notFound}'`)
+    }
     const siblingNames = new Set<string>()
     for (const child of Object.values(command.children)) {
       for (const name of [child.name, ...child.aliases]) {

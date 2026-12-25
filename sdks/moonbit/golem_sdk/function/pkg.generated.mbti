@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/function"
 
 import {
@@ -265,6 +265,10 @@ pub using @tool {type RemoteToolError}
 pub using @tool-core {type RepeatableListShapeDef}
 
 pub using @tool-core {type RepeatableMapShapeDef}
+
+pub using @common {type ResourcePayload}
+
+pub using @common {type ResourceReadSpec}
 
 pub using @tool-core {type ResultSpecDef}
 

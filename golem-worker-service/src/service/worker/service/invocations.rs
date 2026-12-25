@@ -967,6 +967,7 @@ mod tests {
         };
         let body = CommandBody {
             prompt_hint: None,
+            resource_read: None,
             positionals: Default::default(),
             options: vec![],
             flags: vec![],

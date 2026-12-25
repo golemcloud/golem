@@ -354,6 +354,29 @@ invocations return `InvalidToolName`; agent initialization and invocation return
 and snapshot save trap with an explicit unsupported message because their WIT
 signatures have no error result.
 
+## Tool resource reads
+
+Use `#[resource]` on a `#[tool_definition]` command method to declare a resource
+read projection:
+
+```rust,ignore
+#[resource(payload = "stdout", not_found = "report-missing")]
+fn report(&self, stdout: OutputStream) -> Result<Report, ReportError>;
+
+#[resource(payload = "result")]
+fn structured_report(&self) -> Report;
+```
+
+`"result"` selects the existing structured result. Other payload names select an
+output stream, such as `"stdout"`. The optional `not_found` value names a declared
+error case. Definition validation checks that the selected result, stream and
+error exist. Without the attribute, the command has no resource read projection.
+`ToolCommand::resource_read()` exposes this declaration through reflection.
+
+The attribute only adds metadata. It does not imply read-only behavior, enable
+resource export, change caching, or change ordinary command calls. Resource
+export requires deployment opt-in.
+
 ## Tool output and result ownership
 
 After a tool handler returns success or a declared error, the generated dispatch

@@ -619,6 +619,7 @@ fn __golem_tool_def_raw_MoonBitStreaming() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -1001,6 +1002,7 @@ fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: match CanonicalGrepError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -1136,6 +1138,7 @@ fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: match CanonicalGrepError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -1857,6 +1860,7 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
               ],
               default_formatter: "human",
             }),
+            resource_read: None,
             errors: match CanonicalCommitError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -2084,6 +2088,7 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
               ],
               default_formatter: "medium",
             }),
+            resource_read: None,
             errors: match CanonicalLogError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -3999,6 +4004,7 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalRemoteError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -4048,6 +4054,7 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalRemoteError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -4163,6 +4170,7 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalSetUrlError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -4755,6 +4763,7 @@ fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalStashError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -4819,6 +4828,7 @@ fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalStashError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -4883,6 +4893,7 @@ fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalStashError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -5372,6 +5383,7 @@ fn __golem_tool_def_raw_CanonicalBigBound() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: match CanonicalGrepError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -5629,6 +5641,7 @@ fn __golem_tool_def_raw_MoonBitReflectionTest() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -5683,6 +5696,7 @@ fn __golem_tool_def_raw_MoonBitReflectionTest() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -5787,6 +5801,7 @@ fn __golem_tool_def_raw_MoonBitReflectionTest() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -6254,6 +6269,7 @@ fn __golem_tool_wire_MoonBitStreaming() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -6480,6 +6496,7 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [
             {
               name: "invalid-pattern",
@@ -6602,6 +6619,7 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [
             {
               name: "invalid-pattern",
@@ -6929,6 +6947,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
             ],
             default_formatter: "human",
           }),
+          resource_read: None,
           errors: [
             {
               name: "nothing-staged",
@@ -7182,6 +7201,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "no-such-remote",
@@ -7242,6 +7262,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "no-such-remote",
@@ -7366,6 +7387,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "failed",
@@ -7487,6 +7509,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "no-such-stash",
@@ -7563,6 +7586,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "no-such-stash",
@@ -7639,6 +7663,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "no-such-stash",
@@ -7883,6 +7908,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
             ],
             default_formatter: "medium",
           }),
+          resource_read: None,
           errors: [
             {
               name: "bad-revision",
@@ -7974,6 +8000,7 @@ fn __golem_tool_wire_CanonicalBigBound() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [
             {
               name: "invalid-pattern",
@@ -8090,6 +8117,7 @@ fn __golem_tool_wire_MoonBitReflectionTest() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -8146,6 +8174,7 @@ fn __golem_tool_wire_MoonBitReflectionTest() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -8256,6 +8285,7 @@ fn __golem_tool_wire_MoonBitReflectionTest() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,

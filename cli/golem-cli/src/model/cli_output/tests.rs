@@ -9611,7 +9611,8 @@ fn arb_environment_tool_grant_restore_result() -> OutputDocumentStrategy {
 fn sample_tool_release() -> golem_common::model::tool_release::ToolRelease {
     use golem_common::model::tool_release::{ToolReleaseLifecycle, ToolReleaseOrigin};
     use golem_common::schema::tool::{
-        CommandBody, CommandNode, CommandTree, Doc, Globals, Positionals, StreamSpec, Tool,
+        CommandBody, CommandNode, CommandTree, Doc, ErrorCase, ErrorKind, Formatter, Globals,
+        Positionals, ResourcePayload, ResourceReadSpec, ResultSpec, StreamSpec, Tool,
     };
 
     let stream = || StreamSpec {
@@ -9620,6 +9621,21 @@ fn sample_tool_release() -> golem_common::model::tool_release::ToolRelease {
         required: false,
     };
     let body = |stdout: bool, stderr: bool| CommandBody {
+        resource_read: match (stdout, stderr) {
+            (true, true) => Some(ResourceReadSpec {
+                payload: ResourcePayload::Result,
+                not_found: None,
+            }),
+            (true, false) => Some(ResourceReadSpec {
+                payload: ResourcePayload::Stream("stdout".into()),
+                not_found: Some("missing".into()),
+            }),
+            (false, true) => Some(ResourceReadSpec {
+                payload: ResourcePayload::Stream("stderr".into()),
+                not_found: None,
+            }),
+            (false, false) => None,
+        },
         prompt_hint: match (stdout, stderr) {
             (true, false) => Some("Search the documentation index".to_string()),
             (false, true) => Some(String::new()),
@@ -9635,8 +9651,26 @@ fn sample_tool_release() -> golem_common::model::tool_release::ToolRelease {
         stdin: None,
         stdout: stdout.then(stream),
         stderr: stderr.then(stream),
-        result: None,
-        errors: Vec::new(),
+        result: (stdout && stderr).then(|| ResultSpec {
+            type_: golem_common::schema::SchemaType::u32(),
+            doc: Doc::default(),
+            formatters: vec![Formatter {
+                name: "json".into(),
+                doc: Doc::default(),
+            }],
+            default_formatter: "json".into(),
+        }),
+        errors: if stdout && !stderr {
+            vec![ErrorCase {
+                name: "missing".into(),
+                doc: Doc::default(),
+                kind: ErrorKind::RuntimeError,
+                exit_code: 1,
+                payload: None,
+            }]
+        } else {
+            Vec::new()
+        },
         annotations: None,
     };
 

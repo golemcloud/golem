@@ -45,6 +45,95 @@ function fixture(result: { readonly malformed?: boolean } = {}) {
 }
 
 describe('native tool reflection', () => {
+  it.each(['stdout', 'stderr', 'result'] as const)(
+    'preserves resource-read %s selection without changing outputs or errors',
+    (payload) => {
+      const definition = toolDefinition('reports')
+        .command('read', (c) =>
+          c
+            .resource({ payload, notFound: 'report-missing' })
+            .body((b) =>
+              b
+                .stdout({})
+                .stderr({})
+                .returns(z.string())
+                .error('report-missing', { kind: 'runtime', exitCode: 2 })
+                .error('ordinary-failure', { kind: 'runtime', exitCode: 3 }),
+            ),
+        )
+        .command('plain', (c) => c.body((b) => b.returns(z.string())))
+        .command('optional', (c) =>
+          c.body((b) => b.returns(z.string())).resource({ payload: 'result' }),
+        );
+      const wire = encodeTool(getExtendedToolDefinition(definition));
+      const tool = new ToolType(
+        {
+          lookupName: 'reports',
+          definition: wire,
+          implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
+        },
+        { start: vi.fn() } as unknown as ToolClientRuntime,
+      );
+      const selected = tool.client.command(['read']);
+      expect(selected.resourceRead).toEqual({
+        payload: payload === 'result' ? { tag: 'result' } : { tag: 'stream', val: payload },
+        notFound: 'report-missing',
+      });
+      expect(selected.result).toBeDefined();
+      expect(selected.stdout).toBeDefined();
+      expect(selected.stderr).toBeDefined();
+      expect(selected.errors.map((e) => e.name)).toEqual(['report-missing', 'ordinary-failure']);
+      expect(wire.commands.nodes.find((n) => n.name === 'read')?.body?.annotations).toBeUndefined();
+      expect(tool.client.command(['plain']).resourceRead).toBeUndefined();
+      expect(tool.client.command(['optional']).resourceRead).toEqual({
+        payload: { tag: 'result' },
+        notFound: undefined,
+      });
+    },
+  );
+
+  it.each(['stdout', 'stderr', 'result'] as const)(
+    'rejects undeclared resource-read %s references at the definition boundary',
+    (payload) => {
+      const definition = toolDefinition('reports').command('read', (c) =>
+        c.body((b) => b).resource({ payload }),
+      );
+      expect(() => getExtendedToolDefinition(definition)).toThrow(
+        /read.*resource-read.*undeclared/,
+      );
+    },
+  );
+
+  it('does not substitute stdout for result or result for stdout', () => {
+    const stream = toolDefinition('stream').body((b) => b.stdout({}));
+    const result = toolDefinition('structured').body((b) => b.returns(z.string()));
+    expect(() => getExtendedToolDefinition(stream.resource({ payload: 'stdout' }))).not.toThrow();
+    expect(() => getExtendedToolDefinition(result.resource({ payload: 'result' }))).not.toThrow();
+    expect(() => getExtendedToolDefinition(stream.resource({ payload: 'result' }))).toThrow(
+      /resource-read.*undeclared/,
+    );
+    expect(() => getExtendedToolDefinition(result.resource({ payload: 'stdout' }))).toThrow(
+      /resource-read.*undeclared/,
+    );
+  });
+
+  it('rejects missing resource-read bodies and unknown notFound errors', () => {
+    expect(() =>
+      getExtendedToolDefinition(toolDefinition('reports').resource({ payload: 'result' })),
+    ).toThrow(/reports.*resource-read.*body/);
+    expect(() =>
+      getExtendedToolDefinition(
+        toolDefinition('reports').command('read', (c) =>
+          c
+            .body((b) =>
+              b.returns(z.string()).error('ordinary-failure', { kind: 'runtime', exitCode: 3 }),
+            )
+            .resource({ payload: 'result', notFound: 'report-missing' }),
+        ),
+      ),
+    ).toThrow(/read.*notFound.*report-missing/);
+  });
+
   it('reflects command-local prompt hints without inheritance or normalization', () => {
     const definition = toolDefinition('hints')
       .body((b) => b.promptHint('  Parent guidance.  '))

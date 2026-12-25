@@ -737,6 +737,23 @@ describe('component exports', () => {
     ).toEqual(expectedRender.body.errors.map(({ payload: _payload, ...error }) => error));
     expect(render.body.annotations).toEqual(expectedRender.body.annotations);
     expect(statusNode.body.annotations).toEqual(expectedStatus.body.annotations);
+    for (const [body, expectedBody] of [
+      [render.body, expectedRender.body],
+      [statusNode.body, expectedStatus.body],
+    ]) {
+      const resource = body.resourceRead;
+      expect(
+        resource
+          ? {
+              payload:
+                resource.payload.tag === 'result'
+                  ? { kind: 'result' }
+                  : { kind: 'stream', value: resource.payload.val },
+              notFound: resource.notFound ?? null,
+            }
+          : null,
+      ).toEqual(expectedBody.resourceRead);
+    }
 
     const schemaTag = (index) => metadata.schema.typeNodes[index].body.tag;
     expect(schemaTag(render.body.positionals.fixed[0].type)).toBe('record-type');

@@ -296,6 +296,50 @@ pub struct CommandBody {
     pub errors: Vec<ErrorCase>,
     pub annotations: Option<CommandAnnotations>,
     pub prompt_hint: Option<String>,
+    pub resource_read: Option<ResourceReadSpec>,
+}
+
+/// Selects an existing output without changing the ordinary command result.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, golem_schema_derive::PoemSchema)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
+pub enum ResourcePayload {
+    Result,
+    Stream(String),
+}
+
+/// Optional static resource selection. Resource export requires deployment opt-in.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, golem_schema_derive::PoemSchema)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+pub struct ResourceReadSpec {
+    pub payload: ResourcePayload,
+    pub not_found: Option<String>,
 }
 
 /// Behavioral hints surfaced to MCP and other LLM-facing surfaces, following

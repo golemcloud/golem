@@ -708,6 +708,16 @@ external bridges support agents; tool bridges are guest-only.
 `Tool.client(definition)` derives a camel-cased Effect client. Bodies define positional/named input,
 declared errors, a structured return, and optional stdin/stdout/stderr byte streams.
 
+Declare static resource-read metadata on a command with
+`.resource({ payload: "stdout", notFound: "report-missing" })`, before or after `.body(...)`.
+`"result"` selects its existing structured result; `"stdout"` and `"stderr"` select an existing
+output stream. The selected output and optional `notFound` error must be declared on that command.
+Other errors remain ordinary command failures. Reflection exposes `command.resourceRead` with
+the original `{ tag: "result" }` or `{ tag: "stream", val: "stdout" }` (or `"stderr"`) payload.
+Without a declaration the property is absent. This metadata does not imply read-only, export a
+command, change invocation, or serve MCP resources. The host validates the metadata; MCP
+eligibility is checked at deployment.
+
 ```ts
 import { Effect, Schema } from "effect"
 import { Tool } from "@golemcloud/effect-golem"

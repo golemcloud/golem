@@ -964,6 +964,7 @@ fn registered_tool() -> (RegisteredTool, ComponentId) {
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "query".to_string(),

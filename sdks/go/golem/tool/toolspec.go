@@ -255,6 +255,7 @@ type commandSettings struct {
 	http             *toolCommon.CommandHttp
 	doc              toolDoc
 	promptHint       *string
+	resourceRead     *ResourceReadSpec
 	aliases          []string
 	annotations      *toolCommon.CommandAnnotations
 	resultDoc        string
@@ -389,6 +390,27 @@ func (s *CommandSpec) Description(text string) { s.settings.doc.description = te
 
 // PromptHint sets the command's hint for AI callers deciding when to use it.
 func (s *CommandSpec) PromptHint(text string) { s.settings.promptHint = &text }
+
+// ResourceReadSpec selects an existing command output as a resource payload.
+type ResourceReadSpec struct {
+	// Payload is "result", "stdout" or "stderr". The selected output must
+	// already be declared by the command.
+	Payload string
+	// NotFound is the canonical name of a declared error that means the
+	// resource is absent. Empty leaves every error as an ordinary failure.
+	NotFound string
+}
+
+// Resource declares a static resource read using an existing output and,
+// optionally, a declared not-found error. It does not mark the command
+// read-only, enable caching or export it, and does not change ordinary calls.
+func (s *CommandSpec) Resource(spec ResourceReadSpec) {
+	if s.settings.resourceRead != nil {
+		s.state.fail("a command declares Resource more than once")
+		return
+	}
+	s.settings.resourceRead = &spec
+}
 
 // Example adds a usage example to the command's documentation.
 func (s *CommandSpec) Example(title, body string) {

@@ -545,7 +545,8 @@ object ToolTestFixtures {
         )
       ),
       annotations =
-        Some(CommandAnnotations(readOnly = false, destructive = false, idempotent = true, openWorld = false))
+        Some(CommandAnnotations(readOnly = false, destructive = false, idempotent = true, openWorld = false)),
+      resourceRead = Some(ResourceReadSpec(ResourcePayload.Stream("stdout"), Some("render-failed")))
     )
 
     val statusBody = ExtendedCommandBody(
@@ -568,7 +569,9 @@ object ToolTestFixtures {
         )
       ),
       errors = Nil,
-      annotations = Some(CommandAnnotations(readOnly = true, destructive = false, idempotent = true, openWorld = false))
+      annotations =
+        Some(CommandAnnotations(readOnly = true, destructive = false, idempotent = true, openWorld = false)),
+      resourceRead = Some(ResourceReadSpec(ResourcePayload.Result))
     )
 
     ExtendedToolType(

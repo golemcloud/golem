@@ -834,6 +834,7 @@ mod tests {
             errors: Vec::new(),
             annotations: None,
             prompt_hint: None,
+            resource_read: None,
         }
     }
 

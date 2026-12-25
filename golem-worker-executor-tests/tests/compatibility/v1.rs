@@ -83,6 +83,7 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
                     },
                     body: (index == 2).then(|| CommandBody {
                         prompt_hint: None,
+                        resource_read: None,
                         positionals: Default::default(),
                         options: vec![],
                         flags: vec![],

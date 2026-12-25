@@ -257,6 +257,7 @@ fn sample_tool() -> ExtendedToolType {
                     errors: vec![],
                     annotations: None,
                     prompt_hint: None,
+                    resource_read: None,
                     positional_plan: vec![],
                 }),
             },
@@ -782,6 +783,7 @@ fn tool_with_inherited_global_and_body_option(
                     errors: vec![],
                     annotations: None,
                     prompt_hint: None,
+                    resource_read: None,
                     positional_plan: vec![],
                 }),
             },
@@ -1297,8 +1299,60 @@ fn empty_body() -> ExtendedCommandBody {
         errors: vec![],
         annotations: None,
         prompt_hint: None,
+        resource_read: None,
         positional_plan: vec![],
     }
+}
+
+#[test]
+fn resource_read_survives_native_conversion_and_rejects_invalid_references() {
+    let mut body = empty_body();
+    body.stdout = Some(StreamSpec {
+        doc: doc("contents"),
+        mime: vec!["text/plain".into()],
+        required: false,
+    });
+    body.errors = ["missing", "denied"]
+        .into_iter()
+        .map(|name| ExtendedErrorCase {
+            name: name.into(),
+            doc: doc(""),
+            kind: ErrorKind::RuntimeError,
+            exit_code: 1,
+            payload: None,
+        })
+        .collect();
+    let selection = ResourceReadSpec {
+        payload: ResourcePayload::Stream("stdout".into()),
+        not_found: Some("missing".into()),
+    };
+    body.resource_read = Some(selection.clone());
+    let mut definition = leaf_tool_with_body(body);
+    assert_eq!(validate_tool(&definition), Ok(()));
+    let native = definition.try_to_native_tool().unwrap();
+    let native_body = native.commands.nodes[0].body.as_ref().unwrap();
+    assert_eq!(native_body.resource_read.as_ref(), Some(&selection));
+    assert!(native_body.annotations.is_none());
+    assert_eq!(native_body.errors[1].name, "denied");
+    definition.commands[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .resource_read
+        .as_mut()
+        .unwrap()
+        .payload = ResourcePayload::Result;
+    assert!(matches!(
+        validate_tool(&definition),
+        Err(ToolBuildError::InvalidResourceRead(_))
+    ));
+    let body = definition.commands[0].body.as_mut().unwrap();
+    body.resource_read.as_mut().unwrap().payload = ResourcePayload::Stream("stdout".into());
+    body.errors.push(body.errors[0].clone());
+    assert!(matches!(
+        validate_tool(&definition),
+        Err(ToolBuildError::InvalidResourceRead(_))
+    ));
 }
 
 fn map_config_option(constraints: Vec<ExtendedConstraint>) -> ExtendedCommandBody {
