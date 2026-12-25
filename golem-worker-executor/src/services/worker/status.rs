@@ -615,7 +615,7 @@ pub(super) fn reassemble_cached_status(
         } else if let Some(index) = name.strip_prefix(STATUS_AWAITED_RPC_BINDING_PREFIX) {
             awaited_rpc_binding_records.insert(
                 OplogIndex::from_u64(index.parse().ok()?),
-                decode::<AwaitedRpcBinding>(&bytes).ok()?,
+                decode::<Arc<AwaitedRpcBinding>>(&bytes).ok()?,
             );
         } else if let Some(index) = name.strip_prefix(STATUS_AWAITED_RPC_ACKNOWLEDGEMENT_PREFIX) {
             awaited_rpc_acknowledgements.insert(

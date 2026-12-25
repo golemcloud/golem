@@ -20,6 +20,7 @@ use crate::model::{
 use desert_rust::BinaryCodec;
 use im::OrdMap;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The durable call that owns an awaited dispatch, including calls made by a tool body.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
@@ -380,8 +381,9 @@ pub struct AwaitedRpcState {
     /// The bound source calls, by `Start` index, that have no terminal or whose cancellation is
     /// not acknowledged.
     pub bindings: BTreeMap<OplogIndex, AwaitedRpcBindingRef>,
-    /// The binding of each entry of `bindings`, by the same `Start` index.
-    pub binding_records: OrdMap<OplogIndex, AwaitedRpcBinding>,
+    /// The binding of each entry of `bindings`, by the same `Start` index. A map node has room for
+    /// all its values inline, so the map holds the large bindings by reference.
+    pub binding_records: OrdMap<OplogIndex, Arc<AwaitedRpcBinding>>,
     /// Intent-bearing Cancelled index to its immutable binding index.
     pub pending_cancellations: BTreeMap<OplogIndex, OplogIndex>,
     /// The acknowledged cancellations of bound source calls, by `Start` index. Such a call has
@@ -393,7 +395,7 @@ pub struct AwaitedRpcState {
 impl AwaitedRpcState {
     /// The binding of the open source call that started at `start_index`.
     pub fn binding(&self, start_index: OplogIndex) -> Option<&AwaitedRpcBinding> {
-        self.binding_records.get(&start_index)
+        self.binding_records.get(&start_index).map(Arc::as_ref)
     }
 
     fn remove_binding(&mut self, start_index: &OplogIndex) {
@@ -491,8 +493,10 @@ impl AwaitedRpcState {
                         invocation_id: binding.invocation_id(),
                     },
                 );
-                self.binding_records
-                    .insert(binding.source.start_index, binding.as_ref().clone());
+                self.binding_records.insert(
+                    binding.source.start_index,
+                    Arc::new(binding.as_ref().clone()),
+                );
             }
             AwaitedRpcRecord::Disposition {
                 invocation_id,

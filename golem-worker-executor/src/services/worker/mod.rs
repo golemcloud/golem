@@ -181,7 +181,7 @@ struct SplitStatusParts {
     awaited_rpc_reservations:
         im::OrdMap<InvocationId, golem_common::model::oplog::AwaitedRpcReservation>,
     awaited_rpc_binding_records:
-        im::OrdMap<OplogIndex, golem_common::model::oplog::AwaitedRpcBinding>,
+        im::OrdMap<OplogIndex, Arc<golem_common::model::oplog::AwaitedRpcBinding>>,
     awaited_rpc_acknowledgements:
         im::OrdMap<OplogIndex, golem_common::model::oplog::AwaitedRpcAcknowledgement>,
 }
