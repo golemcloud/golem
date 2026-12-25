@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod a2a;
 pub mod api;
 pub mod bootstrap;
 pub mod config;

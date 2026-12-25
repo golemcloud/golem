@@ -53,6 +53,7 @@ print_stderr = "deny"
 license-file = "LICENSE"
 
 [workspace.dependencies]
+golem-a2a = { path = "golem-a2a" }
 golem-api-grpc = { version = "=0.0.0", path = "golem-api-grpc" }
 golem-async-trait = { version = "=0.0.0", path = "golem-async-trait" }
 golem-cli = { version = "=0.0.0", path = "cli/golem-cli" }
@@ -119,6 +120,7 @@ camino = "1.1.10"
 cap-fs-ext = "3.4.5"
 cap-std = "3.4.5"
 cap-time-ext = "3.4.5"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 clap = { version = "4.5.60", features = ["derive", "suggestions", "color", "help", ] }
 clap-verbosity-flag = { version = "3.0.4", features = ["tracing"] }
 clap_complete = "4.5.66"

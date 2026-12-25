@@ -488,6 +488,65 @@ pub(crate) enum NativeSessions {
     /// As [`Self::Hold`], but the session answers with a successful tool result when the test
     /// calls [`InvocationHarness::release_native_session`].
     HoldUntilReleased,
+    /// The session accepts the next start of [`InvocationTable::starts`], which joins the
+    /// table as running. When that start finishes, the invocation takes its scripted state and
+    /// result as the session sends `Finished`.
+    Scripted,
+}
+
+/// An agent method invocation that the recording worker client knows, as the executor folds it.
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptedInvocation {
+    pub(crate) id: golem_common::model::InvocationId,
+    pub(crate) operation: String,
+    pub(crate) state: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState,
+    pub(crate) cancel_requested: bool,
+    /// The time of the last status change, in seconds since the epoch.
+    pub(crate) changed_at: i64,
+    /// The recorded result of a finished invocation.
+    pub(crate) result: Option<golem_common::schema::SchemaValue>,
+}
+
+/// The invocations of the recording worker client, newest status change first, and the calls
+/// that read and change them.
+#[derive(Default)]
+pub(crate) struct InvocationTable {
+    pub(crate) invocations: Vec<ScriptedInvocation>,
+    /// What the next [`NativeSessions::Scripted`] sessions accept, and whether each finishes at
+    /// once.
+    pub(crate) starts: VecDeque<(ScriptedInvocation, bool)>,
+    pub(crate) gets: Vec<golem_common::model::InvocationId>,
+    pub(crate) lists: Vec<golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsRequest>,
+    pub(crate) cancels: Vec<golem_common::model::InvocationId>,
+}
+
+impl InvocationTable {
+    fn find(
+        &mut self,
+        id: &golem_common::model::InvocationId,
+    ) -> WorkerResult<&mut ScriptedInvocation> {
+        self.invocations
+            .iter_mut()
+            .find(|invocation| invocation.id == *id)
+            .ok_or_else(|| WorkerServiceError::InvocationNotFound(id.to_string()))
+    }
+}
+
+impl ScriptedInvocation {
+    fn summary(&self) -> golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary {
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary {
+            invocation_id: Some(self.id.0.into()),
+            state: self.state as i32,
+            kind: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationKind::Method as i32,
+            operation: Some(self.operation.clone()),
+            accepted_at: None,
+            changed_at: Some(prost_types::Timestamp {
+                seconds: self.changed_at,
+                nanos: 0,
+            }),
+            cancel_requested: self.cancel_requested,
+        }
+    }
 }
 
 /// The invocation sessions that the recording worker client received.
@@ -539,6 +598,7 @@ struct RecordingWorkerClient {
     file_reads: Arc<FileReadMock>,
     creates: Arc<CreateMock>,
     native_sessions: Arc<Mutex<NativeSessionLog>>,
+    invocations: Arc<Mutex<InvocationTable>>,
 }
 
 #[async_trait]
@@ -936,38 +996,139 @@ impl WorkerClient for RecordingWorkerClient {
         unimplemented!()
     }
 
+    /// Withdraws a pending invocation, and records a request for a started one, as the
+    /// executor does; a finished invocation keeps its state.
     async fn cancel_invocation(
         &self,
         _: &AgentId,
-        _: &golem_common::model::InvocationId,
+        id: &golem_common::model::InvocationId,
         _: EnvironmentId,
         _: Option<Caller>,
         _: AuthCtx,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
-        unimplemented!()
+        use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState as State;
+        let mut table = self.invocations.lock().unwrap();
+        table.cancels.push(*id);
+        let invocation = table.find(id)?;
+        Ok(match invocation.state {
+            State::Pending | State::Scheduled => {
+                invocation.state = State::Cancelled;
+                true
+            }
+            State::Completed | State::Failed | State::Cancelled | State::BackgroundFailed => false,
+            _ => {
+                invocation.cancel_requested = true;
+                true
+            }
+        })
     }
 
     async fn get_invocation(
         &self,
         _: &AgentId,
-        _: &golem_common::model::InvocationId,
+        id: &golem_common::model::InvocationId,
         _: EnvironmentId,
         _: crate::service::worker::InvocationCallerRead,
         _: AuthCtx,
     ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess> {
-        unimplemented!()
+        let mut table = self.invocations.lock().unwrap();
+        table.gets.push(*id);
+        let summary = table.find(id)?.summary();
+        Ok(
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
+                invocation: Some(summary),
+                caller: None,
+                request_index: None,
+            },
+        )
     }
 
+    /// Lists the table's invocations of the request's operation and states, in table order.
+    /// The cursor is the position after the previous page.
     async fn list_invocations(
         &self,
         _: &AgentId,
-        _: golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsRequest,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsRequest,
         _: EnvironmentId,
         _: AuthCtx,
     ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsSuccess>
     {
-        unimplemented!()
+        let mut table = self.invocations.lock().unwrap();
+        table.lists.push(request.clone());
+        let matching = table
+            .invocations
+            .iter()
+            .filter(|invocation| {
+                request
+                    .operation
+                    .as_ref()
+                    .is_none_or(|operation| *operation == invocation.operation)
+                    && (request.states.is_empty()
+                        || request.states.contains(&(invocation.state as i32)))
+                    && request
+                        .since
+                        .is_none_or(|since| invocation.changed_at >= since.seconds)
+            })
+            .collect::<Vec<_>>();
+        let start = match request.cursor {
+            Some(cursor) => cursor.value.parse::<usize>().map_err(|_| {
+                WorkerServiceError::GolemError(
+                    golem_service_base::error::worker_executor::WorkerExecutorError::invalid_request(
+                        "invalid cursor",
+                    ),
+                )
+            })?,
+            None => 0,
+        };
+        let page_size = if request.page_size == 0 {
+            100
+        } else {
+            request.page_size as usize
+        };
+        let end = (start + page_size).min(matching.len());
+        Ok(
+            golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsSuccess {
+                invocations: matching[start..end]
+                    .iter()
+                    .map(|invocation| invocation.summary())
+                    .collect(),
+                next_cursor: (end < matching.len()).then(|| {
+                    golem_api_grpc::proto::golem::worker::Cursor {
+                        value: end.to_string(),
+                    }
+                }),
+            },
+        )
+    }
+
+    /// Answers a result lookup with the recorded result of the table's invocation.
+    async fn invoke_agent_session_one_shot(
+        &self,
+        agent_id: &AgentId,
+        start: golem_api_grpc::proto::golem::worker::InvocationStart,
+    ) -> WorkerResult<AgentInvocationOutput> {
+        let key = start
+            .idempotency_key
+            .ok_or_else(|| WorkerServiceError::Internal("a lookup without a key".into()))?;
+        let id = golem_common::model::InvocationId(key.value.parse().map_err(|_| {
+            WorkerServiceError::Internal("the test client looks up invocations only".into())
+        })?);
+        let mut table = self.invocations.lock().unwrap();
+        let output = table.find(&id)?.result.clone().ok_or_else(|| {
+            WorkerServiceError::Internal("the invocation has no recorded result".into())
+        })?;
+        Ok(AgentInvocationOutput {
+            result: golem_common::model::agent::AgentInvocationResult::AgentMethod { output },
+            consumed_fuel: None,
+            invocation_status: None,
+            component_revision: None,
+            agent_id: Some(*agent_id),
+            idempotency_key: Some(id),
+            oplog_index: None,
+            agent_fingerprint: None,
+            background_failure: None,
+        })
     }
 
     async fn lookup_invocations(
@@ -1092,6 +1253,60 @@ impl WorkerClient for RecordingWorkerClient {
             NativeSessions::Hold => {
                 log.tails.push_back(tail);
                 Box::pin(futures::stream::pending())
+            }
+            NativeSessions::Scripted => {
+                use golem_api_grpc::proto::golem::worker::{
+                    InvocationAccepted, InvocationResponse, InvocationSessionCompletion,
+                    invocation_response, invocation_session_completion,
+                };
+                use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
+                let mut table = self.invocations.lock().unwrap();
+                let (finished, finish) = table
+                    .starts
+                    .pop_front()
+                    .expect("a scripted invocation start");
+                let accepted = InvocationResponse {
+                    response: Some(invocation_response::Response::Accepted(
+                        InvocationAccepted {
+                            idempotency_key: Some(finished.id.0.into()),
+                            ..Default::default()
+                        },
+                    )),
+                };
+                table.invocations.insert(
+                    0,
+                    ScriptedInvocation {
+                        state: InvocationLifecycleState::Running,
+                        result: None,
+                        ..finished.clone()
+                    },
+                );
+                drop(tail);
+                let invocations = self.invocations.clone();
+                let completion = futures::stream::once(async move {
+                    let mut table = invocations.lock().unwrap();
+                    if let Ok(invocation) = table.find(&finished.id) {
+                        *invocation = finished;
+                    }
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Finished(
+                            InvocationSessionCompletion {
+                                outcome: Some(invocation_session_completion::Outcome::Success(
+                                    golem_schema::proto::golem::common::Empty {},
+                                )),
+                            },
+                        )),
+                    })
+                });
+                let accepted = futures::stream::once(async move { Ok(accepted) });
+                if finish {
+                    Box::pin(futures::StreamExt::chain(accepted, completion))
+                } else {
+                    Box::pin(futures::StreamExt::chain(
+                        accepted,
+                        futures::stream::pending(),
+                    ))
+                }
             }
             NativeSessions::HoldUntilReleased => {
                 log.tails.push_back(tail);
@@ -1243,6 +1458,8 @@ pub(crate) struct InvocationHarness {
     >>>,
     pub(crate) contexts: Arc<Mutex<Vec<RecordedInvocationContext>>>,
     pub(crate) native_sessions: Arc<Mutex<NativeSessionLog>>,
+    /// The invocations that the worker client knows, and the calls on them.
+    pub(crate) invocations: Arc<Mutex<InvocationTable>>,
     pub(crate) agent_type: AgentTypeSchema,
     /// The type ID that the registry assigns to the harness's agent type.
     pub(crate) type_id: TypeId,
@@ -1251,15 +1468,31 @@ pub(crate) struct InvocationHarness {
 impl InvocationHarness {
     pub(crate) fn add_keyed_agent(&self, key: &golem_common::model::agent::AgentKey) -> AgentId {
         let agent_id = AgentId::keyed(self.environment_id, self.type_id, key);
+        self.add_agent(
+            agent_id,
+            golem_common::model::agent::AgentOrigin::Keyed,
+            Some(key),
+        );
+        agent_id
+    }
+
+    /// Makes the agent `agent_id` of the harness's agent type exist, as created with
+    /// `origin`, and keyed by `key` when it is a keyed agent.
+    pub(crate) fn add_agent(
+        &self,
+        agent_id: AgentId,
+        origin: golem_common::model::agent::AgentOrigin,
+        key: Option<&golem_common::model::agent::AgentKey>,
+    ) {
         self.metadata.lock().unwrap().insert(
             agent_id,
             AgentMetadataDto {
                 agent_id,
                 owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
-                agent_type_name: Some(key.agent_type().clone()),
-                canonical_key: Some(key.to_string()),
-                origin: golem_common::model::agent::AgentOrigin::Keyed,
-                constructor_parameters: Some(key.canonical_params().to_string()),
+                agent_type_name: Some(self.agent_type.type_name.clone()),
+                canonical_key: key.map(|key| key.to_string()),
+                origin,
+                constructor_parameters: key.map(|key| key.canonical_params().to_string()),
                 environment_id: self.environment_id,
                 created_by: self.account_id,
                 env: Default::default(),
@@ -1283,7 +1516,6 @@ impl InvocationHarness {
                 fingerprint: AgentFingerprint::new(),
             },
         );
-        agent_id
     }
 
     pub(crate) fn new(
@@ -1407,6 +1639,7 @@ impl InvocationHarness {
         let file_reads = Arc::new(FileReadMock::default());
         let creates = Arc::new(CreateMock::default());
         let contexts = Arc::new(Mutex::new(Vec::new()));
+        let invocations = Arc::new(Mutex::new(InvocationTable::default()));
         let native_sessions = Arc::new(Mutex::new(NativeSessionLog {
             mode: NativeSessions::Refuse,
             keys: Vec::new(),
@@ -1436,6 +1669,7 @@ impl InvocationHarness {
             file_reads: file_reads.clone(),
             creates: creates.clone(),
             native_sessions: native_sessions.clone(),
+            invocations: invocations.clone(),
         });
 
         let type_id = TypeId::try_from(42u32).unwrap();
@@ -1524,6 +1758,7 @@ impl InvocationHarness {
             durable_stream_creations,
             contexts,
             native_sessions,
+            invocations,
             agent_type,
             type_id,
             targets,
