@@ -11478,6 +11478,34 @@ async fn replay_finished_emitted_when_skipped_region_reaches_target() {
     );
 }
 
+#[test]
+async fn a_target_inside_a_skipped_region_defers_the_remaining_wallet_events() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        remove_retry_policy(),
+        remove_retry_policy(),
+        OplogEntry::card_installed(None, None, Box::new(stored_test_card(CardId::new())), 1),
+        log_entry(),
+        OplogEntry::card_installed(None, None, Box::new(stored_test_card(CardId::new())), 2),
+        log_entry(),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let skipped = DeletedRegions::from_regions([OplogRegion::from_range(3..=6)]);
+    let rs = test_replay_state(test_agent_id(), oplog, skipped, None).await.unwrap();
+    rs.set_replay_target(OplogIndex::from_u64(4)).await.unwrap();
+    rs.get_oplog_entry(None).await.unwrap();
+    let generations = || rs.take_new_replay_events().into_iter().filter_map(|event| match event {
+        ReplayEvent::CardInstalled { wallet_generation, .. } => Some(wallet_generation),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert!(rs.at_replay_tail());
+    assert_eq!(generations(), vec![1]);
+    rs.set_replay_target(OplogIndex::from_u64(6)).await.unwrap();
+    assert!(rs.at_replay_tail());
+    assert_eq!(generations(), vec![2]);
+}
+
 /// Regression guard for the moved transition detection: consuming the target entry directly
 /// (the common path) still emits exactly one `ReplayFinished`.
 #[test]

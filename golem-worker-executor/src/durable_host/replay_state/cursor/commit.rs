@@ -502,13 +502,15 @@ impl CursorTx<'_> {
     pub(in crate::durable_host::replay_state) async fn get_out_of_skipped_region(
         &mut self,
     ) -> Result<(), UnreadableOplog> {
-        let initial_snapshot_skip_end = self.st.initial_snapshot_skip_end.take();
+        let initial_snapshot_skip_end = self.st.initial_snapshot_skip_end;
         // Loop: after jumping a region, the freshly looked-up next region may start immediately
         // after the jump target (adjacent regions recorded separately), requiring another jump.
         while self.cursor.has_replay_remaining() {
             match self.st.next_skipped_region.clone() {
-                Some(region) if region.start == (self.cursor.last_replayed_index().next()) => {
-                    let target = region.end.next(); // we want to continue reading _after_ the region
+                Some(mut region) if region.start == self.cursor.last_replayed_index().next() => {
+                    let end = region.end;
+                    region.end = end.min(self.cursor.replay_target());
+                    let target = region.end.next();
                     debug!(
                         "Worker reached skipped region at {}, jumping to {} (oplog size: {})",
                         region.start,
@@ -532,6 +534,11 @@ impl CursorTx<'_> {
                         self.record_card_events_in_region(&events_region);
                     }
 
+                    // Growth must resume the same region before replaying a visible entry.
+                    if target <= end {
+                        self.st.next_skipped_region = Some(OplogRegion { start: target, end });
+                        break;
+                    }
                     // The lookup must start *after* the just-jumped region: `find_next_deleted_region`
                     // matches regions starting at-or-after the given index, so looking up from the
                     // region's own end would re-find a single-entry region (start == end) and leave

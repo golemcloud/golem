@@ -1183,7 +1183,9 @@ impl ReplayState {
                     .retain(|event| !matches!(event, ReplayEvent::ReplayFinished));
             }
             cursor.replay_target.set(new_target);
-            if cursor.at_replay_tail()
+            if new_target > old_target && cursor.last_replayed_index() == old_target {
+                tx.move_replay_idx(old_target).await?;
+            } else if cursor.at_replay_tail()
                 && let Some(wallet) = &cursor.wallet
             {
                 wallet.finish_replay_prefix();
