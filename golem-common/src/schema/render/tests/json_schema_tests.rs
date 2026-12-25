@@ -549,6 +549,7 @@ fn quota_token_emits_canonical_object_shape() {
         "expectedUse",
         "lastCredit",
         "lastCreditAt",
+        "transferId",
     ] {
         assert!(req.contains(f));
     }

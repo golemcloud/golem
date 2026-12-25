@@ -1438,12 +1438,16 @@ fn quota_token_schema(_spec: &QuotaTokenSpec) -> Map<String, Value> {
         ("type", Value::String("string".to_string())),
         ("format", Value::String("date-time".to_string())),
     ]);
+    let transfer_id = serde_json::json!({
+        "oneOf": [{ "type": "null" }, { "type": "string", "format": "uuid" }]
+    });
     let mut properties = Map::new();
     properties.insert("environmentId".to_string(), env_id);
     properties.insert("resourceName".to_string(), resource_name);
     properties.insert("expectedUse".to_string(), expected_use);
     properties.insert("lastCredit".to_string(), last_credit);
     properties.insert("lastCreditAt".to_string(), last_credit_at);
+    properties.insert("transferId".to_string(), transfer_id);
     let mut m = Map::new();
     m.insert("type".to_string(), Value::String("object".to_string()));
     m.insert("properties".to_string(), Value::Object(properties));
@@ -1455,6 +1459,7 @@ fn quota_token_schema(_spec: &QuotaTokenSpec) -> Map<String, Value> {
             Value::String("expectedUse".to_string()),
             Value::String("lastCredit".to_string()),
             Value::String("lastCreditAt".to_string()),
+            Value::String("transferId".to_string()),
         ]),
     );
     m.insert("additionalProperties".to_string(), Value::Bool(false));
