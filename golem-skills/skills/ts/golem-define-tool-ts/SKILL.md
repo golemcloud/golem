@@ -33,6 +33,12 @@ Set `.promptHint('Use this command to report status.')` on the command's body bu
 
 Use `.option('cwd', z.string(), { env: 'PWD', default: '/' })` and `.flag('verbose', { env: 'VERBOSE' })` on the body builder. Global argument options also accept `env`. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
 
+## Temporary files
+
+Each call has an empty directory `/tmp/<name>/` of its own, where `<name>` is the declared name of the function. `TMPDIR` and `TOOL_TMP` name it. The call can write there without `filesystemAccess: allowed` and without a filesystem permission. Golem deletes the directory when the call ends, so write a result that must last to another path of the actor's filesystem, which needs that access.
+
+A rename or a hard link between `/tmp/<name>/` and any other directory fails with a cross-device error; copy the file instead. `/etc/<name>/` (`TOOL_CONFIG`) and `/mnt/<name>/` are read-only for the call, and hide the actor's files at these paths.
+
 ## Declare HTTP routes
 
 Use the SDK's `http` helpers on the definition and command builders:

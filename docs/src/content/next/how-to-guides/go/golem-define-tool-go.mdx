@@ -177,6 +177,12 @@ var _ = Upper.Handle(func(ctx *tool.OutputContext, a UpperArgs) (golem.Unit, err
 - Each output is finished independently for returned outcomes, including declared errors, invalid results and SDK rejections. An ordinary panic or unclassified returned error fails each output best effort and traps the component. Implicit cleanup cannot replace the outcome or an explicit output terminal. `ctx.Stdout().Fail(tool.OutputFailed("reason"))` ends one output with a specific cause. Writing to an output the command does not declare is an error.
 - A producer failure on stdin surfaces as a `*tool.OutputError`, never as `io.EOF`. An empty stdin chunk breaks the stream protocol and rejects the invocation as invalid input.
 
+## Temporary files
+
+Each call has an empty directory `/tmp/<name>/` of its own, where `<name>` is the declared name of the function. `TMPDIR` and `TOOL_TMP` name it. The call can write there without `filesystemAccess: allowed` and without a filesystem permission. Golem deletes the directory when the call ends, so write a result that must last to another path of the actor's filesystem, which needs that access.
+
+A rename or a hard link between `/tmp/<name>/` and any other directory fails with a cross-device error; copy the file instead. `/etc/<name>/` (`TOOL_CONFIG`) and `/mnt/<name>/` are read-only for the call, and hide the actor's files at these paths.
+
 ## Declare HTTP Routes
 
 Set `tool.Spec{HTTP: &golem.Mount{Path: "/reports"}}` on the function, then declare routes in command specs:

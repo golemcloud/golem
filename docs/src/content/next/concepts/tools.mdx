@@ -46,6 +46,22 @@ A function call runs to completion and leaves nothing running: no process surviv
 
 A bound command runs as part of its caller’s durable execution. If a crash interrupts `npm install`, Golem can replay the command using recorded results and reconstruct files it wrote. A download still in flight can repeat. See [execution guarantees](/next/concepts/durable-execution#execution-guarantees).
 
+### Private directories of a call
+
+Each function call, and each nested call, has three directories of its own. `<name>` is the declared name of the function.
+
+| Directory | Environment variables | Access | Contents |
+| --- | --- | --- | --- |
+| `/tmp/<name>/` | `TMPDIR`, `TOOL_TMP` | Read and write | Scratch space, empty at the start of the call |
+| `/etc/<name>/` | `TOOL_CONFIG` | Read-only | Empty; reserved for files that Golem supplies |
+| `/mnt/<name>/` | none | Read-only | Empty; reserved for mounted storage |
+
+The call sees these directories in place of whatever the actor has at the same paths. The actor's own files there stay unchanged, and the call cannot reach them. Every other path names the actor's files, when the declaration sets `filesystemAccess: allowed`. A function without that access has only the three directories.
+
+The scratch directory needs no filesystem permission. Its bytes count against the storage limit of the actor, and Golem deletes the directory when the call ends. Put a result that must last in the actor's files, such as `/work/report.pdf`.
+
+For the call, `/tmp/<name>/` behaves like a separate mount. A program cannot rename or hard-link a file between it and the rest of the filesystem: the operation fails with a cross-device error, and the program has to copy the file.
+
 ## Choosing where code runs
 
 <ThemedImage
