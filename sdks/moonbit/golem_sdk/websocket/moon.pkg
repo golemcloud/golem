@@ -1,6 +1,9 @@
 import {
   "golemcloud/golem_sdk/interface/golem/secrets/types" @secrets,
   "golemcloud/golem_sdk/interface/golem/websocket/client",
+  "golemcloud/golem_sdk/interface/golem/core/types",
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model" @model,
 }
 
 import {

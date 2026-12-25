@@ -34,6 +34,7 @@ pub mod tool;
 pub use tool as function;
 pub mod unstructured;
 pub mod validation;
+pub mod websocket_message;
 #[cfg(all(
     any(feature = "guest", feature = "host"),
     not(all(feature = "guest", feature = "host"))

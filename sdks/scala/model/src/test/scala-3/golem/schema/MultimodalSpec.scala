@@ -18,6 +18,7 @@ package golem.schema
 
 import golem.schema.validation.WellFormedness
 import golem.schema.wire.*
+import golem.websocket.WebsocketMessage
 import zio.blocks.schema.Schema
 import zio.blocks.schema.json.Json
 import zio.test.*
@@ -65,6 +66,7 @@ object MultimodalSpec extends ZIOSpecDefault {
 
   private given ConcreteCodec[Multimodal]        = Multimodal.concreteCodec
   private given ConcreteCodec[TaskUpdate]        = TaskUpdate.concreteCodec
+  private given ConcreteCodec[WebsocketMessage]  = WebsocketMessage.concreteCodec
   private given replyCodec: ConcreteCodec[Reply] = ConcreteCodec.derived
 
   override def spec = suite("MultimodalSpec")(
@@ -109,8 +111,24 @@ object MultimodalSpec extends ZIOSpecDefault {
         FromSchema[Reply].fromValue(IntoSchema[Reply].toValue(reply)) == Right(reply)
       ) && agrees(reply)
     },
+    test("WebSocket messages round-trip with their kind") {
+      val messages = List(
+        WebsocketMessage.Text("hello"),
+        WebsocketMessage.Text(""),
+        WebsocketMessage.Binary(Vector[Byte](0, -97, -1)),
+        WebsocketMessage.Binary(Vector.empty),
+        WebsocketMessage.Binary("valid utf-8".getBytes("UTF-8").toVector)
+      )
+      assertTrue(
+        WellFormedness.validateGraph(IntoSchema[WebsocketMessage].graph).isRight,
+        IntoSchema[WebsocketMessage].graph.root.metadata.role.contains(Role.Other("web-socket-message"))
+      ) && messages.map(agrees[WebsocketMessage](_)).reduce(_ && _)
+    },
     test("a value of another shape is rejected") {
       assertTrue(
+        WebsocketMessage.fromSchema
+          .fromValue(SchemaValue.VariantValue(0, Some(SchemaValue.BinaryValue(Vector.empty, None))))
+          .isLeft,
         Multimodal.fromSchema.fromValue(SchemaValue.StringValue("x")).isLeft,
         TaskUpdate.fromSchema.fromValue(SchemaValue.VariantValue(2, None)).isLeft
       )

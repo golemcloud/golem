@@ -36,14 +36,6 @@ object ReconstructionPolicy {
   case object ReportConnectionLoss extends ReconstructionPolicy
 }
 
-/** A WebSocket message: text or binary. */
-sealed trait WebsocketMessage extends Product with Serializable
-
-object WebsocketMessage {
-  final case class Text(value: String)         extends WebsocketMessage
-  final case class Binary(value: Vector[Byte]) extends WebsocketMessage
-}
-
 final case class CloseInfo(code: Int, reason: String)
 
 /** The `golem:websocket/client` error variant. */

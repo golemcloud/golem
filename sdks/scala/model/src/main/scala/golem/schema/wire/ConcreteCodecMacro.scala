@@ -29,6 +29,7 @@ private[wire] object ConcreteCodecMacro {
     val unstructuredBinary = Symbol.requiredClass("golem.schema.UnstructuredBinary")
     val quantity           = Symbol.requiredClass("golem.schema.Quantity")
     val taskUpdate         = Symbol.requiredClass("golem.schema.TaskUpdate")
+    val websocketMessage   = Symbol.requiredClass("golem.websocket.WebsocketMessage")
 
     // SDK types whose wire form is a hand-written codec; the static metadata describes the same form.
     val handWrittenTypes                    = Set("golem.host.PermissionsApi.PersistentCard")
@@ -86,6 +87,7 @@ private[wire] object ConcreteCodecMacro {
         case '[golem.schema.Text]                    => '{ ConcreteCodec.text }
         case '[golem.schema.Multimodal]              => '{ golem.schema.Multimodal.concreteCodec }
         case _ if tpe.typeSymbol == taskUpdate       => '{ golem.schema.TaskUpdate.concreteCodec }
+        case _ if tpe.typeSymbol == websocketMessage => '{ golem.websocket.WebsocketMessage.concreteCodec }
         case _ if tpe.typeSymbol == unstructuredText =>
           tpe.typeArgs.head.asType match {
             case '[l] =>
