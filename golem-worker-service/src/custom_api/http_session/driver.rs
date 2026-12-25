@@ -18,8 +18,8 @@ use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
     DurableStreamMapping, InvocationAccepted, InvocationRejectionReason, InvocationRequest,
     InvocationStart, ResumeAttach, ResumeOperation, StreamCursor, StreamDirection, StreamEnd,
-    StreamMappingRole, StreamTerminalAuthor, input_stream_item, invocation_request,
-    invocation_response, stream_error, stream_terminal,
+    StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response, stream_error,
+    stream_terminal,
 };
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_common::model::environment::EnvironmentId;
@@ -33,11 +33,9 @@ use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::progress::{AcceptedIdentity, Command, InputProgress, OutputProgress, RecoveryProgress};
+use super::progress::{Command, InputProgress, InputStreams, OutputProgress, RecoveryProgress};
 use super::transport::SessionTransport;
-use super::{
-    HttpSessionError, HttpSessionEvent, HttpSessionLimits, INPUT_STREAM_ID, SessionOutput,
-};
+use super::{HttpSessionError, HttpSessionEvent, HttpSessionLimits, SessionOutput};
 use crate::service::worker::{
     CallWorkerExecutorError, InvocationRequestStream, InvocationResponseStream, WorkerServiceError,
 };
@@ -53,8 +51,8 @@ pub(super) async fn run_session(
     cleanup_identity: Arc<OnceLock<(OwnedAgentId, InvocationId)>>,
     cancelled: CancellationToken,
 ) {
-    let mut input = InputProgress::default();
-    let mut accepted: Option<AcceptedIdentity> = None;
+    let mut inputs = InputStreams::default();
+    let mut accepted: Option<InvocationAccepted> = None;
     let mut output = OutputProgress::default();
     let mut recovery = RecoveryProgress::default();
     let mut first = true;
@@ -282,11 +280,11 @@ pub(super) async fn run_session(
             }
         }
         if let Some(expected) = accepted.as_ref() {
-            if current.agent_id != expected.accepted.agent_id
-                || current.component_revision != expected.accepted.component_revision
-                || current.callee_fingerprint != expected.accepted.callee_fingerprint
-                || current.attachment_id != expected.accepted.attachment_id
-                || current.epoch != expected.accepted.epoch + 1
+            if current.agent_id != expected.agent_id
+                || current.component_revision != expected.component_revision
+                || current.callee_fingerprint != expected.callee_fingerprint
+                || current.attachment_id != expected.attachment_id
+                || current.epoch != expected.epoch + 1
             {
                 crate::metrics::record_http_session_stale_fencing();
                 send_error(
@@ -306,14 +304,9 @@ pub(super) async fn run_session(
             .await;
             return;
         } else {
-            match accepted_identity(current.clone()) {
+            match accepted_identity(&current) {
                 Ok(identity) => {
-                    let agent: AgentId = current.agent_id.unwrap().try_into().unwrap();
-                    let environment_id: EnvironmentId =
-                        current.environment_id.unwrap().try_into().unwrap();
-                    let key = current.idempotency_key.unwrap().into();
-                    let _ = cleanup_identity.set((OwnedAgentId::new(environment_id, &agent), key));
-                    accepted = Some(identity);
+                    let _ = cleanup_identity.set(identity);
                 }
                 Err(error) => {
                     send_error(&events, error).await;
@@ -346,46 +339,25 @@ pub(super) async fn run_session(
                 "HTTP session reattach finished"
             );
         }
-        let identity = accepted.as_mut().unwrap();
-        let Some(input_mapping) = current
-            .stream_mappings
-            .iter()
-            .find(|mapping| {
-                mapping.transport_stream_id == INPUT_STREAM_ID
-                    && mapping.role() == StreamMappingRole::Input
-            })
-            .cloned()
-        else {
-            send_error(
-                &events,
-                HttpSessionError::Protocol("acceptance lost input mapping".into()),
-            )
-            .await;
-            return;
-        };
-        if input_mapping.handle != identity.input_mapping.handle {
-            send_error(
-                &events,
-                HttpSessionError::Protocol("acceptance changed input handle".into()),
-            )
-            .await;
+        // A resumed attachment may have persisted frames whose acknowledgements were lost.
+        if let Err(error) = inputs.attach(&current) {
+            send_error(&events, error).await;
             return;
         }
-        identity.input_mapping = input_mapping;
-        identity.accepted = current;
-        let epoch = accepted.as_ref().unwrap().accepted.epoch;
-        let mapping = accepted.as_ref().unwrap().input_mapping.clone();
+        let epoch = current.epoch;
+        accepted = Some(current);
 
-        // A resumed attachment may have persisted frames whose acknowledgements were lost.
-        input.apply_high_water(&mapping);
-        for retained_frame in &input.retained {
-            let request = with_attachment(retained_frame.request.clone(), &mapping, epoch);
-            if let Err(error) = protocol.validate_trusted_request(&request) {
-                send_error(&events, HttpSessionError::Protocol(error)).await;
-                return;
-            }
-            if request_tx.send(request).await.is_err() {
-                break;
+        'replay: for input in inputs.values() {
+            for retained_frame in &input.retained {
+                let request =
+                    with_attachment(retained_frame.request.clone(), &input.mapping, epoch);
+                if let Err(error) = protocol.validate_trusted_request(&request) {
+                    send_error(&events, HttpSessionError::Protocol(error)).await;
+                    return;
+                }
+                if request_tx.send(request).await.is_err() {
+                    break 'replay;
+                }
             }
         }
         // Output disposal is durable only once its terminal response is observed. Reissue any
@@ -413,24 +385,25 @@ pub(super) async fn run_session(
         loop {
             // The executor may close its request side before delivering its final responses.
             // Keep draining them; only response loss requires another attachment.
-            if !request_tx.is_closed()
-                && input.disposal_pending
-                && !input.terminal
-                && input.retained.is_empty()
-            {
-                let request = cancel_request(
-                    INPUT_STREAM_ID,
-                    input.next_sequence,
-                    StreamTerminal::Failed(StreamError::Interrupted("HTTP input disposed".into())),
-                    &mapping,
-                    epoch,
-                );
+            let disposals = inputs
+                .iter_mut()
+                .filter(|(_, input)| {
+                    input.disposal_pending && !input.terminal && input.retained.is_empty()
+                })
+                .map(|(stream_id, input)| disposal_request(stream_id, input, epoch))
+                .collect::<Vec<_>>();
+            for request in disposals {
+                if request_tx.is_closed() {
+                    break;
+                }
                 if let Err(error) = protocol.validate_trusted_request(&request) {
                     send_error(&events, HttpSessionError::Protocol(error)).await;
                     return;
                 }
-                input.terminal = true;
-                if let Err(error) = input.retain(request.clone(), None, &limits) {
+                if let Some(input) = inputs.of_request(&request) {
+                    input.terminal = true;
+                }
+                if let Err(error) = inputs.retain(request.clone(), None, &limits) {
                     send_error(&events, error).await;
                     return;
                 }
@@ -441,7 +414,7 @@ pub(super) async fn run_session(
                     );
                 }
             }
-            let can_read_input = input.can_read(&limits);
+            let can_read_input = inputs.can_read(&limits) || inputs.all_terminal();
             tokio::select! {
                 _ = async {
                     tokio::select! {
@@ -452,8 +425,8 @@ pub(super) async fn run_session(
                     commands.close();
                     controls.close();
                     cancel_and_drain(
-                        &mut input, &mut output, &mut protocol, &request_tx,
-                        &mut responses, &mapping, epoch, &completed,
+                        &mut inputs, &mut output, &mut protocol, &request_tx,
+                        &mut responses, epoch, &completed,
                     ).await;
                     return;
                 }
@@ -487,7 +460,9 @@ pub(super) async fn run_session(
                     }
                     match response.response.unwrap() {
                         invocation_response::Response::InputAck(ack) => {
-                            input.acknowledge(ack.highest_contiguous_sequence);
+                            if let Ok(input) = inputs.stream_mut(ack.transport_stream_id) {
+                                input.acknowledge(ack.highest_contiguous_sequence);
+                            }
                         }
                         invocation_response::Response::OutputItem(item) => {
                             let id = uuid_pair(item.durable_stream_id.as_ref().unwrap());
@@ -500,8 +475,10 @@ pub(super) async fn run_session(
                         invocation_response::Response::StreamEnd(end) => {
                             match end.direction() {
                                 StreamDirection::Input => {
-                                    input.terminal = true;
-                                    input.clear();
+                                    if let Ok(input) = inputs.stream_mut(end.transport_stream_id) {
+                                        input.terminal = true;
+                                        input.clear();
+                                    }
                                 }
                                 StreamDirection::Output => {
                                     let id = uuid_pair(end.durable_stream_id.as_ref().unwrap());
@@ -573,7 +550,7 @@ pub(super) async fn run_session(
                             if command.is_none() { controls_open = false; }
                             command
                         },
-                        command = commands.recv(), if commands_open && (can_read_input || input.terminal) => {
+                        command = commands.recv(), if commands_open && can_read_input => {
                             if command.is_none() { commands_open = false; }
                             command
                         },
@@ -583,7 +560,7 @@ pub(super) async fn run_session(
                     let Some(command) = command else {
                         continue;
                     };
-                    let prepared = match command.prepare(&mut input, &mut output, epoch) {
+                    let prepared = match command.prepare(&mut inputs, &mut output, epoch) {
                         Ok(Some(prepared)) => prepared,
                         Ok(None) => continue,
                         Err(error) => {
@@ -591,12 +568,16 @@ pub(super) async fn run_session(
                             return;
                         }
                     };
-                    let request = with_attachment(prepared.request, &mapping, epoch);
+                    let request = match inputs.of_request(&prepared.request) {
+                        Some(input) => with_attachment(prepared.request, &input.mapping, epoch),
+                        // An output cancellation names its durable stream already.
+                        None => prepared.request,
+                    };
                     if let Err(error) = protocol.validate_trusted_request(&request) {
                         send_error(&events, HttpSessionError::Protocol(error)).await;
                         return;
                     }
-                    if let Err(error) = input.retain(request.clone(), prepared.credits, &limits) {
+                    if let Err(error) = inputs.retain(request.clone(), prepared.credits, &limits) {
                         send_error(&events, error).await;
                         return;
                     }
@@ -610,29 +591,17 @@ pub(super) async fn run_session(
 }
 
 async fn cancel_and_drain(
-    input: &mut InputProgress,
+    inputs: &mut InputStreams,
     output: &mut OutputProgress,
     protocol: &mut InvocationSessionState,
     requests: &mpsc::Sender<InvocationRequest>,
     responses: &mut InvocationResponseStream,
-    mapping: &DurableStreamMapping,
     epoch: u64,
     completed: &AtomicBool,
 ) {
     // Transport EOF only detaches. Send explicit stream terminals while this attachment
     // is alive, then drain their delivery within the owner's cleanup timeout.
-    let mut input_cancel_sent = input.terminal;
-    let mut cancellations = Vec::new();
-    if !input.terminal && input.retained.is_empty() {
-        cancellations.push(cancel_request(
-            INPUT_STREAM_ID,
-            input.next_sequence,
-            StreamTerminal::Failed(StreamError::Interrupted("HTTP input disposed".into())),
-            mapping,
-            epoch,
-        ));
-        input_cancel_sent = true;
-    }
+    let mut cancellations = settled_input_disposals(inputs, epoch);
     for (&stream_id, &durable_id) in &output.controls {
         if !output.terminals.contains(&durable_id) && !output.pending_disposals.contains(&stream_id)
         {
@@ -652,13 +621,17 @@ async fn cancel_and_drain(
         }
         match response.response {
             Some(invocation_response::Response::InputAck(ack)) => {
-                input.acknowledge(ack.highest_contiguous_sequence);
+                if let Ok(input) = inputs.stream_mut(ack.transport_stream_id) {
+                    input.acknowledge(ack.highest_contiguous_sequence);
+                }
             }
             Some(invocation_response::Response::StreamEnd(end))
                 if end.direction() == StreamDirection::Input =>
             {
-                input_cancel_sent = true;
-                input.clear();
+                if let Ok(input) = inputs.stream_mut(end.transport_stream_id) {
+                    input.terminal = true;
+                    input.clear();
+                }
             }
             Some(invocation_response::Response::Result(result)) => {
                 // The guest may return its output after the HTTP owner has gone.
@@ -681,22 +654,27 @@ async fn cancel_and_drain(
         }
         // An ACK may already have left the executor before we observe it.
         // Only cancel at a sequence both peers have acknowledged.
-        if !input_cancel_sent && input.retained.is_empty() {
-            let request = cancel_request(
-                INPUT_STREAM_ID,
-                input.next_sequence,
-                StreamTerminal::Failed(StreamError::Interrupted("HTTP input disposed".into())),
-                mapping,
-                epoch,
-            );
+        for request in settled_input_disposals(inputs, epoch) {
             if protocol.validate_trusted_request(&request).is_err()
                 || requests.send(request).await.is_err()
             {
                 return;
             }
-            input_cancel_sent = true;
         }
     }
+}
+
+/// Ends each open input stream whose sent frames are all acknowledged, and returns the requests
+/// that say so to the executor.
+fn settled_input_disposals(inputs: &mut InputStreams, epoch: u64) -> Vec<InvocationRequest> {
+    inputs
+        .iter_mut()
+        .filter(|(_, input)| !input.terminal && input.retained.is_empty())
+        .map(|(stream_id, input)| {
+            input.terminal = true;
+            disposal_request(stream_id, input, epoch)
+        })
+        .collect()
 }
 
 pub(super) fn validate_prepared_start(start: &InvocationStart) -> Result<(), HttpSessionError> {
@@ -718,35 +696,27 @@ pub(super) fn validate_prepared_start(start: &InvocationStart) -> Result<(), Htt
     Ok(())
 }
 
-fn accepted_identity(accepted: InvocationAccepted) -> Result<AcceptedIdentity, HttpSessionError> {
-    let _: AgentId = accepted
+fn accepted_identity(
+    accepted: &InvocationAccepted,
+) -> Result<(OwnedAgentId, InvocationId), HttpSessionError> {
+    let agent: AgentId = accepted
         .agent_id
         .ok_or_else(|| HttpSessionError::Protocol("acceptance has no agent".into()))?
         .try_into()
         .map_err(HttpSessionError::Protocol)?;
-    accepted
+    let environment_id: EnvironmentId = accepted
+        .environment_id
+        .ok_or_else(|| HttpSessionError::Protocol("acceptance has no environment".into()))?
+        .try_into()
+        .map_err(HttpSessionError::Protocol)?;
+    let key = accepted
         .idempotency_key
-        .as_ref()
         .ok_or_else(|| HttpSessionError::Protocol("acceptance has no key".into()))?;
-    let input_mapping = accepted
-        .stream_mappings
-        .iter()
-        .find(|mapping| {
-            mapping.transport_stream_id == INPUT_STREAM_ID
-                && mapping.role() == StreamMappingRole::Input
-        })
-        .cloned()
-        .ok_or_else(|| {
-            HttpSessionError::Protocol("acceptance has no canonical input mapping".into())
-        })?;
-    Ok(AcceptedIdentity {
-        accepted,
-        input_mapping,
-    })
+    Ok((OwnedAgentId::new(environment_id, &agent), key.into()))
 }
 
 fn make_resume(
-    identity: &AcceptedIdentity,
+    accepted: &InvocationAccepted,
     cursors: &HashMap<(u64, u64), Vec<u8>>,
     caller: Option<golem_api_grpc::proto::golem::component::Caller>,
 ) -> ResumeAttach {
@@ -762,13 +732,13 @@ fn make_resume(
         .collect::<Vec<_>>();
     cursors.sort_by_key(|cursor| uuid_pair(cursor.stream_id.as_ref().unwrap()));
     ResumeAttach {
-        idempotency_key: identity.accepted.idempotency_key,
-        agent_id: identity.accepted.agent_id,
-        environment_id: identity.accepted.environment_id,
-        attachment_id: identity.accepted.attachment_id,
+        idempotency_key: accepted.idempotency_key,
+        agent_id: accepted.agent_id,
+        environment_id: accepted.environment_id,
+        attachment_id: accepted.attachment_id,
         attempt_id: Some(uuid::Uuid::new_v4().into()),
-        expected_callee_fingerprint: identity.accepted.callee_fingerprint,
-        expected_epoch: identity.accepted.epoch,
+        expected_callee_fingerprint: accepted.callee_fingerprint,
+        expected_epoch: accepted.epoch,
         operation: ResumeOperation::Resume as i32,
         cursors,
         auth_ctx: None,
@@ -798,25 +768,23 @@ fn with_attachment(
     request
 }
 
-fn cancel_request(
-    stream_id: u64,
-    sequence: u64,
-    terminal: StreamTerminal,
-    mapping: &DurableStreamMapping,
-    epoch: u64,
-) -> InvocationRequest {
+fn disposal_request(stream_id: u64, input: &InputProgress, epoch: u64) -> InvocationRequest {
     InvocationRequest {
         request: Some(invocation_request::Request::StreamEnd(StreamEnd {
             transport_stream_id: stream_id,
-            producer_sequence: sequence,
+            producer_sequence: input.next_sequence,
             direction: StreamDirection::Input as i32,
             outcome: Some(
-                terminal
+                StreamTerminal::Failed(StreamError::Interrupted("HTTP input disposed".into()))
                     .try_into()
                     .expect("input cancellation has no capabilities"),
             ),
             authored_by: StreamTerminalAuthor::Guest as i32,
-            durable_stream_id: mapping.handle.as_ref().and_then(|handle| handle.stream_id),
+            durable_stream_id: input
+                .mapping
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.stream_id),
             epoch,
             durable_offset: Vec::new(),
         })),

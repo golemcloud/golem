@@ -12,26 +12,38 @@ use golem_api_grpc::proto::golem::worker::{
     StreamDirection, StreamEnd, StreamMappingRole, StreamTerminalAuthor, invocation_request,
     invocation_session_result,
 };
-use golem_common::model::durable_stream::{StreamError, StreamTerminal};
-use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
+use golem_common::model::durable_stream::StreamTerminal;
+use golem_schema::proto::golem::schema::SchemaValue;
 use prost::Message;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
 use super::driver::{output_cancel_request, request_end_sequence, uuid_pair};
-use super::{HttpSessionError, HttpSessionLimits, INPUT_STREAM_ID};
+use super::{HttpSessionError, HttpSessionLimits};
 pub(super) struct InputCredits {
     pub(super) _bytes: OwnedSemaphorePermit,
     pub(super) _frame: OwnedSemaphorePermit,
 }
 
 pub(super) enum Command {
-    Input(Vec<u8>, InputCredits),
-    InputEof(InputCredits),
-    InputIdleFailure(InputCredits),
-    DisposeInput,
-    DisposeOutput { stream_id: u64 },
+    Item {
+        stream_id: u64,
+        value: SchemaValue,
+        credits: InputCredits,
+    },
+    End {
+        stream_id: u64,
+        terminal: StreamTerminal,
+        author: StreamTerminalAuthor,
+        credits: InputCredits,
+    },
+    DisposeInput {
+        stream_id: u64,
+    },
+    DisposeOutput {
+        stream_id: u64,
+    },
 }
 
 pub(super) struct PreparedCommand {
@@ -42,30 +54,26 @@ pub(super) struct PreparedCommand {
 impl Command {
     pub(super) fn prepare(
         self,
-        input: &mut InputProgress,
+        inputs: &mut InputStreams,
         output: &mut OutputProgress,
         epoch: u64,
     ) -> Result<Option<PreparedCommand>, HttpSessionError> {
         let (request, credits) = match self {
-            Self::Input(bytes, credits) => {
+            Self::Item {
+                stream_id,
+                value,
+                credits,
+            } => {
+                let input = inputs.stream_mut(stream_id)?;
                 if input.terminal || input.disposal_pending {
                     return Ok(None);
                 }
                 let sequence = input.next_sequence;
                 input.next_sequence += 1;
                 let item = InputStreamItem {
-                    transport_stream_id: INPUT_STREAM_ID,
+                    transport_stream_id: stream_id,
                     sequence,
-                    payload: Some(input_stream_item::Payload::Value(SchemaValue {
-                        value: Some(schema_value::Value::ListValue(ListValue {
-                            elements: bytes
-                                .into_iter()
-                                .map(|byte| SchemaValue {
-                                    value: Some(schema_value::Value::U8Value(byte as u32)),
-                                })
-                                .collect(),
-                        })),
-                    })),
+                    payload: Some(input_stream_item::Payload::Value(value)),
                     durable_stream_id: None,
                     epoch: 0,
                 };
@@ -76,28 +84,20 @@ impl Command {
                     Some(credits),
                 )
             }
-            Self::InputEof(credits) => {
-                let Some(request) =
-                    input_end(input, StreamTerminal::Finished, StreamTerminalAuthor::Guest)
-                else {
+            Self::End {
+                stream_id,
+                terminal,
+                author,
+                credits,
+            } => {
+                let input = inputs.stream_mut(stream_id)?;
+                let Some(request) = input_end(stream_id, input, terminal, author) else {
                     return Ok(None);
                 };
                 (request, Some(credits))
             }
-            // A stalled request body fails the input stream; it does not interrupt the invocation.
-            Self::InputIdleFailure(credits) => {
-                let Some(request) = input_end(
-                    input,
-                    StreamTerminal::Failed(StreamError::Interrupted(
-                        "HTTP request body idle timeout".into(),
-                    )),
-                    StreamTerminalAuthor::Host,
-                ) else {
-                    return Ok(None);
-                };
-                (request, Some(credits))
-            }
-            Self::DisposeInput => {
+            Self::DisposeInput { stream_id } => {
+                let input = inputs.stream_mut(stream_id)?;
                 if !input.terminal {
                     input.disposal_pending = true;
                 }
@@ -120,6 +120,7 @@ impl Command {
 }
 
 fn input_end(
+    stream_id: u64,
     input: &mut InputProgress,
     terminal: StreamTerminal,
     author: StreamTerminalAuthor,
@@ -130,7 +131,7 @@ fn input_end(
     input.terminal = true;
     Some(InvocationRequest {
         request: Some(invocation_request::Request::StreamEnd(StreamEnd {
-            transport_stream_id: INPUT_STREAM_ID,
+            transport_stream_id: stream_id,
             producer_sequence: input.next_sequence,
             direction: StreamDirection::Input as i32,
             authored_by: author as i32,
@@ -153,13 +154,129 @@ pub(super) struct RetainedInput {
     _permit: Option<InputCredits>,
 }
 
-pub(super) struct AcceptedIdentity {
-    pub(super) accepted: InvocationAccepted,
-    pub(super) input_mapping: DurableStreamMapping,
+/// The input streams of a session by transport stream ID. The retention limits cover all of them
+/// together.
+#[derive(Default)]
+pub(super) struct InputStreams(BTreeMap<u64, InputProgress>);
+
+impl InputStreams {
+    /// Takes the input mappings of an acceptance. The first one names the input streams; a later
+    /// one must name the same streams and says how much of each the executor has persisted.
+    pub(super) fn attach(&mut self, accepted: &InvocationAccepted) -> Result<(), HttpSessionError> {
+        let mappings = || {
+            accepted
+                .stream_mappings
+                .iter()
+                .filter(|mapping| mapping.role() == StreamMappingRole::Input)
+        };
+        if self.0.is_empty() {
+            self.0 = mappings()
+                .map(|mapping| {
+                    (
+                        mapping.transport_stream_id,
+                        InputProgress {
+                            mapping: mapping.clone(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+        }
+        for (stream_id, input) in &mut self.0 {
+            let mapping = mappings()
+                .find(|mapping| mapping.transport_stream_id == *stream_id)
+                .ok_or_else(|| {
+                    HttpSessionError::Protocol("acceptance lost input mapping".into())
+                })?;
+            if mapping.handle != input.mapping.handle {
+                return Err(HttpSessionError::Protocol(
+                    "acceptance changed input handle".into(),
+                ));
+            }
+            input.mapping = mapping.clone();
+            input.apply_high_water();
+        }
+        Ok(())
+    }
+
+    pub(super) fn stream_mut(
+        &mut self,
+        stream_id: u64,
+    ) -> Result<&mut InputProgress, HttpSessionError> {
+        self.0.get_mut(&stream_id).ok_or_else(|| {
+            HttpSessionError::Protocol(format!("input stream {stream_id} is unknown"))
+        })
+    }
+
+    /// The input stream that an input frame belongs to, or `None` for any other request.
+    pub(super) fn of_request(&mut self, request: &InvocationRequest) -> Option<&mut InputProgress> {
+        let stream_id = match request.request.as_ref()? {
+            invocation_request::Request::InputItem(item) => item.transport_stream_id,
+            invocation_request::Request::StreamEnd(end)
+                if end.direction() == StreamDirection::Input =>
+            {
+                end.transport_stream_id
+            }
+            _ => return None,
+        };
+        self.0.get_mut(&stream_id)
+    }
+
+    pub(super) fn values(&self) -> btree_map::Values<'_, u64, InputProgress> {
+        self.0.values()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut InputProgress)> {
+        self.0.iter_mut().map(|(id, input)| (*id, input))
+    }
+
+    pub(super) fn all_terminal(&self) -> bool {
+        self.0.values().all(|input| input.terminal)
+    }
+
+    fn retained_frames(&self) -> usize {
+        self.0.values().map(|input| input.retained.len()).sum()
+    }
+
+    pub(super) fn can_read(&self, limits: &HttpSessionLimits) -> bool {
+        self.retained_frames() < limits.retained_input_frames
+            && self
+                .0
+                .values()
+                .map(|input| input.retained_bytes)
+                .sum::<usize>()
+                < limits.retained_input_bytes
+    }
+
+    /// Keeps an input frame until the executor acknowledges it. Other requests are not kept.
+    pub(super) fn retain(
+        &mut self,
+        request: InvocationRequest,
+        permit: Option<InputCredits>,
+        limits: &HttpSessionLimits,
+    ) -> Result<(), HttpSessionError> {
+        let full = self.retained_frames() >= limits.retained_input_frames;
+        let Some(input) = self.of_request(&request) else {
+            return Ok(());
+        };
+        if permit.is_some() && full {
+            return Err(HttpSessionError::RetainedInputLimit);
+        }
+        let encoded_bytes = request.encoded_len();
+        input.retained.push_back(RetainedInput {
+            end_sequence: request_end_sequence(&request),
+            request,
+            encoded_bytes,
+            _permit: permit,
+        });
+        input.retained_bytes += encoded_bytes;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct InputProgress {
+    pub(super) mapping: DurableStreamMapping,
     pub(super) retained: VecDeque<RetainedInput>,
     pub(super) retained_bytes: usize,
     pub(super) next_sequence: u64,
@@ -168,11 +285,6 @@ pub(super) struct InputProgress {
 }
 
 impl InputProgress {
-    pub(super) fn can_read(&self, limits: &HttpSessionLimits) -> bool {
-        self.retained.len() < limits.retained_input_frames
-            && self.retained_bytes < limits.retained_input_bytes
-    }
-
     pub(super) fn acknowledge(&mut self, sequence: u64) {
         while self
             .retained
@@ -188,47 +300,22 @@ impl InputProgress {
         self.retained_bytes = 0;
     }
 
-    pub(super) fn apply_high_water(&mut self, mapping: &DurableStreamMapping) {
+    fn apply_high_water(&mut self) {
+        let high_water = self
+            .mapping
+            .high_water
+            .as_ref()
+            .map(|water| (water.terminal, water.highest_contiguous_sequence));
         if self.disposal_pending {
-            self.terminal = mapping
-                .high_water
-                .as_ref()
-                .is_some_and(|water| water.terminal);
+            self.terminal = high_water.is_some_and(|(terminal, _)| terminal);
         }
-        if let Some(high_water) = mapping.high_water.as_ref() {
-            if high_water.terminal {
+        if let Some((terminal, highest_contiguous_sequence)) = high_water {
+            if terminal {
                 self.terminal = true;
                 self.clear();
             }
-            self.acknowledge(high_water.highest_contiguous_sequence);
+            self.acknowledge(highest_contiguous_sequence);
         }
-    }
-
-    pub(super) fn retain(
-        &mut self,
-        request: InvocationRequest,
-        permit: Option<InputCredits>,
-        limits: &HttpSessionLimits,
-    ) -> Result<(), HttpSessionError> {
-        if permit.is_some() && self.retained.len() >= limits.retained_input_frames {
-            return Err(HttpSessionError::RetainedInputLimit);
-        }
-        let retain = permit.is_some()
-            || matches!(
-                request.request,
-                Some(invocation_request::Request::StreamEnd(ref end)) if end.direction() == StreamDirection::Input
-            );
-        if retain {
-            let encoded_bytes = request.encoded_len();
-            self.retained.push_back(RetainedInput {
-                end_sequence: request_end_sequence(&request),
-                request,
-                encoded_bytes,
-                _permit: permit,
-            });
-            self.retained_bytes += encoded_bytes;
-        }
-        Ok(())
     }
 }
 

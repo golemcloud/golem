@@ -16,10 +16,11 @@
 //! PUT/DELETE handling and the session summary, plus the input/output schema
 //! inspection that decides which slots a route declares.
 
-use super::super::call_agent::caller_from_request;
+use super::super::call_agent::{CallAgentHandler, caller_from_request};
 use super::super::error::RequestHandlerError;
 use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{ResponseBody, RichRequest, RouteExecutionResult};
+use super::access::decide_start;
 use super::encoding::{
     invocation_outcome_json, metadata_response, offset_text, stream_terminal_json,
 };
@@ -46,6 +47,53 @@ use golem_service_base::model::auth::AuthCtx;
 use http::{HeaderName, HeaderValue, Method, StatusCode};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+
+/// The input of the route's method. Its top-level stream fields are host endpoints whose transport
+/// IDs count up from 0 in declaration order; the other fields come from the request.
+pub(in crate::custom_api) async fn streaming_method_input(
+    call_agent: &CallAgentHandler,
+    request: &mut RichRequest,
+    route: &ResolvedRouteEntry,
+    behaviour: &CallAgentBehaviour,
+) -> Result<golem_schema::proto::golem::schema::SchemaValue, RequestHandlerError> {
+    let body = request.parse_request_body(&behaviour.body).await?;
+    let mut args = call_agent
+        .resolve_method_arguments(route, request, behaviour, body)?
+        .into_iter();
+    let mut transport_id = 0u64;
+    let fields = behaviour
+        .method_input
+        .input_schema
+        .fields()
+        .iter()
+        .filter(|field| matches!(field.source, FieldSource::UserSupplied))
+        .map(|field| {
+            if matches!(
+                behaviour
+                    .method_input
+                    .graph
+                    .resolve_ref(&field.schema)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+                SchemaType::Stream { .. }
+            ) {
+                let value =
+                    SchemaValue::Stream(SchemaValueStream::from_host_endpoint(transport_id));
+                transport_id += 1;
+                Ok(value)
+            } else {
+                args.next()
+                    .ok_or_else(|| anyhow::anyhow!("missing non-stream method argument"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.next().is_some() {
+        return Err(anyhow::anyhow!("too many non-stream method arguments").into());
+    }
+    schema_value_to_proto_with_streams(SchemaValue::Record { fields }, |stream| {
+        stream.take_host_endpoint::<u64>()
+    })
+    .map_err(|e| anyhow::anyhow!("invalid stream input: {e}").into())
+}
 
 impl DurableStreamsHandler {
     /// Starts (or idempotently re-attaches to) the invocation session identified
@@ -76,44 +124,7 @@ impl DurableStreamsHandler {
         target: &RoutedTarget,
         session: &str,
     ) -> Result<InvocationStart, RequestHandlerError> {
-        let body = request.parse_request_body(&behaviour.body).await?;
-        let args = self
-            .call_agent
-            .resolve_method_arguments(route, request, behaviour, body)?;
-        let mut args = args.into_iter();
-        let mut transport_id = 0u64;
-        let fields = behaviour
-            .method_input
-            .input_schema
-            .fields()
-            .iter()
-            .filter(|field| matches!(field.source, FieldSource::UserSupplied))
-            .map(|field| {
-                if matches!(
-                    behaviour
-                        .method_input
-                        .graph
-                        .resolve_ref(&field.schema)
-                        .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-                    SchemaType::Stream { .. }
-                ) {
-                    let value =
-                        SchemaValue::Stream(SchemaValueStream::from_host_endpoint(transport_id));
-                    transport_id += 1;
-                    Ok(value)
-                } else {
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("missing non-stream method argument"))
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if args.next().is_some() {
-            return Err(anyhow::anyhow!("too many non-stream method arguments").into());
-        }
-        let input = schema_value_to_proto_with_streams(SchemaValue::Record { fields }, |stream| {
-            stream.take_host_endpoint::<u64>()
-        })
-        .map_err(|e| anyhow::anyhow!("invalid durable stream input: {e}"))?;
+        let input = streaming_method_input(&self.call_agent, request, route, behaviour).await?;
         let caller = caller_from_request(request)?;
         let mut start = InvocationStart {
             awaited_rpc_proof: None,
@@ -208,9 +219,16 @@ impl DurableStreamsHandler {
         let mut start = self
             .invocation_start(request, route, behaviour, target, session)
             .await?;
-        if let Some(denied) = self
-            .decide_start(request, route, behaviour, &target.agent_id, &mut start)
-            .await?
+        if let Some(denied) = decide_start(
+            &self.worker_service,
+            &self.route_authority,
+            request,
+            route,
+            behaviour,
+            &target.agent_id,
+            &mut start,
+        )
+        .await?
         {
             return Ok(denied);
         }
@@ -345,9 +363,16 @@ impl DurableStreamsHandler {
             let mut start = self
                 .invocation_start(request, route, behaviour, target, session)
                 .await?;
-            if let Some(denied) = self
-                .decide_start(request, route, behaviour, agent_id, &mut start)
-                .await?
+            if let Some(denied) = decide_start(
+                &self.worker_service,
+                &self.route_authority,
+                request,
+                route,
+                behaviour,
+                agent_id,
+                &mut start,
+            )
+            .await?
             {
                 return Ok(denied);
             }

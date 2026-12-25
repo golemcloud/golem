@@ -19,7 +19,11 @@
 //! loss replays the exact attempt. Only an authoritative attachment-state rejection changes
 //! Resume to Takeover (or vice versa); epoch rejection is terminal rather than guessed around.
 
-use golem_api_grpc::proto::golem::worker::{InvocationAccepted, InvocationStart, StreamEnd};
+use golem_api_grpc::proto::golem::worker::{
+    InvocationAccepted, InvocationStart, StreamEnd, StreamTerminalAuthor,
+};
+use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Semaphore, mpsc};
@@ -132,43 +136,81 @@ impl HttpSessionInput {
     pub async fn send_chunk(&self, bytes: impl Into<Vec<u8>>) -> Result<(), HttpSessionError> {
         let bytes = bytes.into();
         if bytes.is_empty() {
-            let permit = self.credits(0).await?;
-            return self
-                .tx
-                .send(Command::Input(bytes, permit))
-                .await
-                .map_err(|_| HttpSessionError::Cancelled);
+            return self.send_bytes(&bytes).await;
         }
         for chunk in bytes.chunks(self.max_chunk) {
-            let permit = self.credits(chunk.len()).await?;
-            self.tx
-                .send(Command::Input(chunk.to_vec(), permit))
-                .await
-                .map_err(|_| HttpSessionError::Cancelled)?;
+            self.send_bytes(chunk).await?;
         }
         Ok(())
     }
 
-    pub async fn finish(&self) -> Result<(), HttpSessionError> {
-        let permit = self.credits(0).await?;
+    async fn send_bytes(&self, bytes: &[u8]) -> Result<(), HttpSessionError> {
+        let credits = self.credits(bytes.len()).await?;
+        let value = SchemaValue {
+            value: Some(schema_value::Value::ListValue(ListValue {
+                elements: bytes
+                    .iter()
+                    .map(|byte| SchemaValue {
+                        value: Some(schema_value::Value::U8Value(u32::from(*byte))),
+                    })
+                    .collect(),
+            })),
+        };
         self.tx
-            .send(Command::InputEof(permit))
+            .send(Command::Item {
+                stream_id: INPUT_STREAM_ID,
+                value,
+                credits,
+            })
             .await
             .map_err(|_| HttpSessionError::Cancelled)
     }
 
-    pub async fn fail_idle_timeout(&self) -> Result<(), HttpSessionError> {
-        // The fixed terminal fits within the envelope allowance, including at the minimum budget.
-        let permit = self.credits(0).await?;
+    async fn end(
+        &self,
+        stream_id: u64,
+        terminal: StreamTerminal,
+        author: StreamTerminalAuthor,
+    ) -> Result<(), HttpSessionError> {
+        // The fixed terminals fit within the envelope allowance, including at the minimum budget.
+        let credits = self.credits(0).await?;
         self.tx
-            .send(Command::InputIdleFailure(permit))
+            .send(Command::End {
+                stream_id,
+                terminal,
+                author,
+                credits,
+            })
             .await
             .map_err(|_| HttpSessionError::Cancelled)
+    }
+
+    pub async fn finish(&self) -> Result<(), HttpSessionError> {
+        self.end(
+            INPUT_STREAM_ID,
+            StreamTerminal::Finished,
+            StreamTerminalAuthor::Guest,
+        )
+        .await
+    }
+
+    /// A stalled request body fails the input stream; it does not interrupt the invocation.
+    pub async fn fail_idle_timeout(&self) -> Result<(), HttpSessionError> {
+        self.end(
+            INPUT_STREAM_ID,
+            StreamTerminal::Failed(StreamError::Interrupted(
+                "HTTP request body idle timeout".into(),
+            )),
+            StreamTerminalAuthor::Host,
+        )
+        .await
     }
 
     pub async fn dispose(&self) -> Result<(), HttpSessionError> {
         self.control_tx
-            .send(Command::DisposeInput)
+            .send(Command::DisposeInput {
+                stream_id: INPUT_STREAM_ID,
+            })
             .await
             .map_err(|_| HttpSessionError::Cancelled)
     }
