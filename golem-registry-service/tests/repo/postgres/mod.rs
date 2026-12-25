@@ -1583,6 +1583,7 @@ async fn test_tool_depublication_waits_for_grant_eligibility_lock(db: &PostgresD
         version: "1.0.0".to_string(),
         aliases: Vec::new(),
         doc: Doc::default(),
+        skip_on_cache_hit: false,
         parameter_schema: SchemaGraph::empty(),
         scope: ToolMiddlewareScope::Universal,
     };

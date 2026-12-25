@@ -1288,6 +1288,7 @@ fn test_entity_request(
                         elements: Vec::new(),
                     },
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: test_tool_definition(),

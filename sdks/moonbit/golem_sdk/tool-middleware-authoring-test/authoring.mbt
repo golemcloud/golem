@@ -73,7 +73,7 @@ pub fn Nested::run(name : String) -> String {
 }
 
 ///|
-#derive.tool_middleware("policy", version="1.2.3", presented="Presented")
+#derive.tool_middleware("policy", version="1.2.3", presented="Presented", skip_on_cache_hit=true)
 #warnings("-struct_never_constructed")
 struct Policy {}
 
@@ -345,7 +345,7 @@ pub async fn Adapter::admin__run(
 }
 
 ///|
-#derive.universal_tool_middleware("audit", version="3.1.4")
+#derive.universal_tool_middleware("audit", version="3.1.4", skip_on_cache_hit=true)
 pub async fn audit(
   invocation : @toolMiddleware.RawToolInvocation,
   underlying : @toolMiddleware.UnderlyingTool,

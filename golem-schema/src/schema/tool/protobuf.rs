@@ -147,6 +147,7 @@ impl From<ToolMiddleware> for proto::ToolMiddleware {
             aliases: value.aliases,
             doc: Some(value.doc.into()),
             scope: Some(value.scope.into()),
+            skip_on_cache_hit: value.skip_on_cache_hit,
             parameter_schema: Some(value.parameter_schema.into()),
         }
     }
@@ -162,6 +163,7 @@ impl TryFrom<proto::ToolMiddleware> for ToolMiddleware {
             aliases: value.aliases,
             doc: required(value.doc, "ToolMiddleware.doc")?.into(),
             scope: required(value.scope, "ToolMiddleware.scope")?.try_into()?,
+            skip_on_cache_hit: value.skip_on_cache_hit,
             parameter_schema: required(value.parameter_schema, "ToolMiddleware.parameter_schema")?
                 .try_into()?,
         })
@@ -353,6 +355,7 @@ impl From<CommandAnnotations> for proto::CommandAnnotations {
             destructive: value.destructive,
             idempotent: value.idempotent,
             open_world: value.open_world,
+            cache_ttl_nanos: value.cache_ttl_nanos,
         }
     }
 }
@@ -364,6 +367,7 @@ impl From<proto::CommandAnnotations> for CommandAnnotations {
             destructive: value.destructive,
             idempotent: value.idempotent,
             open_world: value.open_world,
+            cache_ttl_nanos: value.cache_ttl_nanos,
         }
     }
 }
@@ -1035,6 +1039,21 @@ mod tests {
     }
 
     #[test]
+    fn command_annotations_protobuf_roundtrip_preserves_the_cache_ttl() {
+        for cache_ttl_nanos in [None, Some(0), Some(30_000_000_000)] {
+            let annotations = CommandAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+                cache_ttl_nanos,
+            };
+            let proto: proto::CommandAnnotations = annotations.into();
+            assert_eq!(CommandAnnotations::from(proto), annotations);
+        }
+    }
+
+    #[test]
     fn tool_middleware_protobuf_roundtrip_preserves_parameter_schema() {
         let middleware = ToolMiddleware {
             name: "audit".into(),
@@ -1042,6 +1061,7 @@ mod tests {
             aliases: vec![],
             doc: Doc::default(),
             scope: ToolMiddlewareScope::Universal,
+            skip_on_cache_hit: true,
             parameter_schema: SchemaGraph::anonymous(SchemaType::tuple(vec![
                 SchemaType::string(),
                 SchemaType::list(SchemaType::u32()),

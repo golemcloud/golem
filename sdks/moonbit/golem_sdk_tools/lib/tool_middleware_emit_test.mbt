@@ -147,6 +147,14 @@ test "checked-in authoring fixture generates middleware source" {
   )
   assert_true(generated.contains("struct PresentedUnderlying"))
   assert_true(generated.contains("struct StorageUnderlying"))
+  let compact = generated.split(" ").join("").split("\n").join("")
+  assert_true(
+    compact.contains(
+      "scope:@toolMiddleware.ToolMiddlewareScope::Universal,skip_on_cache_hit:true,",
+    ),
+  )
+  assert_eq(compact.split("skip_on_cache_hit:true,").count(), 3)
+  assert_eq(compact.split("skip_on_cache_hit:false,").count(), 2)
   assert_true(generated.contains("PresentedUnderlying::admin__run"))
   assert_true(generated.contains("StorageUnderlying::fetch"))
   assert_true(generated.contains("[\"admin\", \"run\"]"))

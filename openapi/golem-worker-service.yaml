@@ -5977,6 +5977,10 @@ components:
           type: boolean
         open_world:
           type: boolean
+        cache_ttl_nanos:
+          type: integer
+          format: uint64
+          nullable: true
     CommandBody:
       type: object
       required:
@@ -11239,6 +11243,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     RawSnapshotData:
       type: object
       title: RawSnapshotData

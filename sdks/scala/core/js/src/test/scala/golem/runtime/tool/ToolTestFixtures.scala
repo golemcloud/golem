@@ -568,7 +568,15 @@ object ToolTestFixtures {
         )
       ),
       errors = Nil,
-      annotations = Some(CommandAnnotations(readOnly = true, destructive = false, idempotent = true, openWorld = false))
+      annotations = Some(
+        CommandAnnotations(
+          readOnly = true,
+          destructive = false,
+          idempotent = true,
+          openWorld = false,
+          cacheTtlNanos = Some(30000000000L)
+        )
+      )
     )
 
     ExtendedToolType(

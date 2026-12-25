@@ -2794,6 +2794,7 @@ fn compile_tools_pins_executable_revision_without_reusing_old_declaration_metada
             version: "1.0.0".to_string(),
             aliases: Vec::new(),
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Universal,
         },

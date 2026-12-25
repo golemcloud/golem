@@ -244,14 +244,24 @@ fn arb_error_kind() -> impl Strategy<Value = ErrorKind> {
 }
 
 fn arb_command_annotations() -> impl Strategy<Value = CommandAnnotations> {
-    (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-        |(read_only, destructive, idempotent, open_world)| CommandAnnotations {
-            read_only,
-            destructive,
-            idempotent,
-            open_world,
-        },
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        proptest::option::of(any::<u64>()),
     )
+        .prop_map(
+            |(read_only, destructive, idempotent, open_world, cache_ttl_nanos)| {
+                CommandAnnotations {
+                    read_only,
+                    destructive,
+                    idempotent,
+                    open_world,
+                    cache_ttl_nanos,
+                }
+            },
+        )
 }
 
 fn arb_duplicate_key_policy() -> impl Strategy<Value = DuplicateKeyPolicy> {

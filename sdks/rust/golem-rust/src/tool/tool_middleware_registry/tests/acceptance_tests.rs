@@ -495,7 +495,8 @@ impl AdapterPolicy {
 
 #[tool_middleware(
     name = "phase-six-adapter-policy",
-    constructor = AdapterPolicy::new
+    constructor = AdapterPolicy::new,
+    skip_on_cache_hit = true
 )]
 impl AdapterPresentedMiddleware<AdapterBackendUnderlying> for AdapterPolicy {
     async fn convert(
@@ -557,6 +558,20 @@ async fn invoke_adapter(
         underlying,
     )
     .await
+}
+
+#[test]
+fn a_middleware_is_skipped_on_a_cache_hit_only_when_it_declares_so(
+    _registry_test_state: &RegistryTestState,
+) {
+    for (name, expected) in [
+        ("phase-six-transparent-policy", false),
+        ("phase-six-adapter-policy", true),
+        ("phase-six-universal", true),
+    ] {
+        let descriptor = get_tool_middleware_by_name(name).unwrap();
+        assert_eq!(descriptor.skip_on_cache_hit, expected, "{name}");
+    }
 }
 
 #[test]
@@ -775,7 +790,7 @@ thread_local! {
     static UNIVERSAL_OBSERVATION: RefCell<Option<UniversalObservation>> = const { RefCell::new(None) };
 }
 
-#[universal_tool_middleware(name = "phase-six-universal")]
+#[universal_tool_middleware(name = "phase-six-universal", skip_on_cache_hit = true)]
 async fn universal_acceptance(
     tool_name: String,
     tool_metadata: Tool,

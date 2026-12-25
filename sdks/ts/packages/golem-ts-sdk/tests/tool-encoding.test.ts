@@ -805,7 +805,7 @@ describe('extended tool WIT encoding', () => {
         default: 'auto',
         env: 'GREP_COLOR',
       })
-      .annotations({ readOnly: true, idempotent: true })
+      .annotations({ readOnly: { cache: { ttlNanos: 30_000_000_000n } }, idempotent: true })
       .body((commandBody) =>
         commandBody
           .positional('pattern', z.string(), { valueName: 'PATTERN' })
@@ -853,6 +853,8 @@ describe('extended tool WIT encoding', () => {
     expect(encoded.version).toBe('2.0.0');
     expect(encoded.requiresFilesystem).toBe(true);
     expect(encoded.commands.nodes.map((node) => node.name)).toEqual(['grep', 'replace']);
+    expect(encoded.commands.nodes[0].body?.annotations?.cacheTtlNanos).toBe(30_000_000_000n);
+    expect(encoded.commands.nodes[1].body?.annotations).toBeUndefined();
     expect(encoded.commands.nodes[0]).toMatchObject({
       aliases: ['egrep'],
       doc: { summary: 'Search files', description: 'Search files for patterns.' },
@@ -893,6 +895,7 @@ describe('extended tool WIT encoding', () => {
       destructive: true,
       idempotent: true,
       openWorld: true,
+      cacheTtlNanos: 30_000_000_000n,
     });
   });
 
@@ -971,6 +974,10 @@ describe('extended tool WIT encoding', () => {
       commandBody.option('stdin', z.string()).stdin({ required: false }),
     );
     const dispatcherAnnotations = toolDefinition('dispatcher').annotations({ readOnly: true });
+    const cached = (ttlNanos: bigint) =>
+      toolDefinition('cached')
+        .annotations({ readOnly: { cache: { ttlNanos } } })
+        .body((commandBody) => commandBody.returns(z.string()));
 
     expect(() => getExtendedToolDefinition(collision)).toThrowError(
       expect.objectContaining({ code: 'duplicate-name' }),
@@ -981,6 +988,22 @@ describe('extended tool WIT encoding', () => {
     expect(() => getExtendedToolDefinition(dispatcherAnnotations)).toThrowError(
       expect.objectContaining({ code: 'invalid-metadata-value' }),
     );
+    for (const [ttlNanos, message] of [
+      [0n, 'cache ttl must be greater than zero'],
+      [-1n, 'cache ttl must be greater than zero'],
+      [2n ** 64n, 'does not fit in u64 nanoseconds'],
+      [30 as unknown as bigint, 'cache ttlNanos must be a bigint'],
+    ] as const) {
+      expect(() => getExtendedToolDefinition(cached(ttlNanos))).toThrowError(
+        expect.objectContaining({
+          code: 'invalid-metadata-value',
+          message: expect.stringContaining(message),
+        }),
+      );
+    }
+    expect(
+      getExtendedToolDefinition(cached(2n ** 64n - 1n)).root.body?.annotations?.cacheTtlNanos,
+    ).toBe(2n ** 64n - 1n);
   });
 
   it('encodes the canonical grep model deterministically with compiled codecs', () => {
@@ -1193,7 +1216,7 @@ describe('extended tool WIT encoding', () => {
       'bad-revision',
       'not-a-repository',
     ]);
-    expect(log.annotations).toEqual({
+    expect(log.annotations).toStrictEqual({
       readOnly: true,
       destructive: true,
       idempotent: true,

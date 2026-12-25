@@ -291,6 +291,7 @@ fn command_json(index: usize, tool: &Tool, names: &BTreeMap<String, String>) -> 
             "destructive": value.destructive,
             "idempotent": value.idempotent,
             "openWorld": value.open_world,
+            "cacheTtlNanos": value.cache_ttl_nanos,
         })),
     }));
 
@@ -552,7 +553,7 @@ fn go_fixture_source() -> String {
         .unwrap()
         .0
         .replace("package gol40_test", "package artifact")
-        .replace("\t\"strings\"\n\t\"testing\"\n", "")
+        .replace("\t\"strings\"\n\t\"testing\"\n\t\"time\"\n", "\t\"time\"\n")
 }
 
 fn write_go_fixture_source(ctx: &TestContext) {

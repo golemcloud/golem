@@ -159,6 +159,7 @@ export { client, toolClientDefinition, ToolCallError } from './toolClient';
 export type { ToolClientDefinition } from './toolClient';
 export type {
   CamelCase,
+  CommandAnnotationsOptions,
   ConstraintRef,
   DocInput,
   ErrorOptions,

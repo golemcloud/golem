@@ -77,6 +77,7 @@ export {
 } from './tool';
 export type {
   CamelCase,
+  CommandAnnotationsOptions,
   ConstraintRef,
   DocInput,
   ErrorOptions,

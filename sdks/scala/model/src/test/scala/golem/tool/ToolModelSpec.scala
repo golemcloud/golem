@@ -232,6 +232,24 @@ object ToolModelSpec extends ZIOSpecDefault {
           names == List("verbose", "input", "config", "force")
         )
       },
+      test("command_cache_ttl_is_parsed_and_reaches_the_wire_tool") {
+        val ttl       = CommandAnnotations(true, false, true, false, Some(30000000000L))
+        val tool      = sampleTool()
+        val annotated =
+          tool.copy(commands =
+            tool.commands
+              .updated(1, tool.commands(1).copy(body = tool.commands(1).body.map(_.copy(annotations = Some(ttl)))))
+          )
+        assertTrue(
+          golem.runtime.CachePolicy.parseToolCommandTtl("ttl(30 seconds)") == Right(30000000000L),
+          golem.runtime.CachePolicy.parseToolCommandTtl("until-write").swap.exists(_.contains("only ttl(<duration>)")),
+          golem.runtime.CachePolicy.parseToolCommandTtl("no-cache").swap.exists(_.contains("only ttl(<duration>)")),
+          golem.runtime.CachePolicy.parseToolCommandTtl("ttl(0 seconds)").swap.exists(_.contains("must be positive")),
+          golem.runtime.CachePolicy.parseToolCommandTtl("ttl(200000 days)").swap.exists(_.contains("too long")),
+          annotated.toTool.commands.nodes(1).body.flatMap(_.annotations) == Some(ttl),
+          sampleTool().toTool.commands.nodes(1).body.flatMap(_.annotations).forall(_.cacheTtlNanos.isEmpty)
+        )
+      },
       test("canonical_input_model_builds_record_schema_in_field_order") {
         val model = sampleTool().canonicalInputModel(1).toOption.get
         val names = model.recordSchema.root.body match { case RecordType(fields) => fields.map(_.name); case _ => Nil }

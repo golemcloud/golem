@@ -833,6 +833,8 @@ pub enum EntityInvocationPlanLayer {
     Middleware {
         activation: EntityActivation,
         parameters: TypedSchemaValue,
+        /// Whether a reused result may skip this middleware, from its definition.
+        skip_on_cache_hit: bool,
         expected_definition: Option<Tool>,
         presented_definition: Option<Tool>,
         next_effective_definition: Tool,

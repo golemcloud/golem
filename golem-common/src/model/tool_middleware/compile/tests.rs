@@ -171,6 +171,7 @@ fn registered_middleware(name: &str, scope: ToolMiddlewareScope) -> RegisteredTo
             version: "2.0.0".to_string(),
             aliases: Vec::new(),
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: parameter_schema(),
             scope,
         },

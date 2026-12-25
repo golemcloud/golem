@@ -134,7 +134,8 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
           List("mono"),
           Doc("summary", "description"),
           ToolMiddlewareScope.Monomorphic(tool, Some(tool)),
-          ToolMiddleware.noParametersSchema
+          ToolMiddleware.noParametersSchema,
+          skipOnCacheHit = true
         ),
         ToolMiddlewareDescriptor(
           "interop-universal",
@@ -168,7 +169,8 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
             Nil,
             Doc.empty,
             ToolMiddlewareScope.Universal,
-            ToolMiddleware.noParametersSchema
+            ToolMiddleware.noParametersSchema,
+            skipOnCacheHit = true
           )
         )
       )
@@ -181,12 +183,40 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         !js.isUndefined(monomorphicValue.presented),
         js.isUndefined(monomorphicValue.expected),
         dyn(universal.scope).tag.asInstanceOf[String] == "universal",
-        js.isUndefined(dyn(universal.scope).selectDynamic("val"))
+        js.isUndefined(dyn(universal.scope).selectDynamic("val")),
+        monomorphic.skipOnCacheHit.asInstanceOf[Boolean] == false,
+        universal.skipOnCacheHit.asInstanceOf[Boolean] == true
       )
     },
     test("rich_tool_roundtrips_through_js") {
       val roundtripped = ToolWireInterop.toolFromJs(ToolWireInterop.toolToJs(richWit))
       assertTrue(roundtripped == richWit)
+    },
+    test("command cache ttl roundtrips through js as a bigint") {
+      val wit         = gol40RichTool.tryToTool.toOption.get
+      val j           = dyn(ToolWireInterop.toolToJs(wit))
+      val nodes       = j.commands.nodes.asInstanceOf[js.Array[js.Any]].map(dyn)
+      val statusAnn   = dyn(dyn(nodes(2).body).annotations)
+      val renderAnn   = dyn(dyn(nodes(1).body).annotations)
+      val tooLarge    = ToolWireInterop.toolToJs(wit)
+      val tooLargeAnn = dyn(
+        dyn(dyn(tooLarge).commands.nodes.asInstanceOf[js.Array[js.Any]](2)).body
+      ).annotations.asInstanceOf[js.Dynamic]
+      tooLargeAnn.updateDynamic("cacheTtlNanos")(js.BigInt("18446744073709551615"))
+      assertTrue(
+        js.typeOf(statusAnn.cacheTtlNanos) == "bigint",
+        statusAnn.cacheTtlNanos.asInstanceOf[js.BigInt].toString == "30000000000",
+        js.isUndefined(renderAnn.cacheTtlNanos),
+        ToolWireInterop.toolFromJs(j.asInstanceOf[golem.host.js.tool.JsTool]) == wit,
+        ToolWireInterop
+          .toolFromJs(tooLarge)
+          .commands
+          .nodes(2)
+          .body
+          .flatMap(_.annotations)
+          .flatMap(_.cacheTtlNanos)
+          .contains(Long.MaxValue)
+      )
     },
     test("GOL-40 rich metadata represents the complete contract and exposes its invalid identifier") {
       val expected = gol40RichTool
@@ -231,6 +261,7 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         body.annotations.contains(
           CommandAnnotations(readOnly = false, destructive = false, idempotent = true, openWorld = false)
         ),
+        status.body.flatMap(_.annotations).flatMap(_.cacheTtlNanos) == Some(30000000000L),
         expected.canonicalInputFields(1).map(_.name) == List(
           "region",
           "trace",
@@ -317,7 +348,8 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         // error case enum + annotations
         errorCase.kind.asInstanceOf[String] == "runtime-error",
         dyn(body.annotations).destructive.asInstanceOf[Boolean] == true,
-        dyn(body.annotations).openWorld.asInstanceOf[Boolean] == true
+        dyn(body.annotations).openWorld.asInstanceOf[Boolean] == true,
+        js.isUndefined(dyn(body.annotations).cacheTtlNanos)
       )
     },
     test("tool_errors_roundtrip_through_js") {

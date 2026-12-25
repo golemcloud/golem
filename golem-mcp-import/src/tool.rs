@@ -192,6 +192,7 @@ impl ProjectedTool {
                     destructive: hint("destructiveHint", !read_only)?,
                     idempotent: hint("idempotentHint", false)?,
                     open_world: hint("openWorldHint", true)?,
+                    cache_ttl_nanos: None,
                 })
             })
             .transpose()?;

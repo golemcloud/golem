@@ -119,6 +119,7 @@ describe('tool middleware registry and guest boundary', () => {
     universalToolMiddleware({
       name: 'a-policy',
       aliases: ['a-alias'],
+      skipOnCacheHit: true,
       invoke: async () => ({}),
     });
 
@@ -130,6 +131,7 @@ describe('tool middleware registry and guest boundary', () => {
       version: '0.0.0',
       aliases: ['a-alias'],
       scope: { tag: 'universal' },
+      skipOnCacheHit: true,
     });
     expect(discovered[0].scope).not.toHaveProperty('val');
     expect(discovered[1]).toMatchObject({
@@ -137,6 +139,7 @@ describe('tool middleware registry and guest boundary', () => {
       version: '7.1.0',
       aliases: ['z-alias'],
       doc: { summary: 'Transparent policy' },
+      skipOnCacheHit: false,
       scope: {
         tag: 'monomorphic',
         val: {

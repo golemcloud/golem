@@ -35,16 +35,19 @@ object Doc {
 final case class Example(title: String, body: String)
 
 /**
- * Behavioral hints surfaced to MCP and other LLM-facing surfaces. All four
- * follow the MCP convention; when absent the surface treats them as untrusted
- * defaults (`destructive: true`, `openWorld: true`, `readOnly: false`,
- * `idempotent: false`).
+ * Behavioral hints surfaced to MCP and other LLM-facing surfaces. The four
+ * flags follow the MCP convention; when absent the surface treats them as
+ * untrusted defaults (`destructive: true`, `openWorld: true`,
+ * `readOnly: false`, `idempotent: false`). `cacheTtlNanos` is how long the host
+ * may reuse a successful result for the same call; `None` means that every call
+ * runs.
  */
 final case class CommandAnnotations(
   readOnly: Boolean,
   destructive: Boolean,
   idempotent: Boolean,
-  openWorld: Boolean
+  openWorld: Boolean,
+  cacheTtlNanos: Option[Long] = None
 )
 
 /** Resolution policy for a repeated key in a `repeatable-map` option. */

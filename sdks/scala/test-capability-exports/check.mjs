@@ -208,6 +208,7 @@ export async function checkFixture(path, capabilities) {
   }
   if (middleware) {
     assert.equal(mw.getToolMiddleware("pass-through").scope.tag, "universal");
+    assert.equal(mw.getToolMiddleware("pass-through").skipOnCacheHit, true);
     let invoked = 0;
     const underlying = {
       async invoke(path, input, stdin) {

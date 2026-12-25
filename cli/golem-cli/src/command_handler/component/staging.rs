@@ -2490,6 +2490,7 @@ mod tests {
                             aliases: vec![],
                             doc: Default::default(),
                             scope: golem_common::schema::tool::ToolMiddlewareScope::Universal,
+                            skip_on_cache_hit: false,
                             parameter_schema: golem_common::schema::SchemaGraph::empty(),
                         },
                         config: golem_common::model::json::NormalizedJsonValue::new(

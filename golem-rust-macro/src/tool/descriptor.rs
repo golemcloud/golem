@@ -2692,12 +2692,17 @@ fn build_annotations(ann: Option<&CommandAnnotationsIr>) -> TokenStream {
             let destructive = a.destructive.unwrap_or(true);
             let idempotent = a.idempotent.unwrap_or(false);
             let open_world = a.open_world.unwrap_or(true);
+            let cache_ttl_nanos = match a.cache_ttl_nanos {
+                Some(nanos) => quote! { ::std::option::Option::Some(#nanos) },
+                None => quote! { ::std::option::Option::None },
+            };
             quote! {
                 ::std::option::Option::Some(golem_rust::agentic::CommandAnnotations {
                     read_only: #read_only,
                     destructive: #destructive,
                     idempotent: #idempotent,
                     open_world: #open_world,
+                    cache_ttl_nanos: #cache_ttl_nanos,
                 })
             }
         }
