@@ -956,6 +956,10 @@ impl DefaultWorkerService {
         // Reassemble the record (moving the parts back into `core`, no clone) so the caller gets
         // back a complete baseline for computing the next delta.
         let mut reassembled = core;
+        reassembled.history.requests = parts.history.requests;
+        reassembled.history.pending_contexts = parts.history.pending_contexts;
+        reassembled.history.updates = parts.history.updates;
+        reassembled.history.snapshots = parts.history.snapshots;
         reassembled.invocation_results = parts.invocation_results;
         reassembled.skipped_regions = parts.skipped_regions;
         reassembled.deleted_regions = parts.deleted_regions;

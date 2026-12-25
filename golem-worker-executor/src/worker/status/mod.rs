@@ -688,6 +688,28 @@ fn fold_history(
     };
     use golem_common::model::oplog::UpdateDescription;
 
+    // Host calls and logs do not change which requests or recovery baselines are live.
+    if !entries.values().any(|entry| {
+        matches!(
+            entry,
+            OplogEntry::PendingAgentInvocation { .. }
+                | OplogEntry::AgentInvocationStarted { .. }
+                | OplogEntry::AgentInvocationFinished { .. }
+                | OplogEntry::AgentInvocationFailed { .. }
+                | OplogEntry::AgentInvocationSettled { .. }
+                | OplogEntry::CancelPendingInvocation { .. }
+                | OplogEntry::Error { .. }
+                | OplogEntry::Exited { .. }
+                | OplogEntry::Revert { .. }
+                | OplogEntry::PendingUpdate { .. }
+                | OplogEntry::SuccessfulUpdate { .. }
+                | OplogEntry::FailedUpdate { .. }
+                | OplogEntry::Snapshot { .. }
+                | OplogEntry::SnapshotConfirmed { .. }
+        )
+    }) {
+        return;
+    }
     let history = &mut status.history;
     let pending: HashSet<_> = status
         .pending_invocations

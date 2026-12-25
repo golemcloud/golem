@@ -341,8 +341,14 @@ async fn a_retention_that_does_not_read_gives_no_stderr() {
 
 #[test]
 async fn an_unreadable_log_keeps_the_later_diagnostics() {
-    let (retained, faults) =
-        Retained::with_faults(vec![started(), stderr("older"), stderr("tail")]).await;
+    let (retained, faults) = Retained::with_faults(vec![
+        started(),
+        stderr("older"),
+        dated_entry(4),
+        stderr("ta"),
+        stderr("il"),
+    ])
+    .await;
     faults.fail_after("read_retention", 2, 1, unavailable());
     let reads_before = faults.calls("read_retention");
 

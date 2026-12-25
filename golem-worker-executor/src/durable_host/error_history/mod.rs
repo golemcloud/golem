@@ -71,37 +71,44 @@ pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
         return String::new();
     };
     let mut lines = Vec::new();
-    for &(start, index) in logs
+    let mut positions = logs
         .iter()
         .rev()
         .take(this.config().limits.event_history_size)
-    {
-        if !retention.retains(start) {
-            break;
+        .take_while(|(start, _)| retention.retains(*start))
+        .map(|(_, index)| *index)
+        .peekable();
+    while let Some(mut first) = positions.next() {
+        let mut count = 1;
+        while count < 128 && positions.next_if(|index| index.next() == first).is_some() {
+            first = first.previous();
+            count += 1;
         }
-        let Ok(mut entries) = service
-            .read_exact(&StderrRead(()).into(), owned_agent_id, agent_mode, index, 1)
+        let Ok(entries) = service
+            .read_exact(&StderrRead(()).into(), owned_agent_id, agent_mode, first, count)
             .await
         else {
             break;
         };
-        let Some(OplogEntry::Log {
-            level,
-            context,
-            message,
-            ..
-        }) = entries.remove(&index)
-        else {
-            break;
-        };
-        lines.push(if level == LogLevel::Stderr {
-            message
-        } else {
-            format!(
-                "[{}] [{context}] {message}\n",
-                format!("{level:?}").to_uppercase()
-            )
-        });
+        for entry in entries.into_values().rev() {
+            let OplogEntry::Log {
+                level,
+                context,
+                message,
+                ..
+            } = entry
+            else {
+                break;
+            };
+            lines.push(if level == LogLevel::Stderr {
+                message
+            } else {
+                format!(
+                    "[{}] [{context}] {message}\n",
+                    format!("{level:?}").to_uppercase()
+                )
+            });
+        }
     }
     lines.reverse();
     lines.concat()

@@ -1496,16 +1496,6 @@ fn apply_and_reassemble(
 #[test]
 fn split_status_round_trips_through_fields() {
     let mut full = sample_status();
-    let mut entries = BTreeMap::new();
-    let key = InvocationId::new();
-    invocation_pair(&mut entries, 40, &key);
-    let index = OplogIndex::from_u64(40);
-    let entry = decode::<OplogEntry>(&serialize(&entries[&index]).unwrap()).unwrap();
-    full.history.requests.insert(
-        index,
-        Arc::new(golem_common::model::agent::InvocationPayloadRef::from_entry(&entry).unwrap()),
-    );
-    full.history.initialization = Some((index, key));
     full.invocations_since_snapshot = 7;
     full.status = AgentStatus::Failed;
     full.terminal_failure_at = Some(Timestamp::from(1_700_000_000_000u64));
@@ -1521,13 +1511,6 @@ fn split_status_round_trips_through_fields() {
 
     // `agent_mode` is transient and defaults to `Durable`; `full` uses the default.
     assert_eq!(reassembled, full);
-
-    let mut next = full.clone();
-    next.history.requests.clear();
-    let mut core = next.clone();
-    let parts = split_status(&mut core);
-    let (sets, dels) = compute_status_field_writes(Some(&full), &[], &core, &parts).unwrap();
-    assert_eq!(apply_and_reassemble(&mut store, sets, dels).unwrap(), next);
 }
 
 #[test]
@@ -1542,16 +1525,43 @@ async fn a_written_status_is_a_complete_baseline_for_the_next_write() {
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 4));
     let namespace =
         DefaultWorkerService::status_namespace(&owned_agent_id, AgentFingerprint::new());
-    let status = sample_status();
-
+    let mut status = sample_status();
+    let mut entries = BTreeMap::new();
+    let key = InvocationId::new();
+    invocation_pair(&mut entries, 40, &key);
+    let index = OplogIndex::from_u64(40);
+    let entry = decode::<OplogEntry>(&serialize(&entries[&index]).unwrap()).unwrap();
+    status.history.requests.insert(
+        index,
+        Arc::new(golem_common::model::agent::InvocationPayloadRef::from_entry(&entry).unwrap()),
+    );
+    status.history.initialization = Some((index, key));
     let written = service
-        .write_split_status(&owned_agent_id, namespace, None, status.clone())
+        .write_split_status(&owned_agent_id, namespace.clone(), None, status.clone())
         .await
         .unwrap();
 
     assert_eq!(
         written, status,
         "a part missing from the baseline is written again on every flush"
+    );
+    status.oplog_idx = status.oplog_idx.next();
+    status.history.requests.clear();
+    service
+        .write_split_status(
+            &owned_agent_id,
+            namespace.clone(),
+            Some(&written),
+            status.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .read_split_status(&owned_agent_id, namespace)
+            .await
+            .unwrap(),
+        Some(status)
     );
 }
 
