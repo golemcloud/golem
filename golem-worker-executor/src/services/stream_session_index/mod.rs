@@ -127,6 +127,33 @@ pub struct StreamSessionIndexService {
     kv: Arc<dyn KeyValueStorage + Send + Sync>,
     oplog: Weak<dyn OplogService>,
     locks: Arc<StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>>,
+    scratch: Option<Arc<tokio::sync::SemaphorePermit<'static>>>,
+}
+
+// Refold publication is a single CAS. Reserve for both the private rows and the copy
+// read for publication. Never wait for another fold while holding an index lock.
+static REFOLDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+const REFOLD_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct RefoldRows {
+    sizes: HashMap<String, usize>,
+    bytes: usize,
+}
+
+impl RefoldRows {
+    fn account(&mut self, fields: &[(String, Vec<u8>)]) -> Result<(), SessionError> {
+        for (key, value) in fields {
+            // Include the namespace prefix and the per-row directory, not just the payload.
+            let size = value.len() + 2 * key.len() + 512;
+            let previous = self.sizes.insert(key.clone(), size).unwrap_or_default();
+            self.bytes = self.bytes - previous + size;
+            if self.bytes > REFOLD_BYTES {
+                return Err(format!("stream index refold needs {} bytes, limit {REFOLD_BYTES}", self.bytes).into());
+            }
+        }
+        Ok(())
+    }
 }
 
 struct IndexLock {
@@ -718,7 +745,18 @@ impl StreamSessionIndexService {
             kv,
             oplog,
             locks: Arc::new(StdMutex::new(HashMap::new())),
+            scratch: None,
         }
+    }
+
+    fn private_fold(&self) -> Result<Self, SessionError> {
+        if self.scratch.is_some() {
+            return Err("a private stream index fold cannot refold itself".into());
+        }
+        let permit = REFOLDS.try_acquire().map_err(|_| SessionError::RecoveryRequired)?;
+        let mut service = Self::new(Arc::new(InMemoryKeyValueStorage::new()), self.oplog.clone());
+        service.scratch = Some(Arc::new(permit));
+        Ok(service)
     }
 
     pub async fn catch_up(
@@ -911,6 +949,7 @@ impl StreamSessionIndexService {
         // The index covers the retained oplog: the entries before its start are gone. The
         // `Create` entry is kept below the start, and names the producer.
         let retention = oplog.retention(id, mode).await?;
+        let mut rows = self.scratch.as_ref().map(|_| RefoldRows::default());
         loop {
             let mut expected = self
                 .kv
@@ -1485,6 +1524,9 @@ impl StreamSessionIndexService {
                     continue;
                 }
             };
+            if let Some(rows) = &mut rows {
+                rows.account(&fields)?;
+            }
             let refs: Vec<_> = fields
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_slice()))
@@ -1523,9 +1565,8 @@ impl StreamSessionIndexService {
                 minimum.max(oplog.get_last_index(id, mode).await?)
             }
         };
-        let scratch: Arc<dyn KeyValueStorage + Send + Sync> =
-            Arc::new(InMemoryKeyValueStorage::new());
-        let scratch_service = Self::new(scratch.clone(), self.oplog.clone());
+        let scratch_service = self.private_fold()?;
+        let scratch = &scratch_service.kv;
         Box::pin(scratch_service.catch_up_inner(id, mode, fingerprint, horizon)).await?;
 
         let scratch_keys = scratch
@@ -1587,7 +1628,7 @@ impl StreamSessionIndexService {
         key: &InvocationId,
         lookup: SessionLookup,
     ) -> Result<Option<DurableStreamSessionStatus>, SessionError> {
-        let scratch = Self::new(Arc::new(InMemoryKeyValueStorage::new()), self.oplog.clone());
+        let scratch = self.private_fold()?;
         Box::pin(scratch.lookup_in(id, mode, fingerprint, key, lookup, false)).await
     }
 
