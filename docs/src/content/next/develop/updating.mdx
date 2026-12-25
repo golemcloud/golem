@@ -69,6 +69,24 @@ Alternatively, you can update all actors when deploying the updated component:
 golem deploy --update-actors manual
 ```
 
+### How the update waits for the actor
+
+A manual update needs an idle actor: no invocation runs, and no invocation left background work that still runs. From the moment Golem accepts the update, it starts no other invocation, not even one that was already pending. Golem applies the update when the actor is idle. Then the pending invocations start on the target revision, in arrival order. Meanwhile, they count against the limit of pending invocations, and Golem refuses calls beyond it with the HTTP status `429`.
+
+This wait ends after 60 seconds by default. When the actor is not idle by then, the update fails with `update-drain-timeout`, the actor keeps its source revision, and the pending invocations start. Set another limit with `--drain-timeout`:
+
+```shell copy
+golem actor update <AGENT_ID> manual --drain-timeout 5m
+```
+
+Add `--cancel-in-flight` to request the [cancellation](/next/develop/rpc#cancelling-a-running-invocation) of every running invocation and its background work. Golem never forces code to stop: code that ignores the request goes on, and the update can still time out.
+
+```shell copy
+golem actor update <AGENT_ID> manual --cancel-in-flight
+```
+
+The REST request takes the same options as `drainTimeoutNanos` and `cancelInFlight`. An update with `cancelInFlight` also needs the permission to cancel the invocations of the actor. An automatic update does not wait for an idle actor, so it refuses both options.
+
 ### When a manual update fails
 
 The target revision loads the snapshot when the actor starts on it. Golem writes `SuccessfulUpdate` only after the load is complete. When the load returns an error, Golem writes one `FailedUpdate` and starts the actor again on its source revision. This is also true when the actor exits during the load: the details of the `FailedUpdate` say that the actor exited during the snapshot load.
@@ -84,6 +102,7 @@ When an update fails, Golem writes a `FailedUpdate` entry. For the causes below,
 | `UPDATE_SNAPSHOT_UNAVAILABLE` | Automatic | The store lost the filesystem snapshot or the application snapshot of the selected record. Golem rejects the record. | Request the update again. Golem uses an earlier snapshot record, or a full replay. |
 | `UPDATE_SNAPSHOT_INCOMPATIBLE` | Automatic | The target revision could not load the selected snapshot, or the replay of the history after it diverged. | Request the update again. A new request for the same target revision from the same source revision replays the full history. If the target revision cannot replay the history of the actor, use a manual update. |
 | `UPDATE_REPLAY_FAILED` | Automatic | The target revision could not replay the history of the actor in a full replay, from the authoritative recovery baseline or from the start of the oplog. A missing application snapshot of that baseline gives this code too. | Use a manual update. |
+| `update-drain-timeout` | Manual | The actor did not become idle within the drain timeout. | Request the update again, with a longer `--drain-timeout` or with `--cancel-in-flight`. |
 | `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS` | Manual | The executor has no filesystem snapshots, and the actor's files are not its initial files. Golem cannot take a snapshot for the update. | Run the update on an executor with filesystem snapshots. |
 | `UPDATE_SNAPSHOT_UNAVAILABLE` | Manual | The store lost the filesystem snapshot of the manual update. | Request the manual update again. It takes a new snapshot. |
 | `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS` | Automatic, manual | The snapshot of the update names a filesystem snapshot, and the executor that starts the update has no filesystem snapshots. | Run the update on an executor with filesystem snapshots. |

@@ -1171,6 +1171,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 mime_type,
                 filesystem_snapshot,
                 bootstrap,
+                parked_tasks,
                 ..
             } => {
                 let bytes: Vec<u8> = oplog_service
@@ -1190,6 +1191,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     data: snapshot_data,
                     filesystem_snapshot: filesystem_snapshot.map(String::from),
                     bootstrap,
+                    parked_tasks,
                 }))
             }
             OplogEntry::SnapshotConfirmed {

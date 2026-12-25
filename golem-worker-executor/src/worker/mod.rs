@@ -103,6 +103,7 @@ pub use invocation_loop::RecoveredInvocation;
 #[cfg(test)]
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
+pub use lifecycle::UpdateDrain;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
 pub use state_actor::PendingRpcCancellation;
 
@@ -209,7 +210,7 @@ use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentConfigEntryDto, TypedAgentConfigEntry};
 use golem_common::model::agent::{
     AgentMode, InvocationFreshnessDisposition, OwnerKind, ParsedAgentKey, ResolvedOwnerContext,
-    Snapshotting, SnapshottingConfig,
+    Snapshotting, SnapshottingTrigger,
 };
 use golem_common::model::card::{CardId, StoredCard, card_matches_agent_recipient};
 use golem_common::model::component::CanonicalFilePath;
@@ -737,7 +738,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     infrastructure_recovery_retry_config: RetryConfig,
     infrastructure_recovery_attempt: AtomicU32,
     oom_retry_config: RetryConfig,
-    snapshot_policy: SnapshotPolicy,
+    automatic_snapshots: AutomaticSnapshots,
 
     last_resume_request: Mutex<Timestamp>,
     /// The automatic snapshot entries that the starts of the agent exclude.
@@ -769,6 +770,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// Set while a snapshot load or save of the agent, with its hooks, runs. A call that its
     /// call tree makes on the agent then waits for that work, which waits for the call.
     agent_work_window: Arc<AtomicBool>,
+    /// The admission index of the manual update that found the agent idle last. Its drain is over,
+    /// so its drain timeout no longer applies. Written under the instance lock.
+    drained_update: std::sync::Mutex<Option<OplogIndex>>,
     /// The invocations of the running Store that wait in an import that waits for another
     /// agent, such as `upsert` waiting for the constructor of the agent it creates.
     held_invocations: Arc<invocation_loop::HeldInvocations>,
@@ -1005,7 +1009,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub(crate) fn snapshot_policy(&self) -> &SnapshotPolicy {
-        &self.snapshot_policy
+        &self.automatic_snapshots.policy
+    }
+
+    /// How long a due automatic snapshot stops the start of new invocations while the agent is
+    /// busy.
+    pub(crate) fn idle_admission_pause(&self) -> Duration {
+        self.automatic_snapshots.idle_admission_pause
     }
 
     pub fn event_service(&self) -> Arc<dyn WorkerEventService + Send + Sync> {
@@ -1545,9 +1555,26 @@ pub enum RetryDecision {
     ReacquirePermits,
 }
 
+/// When the agent takes automatic snapshots, as its agent type and the executor's configuration
+/// set it.
+#[derive(Clone, Debug, PartialEq)]
+struct AutomaticSnapshots {
+    policy: SnapshotPolicy,
+    idle_admission_pause: Duration,
+}
+
+impl AutomaticSnapshots {
+    fn disabled() -> Self {
+        Self {
+            policy: SnapshotPolicy::Disabled,
+            idle_admission_pause: Duration::ZERO,
+        }
+    }
+}
+
 struct ResolvedAgentProperties {
     agent_mode: AgentMode,
-    snapshot_policy: SnapshotPolicy,
+    automatic_snapshots: AutomaticSnapshots,
 }
 
 #[derive(Debug)]
@@ -1623,7 +1650,7 @@ pub(crate) struct GetOrCreateWorkerResult {
     persisted_status: Option<AgentStatusRecord>,
     execution_status: Arc<std::sync::RwLock<ExecutionStatus>>,
     owner_context: ResolvedOwnerContext,
-    snapshot_policy: SnapshotPolicy,
+    automatic_snapshots: AutomaticSnapshots,
     pub(crate) oplog: Arc<dyn Oplog>,
     /// Loaded during `get_or_create_worker_metadata` and stored on the
     /// [`Worker`] so the read-only cache can resolve metadata without a new

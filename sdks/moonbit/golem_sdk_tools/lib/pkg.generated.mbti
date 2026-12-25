@@ -208,6 +208,7 @@ pub(all) struct AgentInfo {
   description : String
   mode : AgentMode
   snapshotting : AgentSnapshotting
+  idle_admission_pause : UInt64?
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
   constructor_prompt_hint : String?

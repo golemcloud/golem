@@ -54,6 +54,8 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
     let mut snapshotting_enabled = false;
+    let mut snapshotting_trigger = None;
+    let mut idle_admission_pause: Option<syn::LitStr> = None;
     let mut serial = true;
     let mut a2a = None;
     let mut http = ParsedHttpMount {
@@ -213,8 +215,8 @@ pub fn parse_agent_definition_attributes(
                     lit: Lit::Str(lit), ..
                 }) = &*assign.right
                 {
-                    snapshotting = parse_snapshotting_value(lit)?;
-                    snapshotting_enabled = lit.value() != "disabled";
+                    snapshotting_trigger = parse_snapshotting_trigger(lit)?;
+                    snapshotting_enabled = snapshotting_trigger.is_some();
                     continue;
                 } else {
                     return Err(Error::new_spanned(
@@ -223,8 +225,51 @@ pub fn parse_agent_definition_attributes(
                     ));
                 }
             }
+
+            if left.path.is_ident("idle_admission_pause") {
+                if let Expr::Lit(ExprLit {
+                    lit: Lit::Str(lit), ..
+                }) = &*assign.right
+                {
+                    idle_admission_pause = Some(lit.clone());
+                    continue;
+                } else {
+                    return Err(Error::new_spanned(
+                        &assign.right,
+                        "idle_admission_pause must be a string literal with a duration, such as \"2s\"",
+                    ));
+                }
+            }
         }
         parse_http_expr(expr, &mut http)?;
+    }
+    let idle_admission_pause_nanos = match &idle_admission_pause {
+        None => quote! { None },
+        Some(lit) if snapshotting_trigger.is_none() => {
+            return Err(Error::new_spanned(
+                lit,
+                "idle_admission_pause applies only to an agent with enabled snapshotting",
+            ));
+        }
+        Some(lit) => {
+            let nanos = parse_duration_nanos(&lit.value()).map_err(|error| {
+                Error::new_spanned(
+                    lit,
+                    format!("invalid idle_admission_pause `{}`: {error}", lit.value()),
+                )
+            })?;
+            quote! { Some(#nanos) }
+        }
+    };
+    if let Some(trigger) = snapshotting_trigger {
+        snapshotting = quote! {
+            golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
+                golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig {
+                    trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingTrigger::#trigger,
+                    idle_admission_pause: #idle_admission_pause_nanos,
+                }
+            )
+        };
     }
 
     let has_filesystem = !http.filesystem_bindings.is_empty();
@@ -813,7 +858,7 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
 
     Err(Error::new_spanned(
         expr,
-        "Unknown agent_definition parameter. Valid parameters are: name, mode, snapshotting, mount, agent_id, create_route, auth, phantom_agent, cors, webhook_suffix, static_files, filesystem_bindings, file_response_headers, openapi_provider_method",
+        "Unknown agent_definition parameter. Valid parameters are: name, mode, snapshotting, idle_admission_pause, mount, agent_id, create_route, auth, phantom_agent, cors, webhook_suffix, static_files, filesystem_bindings, file_response_headers, openapi_provider_method",
     ))
 }
 
@@ -928,60 +973,50 @@ fn parse_file_mappings(expr: &Expr) -> Result<Vec<TokenStream>, Error> {
     }).collect()
 }
 
-fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
+/// The case of `snapshotting-trigger` that the option names, or `None` when it disables snapshots.
+fn parse_snapshotting_trigger(lit: &syn::LitStr) -> Result<Option<TokenStream>, Error> {
     let value = lit.value();
-    match value.as_str() {
-        "disabled" => Ok(quote! {
-            golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
-        }),
-        "enabled" => Ok(quote! {
-            golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Default
+    let argument = |name: &str| {
+        value
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.strip_suffix(')'))
+    };
+    if value == "disabled" {
+        Ok(None)
+    } else if value == "enabled" {
+        Ok(Some(quote! { Default }))
+    } else if let Some(period) = argument("periodic") {
+        let nanos = parse_duration_nanos(period).map_err(|error| {
+            Error::new_spanned(
+                lit,
+                format!("invalid duration in periodic(`{period}`): {error}"),
             )
-        }),
-        other => {
-            if let Some(inner) = other
-                .strip_prefix("periodic(")
-                .and_then(|s| s.strip_suffix(')'))
-            {
-                let duration = inner.parse::<humantime::Duration>().map_err(|e| {
-                    Error::new_spanned(
-                        lit,
-                        format!("invalid duration in periodic(`{}`): {}", inner, e),
-                    )
-                })?;
-                let nanos: u64 = duration.as_nanos() as u64;
-                Ok(quote! {
-                    golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                        golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Periodic(#nanos)
-                    )
-                })
-            } else if let Some(inner) = other
-                .strip_prefix("every(")
-                .and_then(|s| s.strip_suffix(')'))
-            {
-                let count: u16 = inner.parse().map_err(|_| {
-                    Error::new_spanned(
-                        lit,
-                        format!("invalid count in every(`{}`), expected a u16 value", inner),
-                    )
-                })?;
-                Ok(quote! {
-                    golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                        golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::EveryNInvocation(#count)
-                    )
-                })
-            } else {
-                Err(Error::new_spanned(
-                    lit,
-                    format!(
-                        "invalid snapshotting value `{}`. Valid values are: disabled, enabled, periodic(<duration>), every(<count>)",
-                        other
-                    ),
-                ))
-            }
-        }
+        })?;
+        Ok(Some(quote! { Periodic(#nanos) }))
+    } else if let Some(count) = argument("every") {
+        let count: u16 = count.parse().map_err(|_| {
+            Error::new_spanned(
+                lit,
+                format!("invalid count in every(`{count}`), expected a u16 value"),
+            )
+        })?;
+        Ok(Some(quote! { EveryNInvocation(#count) }))
+    } else {
+        Err(Error::new_spanned(
+            lit,
+            format!(
+                "invalid snapshotting value `{value}`. Valid values are: disabled, enabled, periodic(<duration>), every(<count>)"
+            ),
+        ))
     }
+}
+
+fn parse_duration_nanos(value: &str) -> Result<u64, String> {
+    let duration = value
+        .parse::<humantime::Duration>()
+        .map_err(|error| error.to_string())?;
+    u64::try_from(duration.as_nanos()).map_err(|_| "the duration is too long".to_string())
 }
 
 #[cfg(test)]

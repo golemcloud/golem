@@ -476,8 +476,8 @@ impl InvocationTerminalReader {
     /// The recorded terminal of the invocation, or `None` at the replay tail.
     ///
     /// The read runs cursor operations and oplog reads outside the Store's runtime. Only while
-    /// it waits for cursor progress, which only the owner's runtime makes, can the driver of
-    /// the Store report a deadlock. Until it returns, the replay of the busy period does not
+    /// it waits for cursor progress, which only the owner's runtime makes, can the agent be idle
+    /// and the wait be reported as a divergence. Until it returns, the replay of the busy period does not
     /// reach its end, so the invocation receives a terminal the read consumed before replay
     /// hands it over.
     pub(crate) async fn read(
@@ -504,14 +504,21 @@ pub(crate) struct SettlementWalk {
     replay_state: ReplayState,
     anchor: OplogIndex,
     invocation_id: golem_common::model::InvocationId,
+    runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
 }
 
 impl SettlementWalk {
     /// Where the invocation settles: at its recorded `AgentInvocationSettled`, or at the replay
     /// tail.
     pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
+        let outside = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.root_waits_outside());
         self.replay_state
-            .close_invocation_anchor(self.anchor, &self.invocation_id)
+            .close_invocation_anchor(self.anchor, &self.invocation_id, || {
+                outside.as_ref().map(|outside| outside.parked())
+            })
             .await
     }
 }
@@ -555,6 +562,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             runtime: self.runtime_suspension.clone(),
             read,
         })
+    }
+
+    /// The cursor of the replay of this Store.
+    pub(crate) fn replay_state(&self) -> ReplayState {
+        self.state.replay_state.clone()
     }
 
     /// Keeps the terminal that replay consumed when the export of the invocation returned, for
@@ -729,6 +741,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             replay_state: self.state.replay_state.clone(),
             anchor,
             invocation_id,
+            runtime: self.runtime_suspension.clone(),
         })
     }
 

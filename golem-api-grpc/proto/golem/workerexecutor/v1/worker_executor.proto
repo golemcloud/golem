@@ -440,6 +440,12 @@ message UpdateWorkerRequest {
   // The caller of the request. The executor records it as the requester of the update.
   golem.component.Caller caller = 9;
   golem.common.UUID expected_fingerprint = 8;
+  // How long a manual update waits for the agent to become idle. The default applies when it is
+  // absent.
+  optional uint64 drain_timeout_nanos = 10;
+  // Whether a manual update requests the cancellation of every running invocation and its
+  // background work.
+  bool cancel_in_flight = 11;
 }
 
 message UpdateWorkerResponse {

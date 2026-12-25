@@ -716,11 +716,15 @@ oplog_entry! {
             /// durable calls that the core initializer of the running revision made, live or in
             /// replay. `None` when the initializer made no durable call.
             bootstrap: Option<OplogRegion>,
+            /// The invocation tasks that were alive and waited only on in-guest state when the
+            /// snapshot was taken. The snapshot does not hold them.
+            parked_tasks: u32,
         }
         public {
             data: PublicSnapshotData,
             filesystem_snapshot: Option<String>,
             bootstrap: Option<OplogRegion>,
+            parked_tasks: u32,
         }
     },
     /// Checkpoint for oplog processor plugin delivery tracking

@@ -273,6 +273,7 @@ pub(super) fn replay_divergence_to_wit(
                         .into_iter()
                         .map(Into::into)
                         .collect(),
+                    parked_tasks: start.parked_tasks,
                 })
             }
             ReplayStart::FullReplay(start) => oplog::ReplayStart::FullReplay(
@@ -306,6 +307,7 @@ pub(super) fn replay_divergence_from_wit(
                     .into_iter()
                     .map(golem_common::model::OplogIndex::from_u64)
                     .collect(),
+                start.parked_tasks,
             ),
             oplog::ReplayStart::FullReplay(indexes) => ReplayStart::full_replay(
                 indexes
@@ -398,6 +400,7 @@ pub(super) fn update_failure_class_to_wit(class: UpdateFailureClass) -> oplog::U
         UpdateFailureClass::TargetRejected => oplog::UpdateFailureClass::TargetRejected,
         UpdateFailureClass::Interrupted => oplog::UpdateFailureClass::Interrupted,
         UpdateFailureClass::Operational => oplog::UpdateFailureClass::Operational,
+        UpdateFailureClass::DrainTimeout => oplog::UpdateFailureClass::DrainTimeout,
         UpdateFailureClass::Other => oplog::UpdateFailureClass::Other,
     }
 }
@@ -412,6 +415,7 @@ pub(super) fn update_failure_class_from_wit(
         oplog::UpdateFailureClass::TargetRejected => UpdateFailureClass::TargetRejected,
         oplog::UpdateFailureClass::Interrupted => UpdateFailureClass::Interrupted,
         oplog::UpdateFailureClass::Operational => UpdateFailureClass::Operational,
+        oplog::UpdateFailureClass::DrainTimeout => UpdateFailureClass::DrainTimeout,
         oplog::UpdateFailureClass::Other => UpdateFailureClass::Other,
     }
 }

@@ -1296,6 +1296,7 @@ mod tests {
                         wallet_generation: 0,
                         filesystem_snapshot: None,
                         bootstrap: None,
+                        parked_tasks: 0,
                     });
                 }
             }

@@ -77,6 +77,7 @@ use golem_common::model::tool_middleware::{
 };
 use golem_common::model::{AgentFilter, AgentStatus, IdempotencyKey, OplogIndex, ScanCursor};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::UpdateDrainOptions;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -1053,6 +1054,16 @@ pub trait TestDsl {
         target_revision: ComponentRevision,
         disable_wakeup: bool,
     ) -> anyhow::Result<()>;
+
+    /// Like [`Self::manual_update_worker`], with the options of the update's drain. Gives the
+    /// index of the update attempt.
+    async fn manual_update_worker_with_drain(
+        &self,
+        agent_id: &OwnedAgentId,
+        target_revision: ComponentRevision,
+        disable_wakeup: bool,
+        drain: UpdateDrainOptions,
+    ) -> anyhow::Result<OplogIndex>;
 
     /// Updates an agent as the given caller, which the agent records as the requester of the
     /// update, and gives the index of the update attempt. Only the worker-executor gRPC DSL can

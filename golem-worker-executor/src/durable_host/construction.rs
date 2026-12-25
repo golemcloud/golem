@@ -680,6 +680,7 @@ impl PrivateDurableWorkerState {
             dropped_call_event_backlog: VecDeque::new(),
             completion_marker_recorder,
             last_snapshot_index,
+            loaded_parked_tasks: 0,
             baseline_role,
             snapshot_replay_purpose,
             authoritative_replay_failure: Arc::new(AtomicBool::new(false)),

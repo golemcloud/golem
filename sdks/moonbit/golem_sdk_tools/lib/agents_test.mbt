@@ -257,6 +257,7 @@ test "generate_agent_registration for simple agent" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -317,6 +318,7 @@ test "generate_agent_registration with methods" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -577,6 +579,7 @@ test "generate_agent_registration with prompt_hints" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -831,6 +834,7 @@ test "build_raw_agent_impl for counter-like agent" {
     has_multipart_snapshottable: false,
     has_json_derives: false,
     snapshotting: Disabled,
+    idle_admission_pause: None,
     fields: [],
     http_mount: None,
     config_type: None,
@@ -1059,6 +1063,7 @@ test "generate_agent_registration with cross-package types" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -1222,6 +1227,7 @@ test "generate_agent_registration with ephemeral mode" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -1672,6 +1678,38 @@ test "parse_agents with snapshotting every_n" {
 }
 
 ///|
+test "parse_agents reads the idle admission pause in seconds" {
+  let source = (attribute : String) => {
+    [
+      (
+        "agent.mbt",
+        "#derive.agent(\{attribute})\n" +
+        (
+          #|pub(all) struct MyAgent {
+          #|  value : String
+          #|} derive(ToJson, FromJson)
+          #|
+          #|pub fn MyAgent::new() -> MyAgent {
+          #|  { value: "" }
+          #|}
+        ),
+      ),
+    ]
+  }
+  let agents = parse_agents(
+    source("snapshotting=\"every_n(5)\", idle_admission_pause=\"2 minutes\""),
+  )
+  debug_inspect(agents[0].idle_admission_pause, content="Some(120)")
+  let result = capture_agent_parse_error(fn() raise AgentParseError {
+    ignore(parse_agents(source("idle_admission_pause=\"2 minutes\"")))
+  })
+  guard result is Err(AgentParseError(message))
+  assert_true(
+    message.contains("applies only to an agent with enabled snapshotting"),
+  )
+}
+
+///|
 test "parse_agents rejects ephemeral with snapshotting" {
   let content =
     #|#derive.agent("ephemeral", snapshotting="periodic(50)")
@@ -1748,6 +1786,7 @@ test "generate_agent_registration with snapshotting periodic" {
       description: "A worker",
       mode: Durable,
       snapshotting: Periodic(100),
+      idle_admission_pause: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1767,8 +1806,7 @@ test "generate_agent_registration with snapshotting periodic" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::Periodic(100UL),\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
-
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      {\n        trigger: @common.SnapshottingTrigger::Periodic(100UL),\n        idle_admission_pause: None,\n      },\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
 
     ),
   )
@@ -1782,6 +1820,7 @@ test "generate_agent_registration with snapshotting default" {
       description: "A worker",
       mode: Durable,
       snapshotting: Default,
+      idle_admission_pause: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1801,8 +1840,7 @@ test "generate_agent_registration with snapshotting default" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::Default,\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
-
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      {\n        trigger: @common.SnapshottingTrigger::Default,\n        idle_admission_pause: None,\n      },\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
 
     ),
   )
@@ -1816,6 +1854,7 @@ test "generate_agent_registration with snapshotting every_n" {
       description: "A worker",
       mode: Durable,
       snapshotting: EveryNInvocation(5),
+      idle_admission_pause: Some(2),
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1835,8 +1874,7 @@ test "generate_agent_registration with snapshotting every_n" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::EveryNInvocation(5U),\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
-
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      {\n        trigger: @common.SnapshottingTrigger::EveryNInvocation(5U),\n        idle_admission_pause: Some(2000000000UL),\n      },\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
 
     ),
   )
@@ -1955,6 +1993,7 @@ test "generate_agent_registration restores complete JSON-deserialized agent" {
       has_multipart_snapshottable: false,
       has_json_derives: true,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
@@ -1995,6 +2034,7 @@ test "generate_agent_registration delegates custom loading to static factory" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
@@ -2082,6 +2122,7 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: Some({
         path: "/api/{city}/weather",
@@ -2178,6 +2219,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      idle_admission_pause: None,
       fields: [],
       http_mount: Some({
         path: "/files",

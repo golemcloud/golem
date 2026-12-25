@@ -263,7 +263,14 @@ interface common {
     enabled(snapshotting-config)
   }
 
-  variant snapshotting-config {
+  record snapshotting-config {
+    trigger: snapshotting-trigger,
+    /// How long an automatic snapshot that is due may stop the start of new invocations, so
+    /// that the agent becomes idle. The server default applies when it is `none`.
+    idle-admission-pause: option<duration>,
+  }
+
+  variant snapshotting-trigger {
     default, // current default in the server
     periodic(duration),
     every-n-invocation(u16)

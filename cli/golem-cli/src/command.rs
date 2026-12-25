@@ -1260,6 +1260,26 @@ pub mod shared_args {
         pub agent_id: RawAgentId,
     }
 
+    /// How a manual update waits for the agent to become idle.
+    #[derive(Debug, Clone, Copy, Default, Args)]
+    pub struct UpdateDrainArgs {
+        /// How long a manual update waits for the agent to become idle before it fails, for
+        /// example 30s or 5m (default is 60s). Only for manual updates
+        #[arg(long)]
+        pub drain_timeout: Option<humantime::Duration>,
+        /// Request the cancellation of all running invocations and their background work, so that
+        /// the agent becomes idle for the update. Only for manual updates
+        #[arg(long, default_value_t = false)]
+        pub cancel_in_flight: bool,
+    }
+
+    impl UpdateDrainArgs {
+        pub fn timeout_nanos(&self) -> Option<u64> {
+            self.drain_timeout
+                .map(|timeout| u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
+        }
+    }
+
     #[derive(Debug, Args)]
     pub struct StreamArgs {
         /// Hide log levels in text stream output. Structured formats still include the `level` field.
@@ -1727,7 +1747,7 @@ pub mod worker {
     use crate::args::parse_key_val;
     use crate::command::shared_args::{
         AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogExportArgs, OplogViewerArgs,
-        PostDeployArgs, StreamArgs,
+        PostDeployArgs, StreamArgs, UpdateDrainArgs,
     };
     use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode, RawAgentId};
     use crate::oplog_diff::{DiffAlignment, DiffCursor};
@@ -2009,6 +2029,8 @@ pub mod worker {
             /// Do not wake up suspended agents, the update will be applied next time the agent wakes up
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
+            #[command(flatten)]
+            drain: UpdateDrainArgs,
         },
         /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]

@@ -14,7 +14,7 @@
 
 use crate::base_model::agent::{
     AgentMode, AgentTypeName, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
-    SnapshottingPeriodic,
+    SnapshottingPeriodic, SnapshottingTrigger,
 };
 use crate::base_model::{AgentId, RESERVED_TYPE_TAG};
 use crate::model::agent::{
@@ -375,23 +375,26 @@ fn snapshotting_disabled_serde_poem_roundtrip() {
 
 #[test]
 fn snapshotting_enabled_default_serde_poem_roundtrip() {
-    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig::Default(Empty {})));
+    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(
+        SnapshottingTrigger::Default(Empty {}).into(),
+    ));
 }
 
 #[test]
 fn snapshotting_enabled_periodic_serde_poem_roundtrip() {
-    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig::Periodic(
-        SnapshottingPeriodic {
+    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig {
+        trigger: SnapshottingTrigger::Periodic(SnapshottingPeriodic {
             duration_nanos: 2_000_000_000,
-        },
-    )));
+        }),
+        idle_admission_pause_nanos: Some(750_000_000),
+    }));
 }
 
 #[test]
 fn snapshotting_enabled_every_n_invocation_serde_poem_roundtrip() {
-    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig::EveryNInvocation(
-        SnapshottingEveryNInvocation { count: 5 },
-    )));
+    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(
+        SnapshottingTrigger::EveryNInvocation(SnapshottingEveryNInvocation { count: 5 }).into(),
+    ));
 }
 
 // Tests for ParsedAgentKey::normalize_text

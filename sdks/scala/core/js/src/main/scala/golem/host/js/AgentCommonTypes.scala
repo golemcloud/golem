@@ -376,29 +376,45 @@ object JsReadOnlyConfig {
 // ---------------------------------------------------------------------------
 
 @js.native
-sealed trait JsSnapshottingConfig extends js.Object {
+sealed trait JsSnapshottingTrigger extends js.Object {
   def tag: String = js.native
 }
 
 @js.native
-sealed trait JsSnapshottingConfigPeriodic extends JsSnapshottingConfig {
+sealed trait JsSnapshottingTriggerPeriodic extends JsSnapshottingTrigger {
   @JSName("val") def value: js.BigInt = js.native // Duration = u64 nanoseconds
 }
 
 @js.native
-sealed trait JsSnapshottingConfigEveryN extends JsSnapshottingConfig {
+sealed trait JsSnapshottingTriggerEveryN extends JsSnapshottingTrigger {
   @JSName("val") def value: Int = js.native
 }
 
+object JsSnapshottingTrigger {
+  def default: JsSnapshottingTrigger =
+    JsShape.tagOnly[JsSnapshottingTrigger]("default")
+
+  def periodic(durationNanos: js.BigInt): JsSnapshottingTrigger =
+    JsShape.tagged[JsSnapshottingTrigger]("periodic", durationNanos)
+
+  def everyNInvocation(n: Int): JsSnapshottingTrigger =
+    JsShape.tagged[JsSnapshottingTrigger]("every-n-invocation", n.asInstanceOf[js.Any])
+}
+
+@js.native
+sealed trait JsSnapshottingConfig extends js.Object {
+  def trigger: JsSnapshottingTrigger            = js.native
+  def idleAdmissionPause: js.UndefOr[js.BigInt] = js.native
+}
+
 object JsSnapshottingConfig {
-  def default: JsSnapshottingConfig =
-    JsShape.tagOnly[JsSnapshottingConfig]("default")
-
-  def periodic(durationNanos: js.BigInt): JsSnapshottingConfig =
-    JsShape.tagged[JsSnapshottingConfig]("periodic", durationNanos)
-
-  def everyNInvocation(n: Int): JsSnapshottingConfig =
-    JsShape.tagged[JsSnapshottingConfig]("every-n-invocation", n.asInstanceOf[js.Any])
+  def apply(trigger: JsSnapshottingTrigger, idleAdmissionPauseNanos: Option[js.BigInt]): JsSnapshottingConfig =
+    js.Dynamic
+      .literal(
+        "trigger"            -> trigger,
+        "idleAdmissionPause" -> idleAdmissionPauseNanos.fold[js.Any](js.undefined)(identity)
+      )
+      .asInstanceOf[JsSnapshottingConfig]
 }
 
 @js.native

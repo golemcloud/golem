@@ -6,8 +6,8 @@ use super::{
     apply_delayed_retry_commands_after_unload, catch_invocation_loop_panic,
     coalesce_delayed_retry_prefix, coalesce_filesystem_limit_update,
     failed_agent_invocation_outcome, finish_filesystem_limit_unload,
-    infrastructure_failure_outcome, measured_capture, monthly_resource_admission,
-    monthly_resource_admission_for_capacity, periodic_failure_outcome,
+    infrastructure_failure_outcome, invocation_snapshot_due, measured_capture,
+    monthly_resource_admission, monthly_resource_admission_for_capacity, periodic_failure_outcome,
     periodic_snapshot_failure_outcome, publish_unload_outcome, run_invocation_loop_task,
     should_terminally_interrupt_ephemeral, snapshot_action_at, snapshot_baseline_timestamp,
     spawn_module_owned_unload, successful_agent_invocation_outcome,
@@ -2619,4 +2619,16 @@ fn invocation_tracing_span_carries_the_invocation_and_its_target(tracing: &Traci
         assert_eq!(fields.get(target.0), Some(&target.1), "{fields:?}");
         assert_eq!(fields.get(absent), None, "{fields:?}");
     }
+}
+
+#[test]
+fn a_snapshot_every_n_invocations_is_due_again_n_invocations_after_a_pause_without_one() {
+    assert!(!invocation_snapshot_due(2, 0, 3));
+    assert!(invocation_snapshot_due(3, 0, 3));
+    // The last pause ended without a snapshot when four invocations had completed.
+    assert!(!invocation_snapshot_due(6, 4, 3));
+    assert!(invocation_snapshot_due(7, 4, 3));
+    // A snapshot after that pause reset the count.
+    assert!(!invocation_snapshot_due(2, 4, 3));
+    assert!(invocation_snapshot_due(3, 4, 3));
 }

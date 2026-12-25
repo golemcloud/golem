@@ -6738,7 +6738,7 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
     let queued_agent = r#"UpdateAwaitAgent("queued")"#;
     // Disable-wakeup only suppresses immediate activation; shard recovery can still start queued
     // work. The agent stays busy in `wait` through recovery, and a manual update starts only on
-    // an idle agent, so the update stays queued.
+    // an idle agent, so the update stays queued for its drain timeout.
     let outputs = ctx
         .cli([cmd::AGENT, cmd::INVOKE, queued_agent, "wait", "--trigger"])
         .await;
@@ -6767,6 +6767,8 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
             "manual",
             "1",
             "--disable-wakeup",
+            "--drain-timeout",
+            "1h",
         ])
         .await;
     assert!(outputs.success_or_dump());
@@ -6857,7 +6859,50 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
         automatic_attempts_before_bulk
     );
 
+    // `wait` ignores the request to cancel, so the agent never becomes idle for the update.
+    let busy_agent = r#"UpdateAwaitAgent("busy")"#;
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            cmd::INVOKE,
+            busy_agent,
+            "wait",
+            "--trigger",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+
     build_and_deploy_update_await_agent(&ctx, component_name, 2, "stable", false).await;
+
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "update",
+            busy_agent,
+            "manual",
+            "2",
+            "--drain-timeout",
+            "2s",
+            "--cancel-in-flight",
+            "--await",
+        ])
+        .await;
+    assert!(!outputs.success());
+    assert!(output_contains(&outputs, "update-drain-timeout"));
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            busy_agent,
+            "--query",
+            "invocation-cancel-requested",
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    assert!(outputs.stdout_contains("InvocationCancelRequested"));
 
     for (agent, mode) in [(bulk_agent, "manual"), (automatic_agent, "automatic")] {
         let outputs = ctx

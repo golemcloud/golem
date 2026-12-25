@@ -565,6 +565,15 @@ pub enum ScheduledAction {
         owned_agent_id: OwnedAgentId,
         target_worker_fingerprint: AgentFingerprint,
     },
+    /// Fails the manual update that the request `update` asked for when the agent has not become
+    /// idle for it. The request schedules it for its drain deadline before the update is
+    /// accepted, so an accepted update always has it, whatever happens to the agent's instance.
+    ExpireUpdateDrain {
+        owned_agent_id: OwnedAgentId,
+        target_worker_fingerprint: AgentFingerprint,
+        update: InvocationId,
+        drain_timeout_nanos: u64,
+    },
 }
 
 impl ScheduledAction {
@@ -582,7 +591,8 @@ impl ScheduledAction {
                 owned_agent_id.clone()
             }
             ScheduledAction::Resume { owned_agent_id, .. }
-            | ScheduledAction::StartPendingWork { owned_agent_id, .. } => owned_agent_id.clone(),
+            | ScheduledAction::StartPendingWork { owned_agent_id, .. }
+            | ScheduledAction::ExpireUpdateDrain { owned_agent_id, .. } => owned_agent_id.clone(),
         }
     }
 }
@@ -614,6 +624,11 @@ impl Display for ScheduledAction {
             ScheduledAction::StartPendingWork { owned_agent_id, .. } => {
                 write!(f, "start-pending-work[{owned_agent_id}]")
             }
+            ScheduledAction::ExpireUpdateDrain {
+                owned_agent_id,
+                update,
+                ..
+            } => write!(f, "expire-update-drain[{owned_agent_id}/{update}]"),
         }
     }
 }

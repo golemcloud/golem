@@ -1147,7 +1147,7 @@ impl ResidentWorker {
                 },
             )),
             owner_context: ResolvedOwnerContext::Agent(Box::new(parsed)),
-            snapshot_policy: SnapshotPolicy::Disabled,
+            automatic_snapshots: AutomaticSnapshots::disabled(),
             oplog: oplog.clone(),
             initial_component: Some(Arc::new(component)),
             reconstructed_ephemeral: false,
@@ -1453,7 +1453,11 @@ async fn a_manual_update_after_a_failed_report_is_stored_and_found_by_the_repair
             "manual update report unavailable".into(),
         )));
     let first = worker
-        .enqueue_manual_update(target, Caller::anonymous())
+        .enqueue_manual_update(
+            target,
+            Caller::anonymous(),
+            std::time::Duration::from_secs(60),
+        )
         .await;
     resident.indexed.set_read_error(None);
     assert!(

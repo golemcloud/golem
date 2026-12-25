@@ -17,7 +17,10 @@ use uuid::Uuid;
 
 use golem_common::model::InvocationId;
 
+use super::acquisition::idle_admission_pause;
 use super::*;
+use crate::services::golem_config::SnapshotsConfig;
+use golem_common::model::agent::{SnapshottingConfig, SnapshottingEveryNInvocation};
 use golem_common::model::oplog::AgentError;
 use golem_common::model::{AssistedSelection, IdempotencyKey, UsableAutomaticSnapshot};
 use golem_common::schema::SchemaValue;
@@ -588,6 +591,30 @@ fn an_ephemeral_agent_takes_no_snapshot_and_a_durable_agent_keeps_its_policy() {
     );
 }
 
+#[test]
+fn the_idle_admission_pause_of_an_agent_type_replaces_the_default_of_the_executor() {
+    let default = SnapshotsConfig::default().default_idle_admission_pause;
+    assert_eq!(default, Duration::from_secs(5));
+
+    let enabled = |idle_admission_pause_nanos| {
+        Snapshotting::Enabled(SnapshottingConfig {
+            trigger: SnapshottingTrigger::EveryNInvocation(SnapshottingEveryNInvocation {
+                count: 2,
+            }),
+            idle_admission_pause_nanos,
+        })
+    };
+    assert_eq!(idle_admission_pause(default, &enabled(None)), default);
+    assert_eq!(
+        idle_admission_pause(default, &enabled(Some(250_000_000))),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        idle_admission_pause(default, &enabled(Some(0))),
+        Duration::ZERO
+    );
+}
+
 /// The first reason that is not `Requested` is the lost shard; a requested retirement and a
 /// later reason change nothing. The lost shard has one store, so every reader sees it.
 #[test]
@@ -1100,6 +1127,7 @@ fn pending_manual_update_keeps_storage_key_but_has_no_semantic_key() {
         into_pending_invocation_parts(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         });
 
     assert!(semantic_key.is_none());

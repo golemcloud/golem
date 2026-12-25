@@ -78,5 +78,6 @@ pub fn action_kind_label(action: &golem_common::model::ScheduledAction) -> &'sta
         ScheduledAction::ExpireDurableStreamSession { .. } => "expire_stream_session",
         ScheduledAction::Resume { .. } => "resume",
         ScheduledAction::StartPendingWork { .. } => "start_pending_work",
+        ScheduledAction::ExpireUpdateDrain { .. } => "expire_update_drain",
     }
 }

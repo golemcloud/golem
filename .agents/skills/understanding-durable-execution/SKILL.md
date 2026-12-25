@@ -3534,7 +3534,20 @@ the serial gate the loop starts the next invocation. The admission policy picks 
 (`invocation_loop/admission.rs`): the first due pending invocation in arrival order decides, and
 while it waits no later one starts. A non-serial agent starts it while fewer than
 `limits.max_running_invocations_per_agent` run; a serial agent, and a manual update on any agent,
-only while the agent is idle. The constructor run holds the admission gate on every agent,
+only while the agent is idle. A pending manual update drains the agent: from its acceptance only
+the constructor goes before it, and also invocations accepted earlier wait. Its drain timeout is
+the scheduled action `ExpireUpdateDrain`, stored before the update is accepted;
+`Worker::expire_update_drain` fails the update (`UpdateFailureClass::DrainTimeout`) when the agent
+is still busy, and `end_update_drain` decides the race with the start of the update. An automatic
+snapshot that is due while the agent is busy also stops admission, until idle or for the idle
+admission pause of the agent type (`SnapshotPause`); then the agent goes on without a snapshot
+until the next due point. `OplogEntry::Snapshot::parked_tasks` counts the invocations whose task
+waited only on in-guest state at the snapshot; a divergence of the replay after such a snapshot
+names them as the cause. The save hook runs beside such a parked task: its call settles when the
+agent is idle, not when every guest task exited (`SettlementDeadline::RootReturnedToIdle`), and a
+hook that still waits when the agent is idle traps with `AsyncDeadlock`, because nothing can
+continue it. A hook that failed does not settle: its Store runs no more guest code.
+The constructor run holds the admission gate on every agent,
 serial or not: nothing starts while it has no result, and after its result its background work
 follows the ordinary rules (a constructor error is recorded after its background work, so that
 work holds the gate too). A snapshot load holds the gate as well, without a rule in the policy:
@@ -3606,7 +3619,12 @@ precedence over the Store's liveness in `on_agent_invocation_success` and
 (`SettledAt::Recorded`) or at the replay tail (`SettledAt::ReplayTail`), where the Store goes
 live, releases the retained `Start`s it owns and appends `AgentInvocationSettled` itself. The
 walk runs inside an event-loop run (`SettlementWalk`), because entries before the recorded
-`Settled` may belong to other work of the agent that must still replay. After `Settled` replay
+`Settled` may belong to other work of the agent that must still replay. When the agent is idle
+while an invocation still waits for its recorded terminal, no guest code is left to consume the
+entry at the head, such as the delivery of a host call that the replayed code never made:
+`ReplayState::unconsumed_head` reports it as a divergence, on serial and non-serial agents. Every
+reader of the cursor in the run therefore marks its own work with `root_waits_outside`. After
+`Settled` replay
 runs the Store until the agent is idle, as the live serial gate does, before it reads the next
 `AgentInvocationStarted`. The
 abandoned-`Start` check (`replay_state/abandoned.rs`) runs at the anchor's close, not at the

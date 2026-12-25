@@ -73,6 +73,7 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Unit is the empty input/output marker. Go has no arity overloading, so a
@@ -107,6 +108,8 @@ func (m Mode) toWit() common.AgentMode {
 type SnapshotPolicy struct {
 	kind   snapshotKind
 	amount uint64 // periodic: nanoseconds; every-n: count
+	// idlePause is the idle admission pause in nanoseconds, if set.
+	idlePause *uint64
 	// invalid explains why the policy cannot be used; the agent definition
 	// reports it.
 	invalid string
@@ -141,17 +144,44 @@ func SnapshotEveryN(n uint16) SnapshotPolicy {
 	return SnapshotPolicy{kind: snapEveryN, amount: uint64(n)}
 }
 
+// WithIdleAdmissionPause bounds how long an automatic snapshot that is due may
+// stop the start of new invocations, so that a busy agent becomes idle for it.
+// Without it, the server default applies. A negative pause, and a pause on
+// [SnapshotDisabled], are definition errors.
+func (p SnapshotPolicy) WithIdleAdmissionPause(d time.Duration) SnapshotPolicy {
+	switch {
+	case p.invalid != "":
+	case p.kind == snapDisabled:
+		p.invalid = "WithIdleAdmissionPause applies only to an enabled snapshot policy"
+	case d < 0:
+		p.invalid = fmt.Sprintf("WithIdleAdmissionPause(%v): the pause must not be negative", d)
+	default:
+		nanos := uint64(d.Nanoseconds())
+		p.idlePause = &nanos
+	}
+	return p
+}
+
 func (p SnapshotPolicy) toWit() common.Snapshotting {
+	var trigger common.SnapshottingTrigger
 	switch p.kind {
 	case snapDefault:
-		return common.MakeSnapshottingEnabled(common.MakeSnapshottingConfigDefault())
+		trigger = common.MakeSnapshottingTriggerDefault()
 	case snapPeriodic:
-		return common.MakeSnapshottingEnabled(common.MakeSnapshottingConfigPeriodic(p.amount))
+		trigger = common.MakeSnapshottingTriggerPeriodic(p.amount)
 	case snapEveryN:
-		return common.MakeSnapshottingEnabled(common.MakeSnapshottingConfigEveryNInvocation(uint16(p.amount)))
+		trigger = common.MakeSnapshottingTriggerEveryNInvocation(uint16(p.amount))
 	default:
 		return common.MakeSnapshottingDisabled()
 	}
+	pause := witTypes.None[uint64]()
+	if p.idlePause != nil {
+		pause = witTypes.Some(*p.idlePause)
+	}
+	return common.MakeSnapshottingEnabled(common.SnapshottingConfig{
+		Trigger:            trigger,
+		IdleAdmissionPause: pause,
+	})
 }
 
 // Snapshotter lets an agent's state control its own snapshot serialization.

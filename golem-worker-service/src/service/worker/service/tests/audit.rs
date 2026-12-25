@@ -897,6 +897,7 @@ async fn a_fork_or_an_update_for_a_named_calling_agent_is_recorded_for_that_agen
                     AgentUpdateMode::Automatic,
                     ComponentRevision::INITIAL,
                     false,
+                    Default::default(),
                     None,
                     Some(caller.clone()),
                     auth_ctx,

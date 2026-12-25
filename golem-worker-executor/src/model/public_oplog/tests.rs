@@ -4156,6 +4156,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
                 start: OplogIndex::from_u64(3),
                 end: OplogIndex::from_u64(7),
             }),
+            parked_tasks: 2,
         })
         .await
         .unwrap();
@@ -4249,6 +4250,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
             }
         )
     );
+    assert_eq!(snapshot.parked_tasks, 2);
     assert_eq!(
         snapshot.bootstrap,
         Some(OplogRegion {

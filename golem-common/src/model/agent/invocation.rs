@@ -31,7 +31,6 @@ use crate::model::tool::{ToolActivationSnapshot, ToolName};
 use crate::model::webhook::WebhookRequest;
 use crate::model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
 use crate::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentInvocationKind {
@@ -49,6 +48,8 @@ pub enum AgentInvocationKind {
 #[desert(evolution())]
 pub enum AgentInvocation {
     ManualUpdate {
+        /// Identifies this request; [`crate::model::ScheduledAction::ExpireUpdateDrain`] names it.
+        idempotency_key: InvocationId,
         target_revision: ComponentRevision,
         /// Who asked for the update. It is not a caller: the update's snapshot save runs as the
         /// agent itself, never as the requester.
@@ -971,6 +972,7 @@ impl AgentInvocation {
                 target_revision,
                 requester,
             } => Self::ManualUpdate {
+                idempotency_key,
                 target_revision,
                 requester,
             },
@@ -1075,10 +1077,11 @@ impl AgentInvocation {
     ) {
         match self {
             Self::ManualUpdate {
+                idempotency_key,
                 target_revision,
                 requester,
             } => (
-                InvocationId(Uuid::new_v4()),
+                idempotency_key,
                 AgentInvocationPayload::ManualUpdate {
                     target_revision,
                     requester,
@@ -1387,6 +1390,7 @@ mod request_equality_tests {
     use crate::schema::tool::{CommandTree, Tool};
     use crate::schema::{SchemaGraph, SchemaType, UnionValuePayload, VariantValuePayload};
     use test_r::test;
+    use uuid::Uuid;
 
     fn tool_request(input: TypedSchemaValue) -> AgentInvocationPayload {
         let source = ToolSource::Component {

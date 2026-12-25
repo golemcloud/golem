@@ -329,17 +329,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         // With other invocations in flight, the next one starts at the first
                         // guest block after its `AgentInvocationStarted` reached the head, as
                         // the live start waited for one before recording it.
-                        let gate = store
+                        let runtime = store
                             .as_context_mut()
                             .exclusive_ref()?
                             .durable_ctx()
                             .runtime_suspension
-                            .clone()
-                            .filter(|_| !busy.is_empty());
+                            .clone();
+                        let gate = runtime.clone().filter(|_| !busy.is_empty());
                         Box::pin(async move {
-                            let at_head = replay_state
-                                .wait_for_agent_invocation_started_at_head()
-                                .await?;
+                            let at_head = {
+                                let outside =
+                                    runtime.as_ref().map(|runtime| runtime.root_waits_outside());
+                                replay_state
+                                    .wait_for_agent_invocation_started_at_head(|| {
+                                        outside.as_ref().map(|outside| outside.parked())
+                                    })
+                                    .await?
+                            };
                             if at_head && let Some(runtime) = gate {
                                 runtime.next_guest_block().await;
                             }
@@ -1262,9 +1268,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .collect();
             rejected.sort();
             divergence.replay_start = Some(match state.last_snapshot_index {
-                Some(snapshot_index) => {
-                    golem_common::model::oplog::ReplayStart::snapshot(snapshot_index, rejected)
-                }
+                Some(snapshot_index) => golem_common::model::oplog::ReplayStart::snapshot(
+                    snapshot_index,
+                    rejected,
+                    state.loaded_parked_tasks,
+                ),
                 None => golem_common::model::oplog::ReplayStart::full_replay(rejected),
             });
         }

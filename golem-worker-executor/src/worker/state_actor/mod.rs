@@ -3439,6 +3439,7 @@ mod tests {
             wallet_generation: 0,
             filesystem_snapshot: Some(name.clone()),
             bootstrap: None,
+            parked_tasks: 0,
         };
         let fold = |status: AgentStatusRecord, entries: Vec<(u64, OplogEntry)>| {
             crate::worker::status::update_status_with_new_entries(

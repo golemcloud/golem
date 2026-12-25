@@ -11239,6 +11239,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     RawSnapshotData:
       type: object
       title: RawSnapshotData
@@ -11443,10 +11447,13 @@ components:
       description: |-
         A replay that started from the snapshot at `snapshot_index`. `rejected_snapshots` holds the
         oplog indexes of the automatic snapshots that the recovery rejected before it, in ascending
-        order.
+        order. `parked_tasks` counts the invocation tasks that waited only on in-guest state when the
+        snapshot was taken: the snapshot does not hold them, so an invocation that wakes one of them
+        diverges in this replay.
       required:
       - snapshotIndex
       - rejectedSnapshots
+      - parkedTasks
       properties:
         snapshotIndex:
           type: integer
@@ -11456,6 +11463,9 @@ components:
           items:
             type: integer
             format: uint64
+        parkedTasks:
+          type: integer
+          format: uint32
     ReplayStart:
       type: object
       description: |-
@@ -13565,6 +13575,7 @@ components:
       - target-rejected
       - interrupted
       - operational
+      - drain-timeout
       - other
     UpdateRecord:
       type: object
@@ -13628,6 +13639,20 @@ components:
           format: uint64
         disableWakeup:
           type: boolean
+          default: false
+        drainTimeoutNanos:
+          type: integer
+          format: uint64
+          description: |-
+            How long a manual update waits for the agent to become idle, in nanoseconds. Meanwhile the
+            agent starts no invocation. An update that waits longer fails with `update-drain-timeout`.
+            The default is 60 seconds. Only for manual updates.
+        cancelInFlight:
+          type: boolean
+          description: |-
+            Request the cancellation of every running invocation and its background work, so that the
+            agent becomes idle sooner. Needs the permission to cancel every invocation of the agent.
+            Only for manual updates.
           default: false
     UpdateWorkerResponse:
       type: object
@@ -14970,6 +14995,7 @@ components:
       required:
       - timestamp
       - data
+      - parkedTasks
       properties:
         timestamp:
           type: string
@@ -14980,6 +15006,9 @@ components:
           type: string
         bootstrap:
           $ref: '#/components/schemas/OplogRegion'
+        parkedTasks:
+          type: integer
+          format: uint32
     r#SpanClosedParams:
       type: object
       title: r#SpanClosedParams

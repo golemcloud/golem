@@ -30,31 +30,51 @@ object Snapshotting {
   def periodic(duration: String): String = s"periodic($duration)"
   def everyN(count: Int): String         = s"every($count)"
 
+  /**
+   * Parses the `snapshotting` and `idleAdmissionPause` parameters of
+   * `@agentDefinition`.
+   */
+  def parse(value: String, idleAdmissionPause: Option[String]): Either[String, Snapshotting] =
+    parse(value).flatMap { snapshotting =>
+      (snapshotting, idleAdmissionPause) match {
+        case (_, None)                      => Right(snapshotting)
+        case (Disabled, Some(_))            => Left("idleAdmissionPause applies only to an agent with enabled snapshotting")
+        case (Enabled(config), Some(pause)) =>
+          parseNanos("idleAdmissionPause", pause).flatMap { nanos =>
+            if (nanos < 0) Left(s"idleAdmissionPause must not be negative, got: $pause")
+            else Right(Enabled(config.copy(idleAdmissionPauseNanos = Some(nanos))))
+          }
+      }
+    }
+
+  private def parseNanos(name: String, value: String): Either[String, Long] =
+    try {
+      Duration(value) match {
+        case finite: FiniteDuration => Right(finite.toNanos)
+        case _                      => Left(s"$name duration must be finite, got: $value")
+      }
+    } catch {
+      case _: NumberFormatException =>
+        Left(s"invalid duration in $name('$value'). Use formats like '5 seconds', '500 millis', '1 minute'")
+    }
+
   def parse(value: String): Either[String, Snapshotting] = {
     val trimmed = value.trim.toLowerCase
     trimmed match {
       case "disabled"                                        => Right(Disabled)
-      case "enabled"                                         => Right(Enabled(SnapshottingConfig.Default))
+      case "enabled"                                         => Right(Enabled(SnapshottingConfig(SnapshottingTrigger.Default)))
       case s if s.startsWith("periodic(") && s.endsWith(")") =>
         val inner = s.substring("periodic(".length, s.length - 1).trim
-        try {
-          val dur = Duration(inner)
-          if (!dur.isFinite) Left(s"periodic duration must be finite, got: $inner")
-          else {
-            val fd = FiniteDuration(dur.toNanos, scala.concurrent.duration.NANOSECONDS)
-            if (fd.toNanos <= 0) Left(s"periodic duration must be positive, got: $inner")
-            else Right(Enabled(SnapshottingConfig.Periodic(fd.toNanos)))
-          }
-        } catch {
-          case _: NumberFormatException =>
-            Left(s"invalid duration in periodic('$inner'). Use formats like '5 seconds', '500 millis', '1 minute'")
+        parseNanos("periodic", inner).flatMap { nanos =>
+          if (nanos <= 0) Left(s"periodic duration must be positive, got: $inner")
+          else Right(Enabled(SnapshottingConfig(SnapshottingTrigger.Periodic(nanos))))
         }
       case s if s.startsWith("every(") && s.endsWith(")") =>
         val inner = s.substring("every(".length, s.length - 1).trim
         try {
           val n = inner.toInt
           if (n <= 0) Left(s"every count must be positive, got: $n")
-          else Right(Enabled(SnapshottingConfig.EveryN(n)))
+          else Right(Enabled(SnapshottingConfig(SnapshottingTrigger.EveryN(n))))
         } catch {
           case _: NumberFormatException => Left(s"invalid count in every('$inner'), expected a positive integer")
         }
@@ -66,9 +86,16 @@ object Snapshotting {
   }
 }
 
-sealed trait SnapshottingConfig
-object SnapshottingConfig {
-  case object Default                    extends SnapshottingConfig
-  final case class Periodic(nanos: Long) extends SnapshottingConfig
-  final case class EveryN(count: Int)    extends SnapshottingConfig
+/**
+ * When the agent takes an automatic snapshot, and how long a due one may stop
+ * the start of new invocations, so that a busy agent becomes idle for it. The
+ * server default applies without `idleAdmissionPauseNanos`.
+ */
+final case class SnapshottingConfig(trigger: SnapshottingTrigger, idleAdmissionPauseNanos: Option[Long] = None)
+
+sealed trait SnapshottingTrigger
+object SnapshottingTrigger {
+  case object Default                    extends SnapshottingTrigger
+  final case class Periodic(nanos: Long) extends SnapshottingTrigger
+  final case class EveryN(count: Int)    extends SnapshottingTrigger
 }

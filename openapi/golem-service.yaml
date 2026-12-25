@@ -26383,6 +26383,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          nullable: true
+          type: string
+          format: uuid
       required:
       - environmentId
       - resourceName
@@ -26592,7 +26596,9 @@ components:
       description: |-
         A replay that started from the snapshot at `snapshot_index`. `rejected_snapshots` holds the
         oplog indexes of the automatic snapshots that the recovery rejected before it, in ascending
-        order.
+        order. `parked_tasks` counts the invocation tasks that waited only on in-guest state when the
+        snapshot was taken: the snapshot does not hold them, so an invocation that wakes one of them
+        diverges in this replay.
       type: object
       properties:
         snapshotIndex:
@@ -26603,9 +26609,13 @@ components:
           items:
             type: integer
             format: uint64
+        parkedTasks:
+          type: integer
+          format: uint32
       required:
       - snapshotIndex
       - rejectedSnapshots
+      - parkedTasks
     ReplayStart:
       description: |-
         Where a recovery replay started: from a loaded snapshot or without a snapshot, each with
@@ -28715,6 +28725,7 @@ components:
       - target-rejected
       - interrupted
       - operational
+      - drain-timeout
       - other
     UpdateRecord:
       discriminator:
@@ -28774,6 +28785,20 @@ components:
           type: integer
           format: uint64
         disableWakeup:
+          default: false
+          type: boolean
+        drainTimeoutNanos:
+          description: |-
+            How long a manual update waits for the agent to become idle, in nanoseconds. Meanwhile the
+            agent starts no invocation. An update that waits longer fails with `update-drain-timeout`.
+            The default is 60 seconds. Only for manual updates.
+          type: integer
+          format: uint64
+        cancelInFlight:
+          description: |-
+            Request the cancellation of every running invocation and its background work, so that the
+            agent becomes idle sooner. Needs the permission to cancel every invocation of the agent.
+            Only for manual updates.
           default: false
           type: boolean
       required:
@@ -30127,9 +30152,13 @@ components:
           type: string
         bootstrap:
           $ref: '#/components/schemas/OplogRegion'
+        parkedTasks:
+          type: integer
+          format: uint32
       required:
       - timestamp
       - data
+      - parkedTasks
     r#SpanClosedParams:
       title: r#SpanClosedParams
       type: object
@@ -35733,53 +35762,19 @@ components:
       - $ref: '#/components/schemas/Snapshotting_Empty'
       - $ref: '#/components/schemas/Snapshotting_SnapshottingConfig'
     SnapshottingConfig:
-      discriminator:
-        propertyName: configType
-        mapping:
-          Default: '#/components/schemas/SnapshottingConfig_Empty'
-          Periodic: '#/components/schemas/SnapshottingConfig_SnapshottingPeriodic'
-          EveryNInvocation: '#/components/schemas/SnapshottingConfig_SnapshottingEveryNInvocation'
+      title: SnapshottingConfig
       type: object
-      oneOf:
-      - $ref: '#/components/schemas/SnapshottingConfig_Empty'
-      - $ref: '#/components/schemas/SnapshottingConfig_SnapshottingPeriodic'
-      - $ref: '#/components/schemas/SnapshottingConfig_SnapshottingEveryNInvocation'
-    SnapshottingConfig_Empty:
-      allOf:
-      - type: object
-        properties:
-          configType:
-            example: Default
-            type: string
-            enum:
-            - Default
-        required:
-        - configType
-      - $ref: '#/components/schemas/Empty'
-    SnapshottingConfig_SnapshottingEveryNInvocation:
-      allOf:
-      - type: object
-        properties:
-          configType:
-            example: EveryNInvocation
-            type: string
-            enum:
-            - EveryNInvocation
-        required:
-        - configType
-      - $ref: '#/components/schemas/SnapshottingEveryNInvocation'
-    SnapshottingConfig_SnapshottingPeriodic:
-      allOf:
-      - type: object
-        properties:
-          configType:
-            example: Periodic
-            type: string
-            enum:
-            - Periodic
-        required:
-        - configType
-      - $ref: '#/components/schemas/SnapshottingPeriodic'
+      properties:
+        trigger:
+          $ref: '#/components/schemas/SnapshottingTrigger'
+        idleAdmissionPauseNanos:
+          description: |-
+            How long a due automatic snapshot may stop the start of new invocations, so that the
+            agent becomes idle. The executor's default applies when it is absent.
+          type: integer
+          format: uint64
+      required:
+      - trigger
     SnapshottingEveryNInvocation:
       title: SnapshottingEveryNInvocation
       type: object
@@ -35798,6 +35793,54 @@ components:
           format: uint64
       required:
       - durationNanos
+    SnapshottingTrigger:
+      discriminator:
+        propertyName: triggerType
+        mapping:
+          Default: '#/components/schemas/SnapshottingTrigger_Empty'
+          Periodic: '#/components/schemas/SnapshottingTrigger_SnapshottingPeriodic'
+          EveryNInvocation: '#/components/schemas/SnapshottingTrigger_SnapshottingEveryNInvocation'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/SnapshottingTrigger_Empty'
+      - $ref: '#/components/schemas/SnapshottingTrigger_SnapshottingPeriodic'
+      - $ref: '#/components/schemas/SnapshottingTrigger_SnapshottingEveryNInvocation'
+    SnapshottingTrigger_Empty:
+      allOf:
+      - type: object
+        properties:
+          triggerType:
+            example: Default
+            type: string
+            enum:
+            - Default
+        required:
+        - triggerType
+      - $ref: '#/components/schemas/Empty'
+    SnapshottingTrigger_SnapshottingEveryNInvocation:
+      allOf:
+      - type: object
+        properties:
+          triggerType:
+            example: EveryNInvocation
+            type: string
+            enum:
+            - EveryNInvocation
+        required:
+        - triggerType
+      - $ref: '#/components/schemas/SnapshottingEveryNInvocation'
+    SnapshottingTrigger_SnapshottingPeriodic:
+      allOf:
+      - type: object
+        properties:
+          triggerType:
+            example: Periodic
+            type: string
+            enum:
+            - Periodic
+        required:
+        - triggerType
+      - $ref: '#/components/schemas/SnapshottingPeriodic'
     Snapshotting_Empty:
       allOf:
       - type: object

@@ -753,7 +753,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /**
    * Why an update failed
    */
-  export type UpdateFailureClass = "divergence" | "target-trap" | "not-replayable" | "target-rejected" | "interrupted" | "operational" | "other";
+  export type UpdateFailureClass = "divergence" | "target-trap" | "not-replayable" | "target-rejected" | "interrupted" | "operational" | "drain-timeout" | "other";
   /**
    * A recovery replay from a loaded snapshot
    */
@@ -765,6 +765,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * ascending order
      */
     rejectedSnapshots: OplogIndex[];
+    /** The invocation tasks that waited only on in-guest state when the snapshot was taken */
+    parkedTasks: number;
   };
   /**
    * Where a recovery replay started
@@ -1051,6 +1053,11 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot?: string;
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
+    /**
+     * The invocation tasks that waited only on in-guest state when the snapshot was taken.
+     * The snapshot does not hold them.
+     */
+    parkedTasks: number;
   };
   /**
    * The store holds the named filesystem snapshot from this point
@@ -1688,6 +1695,8 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot?: string;
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
+    /** The invocation tasks that waited only on in-guest state when the snapshot was taken */
+    parkedTasks: number;
   };
   export type RawOplogProcessorCheckpointParameters = {
     timestamp: Datetime;

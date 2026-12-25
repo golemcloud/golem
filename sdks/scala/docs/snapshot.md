@@ -55,6 +55,18 @@ trait PeriodicAgent extends BaseAgent { ... }
 trait BatchAgent extends BaseAgent { ... }
 ```
 
+The server takes an automatic snapshot only when the agent is idle: no invocation runs and no background work of an
+invocation is left. When a snapshot is due and the agent is busy, the server stops the start of new invocations for a
+short time, so that the agent becomes idle. Set `idleAdmissionPause` to change how long:
+
+```scala
+@agentDefinition(snapshotting = "every(10)", idleAdmissionPause = "250 millis")
+trait MyAgent extends BaseAgent { ... }
+```
+
+If the agent does not become idle in that time, the server skips this snapshot and starts invocations again. `"0s"`
+never holds an invocation back for a snapshot.
+
 ---
 
 ## Automatic JSON Snapshotting with `Snapshotted[S]`

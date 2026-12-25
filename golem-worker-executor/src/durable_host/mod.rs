@@ -1020,6 +1020,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.last_state_change
     }
 
+    /// `PrivateDurableWorkerState::live_invocation_tasks`.
+    pub(crate) fn live_invocation_tasks(&self) -> u32 {
+        self.state.live_invocation_tasks()
+    }
+
     pub(crate) fn live_stream_event_capacity(&self) -> usize {
         self.state
             .config
@@ -1307,6 +1312,8 @@ struct PrivateDurableWorkerState {
     automatic_update_unsettled: bool,
 
     last_snapshot_index: Option<OplogIndex>,
+    /// `OplogEntry::Snapshot::parked_tasks` of the automatic snapshot that this Store loaded.
+    loaded_parked_tasks: u32,
     /// The baseline of the start: the column of the start outcome table.
     baseline_role: BaselineRole,
     /// The purpose of the speculative replay of this start: the replay after a periodic record,
@@ -1832,6 +1839,16 @@ impl PrivateDurableWorkerState {
         in_flight: bool,
     ) {
         self.invocations.set_in_flight(invocation_key, in_flight);
+    }
+
+    /// The invocations with an export task, or a subtask of one, that has not exited yet. While the
+    /// agent is idle, each of them is parked: it waits only on in-guest state.
+    pub(crate) fn live_invocation_tasks(&self) -> u32 {
+        self.attribution
+            .task_group_keys()
+            .iter()
+            .filter(|key| key.invocation_id().is_some())
+            .count() as u32
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work

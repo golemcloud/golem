@@ -75,7 +75,9 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::client::MultiTargetGrpcClient;
 use golem_service_base::model::auth::AuthCtx;
-use golem_service_base::model::{ComponentFileSystemNode, FileReadResponse, GetOplogResponse};
+use golem_service_base::model::{
+    ComponentFileSystemNode, FileReadResponse, GetOplogResponse, UpdateDrainOptions,
+};
 use golem_service_base::service::routing_table::{HasRoutingTableService, RoutingTableService};
 use golem_service_support::cache::{
     BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
@@ -854,6 +856,7 @@ pub trait WorkerClient: Send + Sync {
         update_mode: AgentUpdateMode,
         target_revision: ComponentRevision,
         disable_wakeup: bool,
+        drain: UpdateDrainOptions,
         requester: Caller,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
@@ -2177,6 +2180,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         update_mode: AgentUpdateMode,
         target_revision: ComponentRevision,
         disable_wakeup: bool,
+        drain: UpdateDrainOptions,
         requester: Caller,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
@@ -2198,6 +2202,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     auth_ctx: Some(auth_ctx.clone().into()),
                     disable_wakeup,
                     caller: Some(requester.clone().into()),
+                    drain_timeout_nanos: drain.timeout_nanos,
+                    cancel_in_flight: drain.cancel_in_flight,
                 }))
             },
             |response| match response.into_inner() {

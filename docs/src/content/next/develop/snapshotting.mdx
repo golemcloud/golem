@@ -927,6 +927,74 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
 
 A periodic policy takes a snapshot only when the state of the actor can have changed since the last snapshot, that is, when at least one invocation that is not a read-only method completed after it. Once the period has passed since the last snapshot, Golem takes the snapshot at the next safe invocation boundary, also when the actor is idle. An actor that stays idle, or that serves only read-only invocations, takes no more periodic snapshots. A snapshot that a restart cannot use does not count: when the upload of its filesystem snapshot fails, or when a start cannot load it, Golem takes the snapshot again after the next period. The entries of read-only invocations stay in the replay tail until the next state-changing invocation and its snapshot. When the actor starts again after a restart, the state-changing invocations that it replays after its last snapshot count as changes, so the snapshot that was pending before the restart is still taken.
 
+### Snapshots of a busy actor
+
+Golem takes an automatic snapshot only while the actor is idle: no invocation runs, and no invocation left background work that still runs, such as a timer or a call to another actor. A snapshot can be due while the actor is busy, because its invocations [overlap](/next/develop/defining-components#serial-and-overlapping-invocations) or because background work goes on after a result. Golem then starts no new invocation for a limited time, the **idle admission pause**, so that the actor becomes idle:
+
+- When the actor becomes idle during the pause, Golem takes the snapshot. The invocations that arrived meanwhile then run in arrival order.
+- When the actor is still busy at the end of the pause, Golem starts invocations again without a snapshot. It tries again at the next due point.
+
+Invocations that arrive during the pause are pending. They count against the limit of pending invocations, and Golem refuses calls beyond it with the HTTP status `429`.
+
+An actor that never becomes idle, for example one with an endless interval timer, gets no automatic snapshot. Each due point then delays its new invocations by the pause.
+
+The server sets the default pause, 5 seconds unless the operator changes it. Set another pause for an actor type beside its policy:
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+    <Tabs.Tab>
+        ```typescript
+        snapshotting: {
+            state: z.object({ value: z.number() }),
+            policy: { everyNInvocations: 10 },
+            idleAdmissionPauseSeconds: 0.25,
+        }
+        ```
+
+        With a custom `snapshot: { save, load }` implementation, leave out `state`.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```typescript
+        snapshotting: Snapshot.define({
+          schema: Schema.Struct({ value: Schema.Number }),
+          policy: Snapshot.policy.everyN(10),
+          idleAdmissionPause: "250 millis",
+        })
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```rust
+        #[agent_definition(snapshotting = "every(10)", idle_admission_pause = "250ms")]
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```scala
+        @agentDefinition(snapshotting = "every(10)", idleAdmissionPause = "250 millis")
+        ```
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```moonbit
+        #derive.agent(snapshotting="every_n(10)", idle_admission_pause="2 seconds")
+        ```
+
+        The pause is a whole number of seconds or larger units.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        ```go
+        Snapshot: golem.SnapshotEveryN(10).WithIdleAdmissionPause(250 * time.Millisecond),
+        ```
+    </Tabs.Tab>
+</Tabs>
+
+A pause of zero never delays an invocation: Golem then takes a due snapshot only when the actor is idle at the due point.
+
+### Parked tasks
+
+A background task that waits only for other code of the same actor, for example for a message on an in-memory channel, does not keep the actor busy. A snapshot cannot hold such a **parked task**, just as it cannot hold a pending promise in a field. After a restart from the snapshot, the task is gone.
+
+When a later invocation wakes the task and the task calls the host, a replay from the snapshot cannot repeat that call. Golem then rejects the snapshot and recovers from an older restore point. Each snapshot entry in the oplog records the number of parked tasks, and the recovery error names them as the cause.
+
+Keep state that must survive a snapshot in the snapshotted state, and start the background work again when the snapshot loads.
+
 ### Declined saves
 
 The guest contract `golem:api/save-snapshot.save` returns `result<snapshot, string>`.

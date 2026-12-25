@@ -8,7 +8,7 @@ use super::{
     AgentInvocationMode, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions, HttpEndpointDetails,
     HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, RegisteredAgentType,
     RegisteredAgentTypeImplementer, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
-    SnapshottingPeriodic, SystemVariable, SystemVariableSegment,
+    SnapshottingPeriodic, SnapshottingTrigger, SystemVariable, SystemVariableSegment,
 };
 use super::{AgentUpdateMode, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget};
 use crate::base_model::AgentFingerprint;
@@ -1137,41 +1137,46 @@ impl TryFrom<golem_api_grpc::proto::golem::component::SnapshottingConfig> for Sn
     fn try_from(
         value: golem_api_grpc::proto::golem::component::SnapshottingConfig,
     ) -> Result<Self, Self::Error> {
-        use golem_api_grpc::proto::golem::component::snapshotting_config::Value;
+        use golem_api_grpc::proto::golem::component::snapshotting_config::Trigger;
 
-        match value
-            .value
-            .ok_or_else(|| "Missing field: value".to_string())?
+        let trigger = match value
+            .trigger
+            .ok_or_else(|| "Missing field: trigger".to_string())?
         {
-            Value::Default(_) => Ok(Self::Default(Empty {})),
-            Value::PeriodicNanos(nanos) => Ok(Self::Periodic(SnapshottingPeriodic {
+            Trigger::Default(_) => SnapshottingTrigger::Default(Empty {}),
+            Trigger::PeriodicNanos(nanos) => SnapshottingTrigger::Periodic(SnapshottingPeriodic {
                 duration_nanos: nanos,
-            })),
-            Value::EveryNInvocation(n) => {
-                Ok(Self::EveryNInvocation(SnapshottingEveryNInvocation {
+            }),
+            Trigger::EveryNInvocation(n) => {
+                SnapshottingTrigger::EveryNInvocation(SnapshottingEveryNInvocation {
                     count: n as u16,
-                }))
+                })
             }
-        }
+        };
+        Ok(Self {
+            trigger,
+            idle_admission_pause_nanos: value.idle_admission_pause_nanos,
+        })
     }
 }
 
 impl From<SnapshottingConfig> for golem_api_grpc::proto::golem::component::SnapshottingConfig {
     fn from(value: SnapshottingConfig) -> Self {
-        use golem_api_grpc::proto::golem::component::snapshotting_config::Value;
+        use golem_api_grpc::proto::golem::component::snapshotting_config::Trigger;
 
         Self {
-            value: Some(match value {
-                SnapshottingConfig::Default(_) => {
-                    Value::Default(golem_schema::proto::golem::common::Empty {})
+            trigger: Some(match value.trigger {
+                SnapshottingTrigger::Default(_) => {
+                    Trigger::Default(golem_schema::proto::golem::common::Empty {})
                 }
-                SnapshottingConfig::Periodic(periodic) => {
-                    Value::PeriodicNanos(periodic.duration_nanos)
+                SnapshottingTrigger::Periodic(periodic) => {
+                    Trigger::PeriodicNanos(periodic.duration_nanos)
                 }
-                SnapshottingConfig::EveryNInvocation(every_n) => {
-                    Value::EveryNInvocation(every_n.count as u32)
+                SnapshottingTrigger::EveryNInvocation(every_n) => {
+                    Trigger::EveryNInvocation(every_n.count as u32)
                 }
             }),
+            idle_admission_pause_nanos: value.idle_admission_pause_nanos,
         }
     }
 }

@@ -22233,6 +22233,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     ReadOnlyConfig:
       type: object
       title: ReadOnlyConfig
@@ -24298,52 +24302,18 @@ components:
           Enabled: '#/components/schemas/Snapshotting_SnapshottingConfig'
     SnapshottingConfig:
       type: object
-      oneOf:
-      - $ref: '#/components/schemas/SnapshottingConfig_Empty'
-      - $ref: '#/components/schemas/SnapshottingConfig_SnapshottingPeriodic'
-      - $ref: '#/components/schemas/SnapshottingConfig_SnapshottingEveryNInvocation'
-      discriminator:
-        propertyName: configType
-        mapping:
-          Default: '#/components/schemas/SnapshottingConfig_Empty'
-          Periodic: '#/components/schemas/SnapshottingConfig_SnapshottingPeriodic'
-          EveryNInvocation: '#/components/schemas/SnapshottingConfig_SnapshottingEveryNInvocation'
-    SnapshottingConfig_Empty:
-      allOf:
-      - type: object
-        required:
-        - configType
-        properties:
-          configType:
-            type: string
-            enum:
-            - Default
-            example: Default
-      - $ref: '#/components/schemas/Empty'
-    SnapshottingConfig_SnapshottingEveryNInvocation:
-      allOf:
-      - type: object
-        required:
-        - configType
-        properties:
-          configType:
-            type: string
-            enum:
-            - EveryNInvocation
-            example: EveryNInvocation
-      - $ref: '#/components/schemas/SnapshottingEveryNInvocation'
-    SnapshottingConfig_SnapshottingPeriodic:
-      allOf:
-      - type: object
-        required:
-        - configType
-        properties:
-          configType:
-            type: string
-            enum:
-            - Periodic
-            example: Periodic
-      - $ref: '#/components/schemas/SnapshottingPeriodic'
+      title: SnapshottingConfig
+      required:
+      - trigger
+      properties:
+        trigger:
+          $ref: '#/components/schemas/SnapshottingTrigger'
+        idleAdmissionPauseNanos:
+          type: integer
+          format: uint64
+          description: |-
+            How long a due automatic snapshot may stop the start of new invocations, so that the
+            agent becomes idle. The executor's default applies when it is absent.
     SnapshottingEveryNInvocation:
       type: object
       title: SnapshottingEveryNInvocation
@@ -24362,6 +24332,54 @@ components:
         durationNanos:
           type: integer
           format: uint64
+    SnapshottingTrigger:
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/SnapshottingTrigger_Empty'
+      - $ref: '#/components/schemas/SnapshottingTrigger_SnapshottingPeriodic'
+      - $ref: '#/components/schemas/SnapshottingTrigger_SnapshottingEveryNInvocation'
+      discriminator:
+        propertyName: triggerType
+        mapping:
+          Default: '#/components/schemas/SnapshottingTrigger_Empty'
+          Periodic: '#/components/schemas/SnapshottingTrigger_SnapshottingPeriodic'
+          EveryNInvocation: '#/components/schemas/SnapshottingTrigger_SnapshottingEveryNInvocation'
+    SnapshottingTrigger_Empty:
+      allOf:
+      - type: object
+        required:
+        - triggerType
+        properties:
+          triggerType:
+            type: string
+            enum:
+            - Default
+            example: Default
+      - $ref: '#/components/schemas/Empty'
+    SnapshottingTrigger_SnapshottingEveryNInvocation:
+      allOf:
+      - type: object
+        required:
+        - triggerType
+        properties:
+          triggerType:
+            type: string
+            enum:
+            - EveryNInvocation
+            example: EveryNInvocation
+      - $ref: '#/components/schemas/SnapshottingEveryNInvocation'
+    SnapshottingTrigger_SnapshottingPeriodic:
+      allOf:
+      - type: object
+        required:
+        - triggerType
+        properties:
+          triggerType:
+            type: string
+            enum:
+            - Periodic
+            example: Periodic
+      - $ref: '#/components/schemas/SnapshottingPeriodic'
     Snapshotting_Empty:
       allOf:
       - type: object

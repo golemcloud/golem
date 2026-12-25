@@ -362,8 +362,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         let (data_payload, mime_type) = match oplog_entry {
             OplogEntry::Snapshot {
-                data, mime_type, ..
-            } => (data, mime_type),
+                data,
+                mime_type,
+                parked_tasks,
+                ..
+            } => {
+                store
+                    .as_context_mut()
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .state
+                    .loaded_parked_tasks = parked_tasks;
+                (data, mime_type)
+            }
             OplogEntry::PendingUpdate {
                 description:
                     UpdateDescription::SnapshotBased {
@@ -678,15 +689,25 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         error: &impl std::fmt::Display,
         emit_failure: bool,
     ) -> RetryDecision {
-        let snapshot_index = store
-            .as_context()
-            .data()
-            .durable_ctx()
-            .state
-            .last_snapshot_index
-            .expect("an automatic snapshot tail is only replayed after loading a snapshot");
+        let (snapshot_index, parked_tasks) = {
+            let context = store.as_context();
+            let state = &context.data().durable_ctx().state;
+            (
+                state
+                    .last_snapshot_index
+                    .expect("an automatic snapshot tail is only replayed after loading a snapshot"),
+                state.loaded_parked_tasks,
+            )
+        };
+        let cause = match parked_tasks {
+            0 => String::new(),
+            parked => format!(
+                "; {}",
+                golem_common::model::oplog::parked_tasks_cause(parked)
+            ),
+        };
         let error = format!(
-            "Snapshot recovery at {snapshot_index} diverged from the recorded oplog: {error}; retrying without this snapshot, from the previous usable periodic record or else the authoritative baseline"
+            "Snapshot recovery at {snapshot_index} diverged from the recorded oplog: {error}{cause}; retrying without this snapshot, from the previous usable periodic record or else the authoritative baseline"
         );
         warn!(%error, "Abandoning periodic snapshot");
         if emit_failure

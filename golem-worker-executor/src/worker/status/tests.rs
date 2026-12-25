@@ -4481,6 +4481,7 @@ async fn single_manual_update() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -4542,6 +4543,7 @@ async fn single_manual_failed_update() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -4590,6 +4592,7 @@ async fn single_manual_failed_update_during_snapshot() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .agent_invocation_finished(
             AgentInvocationResult::AgentInitialization,
@@ -4637,6 +4640,7 @@ async fn manual_failure_before_pending_update_does_not_remove_automatic_update()
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual)
         .build();
@@ -4670,12 +4674,14 @@ async fn reverted_manual_failure_does_not_reassign_a_later_failure() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual())
         .revert(OplogIndex::from_u64(2))
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual())
         .build();
@@ -4708,6 +4714,7 @@ fn manual_failure_identity_is_chunk_independent_across_reverted_admission() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .revert(OplogIndex::INITIAL)
         .failed_update(manual())
@@ -4779,10 +4786,12 @@ async fn manual_failure_removes_only_one_same_target_admission() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual)
         .build();
@@ -5303,6 +5312,7 @@ async fn single_manual_update_with_revert() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -5358,6 +5368,7 @@ async fn multiple_manual_updates_with_revert() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -5376,6 +5387,7 @@ async fn multiple_manual_updates_with_revert() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .agent_invocation_finished(
             AgentInvocationResult::AgentInitialization,
@@ -7549,6 +7561,7 @@ impl TestCaseBuilder {
                 wallet_generation: 0,
                 filesystem_snapshot: filesystem_snapshot.clone(),
                 bootstrap: None,
+                parked_tasks: 0,
             },
             move |mut status| {
                 if let Some(last) = &status.last_automatic_snapshot
@@ -11123,6 +11136,7 @@ fn update_fields_snapshot(filesystem_snapshot: Option<FilesystemSnapshotName>) -
         wallet_generation: 0,
         filesystem_snapshot,
         bootstrap: None,
+        parked_tasks: 0,
     }
 }
 
@@ -11285,6 +11299,7 @@ fn update_fields_carry_the_bootstrap_ranges_of_snapshots_and_snapshot_based_upda
         wallet_generation: 0,
         filesystem_snapshot: None,
         bootstrap: Some(snapshot_bootstrap.clone()),
+        parked_tasks: 0,
     };
 
     let fields = empty_update_fields()
@@ -11728,6 +11743,7 @@ mod region_fold {
             wallet_generation: 0,
             filesystem_snapshot: None,
             bootstrap: Some(selected_range.clone()),
+            parked_tasks: 0,
         };
         let strategy = OplogEntry::pending_update(
             UpdateDescription::SnapshotAssistedAutomatic {

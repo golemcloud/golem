@@ -597,6 +597,7 @@ message RawSnapshotParameters {
   uint64 wallet_generation = 4;
   optional string filesystem_snapshot = 5;
   optional RawOplogRegion bootstrap = 6;
+  uint32 parked_tasks = 7;
 }
 
 message RawSnapshotConfirmedParameters {

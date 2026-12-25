@@ -1047,6 +1047,7 @@ pub(crate) mod replay_divergence_tests {
                 replay_start: Some(ReplayStart::snapshot(
                     OplogIndex::from_u64(6),
                     vec![OplogIndex::from_u64(8), OplogIndex::from_u64(11)],
+                    2,
                 )),
             },
             ReplayDivergence::described(
@@ -1087,13 +1088,23 @@ pub(crate) mod replay_divergence_tests {
             (None, plain.to_string()),
             (Some(ReplayStart::full_replay(vec![])), plain.to_string()),
             (
-                Some(ReplayStart::snapshot(index(30), vec![])),
+                Some(ReplayStart::snapshot(index(30), vec![], 0)),
                 format!("{plain}; replay started from the snapshot at oplog index 30; {HINT}"),
             ),
             (
-                Some(ReplayStart::snapshot(index(30), vec![index(40), index(47)])),
+                Some(ReplayStart::snapshot(
+                    index(30),
+                    vec![index(40), index(47)],
+                    0,
+                )),
                 format!(
                     "{plain}; replay started from the snapshot at oplog index 30 after the snapshots at oplog indexes 40, 47 were rejected; {HINT}"
+                ),
+            ),
+            (
+                Some(ReplayStart::snapshot(index(30), vec![], 2)),
+                format!(
+                    "{plain}; replay started from the snapshot at oplog index 30; 2 invocation task(s) waited only on in-guest state when the snapshot was taken, and a snapshot does not hold such a parked task: work that woke one is missing from this replay"
                 ),
             ),
             (
@@ -1147,7 +1158,7 @@ pub(crate) mod replay_divergence_tests {
                     ..host_call("rpc::invoke", None)
                 }),
                 mismatched: vec![StartIdentityField::FunctionName],
-                replay_start: Some(ReplayStart::snapshot(OplogIndex::from_u64(5), vec![])),
+                replay_start: Some(ReplayStart::snapshot(OplogIndex::from_u64(5), vec![], 0)),
             };
 
             let decoded: ReplayDivergence = divergence

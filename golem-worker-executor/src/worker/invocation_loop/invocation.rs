@@ -288,9 +288,23 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             AgentInvocation::ManualUpdate {
                 target_revision,
                 requester,
+                ..
             } => AgentStart::Ended(
-                self.manual_update(target_revision, requester, update_attempt_index)
-                    .await,
+                match self
+                    .parent
+                    .owner_retirement_requested
+                    .run_until_cancelled(self.parent.end_update_drain(update_attempt_index))
+                    .await
+                {
+                    None => CommandOutcome::BreakInnerLoop(RetryDecision::None),
+                    // The drain timed out before the agent became idle.
+                    Some(Ok(false)) => CommandOutcome::Continue,
+                    Some(Ok(true)) => {
+                        self.manual_update(target_revision, requester, update_attempt_index)
+                            .await
+                    }
+                    Some(Err(error)) => return Err(error),
+                },
             ),
             _ => {
                 if let Some(idempotency_key) = inner.invocation.idempotency_key() {

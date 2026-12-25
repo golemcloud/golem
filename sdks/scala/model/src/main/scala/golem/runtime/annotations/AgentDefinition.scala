@@ -41,7 +41,8 @@ final class agentDefinition(
   val agentIdQuery: String = "",
   val createRoute: String = "",
   val a2a: A2a = null,
-  val phantomActor: Boolean = false
+  val phantomActor: Boolean = false,
+  val idleAdmissionPause: String = ""
 ) extends StaticAnnotation
 
 /**

@@ -127,7 +127,7 @@ pub use invocation::RecoveredInvocation;
 pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_start_decision};
 mod unload;
 
-use admission::{Admission, Occupancy};
+use admission::{Admission, DueSnapshot, Occupancy, SnapshotPause};
 pub(crate) use admission::{
     AdmissionPolicy, AppendCheck, AppendRequest, AwaitedInvocations, Awaiting, HeldInvocation,
     HeldInvocations, occupies, pending_bound_full,
@@ -149,6 +149,8 @@ use invocation::successful_agent_invocation_outcome;
 use permits::acquire_permit_or_interrupt;
 use permits::mark_idle;
 use permits::resource_usage_close_deadline;
+#[cfg(test)]
+use snapshots::invocation_snapshot_due;
 #[cfg(test)]
 use snapshots::measured_capture;
 #[cfg(test)]
@@ -196,6 +198,10 @@ pub struct InvocationLoop<Ctx: WorkerCtx> {
     /// When the last `SaveSnapshot` of this loop ended, whether it wrote a record or not. Every
     /// `SaveSnapshot` sets it, and only the `Periodic` policy reads it.
     pub(super) last_periodic_attempt: Option<Timestamp>,
+    /// `AgentStatusRecord::invocations_since_snapshot` when the last admission pause ended without
+    /// a snapshot. The next snapshot of the `EveryNInvocation` policy is due `count` invocations
+    /// after it.
+    pub(super) snapshot_given_up_at: u64,
     pub(super) unload_request: Arc<StdMutex<Option<UnloadRequest>>>,
     pub idle_since_millis: Arc<AtomicU64>,
     pub start_attempt: Uuid,
@@ -728,6 +734,8 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         filesystem: &agent.filesystem,
                         filesystem_snapshot_slot: &self.filesystem_snapshot_slot,
                         last_periodic_attempt: &mut self.last_periodic_attempt,
+                        snapshot_given_up_at: &mut self.snapshot_given_up_at,
+                        snapshot_pause: SnapshotPause::default(),
                         last_state_change,
                         idle_snapshot_task: None,
                         admission_policy,
@@ -1432,6 +1440,10 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     /// policy reads it: the next periodic snapshot waits a period from it, whether the last one
     /// wrote a record or not, and however long it took.
     last_periodic_attempt: &'a mut Option<Timestamp>,
+    /// `InvocationLoop::snapshot_given_up_at`.
+    snapshot_given_up_at: &'a mut u64,
+    /// The admission pause of the automatic snapshot that is due.
+    snapshot_pause: SnapshotPause,
     /// The index of the `AgentInvocationFinished` entry of the last invocation of the Store that
     /// can change the state of the agent, replayed or live, as
     /// `DurableWorkerCtx::last_state_change` gives it. Only the `Periodic` policy sets and reads

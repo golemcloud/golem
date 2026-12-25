@@ -819,15 +819,39 @@ pub enum Snapshotting {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
 #[cfg_attr(
     feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshottingConfig {
+    pub trigger: SnapshottingTrigger,
+    /// How long a due automatic snapshot may stop the start of new invocations, so that the
+    /// agent becomes idle. The executor's default applies when it is absent.
+    pub idle_admission_pause_nanos: Option<u64>,
+}
+
+impl From<SnapshottingTrigger> for SnapshottingConfig {
+    fn from(trigger: SnapshottingTrigger) -> Self {
+        Self {
+            trigger,
+            idle_admission_pause_nanos: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(
+    feature = "full",
     derive(desert_rust::BinaryCodec, poem_openapi::Union)
 )]
 #[cfg_attr(
     feature = "full",
-    oai(discriminator_name = "configType", one_of = true)
+    oai(discriminator_name = "triggerType", one_of = true)
 )]
-#[serde(tag = "configType")]
+#[serde(tag = "triggerType")]
 #[cfg_attr(feature = "full", desert(evolution()))]
-pub enum SnapshottingConfig {
+pub enum SnapshottingTrigger {
     Default(Empty),
     Periodic(SnapshottingPeriodic),
     EveryNInvocation(SnapshottingEveryNInvocation),
@@ -1016,14 +1040,14 @@ mod tests {
     #[test]
     fn validate_rejects_ephemeral_agent_with_enabled_snapshotting() {
         for config in [
-            SnapshottingConfig::Default(Empty {}),
-            SnapshottingConfig::Periodic(SnapshottingPeriodic {
+            SnapshottingTrigger::Default(Empty {}),
+            SnapshottingTrigger::Periodic(SnapshottingPeriodic {
                 duration_nanos: 1_000_000_000,
             }),
-            SnapshottingConfig::EveryNInvocation(SnapshottingEveryNInvocation { count: 5 }),
+            SnapshottingTrigger::EveryNInvocation(SnapshottingEveryNInvocation { count: 5 }),
         ] {
             let agent = AgentTypeSchema {
-                snapshotting: Snapshotting::Enabled(config.clone()),
+                snapshotting: Snapshotting::Enabled(config.clone().into()),
                 ..mock_agent_type(AgentMode::Ephemeral, vec![mock_method("do", None)])
             };
             let msg = agent
@@ -1040,7 +1064,7 @@ mod tests {
     #[test]
     fn validate_accepts_durable_agent_with_enabled_snapshotting() {
         let agent = AgentTypeSchema {
-            snapshotting: Snapshotting::Enabled(SnapshottingConfig::Default(Empty {})),
+            snapshotting: Snapshotting::Enabled(SnapshottingTrigger::Default(Empty {}).into()),
             ..mock_agent_type(AgentMode::Durable, vec![mock_method("do", None)])
         };
         assert!(agent.validate().is_ok());
