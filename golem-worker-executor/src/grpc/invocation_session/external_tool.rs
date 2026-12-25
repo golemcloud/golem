@@ -473,6 +473,13 @@ where
         .map(golem_common::model::deployment::DeploymentRevision::try_from)
         .transpose()
         .map_err(WorkerExecutorError::invalid_request)?;
+    let authority = request
+        .auth_ctx
+        .clone()
+        .map(golem_service_base::model::auth::AuthCtx::try_from)
+        .transpose()
+        .map_err(WorkerExecutorError::invalid_request)?
+        .map(|auth| auth.request_authority());
     let invocation = worker
         .prepare_external_tool_invocation(
             key,
@@ -490,6 +497,7 @@ where
             caller,
             scope_card,
             env_overlay,
+            authority,
             if request.schedule_at.is_some() {
                 Default::default()
             } else {

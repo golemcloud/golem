@@ -612,6 +612,67 @@ async fn an_initial_file_update_and_a_provision_give_full_detection_even_when_no
 
 #[test]
 #[timeout("60s")]
+async fn a_tree_is_settled_only_while_no_call_can_change_it() {
+    let agents = UnmanagedAgents::new().await;
+    let store = &agents.store;
+    let (_, filesystem) = two_file_agent(&agents, "settled-tree").await;
+    let generation_handle = resident_generation_handle(&filesystem);
+    let node = open_existing(
+        &generation_handle,
+        "a.txt",
+        ObjectKind::File,
+        AccessMode::Write,
+    )
+    .await;
+    let OpenNode::File(file) = &node else {
+        unreachable!()
+    };
+    let provisioned = [store
+        .declare("/tool.txt", AgentFilePermissions::ReadOnly, b"tool")
+        .await];
+    let provision = || {
+        provision_initial_files(
+            &generation_handle,
+            Arc::clone(&store.loader),
+            store.environment_id,
+            provisioned.to_vec(),
+        )
+        .unwrap()
+    };
+    let before = generation_handle.settled_tree();
+
+    let running = write(
+        &generation_handle,
+        file,
+        WritePlacement::At(0),
+        Bytes::from_static(b"LATE"),
+    )
+    .unwrap();
+    let during_write = generation_handle.settled_tree();
+    running.await.unwrap();
+    let written = generation_handle.settled_tree();
+    times_of(&generation_handle, "a.txt").await;
+    let read = generation_handle.settled_tree();
+    provision().await.unwrap();
+    let installed = generation_handle.settled_tree();
+    provision().await.unwrap();
+    let installed_again = generation_handle.settled_tree();
+
+    assert!(before.is_some());
+    assert_eq!(during_write, None);
+    assert!(written.is_some() && written != before);
+    assert_eq!(read, written);
+    assert!(installed.is_some() && installed != written);
+    assert_eq!(
+        installed_again, installed,
+        "the files were already installed"
+    );
+    close(node).await.unwrap();
+    delete(seal(filesystem)).await.unwrap();
+}
+
+#[test]
+#[timeout("60s")]
 async fn a_restored_tree_is_unchanged_against_its_baseline_mark_until_a_change() {
     let agents = UnmanagedAgents::new().await;
     let (_, source) = two_file_agent(&agents, "restore-source").await;

@@ -98,6 +98,7 @@ pub mod status_flusher;
 pub(crate) mod suspension;
 pub mod target;
 pub(crate) mod tasks;
+pub(crate) mod tool_result_cache;
 
 pub use invocation_loop::RecoveredInvocation;
 #[cfg(test)]
@@ -759,6 +760,8 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
         Arc<read_only_cache::ReadOnlyCacheEntry>,
         WorkerExecutorError,
     >,
+
+    tool_results: tool_result_cache::ToolResultCache,
 
     /// Participates in the read-only cache key. Bumped before any mutating
     /// invocation's pending oplog entry becomes visible, so stale entries

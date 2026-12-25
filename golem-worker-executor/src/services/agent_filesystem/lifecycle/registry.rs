@@ -215,6 +215,7 @@ impl GenerationRegistry {
                 admission: Admission::new(),
                 resident: false,
                 calls: 0,
+                changing_calls: 0,
                 nodes: 0,
                 generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 counters: TreeCounters::default(),
@@ -239,8 +240,11 @@ impl GenerationRegistry {
         if let Some(counted) = effect.counted() {
             state.counters = state.counters.after(counted);
         }
+        let can_change = effect != CallEffect::Read;
+        state.changing_calls += usize::from(can_change);
         Ok(CallLease {
             registry: Arc::clone(self),
+            can_change,
             invocation: None,
         })
     }
@@ -271,6 +275,16 @@ impl GenerationRegistry {
         counters.mark(generation)
     }
 
+    /// The tree now, or `None` while a call that can change it runs. A change counts before it can
+    /// be on disk, so a reader that sees equal values before and after its reads saw one tree.
+    pub(super) fn settled_tree(&self) -> Option<SettledTree> {
+        let state = self.state.lock().unwrap();
+        (state.changing_calls == 0).then_some(SettledTree {
+            generation: state.generation,
+            changes: state.counters.changes,
+        })
+    }
+
     pub(super) fn lease_internal_call(self: &Arc<Self>) -> CallLease {
         let mut state = self.state.lock().unwrap();
         state.calls = state
@@ -279,6 +293,7 @@ impl GenerationRegistry {
             .expect("filesystem call count overflowed");
         CallLease {
             registry: Arc::clone(self),
+            can_change: false,
             invocation: None,
         }
     }
@@ -349,6 +364,7 @@ impl Drop for CallLease {
         let mut state = self.registry.state.lock().unwrap();
         debug_assert!(state.calls != 0);
         state.calls -= 1;
+        state.changing_calls -= usize::from(self.can_change);
         drop(state);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

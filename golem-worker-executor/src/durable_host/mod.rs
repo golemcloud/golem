@@ -666,6 +666,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         elements: Vec::new(),
                     },
                 ),
+                caching: Arc::default(),
             },
         );
         let operation = operation

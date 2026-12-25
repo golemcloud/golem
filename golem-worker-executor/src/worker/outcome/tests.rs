@@ -3060,6 +3060,7 @@ async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
+            authority: None,
         };
         let durable = crate::grpc::build_durable_streaming_request(
             &request,

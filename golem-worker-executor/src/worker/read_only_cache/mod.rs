@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-worker read-only method result cache.
+//! The key of every cache of read-only results ([`ResultCacheKey`]), and the per-worker cache of
+//! read-only method results. [`crate::worker::tool_result_cache`] caches the results of tools.
+//!
+//! The cache of method results:
 //!
 //! - looked up at `Worker::invoke` and `Worker::invoke_and_await` (covers
 //!   gRPC and wasm-rpc);
@@ -49,8 +52,11 @@ use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, RequestAuthority};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::component_metadata::ComponentMetadata;
-use golem_common::schema::SchemaValue;
+use golem_common::model::entity::EnvOverlay;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::tool::ToolName;
 use golem_common::schema::agent::AgentMethodSchema;
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use std::fmt::Debug;
 use std::hash::Hash;
 use tokio::time::Instant;
@@ -138,6 +144,18 @@ pub enum CacheTarget {
         component_revision: ComponentRevision,
         method_name: String,
         input_digest: [u8; 32],
+    },
+    Tool {
+        environment_id: EnvironmentId,
+        tool_name: ToolName,
+        /// A digest of the called layer of the tool's middleware chain and of every layer inside
+        /// it, down to the tool.
+        layers_digest: [u8; 32],
+        command_path: Vec<String>,
+        /// Also covers the environment variables that the call adds.
+        input_digest: [u8; 32],
+        /// The agent whose files the tool uses. `None` for a standalone tool, which has no agent.
+        files_of: Option<AgentId>,
     },
 }
 
@@ -272,6 +290,35 @@ impl ResultCacheKey {
                 component_revision,
                 method_name: method_name.to_string(),
                 input_digest: digest_bytes(&canonicalize_schema_value(input)),
+            },
+            authority,
+            attached_card: None,
+            caller_digest: caller.digest(),
+        }
+    }
+
+    /// The key of a call to a read-only tool command.
+    pub fn tool(
+        environment_id: EnvironmentId,
+        files_of: Option<AgentId>,
+        tool_name: ToolName,
+        layers_digest: [u8; 32],
+        command_path: &[String],
+        input: &TypedSchemaValue,
+        env_overlay: &EnvOverlay,
+        authority: RequestAuthority,
+        caller: &Caller,
+    ) -> Self {
+        let input = desert_rust::serialize_to_byte_vec(&(input.clone(), env_overlay.clone()))
+            .expect("tool input serialization is infallible");
+        Self {
+            target: CacheTarget::Tool {
+                environment_id,
+                tool_name,
+                layers_digest,
+                command_path: command_path.to_vec(),
+                input_digest: digest_bytes(&input),
+                files_of,
             },
             authority,
             attached_card: None,

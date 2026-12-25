@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
+cache-probe-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/cache-probe-tool-guest-client" }
 capable-streaming-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/capable-streaming-tool-guest-client" }
 clock-race-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/clock-race-tool-guest-client" }
 ctor = "0.4.3"

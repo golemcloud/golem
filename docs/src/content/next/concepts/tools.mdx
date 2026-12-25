@@ -254,7 +254,7 @@ A declaration can also list the configuration keys and secrets a function may re
 
 ## Middleware
 
-**Middleware** wraps function calls and runs on every call. You configure it in `golem.yaml`, and Golem enforces it; actor code cannot list, remove, or bypass it. Typical middleware approves or rejects calls based on their arguments, waits for human approval before an irreversible action, redacts output, writes audit records, or enforces rate limits. Because middleware runs inside the durable actor, an approval step can wait hours for a person and survive restarts.
+**Middleware** wraps function calls. It runs on every call, unless its author lets a [reused result](/next/develop/tool-authoring#reuse-the-results-of-a-read-only-command) skip it. You configure it in `golem.yaml`, and Golem enforces it; actor code cannot list, remove, or bypass it. Typical middleware approves or rejects calls based on their arguments, waits for human approval before an irreversible action, redacts output, writes audit records, or enforces rate limits. Because middleware runs inside the durable actor, an approval step can wait hours for a person and survive restarts.
 
 Middleware cannot widen what an actor may do. Each call that middleware passes to the next layer is checked against the calling actor's permissions again, with the command and arguments that the next layer receives. If middleware changes a command or its arguments, the actor needs permission for both the command it called and the command the middleware produces.
 

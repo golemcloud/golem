@@ -480,6 +480,100 @@ async fn env_overlay_layer(
         .await
 }
 
+/// A layer that a cached result may skip. It adds its own random number to the result, so equal
+/// results show which layers ran. The file name in the input selects what else it does.
+#[universal_tool_middleware(name = "cache-layer", skip_on_cache_hit = true)]
+async fn cache_layer(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    add_run_number(command_path, input, stdin, stdout, stderr, underlying).await
+}
+
+/// The same layer without the permission to skip it.
+#[universal_tool_middleware(name = "cache-layer-that-always-runs")]
+async fn cache_layer_that_always_runs(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    add_run_number(command_path, input, stdin, stdout, stderr, underlying).await
+}
+
+async fn add_run_number(
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    let SchemaValue::Record { fields } = input.value() else {
+        return Err(ToolInvokeError::ProtocolError(
+            "the input is a record".into(),
+        ));
+    };
+    let Some(SchemaValue::String(name)) = fields.first() else {
+        return Err(ToolInvokeError::ProtocolError(
+            "the input names a file".into(),
+        ));
+    };
+    let behavior = name.clone();
+    let run = format!("{:016x}", wasi::random::random::get_random_u64());
+    let inner = match behavior.as_str() {
+        "layer-answers" => "answered".to_string(),
+        behavior => {
+            match behavior {
+                "layer-recovers" => {
+                    let failed = underlying
+                        .invoke(vec!["fail".to_string()], input.clone(), None)
+                        .await;
+                    if failed.is_ok() {
+                        return Err(ToolInvokeError::ProtocolError("`fail` must fail".into()));
+                    }
+                }
+                "layer-calls-twice" => {
+                    underlying
+                        .invoke(vec!["read-briefly".to_string()], input.clone(), None)
+                        .await?;
+                }
+                "layer-writes" => std::fs::write("/layer-writes", &run)
+                    .expect("the middleware shares the owner's files"),
+                _ => {}
+            }
+            let result = underlying
+                .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
+                .await?;
+            match result.result.as_ref().map(TypedSchemaValue::value) {
+                Some(SchemaValue::String(inner)) => inner.clone(),
+                _ => return Err(ToolInvokeError::InvalidResult("not a string".into())),
+            }
+        }
+    };
+    Ok(InvocationResult {
+        result: Some(
+            format!("{run}[{inner}]")
+                .into_typed_schema_value()
+                .map_err(|error| ToolInvokeError::InvalidResult(error.to_string()))?,
+        ),
+        stdout: None,
+        stderr: None,
+    })
+}
+
 #[universal_tool_middleware(name = "k3-rate-limit-pre-leaf-checkpoint")]
 async fn k3_rate_limit_pre_leaf_checkpoint(
     tool_name: String,

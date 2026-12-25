@@ -22,6 +22,7 @@
 
 mod accepted;
 mod access;
+mod caching;
 mod call;
 mod command;
 mod discovery;
@@ -54,6 +55,7 @@ use response::output_limit_error;
 use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
 use access::ToolAccess;
+use caching::{AuthorizedToolCall, ToolCallAuthority, ToolCallCaching, ToolResultLookup};
 use call::dispatch_tool_attempt;
 use call::invoke_tool_terminal;
 use call::read_tool_attempt;
@@ -89,7 +91,6 @@ pub use native::invoke_external_tool_host;
 use native::invoke_native_tool;
 use native::resource_exhausted_after_body;
 use native::resource_exhausted_terminal;
-use native::resource_exhausted_without_body;
 use response::decode_guest_tool_error;
 use response::decode_tool_terminal;
 use response::decode_typed_tool_value;
@@ -186,6 +187,7 @@ use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::ResolvedOwnerContext;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::caller::Caller;
+use golem_common::model::card::RequestAuthority;
 use golem_common::model::card::owner::ToolOwnerPattern;
 use golem_common::model::durable_stream::{DurableStreamHandle, SessionStreamRole, StreamError};
 use golem_common::model::entity::{
@@ -407,6 +409,7 @@ struct AcceptedToolCall {
 struct ToolCaller<Ctx: WorkerCtx> {
     settlement: EntitySettlementContext<Ctx>,
     primary: Arc<crate::worker::Worker<Ctx>>,
+    wallet: Arc<crate::worker::owner_wallet::OwnerWallet>,
     execution: Arc<crate::worker::instance::OwnerExecution>,
     metadata: Option<Arc<golem_service_base::model::component::Component>>,
     revision: Option<golem_common::model::component::ComponentRevision>,
@@ -425,6 +428,7 @@ impl<Ctx: WorkerCtx> ToolCaller<Ctx> {
             Self {
                 settlement,
                 primary: ctx.public_state.worker(),
+                wallet: ctx.state.owner_wallet.clone(),
                 execution: ctx.owner_execution.clone(),
                 metadata: ctx.owner_component_metadata().cloned().map(Arc::new),
                 revision: ctx
@@ -517,6 +521,7 @@ struct NativeToolTask {
     stderr: bool,
     caller: Caller,
     env_overlay: EnvOverlay,
+    authority: Option<RequestAuthority>,
     result: oneshot::Sender<ToolInvokeResponse>,
 }
 

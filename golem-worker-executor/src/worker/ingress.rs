@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_common::model::caller::Caller;
+use golem_common::model::card::RequestAuthority;
 
 use golem_common::model::InvocationId;
 
@@ -454,6 +455,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<RequestAuthority>,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         if self.initial_worker_metadata.owner_kind == OwnerKind::OplogProcessor {
             return Err(WorkerExecutorError::invalid_request(
@@ -480,6 +482,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
                 InvocationAncestors::default(),
             )
             .await?;
@@ -499,6 +502,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<RequestAuthority>,
         ancestors: InvocationAncestors,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
         let accepted_index = self
@@ -639,6 +643,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             caller,
             scope_card,
             env_overlay,
+            authority,
         };
         if already_accepted {
             self.ensure_matching_invocation_payload(

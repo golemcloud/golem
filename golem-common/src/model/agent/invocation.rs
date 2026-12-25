@@ -93,6 +93,10 @@ pub enum AgentInvocation {
         caller: Caller,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
+        /// The authority of the request that starts the invocation. The recorded payload holds it,
+        /// because the tool can start after a restart. Without it no tool result is reused or
+        /// stored.
+        authority: Option<RequestAuthority>,
     },
     LoadSnapshot {
         idempotency_key: InvocationId,
@@ -153,6 +157,9 @@ pub enum AgentInvocationPayload {
         caller: Caller,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
+        /// The authority of the first request with this invocation ID. A later request with the
+        /// same ID can have another one.
+        authority: Option<RequestAuthority>,
     },
     LoadSnapshot {
         snapshot: RawSnapshotData,
@@ -263,6 +270,9 @@ pub enum StoredAgentInvocationPayload {
         caller: Caller,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
+        /// The authority of the first request with this invocation ID. A later request with the
+        /// same ID can have another one.
+        authority: Option<RequestAuthority>,
     },
     LoadSnapshot {
         snapshot: RawSnapshotData,
@@ -328,6 +338,7 @@ impl StoredAgentInvocationPayload {
                     caller,
                     scope_card,
                     env_overlay,
+                    authority,
                 },
                 Op::ExternalTool {
                     tool_name,
@@ -344,6 +355,7 @@ impl StoredAgentInvocationPayload {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             },
             (Self::LoadSnapshot { snapshot, caller }, Op::LoadSnapshot) => {
                 AgentInvocationPayload::LoadSnapshot { snapshot, caller }
@@ -490,6 +502,7 @@ impl AgentInvocationPayload {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             } => (
                 Op::ExternalTool {
                     tool_name,
@@ -504,6 +517,7 @@ impl AgentInvocationPayload {
                     caller,
                     scope_card,
                     env_overlay,
+                    authority,
                 },
             ),
             Self::LoadSnapshot { snapshot, caller } => {
@@ -1016,6 +1030,7 @@ impl AgentInvocation {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             } => Self::ExternalTool {
                 idempotency_key,
                 tool_name,
@@ -1030,6 +1045,7 @@ impl AgentInvocation {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             },
             AgentInvocationPayload::LoadSnapshot { snapshot, caller } => Self::LoadSnapshot {
                 idempotency_key,
@@ -1140,6 +1156,7 @@ impl AgentInvocation {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::ExternalTool {
@@ -1153,6 +1170,7 @@ impl AgentInvocation {
                     caller,
                     scope_card,
                     env_overlay,
+                    authority,
                 },
                 invocation_context,
                 ancestors,
@@ -1463,6 +1481,7 @@ mod request_equality_tests {
             caller: Caller::anonymous(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
         }
     }
 

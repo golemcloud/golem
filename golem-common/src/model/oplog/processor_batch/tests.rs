@@ -607,6 +607,7 @@ fn every_kind_of_invocation_loses_the_users_claims() {
             caller: sample_caller(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
         },
         StoredAgentInvocationPayload::LoadSnapshot {
             snapshot: RawSnapshotData {
@@ -1018,6 +1019,7 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
             caller: Caller::entry(account_principal()),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
         },
     ));
 
@@ -1127,6 +1129,7 @@ fn every_carrier_of_a_tool_activation_reaches_a_processor_without_its_pinned_ins
         caller: Caller::entry(account_principal()),
         scope_card: None,
         env_overlay: Default::default(),
+        authority: None,
     };
     let frame = |payload| OplogEntry::HostStreamFrame {
         timestamp: Timestamp::now_utc().rounded(),

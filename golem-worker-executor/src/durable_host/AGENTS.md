@@ -298,7 +298,7 @@ rather than replaced by a recorded result.
   export with its durable host calls replayed from the owner oplog, validates the claim, then
   releases the recorded terminal. Completed external effects are never performed again; the guest
   export itself does run again — unless the recorded terminal carries
-  `body_execution: Skipped` (admission rejected before the body ran), in which case
+  `body_execution: Skipped` (admission rejected before the body ran, or an earlier result reused), in which case
   `execute_recorded_skipped_tool_call` returns it without a body. Incomplete replay completes
   under the original `Start` index.
 - Trapped replay also rebuilds shared filesystem effects and partial stdout, then validates the

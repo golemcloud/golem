@@ -24,6 +24,30 @@ for explicit command metadata. Custom schema values need `#derive.golem_schema`.
 generates registration and typed clients; never edit `golem_tool_clients.mbt` or other generated
 files.
 
+## Reuse the results of a read-only command
+
+Declare a time-to-live (TTL) on a read-only command to let Golem reuse its result:
+
+```moonbit
+// The TTL is in nanoseconds.
+#derive.command(read_only=true, ttl="30000000000")
+pub fn Rates::exchange_rate(currency : String) -> String {
+  currency
+}
+```
+
+A later call on the same actor gets the stored result, and the command does not run again, when the
+input, the caller, the caller's permissions and the call's environment variables are the same. A
+change to the actor's files or permission cards drops the result, and so does a restart of the actor.
+
+- Golem trusts the declaration. Use a TTL only if a result of that age is correct, also when it comes
+  from the network or another actor.
+- Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, inputs or
+  results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
+- Middleware that wraps the function still runs on each call, unless it declares that a reused result
+  may skip it.
+- Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
+
 ## Prompt hints and environment defaults
 
 Put `#derive.prompt_hint("Use this command to report status.")` on a function method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Function subtree declarations cannot carry a hint. Omission differs from `#derive.prompt_hint("")`. This is discovery metadata, not MCP prompt serving.

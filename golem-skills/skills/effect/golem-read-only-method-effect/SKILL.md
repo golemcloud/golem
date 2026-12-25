@@ -52,7 +52,7 @@ export const CounterAgent = defineAgent({
 });
 ```
 
-> **Cache policy & per-caller caching.** `readOnly: true` uses the `until-write` policy (cached until the next mutating invocation on the actor). For finer control, pass an object: `readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos: <bigint> } }` (`no-cache` never caches but enforces side-effect-free rules; `{ ttlNanos }` caches for that duration). The cache is always keyed per caller (the full caller of the invocation), and every read-only handler can read `InvocationContext.InvocationContext` (see `golem-add-http-auth-effect`). An authenticated HTTP request gets a `Cache-Control: private` response. Reach for a regular (non-read-only) method whenever you need a side effect.
+> **Cache policy & per-caller caching.** `readOnly: true` uses the `until-write` policy (cached until the next mutating invocation on the actor). For finer control, pass an object: `readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos: <bigint> } }` (`no-cache` never caches but enforces side-effect-free rules; `{ ttlNanos }` caches for that duration). The cache is always keyed per caller (the full caller of the invocation and the permissions of its request), and every read-only handler can read `InvocationContext.InvocationContext` (see `golem-add-http-auth-effect`). An authenticated HTTP request gets a `Cache-Control: private` response. Reach for a regular (non-read-only) method whenever you need a side effect.
 
 ## What Works in a Read-Only Method
 

@@ -5451,6 +5451,7 @@ fn invocation_payloads_with_caller(
             caller: caller.clone(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
         },
         AgentInvocationPayload::ProcessOplogEntries {
             account_id: AccountId::new(),

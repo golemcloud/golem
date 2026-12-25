@@ -124,6 +124,7 @@ fn context_for(
                 elements: Vec::new(),
             },
         ),
+        caching: Arc::default(),
     }
 }
 

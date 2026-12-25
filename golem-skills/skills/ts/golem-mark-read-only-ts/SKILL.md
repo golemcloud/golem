@@ -45,7 +45,7 @@ export const CounterAgentImpl = CounterAgent.implement({
 ```
 
 > **Cache policy.** `readOnly: true` uses the `until-write` cache policy (the base-SDK default). For finer control, pass an object instead of the boolean:
-> `readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos: <bigint> } }` — `no-cache` never caches, `until-write` caches until a mutating (non-read-only) method runs, and `{ ttlNanos }` caches for that time-to-live. The cache is always keyed per caller (the full `ctx.caller`), so a read-only handler can read `ctx.caller` from its second argument and return a caller-specific view. Reach for a regular (non-read-only) method whenever you need a side effect.
+> `readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos: <bigint> } }` — `no-cache` never caches, `until-write` caches until a mutating (non-read-only) method runs, and `{ ttlNanos }` caches for that time-to-live. The cache is always keyed per caller (the full `ctx.caller` and the permissions of its request), so a read-only handler can read `ctx.caller` from its second argument and return a caller-specific view. Reach for a regular (non-read-only) method whenever you need a side effect.
 
 ## What Works in a Read-Only Method
 

@@ -74,7 +74,7 @@ Agent frameworks provide the agent loop: prompting, tool calling, memory, and or
 ### Vercel AI SDK, Workflow, and Sandbox
 
 - **Provides:** A model and tool-calling loop with UI hooks; `WorkflowAgent` adds durable execution and approvals for tools marked `"use step"`; Vercel Sandbox provides persistent Linux environments.
-- **Different on Golem:** A plain AI SDK loop is durable without step directives, and an interrupted Golem function call continues as the same call. Functions work on the actor's filesystem under its permissions, and function middleware runs on every call.
+- **Different on Golem:** A plain AI SDK loop is durable without step directives, and an interrupted Golem function call continues as the same call. Functions work on the actor's filesystem under its permissions, and function middleware runs on every call unless its author opts out for reused results.
 - **Choose Vercel, or combine, when:** you want the Vercel stack's application integration or Linux sandboxes. To combine, run the AI SDK's loop inside a Golem actor.
 
 ### LangChain and LangGraph

@@ -1173,6 +1173,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
             "worker_read_only_cache",
         );
+        let tool_results = tool_result_cache::ToolResultCache::new(read_only_cache_cfg);
 
         let current_component = Arc::new(arc_swap::ArcSwapOption::from(initial_component.clone()));
 
@@ -1308,6 +1309,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             memory_limit_interrupt_queued: AtomicBool::new(false),
             current_component,
             read_only_cache,
+            tool_results,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
             agent_work_window: Arc::default(),
             held_invocations: Arc::default(),

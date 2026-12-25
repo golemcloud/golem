@@ -140,6 +140,7 @@ impl Cards {
 #[derive(Clone)]
 pub struct EmulatedRegistryService {
     cards: Arc<Mutex<Cards>>,
+    card_reads: Arc<tokio::sync::RwLock<()>>,
     invalidations: InvalidationSubscribers,
     port: u16,
     _server: Arc<AbortOnDropHandle<()>>,
@@ -151,9 +152,14 @@ impl EmulatedRegistryService {
         let port = listener.local_addr()?.port();
         let cards = Arc::new(Mutex::new(Cards::default()));
         let invalidations = Arc::new(Mutex::new(Vec::new()));
-        let service = RegistryServiceServer::new(Handler(cards.clone(), invalidations.clone()))
-            .accept_compressed(CompressionEncoding::Gzip)
-            .send_compressed(CompressionEncoding::Gzip);
+        let card_reads = Arc::new(tokio::sync::RwLock::new(()));
+        let service = RegistryServiceServer::new(Handler(
+            cards.clone(),
+            invalidations.clone(),
+            card_reads.clone(),
+        ))
+        .accept_compressed(CompressionEncoding::Gzip)
+        .send_compressed(CompressionEncoding::Gzip);
         let server = tokio::spawn(async move {
             if let Err(error) = tonic::transport::Server::builder()
                 .add_service(service)
@@ -165,6 +171,7 @@ impl EmulatedRegistryService {
         });
         Ok(Self {
             cards,
+            card_reads,
             invalidations,
             port,
             _server: Arc::new(AbortOnDropHandle::new(server)),
@@ -189,6 +196,11 @@ impl EmulatedRegistryService {
 
     pub fn check_requests(&self) -> Vec<Vec<CardId>> {
         self.cards.lock().unwrap().check_requests.clone()
+    }
+
+    /// Leaves every read of cards without an answer until the guard is dropped.
+    pub async fn hold_card_reads(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.card_reads.clone().write_owned().await
     }
 
     pub fn invalidation_subscriber_count(&self) -> usize {
@@ -228,7 +240,11 @@ impl EmulatedRegistryService {
     }
 }
 
-struct Handler(Arc<Mutex<Cards>>, InvalidationSubscribers);
+struct Handler(
+    Arc<Mutex<Cards>>,
+    InvalidationSubscribers,
+    Arc<tokio::sync::RwLock<()>>,
+);
 
 fn card_not_found(card_id: CardId) -> registry_service_error::Error {
     registry_service_error::Error::NotFound(ErrorBody {
@@ -260,15 +276,7 @@ impl Handler {
         &self,
         request: BatchGetCardsRequest,
     ) -> Result<BatchGetCardsSuccessResponse, registry_service_error::Error> {
-        let mut cards = self.0.lock().unwrap();
-        cards.check_requests.push(
-            request
-                .card_ids
-                .iter()
-                .cloned()
-                .map(|id| CardId(id.into()))
-                .collect(),
-        );
+        let cards = self.0.lock().unwrap();
         let found = request
             .card_ids
             .into_iter()
@@ -376,7 +384,17 @@ registry_service! {
             &self,
             request: Request<BatchGetCardsRequest>,
         ) -> Result<Response<BatchGetCardsResponse>, Status> {
-            let result = match self.batch_get_cards(request.into_inner()) {
+            let request = request.into_inner();
+            self.0.lock().unwrap().check_requests.push(
+                request
+                    .card_ids
+                    .iter()
+                    .cloned()
+                    .map(|id| CardId(id.into()))
+                    .collect(),
+            );
+            let _answered = self.2.read().await;
+            let result = match self.batch_get_cards(request) {
                 Ok(success) => batch_get_cards_response::Result::Success(success),
                 Err(error) => batch_get_cards_response::Result::Error(registry_error(error)),
             };
