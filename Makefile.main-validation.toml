@@ -388,7 +388,7 @@ writefile ${MAIN_VALIDATION_REPORT_DIR}/recovery.status ${code}
 
 [tasks.main-validation-cli-tests]
 private = true
-env = { MAIN_VALIDATION_TASKS = "agents agents-guest-bridge agents-guest-bridge-sources agents-streaming bridge bridge-rust deploy deploy-runtime core", MAIN_VALIDATION_REQUIRES = "main-validation-fixtures build-cli-test-bins prepare-sdk-ts prepare-sdk-effect prepare-sdk-scala prepare-sdk-moonbit prepare-sdk-go", GOLEM_TEST_PORT_OFFSET = "20000" }
+env = { MAIN_VALIDATION_TASKS = "agents agents-guest-bridge agents-guest-bridge-sources agents-streaming bridge bridge-rust deploy deploy-runtime websocket-conformance core", MAIN_VALIDATION_REQUIRES = "main-validation-fixtures build-cli-test-bins prepare-sdk-ts prepare-sdk-effect prepare-sdk-scala prepare-sdk-moonbit prepare-sdk-go", GOLEM_TEST_PORT_OFFSET = "20000" }
 script_runner = "@duckscript"
 script = '''
 cm_run_task main-validation-admit

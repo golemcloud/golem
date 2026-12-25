@@ -1,0 +1,56 @@
+name: WebSocket Conformance
+
+# Runs all Autobahn cases against a deployed `webSocket` route. Main validation runs the shorter
+# protocol cases (1-7) on its selected commits; the cases here also cover limits and performance.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  WASM_RQUICKJS_VERSION: "0.5.8"
+  WASI_SDK_VERSION: "25"
+  WASI_SDK_PATH: /opt/wasi-sdk
+
+jobs:
+  autobahn:
+    name: Autobahn (all cases)
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-shared-key: "websocket-conformance"
+          cache-save-if: "true"
+          rust-targets: "wasm32-wasip1 wasm32-wasip2"
+          install-cargo-binstall: "true"
+      - uses: ./.github/actions/setup-js-wasm-tools
+        with:
+          node-version: "24"
+          wasi-sdk-version: ${{ env.WASI_SDK_VERSION }}
+          wasi-sdk-path: ${{ env.WASI_SDK_PATH }}
+          wasm-rquickjs-version: ${{ env.WASM_RQUICKJS_VERSION }}
+          install-cargo-component: "true"
+      - uses: ./.github/actions/setup-sdk-toolchains
+      - name: Install Cargo tools
+        run: cargo binstall --no-confirm --force --locked cargo-test-r@2.2.15 wasm-tools@1.248.0
+      - name: Build the golem binaries
+        run: |
+          cargo make --profile ci ensure-builtin-artifacts
+          cargo make --profile ci build-cli-test-bins
+      - name: Run all Autobahn cases
+        env:
+          GOLEM_AUTOBAHN_CASES: "*"
+        run: cargo make --profile ci cli-integration-tests-websocket-conformance
