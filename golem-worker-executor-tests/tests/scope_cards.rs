@@ -63,13 +63,13 @@ use golem_common::model::oplog::{
     HostResponseKVGet, HostResponseKVGetMany, HostResponseKVKeys, HostResponseKVUnit,
     HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
     HostResponseP3SocketsTcpConnect, HostResponsePermissionCheck, HostResponseSecretRevealed,
-    OplogEntry, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
+    OplogEntry, OplogIndex, PublicAgentInvocation, PublicAgentInvocationResult, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicQueuedCardEvent, PublicSnapshotData,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
-    AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef,
-    PromiseId,
+    AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId,
+    PendingCardEventRef, PromiseId,
 };
 use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
 use golem_common::schema::{
@@ -449,6 +449,22 @@ impl ScopeCardAuthority {
 
     fn create_card_count(&self) -> usize {
         self.create_card_count.load(Ordering::SeqCst)
+    }
+
+    /// The invocation that derived or installed each concrete runtime card.
+    fn runtime_card_invocations(&self) -> HashMap<CardId, InvocationId> {
+        self.additional_cards
+            .read()
+            .expect("additional-card lock poisoned")
+            .iter()
+            .filter_map(|(card_id, card)| match card {
+                StoredCard::Concrete(Card {
+                    managed_by: Some(CardManagedBy::RuntimeDerived(provenance)),
+                    ..
+                }) => Some((*card_id, provenance.invocation_key)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The number of distinct cards that the card service holds besides the root card.
@@ -1723,6 +1739,293 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         "the callee must revoke the expired root of the hidden scope card"
     );
     executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// Waits until the first invocation of `method` on `worker` settled, and returns its ID.
+async fn await_method_settled(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    method: &str,
+) -> anyhow::Result<InvocationId> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        format!("the settlement of {method}"),
+        async || {
+            let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            let invocation =
+                oplog
+                    .method_starts(method)
+                    .first()
+                    .and_then(|start| match &start.entry {
+                        PublicOplogEntry::AgentInvocationStarted(started) => {
+                            match &started.invocation {
+                                PublicAgentInvocation::AgentMethodInvocation(call) => {
+                                    Some(call.invocation_id)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    });
+            let settled = invocation.filter(|invocation| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                        if settled.invocation_id == *invocation)
+                })
+            });
+            Ok(settled.ok_or_else(|| "not settled".to_string()))
+        },
+    )
+    .await
+}
+
+/// Alice's invocation of an agent that is not serial leaves a task that waits on in-guest state,
+/// and settles. Bob's invocation gets a lent scope card, wakes the task and keeps running. The task
+/// still belongs to Alice's invocation (1.2 Rules 8 and 18), whose cards ended with it (5.3 Rule
+/// 28), so it has the agent's own authority: it neither sees nor uses Bob's card, also not through
+/// Bob's handle in the shared agent value. Bob uses the card before and after. A real restart
+/// replays what the task saw.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation_that_wakes_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let lent_env = vec![("LENT_ENV".to_string(), "lent".to_string())];
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("SharedScopeAgent")
+        .with_env("SharedScopeAgent", lent_env.clone())
+        .with_env("ScopeCardAgent", lent_env)
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&["env(?env/*/*) @ * : read : LENT_ENV"]),
+        )
+        .grant("SharedScopeAgent", scope_card_initial_permissions())
+        .grant(
+            "SharedScopeAgent",
+            parse_grants(&["agent(?env/*/*) @ * : * : *"]),
+        )
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "late-task-caller");
+    let witness_name = "late-task-witness";
+    let witness = agent_key!("ScopeCardAgent", witness_name);
+    let target_name = "late-task-target";
+    let target = agent_key!("SharedScopeAgent", target_name);
+    start_card_agent(&executor, &authority, &component, &caller).await?;
+    executor.start_agent(&component.id, witness).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "leave_scope_user",
+            data_value!(witness_name),
+        )
+        .await?;
+    await_method_settled(&executor, &target_worker, "leave_scope_user").await?;
+    let (waker_checks, task_checks) = executor
+        .invoke_and_await_typed::<(Vec<(String, bool)>, Vec<(String, bool)>)>(
+            &component,
+            &caller,
+            "lend_env_scope_to_waker",
+            data_value!(target_name, witness_name, TEST_ENVIRONMENT_OWNER),
+        )
+        .await?;
+
+    let named = |checks: &[&str]| {
+        checks
+            .iter()
+            .map(|check| (check.to_string(), true))
+            .collect::<Vec<_>>()
+    };
+    let isolated = named(&[
+        "the wallet lists no lent card",
+        "the lent grant does not authorize",
+        "lending the held card is denied",
+        "deriving from the held card is not permitted",
+    ]);
+    assert_eq!(
+        waker_checks,
+        named(&[
+            "the wallet lists the lent card",
+            "the lent grant authorizes",
+            "lending the lent card is permitted",
+        ]),
+        "Bob's own invocation uses its card"
+    );
+    assert_eq!(task_checks, isolated, "Alice's task used Bob's card");
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed_checks = executor
+        .invoke_and_await_typed::<Vec<(String, bool)>>(
+            &component,
+            &target,
+            "scope_user_checks",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(replayed_checks, isolated, "the replay decides the same");
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// A task of Alice's settled invocation derives a card and installs another in a second agent,
+/// while Bob's invocation, which woke it, runs. Both cards name Alice's invocation, which the task
+/// belongs to (1.2 Rules 8 and 18), and Bob's own card names Bob's. A real restart replays the
+/// same cards and creates none.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_derives_and_installs_cards_under_its_own_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor =
+        moonbit::start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .grant("SharedScopeAgent", scope_card_initial_permissions())
+        .grant(
+            "SharedScopeAgent",
+            parse_grants(&[
+                "card(*) @ * : install : *",
+                "env(*/*/*/*/*) @ * : read : LENT_ENV",
+            ]),
+        )
+        .store()
+        .await?;
+    let deriver = agent_key!("SharedScopeAgent", "late-deriver");
+    let recipient = agent_key!("ScopeCardAgent", "late-install-recipient");
+    let (_, deriver_worker) = start_card_agent(&executor, &authority, &component, &deriver).await?;
+    let recipient_worker = executor.start_agent(&component.id, recipient).await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &deriver,
+            "leave_card_deriver",
+            data_value!(recipient_worker.agent_id),
+        )
+        .await?;
+    let alice = await_method_settled(&executor, &deriver_worker, "leave_card_deriver").await?;
+    let (late_card, bobs_card) = executor
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
+            &component,
+            &deriver,
+            "wake_card_deriver",
+            data_value!(),
+        )
+        .await?;
+    let bob = await_method_settled(&executor, &deriver_worker, "wake_card_deriver").await?;
+
+    let mut invocations = authority.runtime_card_invocations();
+    assert_eq!(invocations.remove(&CardId(late_card.uuid)), Some(alice));
+    assert_eq!(invocations.remove(&CardId(bobs_card.uuid)), Some(bob));
+    assert_eq!(
+        invocations.into_values().collect::<Vec<_>>(),
+        vec![alice],
+        "the one other card is the child that the task installed"
+    );
+
+    let created = authority.create_card_count();
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed = executor
+        .invoke_and_await_typed::<Option<SchemaCardId>>(
+            &component,
+            &deriver,
+            "late_derived_card",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(replayed, Some(late_card));
+    assert_eq!(
+        authority.create_card_count(),
+        created,
+        "the replay creates no card"
+    );
+    executor.check_oplog_is_queryable(&deriver_worker).await?;
+    Ok(())
+}
+
+/// A task of Alice's settled invocation derives a scope card and tries to lend it, while Bob's
+/// invocation, which woke it, runs. A scope card is valid only during the invocation that derived
+/// it, and the task's invocation ended, so the lend is denied, also while Bob's invocation may
+/// lend a card that it derives. A real restart replays the denial.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_cannot_lend_as_the_invocation_that_wakes_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .grant("SharedScopeAgent", scope_card_initial_permissions())
+        .store()
+        .await?;
+    let lender = agent_key!("SharedScopeAgent", "late-lender");
+    let witness_name = "late-lend-witness";
+    let (_, lender_worker) = start_card_agent(&executor, &authority, &component, &lender).await?;
+    executor
+        .start_agent(&component.id, agent_key!("ScopeCardAgent", witness_name))
+        .await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &lender,
+            "leave_scope_lender",
+            data_value!(witness_name),
+        )
+        .await?;
+    await_method_settled(&executor, &lender_worker, "leave_scope_lender").await?;
+    let (late, own) = executor
+        .invoke_and_await_typed::<(bool, bool)>(
+            &component,
+            &lender,
+            "wake_scope_lender",
+            data_value!(witness_name),
+        )
+        .await?;
+    assert!(own, "Bob's invocation lends the card that it derived");
+    assert!(!late, "Alice's task lent a card as Bob's invocation");
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed = executor
+        .invoke_and_await_typed::<Option<bool>>(
+            &component,
+            &lender,
+            "late_lend_permitted",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(replayed, Some(false));
+    executor.check_oplog_is_queryable(&lender_worker).await?;
     Ok(())
 }
 

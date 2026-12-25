@@ -192,7 +192,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_wallet::HostWithStore<U>
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<Vec<permissions_types::WalletCard>> {
         let invocation_key = with_import_access(accessor, |mut access| {
-            access.get().state.get_current_idempotency_key()
+            access.get().state.originating_invocation_id()
         });
         let invocation_id = access_invocation_id(accessor, accessor.getter())?;
         let (cards, scope_card, delivery) =
@@ -349,7 +349,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_wallet::HostWithStore<U>
                     ctx.attribution
                         .resolve()
                         .and_then(|key| key.invocation_id()),
-                    ctx.state.get_current_idempotency_key(),
+                    ctx.state.originating_invocation_id(),
                     ctx.owned_agent_id.clone(),
                 )
             });

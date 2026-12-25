@@ -10,7 +10,7 @@ use golem_rust::{
     agent_definition, agent_implementation, await_promise, create_promise, decode_schema_value,
     encode_schema_value,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -696,6 +696,16 @@ pub trait ScopeCardAgent {
     /// Lends a scope card derived from this agent's initial card to the `SharedScopeAgent`
     /// `target`'s `hold_lent_scope`, and returns when that method returns.
     async fn lend_scope_to_shared(&self, target: String, witness: String, release: PromiseId);
+
+    /// Lends a scope card that grants only the read of [`LENT_ENV`] by the agents of the
+    /// environment `env_owner` to the `SharedScopeAgent` `target`'s `wake_scope_user`, and
+    /// returns what that method returns.
+    async fn lend_env_scope_to_waker(
+        &self,
+        target: String,
+        witness: String,
+        env_owner: String,
+    ) -> (Vec<(String, bool)>, Vec<(String, bool)>);
 }
 
 /// The cards that `keep_derived_cards` keeps across invocations.
@@ -1376,6 +1386,22 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             .await
     }
 
+    async fn lend_env_scope_to_waker(
+        &self,
+        target: String,
+        witness: String,
+        env_owner: String,
+    ) -> (HandleChecks, HandleChecks) {
+        let parent = parent_card().await;
+        let scope_card = derive_env_scope_card(&parent, &env_owner).await;
+        let root_card_id = raw::id(&raw::template().await).await;
+        SharedScopeAgentClient::upsert(target)
+            .await
+            .with_scope_card(&scope_card)
+            .wake_scope_user(witness, root_card_id)
+            .await
+    }
+
     async fn typed_card_scenario(
         &self,
         caller_agent_id: AgentId,
@@ -1630,26 +1656,12 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         env_owner: String,
     ) -> (Option<CardId>, Option<String>, bool, CardId) {
         let parent = parent_card().await;
-        let template_grant = parent
-            .inspect()
-            .await
-            .expect("failed to inspect parent card")
-            .lower_positive
-            .into_iter()
-            .find(|grant| grant.class == "env" && grant.resource_id == LENT_ENV)
-            .expect("parent card does not grant the lent environment variable");
+        let template_grant = lent_env_grant(&parent).await;
         let slot_grant_is_invalid = matches!(
-            permissions::derive_scope(&[(&parent).into()], &lower_positive(template_grant.clone()))
-                .await,
+            permissions::derive_scope(&[(&parent).into()], &lower_positive(template_grant)).await,
             Err(PermissionError::InvalidPattern(_))
         );
-        let grant = PatternGrant {
-            owner: format!("{env_owner}/*/*"),
-            ..template_grant
-        };
-        let scope_card = permissions::derive_scope(&[(&parent).into()], &lower_positive(grant))
-            .await
-            .expect("scope-card derivation failed");
+        let scope_card = derive_env_scope_card(&parent, &env_owner).await;
         let root_card_id = raw::id(&raw::template().await).await;
         let (listed, value) = if sealed {
             SealedScopeAgentClient::upsert(target)
@@ -2051,6 +2063,30 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
 /// read of through a scope card.
 const LENT_ENV: &str = "LENT_ENV";
 
+/// The grant of the read of [`LENT_ENV`] on `parent`.
+async fn lent_env_grant(parent: &PolymorphicPermissionCard) -> PatternGrant {
+    parent
+        .inspect()
+        .await
+        .expect("failed to inspect parent card")
+        .lower_positive
+        .into_iter()
+        .find(|grant| grant.class == "env" && grant.resource_id == LENT_ENV)
+        .expect("parent card does not grant the lent environment variable")
+}
+
+/// Derives a scope card from `parent` that grants only the read of [`LENT_ENV`] by the agents of
+/// the environment `env_owner`.
+async fn derive_env_scope_card(parent: &PolymorphicPermissionCard, env_owner: &str) -> ScopeCard {
+    let grant = PatternGrant {
+        owner: format!("{env_owner}/*/*"),
+        ..lent_env_grant(parent).await
+    };
+    permissions::derive_scope(&[parent.into()], &lower_positive(grant))
+        .await
+        .expect("scope-card derivation failed")
+}
+
 /// Reads the environment through the host on every call; the std
 /// environment is read once and cached by the guest.
 async fn lent_scope_observation(root_card_id: &CardId) -> (Option<CardId>, Option<String>) {
@@ -2161,13 +2197,95 @@ pub trait SharedScopeAgent {
         Vec<Vec<(String, bool)>>,
         Vec<(String, bool)>,
     );
+
+    /// Spawns a task and returns at once. The task waits on a local channel that only
+    /// `wake_scope_user` completes, so this invocation settles. Once woken, the task tries to
+    /// use the scope card lent to the invocation that woke it: it looks for the card, which an
+    /// agent with the initial card `root_card_id` lent, in its wallet, reads [`LENT_ENV`], and
+    /// uses the kept handle towards the `ScopeCardAgent` `witness` and as a derivation parent.
+    async fn leave_scope_user(&self, witness: String);
+
+    /// Keeps the handle of the scope card lent to this invocation in the agent value, wakes the
+    /// task of `leave_scope_user` and waits until it ran. Returns the named checks of this
+    /// invocation's own use of the card, which it makes after the task ran, and those of the
+    /// task.
+    async fn wake_scope_user(
+        &self,
+        witness: String,
+        root_card_id: CardId,
+    ) -> (Vec<(String, bool)>, Vec<(String, bool)>);
+
+    /// The checks of the task of `leave_scope_user`.
+    fn scope_user_checks(&self) -> Vec<(String, bool)>;
+
+    /// Spawns a task and returns at once. The task waits on a local channel that only
+    /// `wake_card_deriver` completes, so this invocation settles. Once woken, the task derives a
+    /// concrete card from this agent's initial card, and derives a template card from it and
+    /// installs that in the agent `target_agent_id`.
+    async fn leave_card_deriver(&self, target_agent_id: AgentId);
+
+    /// Wakes the task of `leave_card_deriver`, waits until it ran, and derives a concrete card
+    /// itself. Returns the concrete cards that the task and this invocation derived.
+    async fn wake_card_deriver(&self) -> (CardId, CardId);
+
+    /// The concrete card that the task of `leave_card_deriver` derived.
+    fn late_derived_card(&self) -> Option<CardId>;
+
+    /// Spawns a task and returns at once. The task waits on a local channel that only
+    /// `wake_scope_lender` completes, so this invocation settles. Once woken, the task derives a
+    /// scope card from this agent's initial card and tries to lend it to the `ScopeCardAgent`
+    /// `witness`.
+    async fn leave_scope_lender(&self, witness: String);
+
+    /// Wakes the task of `leave_scope_lender`, waits until it ran, and does the same itself.
+    /// Returns whether the lend of the task and that of this invocation were permitted.
+    async fn wake_scope_lender(&self, witness: String) -> (bool, bool);
+
+    /// Whether the lend of the task of `leave_scope_lender` was permitted.
+    fn late_lend_permitted(&self) -> Option<bool>;
 }
 
 pub struct SharedScopeAgentImpl {
-    held: RefCell<Option<Rc<raw::Card>>>,
+    held: Rc<RefCell<Option<Rc<raw::Card>>>>,
     holder_checks: Rc<RefCell<HandleChecks>>,
     other_checks: RefCell<Vec<HandleChecks>>,
     after_return_checks: Rc<RefCell<HandleChecks>>,
+    /// Wakes the task of `leave_scope_user` with the initial card of the lender.
+    wake_scope_user: RefCell<Option<futures::channel::oneshot::Sender<CardId>>>,
+    scope_user_checks: Rc<RefCell<HandleChecks>>,
+    scope_user_done: ReturnGate,
+    /// Wakes the task of `leave_card_deriver` or of `leave_scope_lender`.
+    wake_card_work: RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+    card_work_done: ReturnGate,
+    late_derived_card: Rc<RefCell<Option<CardId>>>,
+    late_lend_permitted: Rc<Cell<Option<bool>>>,
+}
+
+impl SharedScopeAgentImpl {
+    /// The channel that `run_card_work` completes.
+    fn card_work_woken(&self) -> futures::channel::oneshot::Receiver<()> {
+        let (wake, woken) = futures::channel::oneshot::channel();
+        *self.wake_card_work.borrow_mut() = Some(wake);
+        woken
+    }
+
+    /// Wakes the task that waits on `card_work_woken`, and waits until it ran.
+    async fn run_card_work(&self) {
+        self.wake_card_work
+            .borrow_mut()
+            .take()
+            .expect("no task waits")
+            .send(())
+            .expect("the task waits");
+        self.card_work_done.opened().await;
+    }
+}
+
+/// Whether a scope card that the running code derives from the agent's initial card can be lent to
+/// `witness`.
+async fn own_scope_card_is_lendable(witness: &str) -> bool {
+    let own = raw::derive_scope_card().await;
+    lend_to_witness(witness, &own).await.is_ok()
 }
 
 /// Whether lending `card` to `witness` and deriving from `card` are both refused.
@@ -2194,10 +2312,17 @@ async fn handle_refused(witness: &str, card: &raw::Card) -> HandleChecks {
 impl SharedScopeAgent for SharedScopeAgentImpl {
     fn new(_name: String) -> Self {
         Self {
-            held: RefCell::default(),
+            held: Rc::default(),
             holder_checks: Rc::default(),
             other_checks: RefCell::default(),
             after_return_checks: Rc::default(),
+            wake_scope_user: RefCell::default(),
+            scope_user_checks: Rc::default(),
+            scope_user_done: ReturnGate::default(),
+            wake_card_work: RefCell::default(),
+            card_work_done: ReturnGate::default(),
+            late_derived_card: Rc::default(),
+            late_lend_permitted: Rc::default(),
         }
     }
 
@@ -2282,6 +2407,149 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
             self.other_checks.borrow().clone(),
             self.after_return_checks.borrow().clone(),
         )
+    }
+
+    async fn leave_scope_user(&self, witness: String) {
+        let (wake, woken) = futures::channel::oneshot::channel::<CardId>();
+        *self.wake_scope_user.borrow_mut() = Some(wake);
+        let held = self.held.clone();
+        let kept_checks = self.scope_user_checks.clone();
+        let done = self.scope_user_done.clone();
+        spawn_local(async move {
+            let Ok(root_card_id) = woken.await else {
+                return;
+            };
+            let (listed, value) = lent_scope_observation(&root_card_id).await;
+            let mut checks = vec![
+                (
+                    "the wallet lists no lent card".to_string(),
+                    listed.is_none(),
+                ),
+                (
+                    "the lent grant does not authorize".to_string(),
+                    value.is_none(),
+                ),
+            ];
+            let held = held
+                .borrow()
+                .clone()
+                .expect("no lent scope-card handle is held");
+            checks.extend(handle_refused(&witness, &held).await);
+            *kept_checks.borrow_mut() = checks;
+            done.open();
+        });
+    }
+
+    async fn wake_scope_user(
+        &self,
+        witness: String,
+        root_card_id: CardId,
+    ) -> (HandleChecks, HandleChecks) {
+        let lent = Rc::new(
+            raw::labelled_wallet()
+                .await
+                .into_iter()
+                .find_map(|(kind, card)| (kind == "scope").then_some(card))
+                .expect("the lent scope card is not listed"),
+        );
+        *self.held.borrow_mut() = Some(lent.clone());
+        self.wake_scope_user
+            .borrow_mut()
+            .take()
+            .expect("no task waits")
+            .send(root_card_id.clone())
+            .expect("the task waits");
+        self.scope_user_done.opened().await;
+        let (listed, value) = lent_scope_observation(&root_card_id).await;
+        let own_checks = vec![
+            (
+                "the wallet lists the lent card".to_string(),
+                listed.is_some(),
+            ),
+            ("the lent grant authorizes".to_string(), value.is_some()),
+            (
+                "lending the lent card is permitted".to_string(),
+                lend_to_witness(&witness, &lent).await.is_ok(),
+            ),
+        ];
+        (own_checks, self.scope_user_checks.borrow().clone())
+    }
+
+    fn scope_user_checks(&self) -> HandleChecks {
+        self.scope_user_checks.borrow().clone()
+    }
+
+    async fn leave_card_deriver(&self, target_agent_id: AgentId) {
+        let woken = self.card_work_woken();
+        let derived_card = self.late_derived_card.clone();
+        let done = self.card_work_done.clone();
+        spawn_local(async move {
+            if woken.await.is_err() {
+                return;
+            }
+            let parent = raw::template().await;
+            let concrete = raw::derive_child(&parent).await;
+            let grant = raw::PatternGrant {
+                class: "env".to_string(),
+                owner: "?agent".to_string(),
+                recipient: "*".to_string(),
+                verb: "read".to_string(),
+                resource_id: LENT_ENV.to_string(),
+            };
+            let template = raw::derive::derive(
+                &parent,
+                vec![grant],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("template derivation failed");
+            let raw::types::PersistentCard::Template(template) = template else {
+                panic!("persistent slots must select a template");
+            };
+            raw::install(template, target_agent_id)
+                .await
+                .expect("template installation failed");
+            *derived_card.borrow_mut() = Some(raw::id(&concrete).await);
+            done.open();
+        });
+    }
+
+    async fn wake_card_deriver(&self) -> (CardId, CardId) {
+        self.run_card_work().await;
+        let own = raw::derive_child(&raw::template().await).await;
+        let late = self.late_derived_card().expect("the task derived a card");
+        (late, raw::id(&own).await)
+    }
+
+    fn late_derived_card(&self) -> Option<CardId> {
+        self.late_derived_card.borrow().clone()
+    }
+
+    async fn leave_scope_lender(&self, witness: String) {
+        let woken = self.card_work_woken();
+        let permitted = self.late_lend_permitted.clone();
+        let done = self.card_work_done.clone();
+        spawn_local(async move {
+            if woken.await.is_err() {
+                return;
+            }
+            permitted.set(Some(own_scope_card_is_lendable(&witness).await));
+            done.open();
+        });
+    }
+
+    async fn wake_scope_lender(&self, witness: String) -> (bool, bool) {
+        self.run_card_work().await;
+        let own = own_scope_card_is_lendable(&witness).await;
+        let late = self.late_lend_permitted().expect("the task tried to lend");
+        (late, own)
+    }
+
+    fn late_lend_permitted(&self) -> Option<bool> {
+        self.late_lend_permitted.get()
     }
 }
 

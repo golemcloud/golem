@@ -333,7 +333,7 @@ fn rpc_call_request<Ctx: WorkerCtx>(
         &prepared.method_name,
     );
     let streaming_origin = if prepared.is_streaming() {
-        let parent_key = ctx.state.get_current_idempotency_key().ok_or_else(|| {
+        let parent_key = ctx.state.originating_invocation_id().ok_or_else(|| {
             anyhow::anyhow!("durable streaming RPC requires a caller invocation key")
         })?;
         Some(current_streaming_origin(ctx, parent_key))

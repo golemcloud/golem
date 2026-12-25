@@ -392,10 +392,16 @@ pub trait SharedTally {
     /// channel that only `wake_waiters` completes. Once woken, it does `action`: `set-policy`
     /// sets the named retry policy `woken`, `custom` runs a root custom durable invocation,
     /// `http` sends a `POST` with a guest-written body to `url`, `print` writes the line
-    /// `woken line` to stdout and completes the channels of `wake_until_woken_line`, and
-    /// `print-later` waits one second on a timer and then writes the line `late woken line` to
-    /// stdout. Then it adds 1 and commits the oplog.
+    /// `woken line` to stdout, `print-later` waits one second on a timer and then writes the
+    /// line `late woken line` to stdout, and `read-cancel` keeps in the probe reports whether
+    /// the host says that its invocation is asked to cancel, and whether the cancel future
+    /// completes within 200 milliseconds. Then it completes the channels of the methods that
+    /// wait for woken work, adds 1 and commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
+
+    /// `leave_worker` as a read-only method.
+    #[read_only]
+    async fn read_and_leave_worker(&self, action: String, url: String) -> String;
 
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
     /// many it completed.
@@ -405,6 +411,16 @@ pub trait SharedTally {
     /// returns how many it woke only after a woken `print` work of `leave_worker` wrote its line,
     /// so that line is written while this invocation runs.
     async fn wake_until_woken_line(&self) -> u64;
+
+    /// Wakes the waiters as `wake_waiters` does, as a read-only method, and returns how many it
+    /// woke only after a woken work of `leave_worker` did its action.
+    #[read_only]
+    async fn read_until_woken_work(&self) -> u64;
+
+    /// Waits for the cancel request of this invocation, wakes the waiters as `wake_waiters`
+    /// does, and returns how many it woke only after a woken work of `leave_worker` did its
+    /// action.
+    async fn wake_after_cancel(&self, ctx: InvocationContext) -> u64;
 
     /// Waits on a local channel that only `wake_waiters` completes, so until then the invocation
     /// waits on in-guest state alone, then adds `amount` and returns the new total.
@@ -543,7 +559,7 @@ struct SharedTallyImpl {
     additions: Rc<RefCell<Vec<u64>>>,
     spins: Rc<Cell<u64>>,
     waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
-    woken_line_waiters: Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>,
+    woken_work_waiters: Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>,
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
     probe_reports: Rc<RefCell<Vec<String>>>,
@@ -566,6 +582,20 @@ impl SharedTallyImpl {
             Principal::from(caller.original),
             Principal::from(caller.immediate)
         )
+    }
+
+    /// Completes the channels of the waiting background work and waits until a woken work of
+    /// `leave_worker` did its action. Returns how many channels it completed.
+    async fn wake_and_await_woken_work(&self) -> u64 {
+        let (done, woken_work) = futures::channel::oneshot::channel::<()>();
+        self.woken_work_waiters.borrow_mut().push(done);
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        let count = waiters.len() as u64;
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+        let _ = woken_work.await;
+        count
     }
 
     /// Calls `caller_summary` on `InvocationContextProbe(probe)` and keeps what it saw.
@@ -605,7 +635,7 @@ impl SharedTally for SharedTallyImpl {
             additions: Rc::default(),
             spins: Rc::default(),
             waiters: RefCell::default(),
-            woken_line_waiters: Rc::default(),
+            woken_work_waiters: Rc::default(),
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
             probe_reports: Rc::default(),
@@ -2764,7 +2794,8 @@ impl SharedTally for SharedTallyImpl {
         self.waiters.borrow_mut().push(wake);
         let total = self.total.clone();
         let additions = self.additions.clone();
-        let woken_line_waiters = self.woken_line_waiters.clone();
+        let woken_work_waiters = self.woken_work_waiters.clone();
+        let probe_reports = self.probe_reports.clone();
         spawn_local(async move {
             let _ = woken.await;
             match action.as_str() {
@@ -2800,17 +2831,30 @@ impl SharedTally for SharedTallyImpl {
                         .await
                         .expect("the response body is read");
                 }
-                "print" => {
-                    println!("woken line");
-                    for waiter in std::mem::take(&mut *woken_line_waiters.borrow_mut()) {
-                        let _ = waiter.send(());
-                    }
-                }
+                "print" => println!("woken line"),
                 "print-later" => {
                     golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000_000_000).await;
                     println!("late woken line");
                 }
+                "read-cancel" => {
+                    let requested = invocation_context::is_cancel_requested();
+                    let cancel =
+                        std::pin::pin!(invocation_context::cancel_requested().into_future());
+                    let timeout = std::pin::pin!(
+                        golem_rust::wasip3::clocks::monotonic_clock::wait_for(200_000_000)
+                    );
+                    let delivered = matches!(
+                        futures::future::select(cancel, timeout).await,
+                        futures::future::Either::Left(_)
+                    );
+                    probe_reports
+                        .borrow_mut()
+                        .push(format!("requested={requested} delivered={delivered}"));
+                }
                 other => panic!("unknown action {other}"),
+            }
+            for waiter in std::mem::take(&mut *woken_work_waiters.borrow_mut()) {
+                let _ = waiter.send(());
             }
             Self::add(&total, &additions, 1);
             golem_rust::oplog_commit(1).await;
@@ -2829,11 +2873,20 @@ impl SharedTally for SharedTallyImpl {
 
     async fn wake_until_woken_line(&self) -> u64 {
         println!("waking line");
-        let (written, woken_line) = futures::channel::oneshot::channel::<()>();
-        self.woken_line_waiters.borrow_mut().push(written);
-        let woken = self.wake_waiters();
-        let _ = woken_line.await;
-        woken
+        self.wake_and_await_woken_work().await
+    }
+
+    async fn read_and_leave_worker(&self, action: String, url: String) -> String {
+        self.leave_worker(action, url).await
+    }
+
+    async fn read_until_woken_work(&self) -> u64 {
+        self.wake_and_await_woken_work().await
+    }
+
+    async fn wake_after_cancel(&self, ctx: InvocationContext) -> u64 {
+        ctx.signal().cancelled().await;
+        self.wake_and_await_woken_work().await
     }
 
     async fn wait_local(&self, amount: u64) -> u64 {

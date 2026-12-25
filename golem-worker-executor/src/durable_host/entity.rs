@@ -146,7 +146,7 @@ impl EntityInvocationKeyContext {
         ctx: &mut DurableWorkerCtx<Ctx>,
         attempt_ordinal: u64,
     ) -> Result<Self, WorkerExecutorError> {
-        let caller_key = ctx.state.get_current_idempotency_key().ok_or_else(|| {
+        let caller_key = ctx.state.originating_invocation_id().ok_or_else(|| {
             WorkerExecutorError::runtime("entity invocation requires an active caller key")
         })?;
         let logical_position = if ctx

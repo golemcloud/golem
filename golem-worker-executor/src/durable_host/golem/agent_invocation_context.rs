@@ -93,7 +93,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         DurabilityHost::observe_function_call(ctx, "golem_agent", "cancel_requested");
         let delivered = ctx
             .cancel_scope()
-            .and(ctx.state.invocation_state().cancel_delivery())
+            .and(ctx.state.cancel_delivery())
             .map(|delivery| {
                 let delivered: DeliveredFuture = Box::pin(delivery.delivered());
                 (delivery.clone(), delivered)
@@ -115,13 +115,21 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    /// Entity bodies keep the enclosing invocation ID but observe only their own request.
+    /// Entity bodies keep the enclosing invocation ID but observe only their own request. The
+    /// work of a closed invocation observes that invocation's request, never the request of the
+    /// invocation the loop runs.
     pub fn cancel_scope(&self) -> Option<golem_common::model::InvocationCancelScope> {
-        self.current_invocation_id()
-            .map(|id| golem_common::model::InvocationCancelScope {
-                invocation_id: id.id(),
-                entity_parent_start_index: self.entity_parent_start_index(),
-            })
+        let invocation_id = match (
+            self.entity_invocation_scope(),
+            self.state.closed_invocation(),
+        ) {
+            (None, Some(closed)) => closed.invocation_id.clone(),
+            _ => self.current_invocation_id(),
+        };
+        invocation_id.map(|id| golem_common::model::InvocationCancelScope {
+            invocation_id: id.id(),
+            entity_parent_start_index: self.entity_parent_start_index(),
+        })
     }
 }
 

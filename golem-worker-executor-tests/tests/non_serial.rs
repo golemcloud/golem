@@ -57,7 +57,8 @@ use golem_common::model::quota::{
 };
 use golem_common::model::{AgentFingerprint, AgentId, AgentStatus};
 use golem_common::model::{
-    IdempotencyKey, InterruptKind, InvocationId, OwnedAgentId, PromiseId, Timestamp,
+    IdempotencyKey, InterruptKind, InvocationId, InvocationRequestKey, OwnedAgentId, PromiseId,
+    Timestamp,
 };
 use golem_common::model::{Pod, RoutingTable, ShardEpoch, ShardId};
 use golem_common::schema::schema_type::SchemaType;
@@ -84,7 +85,7 @@ use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{
-    CALL_TIMEOUT, GATE_TIMEOUT, WorkerLogEventStream, poll_until, within,
+    AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, WorkerLogEventStream, poll_until, within,
 };
 use golem_test_framework::oplog::{CallRecord, Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{QuotaServiceConfig, SnapshotPolicy};
@@ -102,9 +103,9 @@ use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironment
 use golem_worker_executor_test_utils::component_service_outage::ComponentServiceOutage;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, EmulatedWorkerService, LastUniqueId,
-    PrecompiledComponent, RpcDecorator, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WrappedBlobStorage, callers, fake_ownership, start,
-    start_with_overrides,
+    PrecompiledComponent, RpcCheckpoint, RpcDecorator, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, WrappedBlobStorage, callers,
+    fake_ownership, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
@@ -15116,6 +15117,186 @@ async fn background_work_after_the_result_calls_out_with_its_invocations_caller(
     assert_eq!(replayed, live);
 
     drop(executor);
+    Ok(())
+}
+
+/// Alice's settled invocation left a task that calls a probe agent once woken, and Bob's invocation
+/// wakes it and stays open until `release` completes.
+struct LateProbeCall {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+    probe_id: OwnedAgentId,
+    release: PromiseId,
+    bobs_key: IdempotencyKey,
+}
+
+impl LateProbeCall {
+    /// Alice's invocation settled, and nothing woke its task yet.
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        fixture: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+        let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
+        let release = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let left: String = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent,
+                "leave_probe_waiter",
+                data_value!(0u64, probe),
+            )
+            .await?;
+        assert_eq!(left, "returned");
+        await_settled(&executor, &agent_id, "leave_probe_waiter").await?;
+        Ok(Self {
+            executor,
+            component,
+            agent,
+            agent_id,
+            probe_id,
+            release,
+            bobs_key: IdempotencyKey::fresh(),
+        })
+    }
+
+    /// Starts Bob's invocation, or attaches to it when it already started.
+    fn wake(&self) -> tokio::task::JoinHandle<anyhow::Result<AgentResult>> {
+        self.executor.spawn_invoke_and_await_with_key(
+            &self.component,
+            &self.agent,
+            &self.bobs_key,
+            "wake_waiters_and_wait",
+            data_value!(self.release.clone()),
+        )
+    }
+
+    async fn complete_release(&self) -> anyhow::Result<()> {
+        self.executor
+            .complete_promise(&self.component.environment_id, &self.release, vec![1])
+            .await?;
+        Ok(())
+    }
+
+    /// The task made one call, and the probe ran it once, under the key that derives from Alice's
+    /// invocation and the call's `Start`.
+    async fn assert_one_call_of_alices_invocation(&self) -> anyhow::Result<()> {
+        let oplog = self
+            .executor
+            .get_oplog(&self.agent_id, OplogIndex::INITIAL)
+            .await?;
+        let (_, alice) = started(&oplog, "leave_probe_waiter");
+        let calls = oplog.starts_of("golem::rpc::wasm-rpc::invoke_and_await");
+        assert_eq!(calls.len(), 1, "the task calls the probe once");
+        let key =
+            IdempotencyKey::derived(&IdempotencyKey::from_uuid(alice.0), calls[0].oplog_index);
+        let expected = self
+            .executor
+            .finalized_invocation_key(
+                &self.probe_id.agent_id,
+                &InvocationRequestKey::Internal(key),
+                "caller_summary",
+            )
+            .await?;
+        let probed = method_invocations(&self.executor, &self.probe_id, "caller_summary")
+            .await?
+            .into_iter()
+            .map(|(invocation_id, _, _)| invocation_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            probed,
+            vec![format!("{}.{expected}", self.probe_id.agent_id)]
+        );
+        Ok(())
+    }
+}
+
+/// A task of Alice's settled invocation calls another agent while Bob's invocation, which woke it,
+/// runs. The call's key derives from Alice's invocation, which the task belongs to (1.2 Rules 8
+/// and 18). A real restart replays the completed call and the other agent runs nothing again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_of_a_settled_invocations_task_has_a_key_of_that_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut late = LateProbeCall::start(last_unique_id, deps, agent_sdk_rust).await?;
+    let waker = late.wake();
+    await_probe_calls(&late.executor, &late.probe_id, 1).await?;
+    assert!(
+        !waker.is_finished(),
+        "Bob's invocation runs during the call"
+    );
+    late.assert_one_call_of_alices_invocation().await?;
+    late.complete_release().await?;
+    assert_eq!(waker.await??.into_typed::<u64>()?, 1);
+    let live = await_probe_reports(&late.executor, &late.component, &late.agent, 2).await?;
+
+    late.executor = late.executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<String> = late
+        .executor
+        .invoke_and_await_typed(&late.component, &late.agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+    late.assert_one_call_of_alices_invocation().await?;
+    Ok(())
+}
+
+/// The executor stops after the `Start` of such a call is committed and before the call is sent.
+/// The recovered agent repairs the call at its own `Start`, and derives the same key.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_repaired_call_of_a_settled_invocations_task_keeps_the_key_of_that_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut late = LateProbeCall::start(last_unique_id, deps, agent_sdk_rust).await?;
+    let mut gate = late
+        .executor
+        .gate_next_rpc_commit(&late.agent_id.agent_id, RpcCheckpoint::Start)
+        .await;
+    let waker = late.wake();
+    within(
+        GATE_TIMEOUT,
+        "the committed Start of the call",
+        gate.committed(),
+    )
+    .await?;
+    assert!(
+        method_invocations(&late.executor, &late.probe_id, "caller_summary")
+            .await?
+            .is_empty(),
+        "the call is not sent before the crash"
+    );
+    gate.abort_return();
+    waker.abort();
+    let _ = waker.await;
+    drop(gate);
+
+    late.executor = late.executor.restart(Teardown::Drop).await?;
+    let waker = late.wake();
+    await_probe_calls(&late.executor, &late.probe_id, 1).await?;
+    late.complete_release().await?;
+    assert_eq!(waker.await??.into_typed::<u64>()?, 1);
+    late.assert_one_call_of_alices_invocation().await?;
     Ok(())
 }
 
