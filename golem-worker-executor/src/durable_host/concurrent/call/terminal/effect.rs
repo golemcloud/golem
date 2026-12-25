@@ -21,6 +21,9 @@ use golem_common::serialization::serialize;
 
 pub struct EffectRead(());
 
+#[cfg(test)]
+mod tests;
+
 /// A failed append receipt is ambiguous even when the open oplog still holds the entry.
 /// Check only the positions assigned to this effect, against committed storage after settlement.
 pub struct EffectPersistenceRecovery {

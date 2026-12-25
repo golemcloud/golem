@@ -267,10 +267,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             .await?;
             let replay_ended = match outcome {
                 ReplayStartClaimOutcome::Claimed { handle, entry } => {
-                    let start = RecordedRequest {
-                        index: handle.start_idx(),
-                        entry: entry.into(),
-                    };
+                    let start = RecordedRequest::new(handle.start_idx(), *entry);
                     return Ok(Some((handle, start)));
                 }
                 ReplayStartClaimOutcome::ReplayEnded => true,

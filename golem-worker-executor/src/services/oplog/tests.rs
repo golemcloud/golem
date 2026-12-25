@@ -809,6 +809,7 @@ impl InjectedAppendFailure {
 pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
+    read_ranges: StdMutex<Option<Vec<(u64, u64)>>>,
     discard_compressed_appends: bool,
     read_error: RwLock<Option<IndexedStorageError>>,
     read_failures: StdMutex<VecDeque<IndexedStorageError>>,
@@ -872,6 +873,14 @@ impl ReadCountingIndexedStorage {
 
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
+    }
+
+    pub fn take_read_ranges(&self) -> Vec<(u64, u64)> {
+        self.read_ranges
+            .lock()
+            .unwrap()
+            .replace(Vec::new())
+            .unwrap_or_default()
     }
 
     pub(crate) fn reset(&self) {
@@ -1333,6 +1342,9 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         end_id: u64,
     ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
         self.count_read();
+        if let Some(ranges) = self.read_ranges.lock().unwrap().as_mut() {
+            ranges.push((start_id, end_id));
+        }
         if let Some(error) = self.read_error.read().unwrap().as_ref() {
             return Err(error.clone());
         }

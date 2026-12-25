@@ -608,6 +608,26 @@ pub struct RecordedRequest {
 }
 
 impl RecordedRequest {
+    fn new(index: OplogIndex, mut entry: OplogEntry) -> Self {
+        // Reconnectable resources can outlive the call. Keep the encoded request or blob
+        // reference without pinning the writer's decoded payload for their lifetime.
+        if let OplogEntry::Start {
+            request:
+                Some(
+                    OplogPayload::SerializedInline { cached, .. }
+                    | OplogPayload::External { cached, .. },
+                ),
+            ..
+        } = &mut entry
+        {
+            *cached = None;
+        }
+        Self {
+            index,
+            entry: Arc::new(entry),
+        }
+    }
+
     pub fn payload_for<Pair: HostPayloadPair>(
         &self,
     ) -> Result<OplogPayload<HostRequest>, WorkerExecutorError> {
@@ -747,6 +767,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         self.state.take_historical_reconstruction()
     }
 
+    async fn uploaded_request(&self) -> Result<RecordedRequest, WorkerExecutorError> {
+        // Live RPCs can inspect the request before the terminal waits for the blob upload.
+        self.state.request_upload().wait().await.map_err(|err| {
+            WorkerExecutorError::runtime(format!(
+                "failed to serialize and store durable call request: {err}"
+            ))
+        })?;
+        self.recorded_request_ref()
+    }
+
     pub async fn recorded_request<Ctx: WorkerCtx>(
         &self,
         ctx: &DurableWorkerCtx<Ctx>,
@@ -755,7 +785,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
         Self::load_recorded_request(
-            self.recorded_request_ref()?,
+            self.uploaded_request().await?,
             ctx.state.oplog.clone(),
             ctx.state.owned_agent_id.agent_id,
         )
@@ -773,7 +803,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        Self::recorded_request_at_access(self.recorded_request_ref()?, store, get_ctx).await
+        Self::recorded_request_at_access(self.uploaded_request().await?, store, get_ctx).await
     }
 
     pub(crate) async fn recorded_request_at_access<T, D, Ctx>(

@@ -1238,10 +1238,7 @@ pub(super) async fn append_start(
         .await
         .map_err(start_write_error)?;
     Ok((
-        RecordedRequest {
-            index: ordered.index,
-            entry: Arc::new(ordered.entry),
-        },
+        RecordedRequest::new(ordered.index, ordered.entry),
         ordered.pending_upload,
     ))
 }

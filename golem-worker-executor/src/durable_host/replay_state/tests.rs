@@ -17082,6 +17082,7 @@ async fn stopped_settlement_covers_buffered_work_before_tracker_installation() {
     let target = oplog.current_oplog_index().await;
     oplog.add(anchored_start(2, 0)).await.unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         owner,
         oplog.clone(),
         DeletedRegions::new(),
