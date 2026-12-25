@@ -1204,15 +1204,29 @@ fn network_exceptions_compare_with_the_rules_that_remove() {
         &connect("10.0.0.1:1-65535")
     )));
     assert!(check(&connect("10.0.0.1:443"), &all, &connect("10.0.0.1:1-65535")).is_ok());
-    // The range `0-65535` names every port, as a pattern without ports does.
+    // An exception blocks every port from its lowest to its highest port. So the range `0-65535`
+    // names every port, as a pattern without ports does, and the range `443-443` names port 443.
     for (source_except, child_except) in [
         ("db.example.com", "db.example.com:0-65535"),
         ("db.example.com:0-65535", "db.example.com"),
         ("*", "*:0-65535"),
         ("*:0-65535", "*"),
+        ("db.example.com:443-443", "db.example.com:443"),
+        ("db.example.com:443", "db.example.com:443-443"),
+        ("*:443-443", "*:443"),
+        ("*:443", "*:443-443"),
     ] {
         assert!(
             check(&connect(source_except), &all, &connect(child_except)).is_ok(),
+            "{source_except} {child_except}"
+        );
+    }
+    for (source_except, child_except) in [
+        ("db.example.com:443-443", "db.example.com:444"),
+        ("db.example.com:443", "db.example.com:444-444"),
+    ] {
+        assert!(
+            not_kept(check(&connect(source_except), &all, &connect(child_except))),
             "{source_except} {child_except}"
         );
     }
@@ -1243,6 +1257,14 @@ fn a_network_exception_with_the_same_host_and_ports_removes_the_grant() {
     assert!(derive(&w, &source, &[&grant], &[&grant]).is_ok());
     assert!(matches!(
         derive(&w, &source, &[&grant], &[&connect("db.example.com:80")]),
+        Err(ContainmentError::GrantNotContained(_))
+    ));
+    // The range `443-443` names port 443 only, as the port `443` does.
+    let range = connect("db.example.com:443-443");
+    assert!(derive(&w, &source, &[&range], &[&grant]).is_ok());
+    assert!(derive(&w, &source, &[&grant], &[&range]).is_ok());
+    assert!(matches!(
+        derive(&w, &source, &[&range], &[&connect("db.example.com:444")]),
         Err(ContainmentError::GrantNotContained(_))
     ));
 }
@@ -2455,6 +2477,7 @@ mod exceptions_against_the_evaluator {
         "[64:ff9b::a00:1]",
         "db.example.com",
         "db.example.com:443",
+        "db.example.com:443-443",
         "db.example.com:0-65535",
         "*.example.com",
         "*.example.com:443",

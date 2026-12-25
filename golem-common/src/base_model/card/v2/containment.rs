@@ -29,11 +29,13 @@ use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::card::ResourcePattern as Subsumes;
 use crate::base_model::card::{
     FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern, PortPattern,
+    host_pattern_subsumes,
 };
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
 use std::collections::{BTreeMap, HashSet};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 /// Trusted facts that containment reads and that the grant text does not hold. The answers
@@ -1546,10 +1548,11 @@ fn lifetimes_kept(kept: &Grant, except: &Grant) -> bool {
 
 /// Whether the resource of the exception `kept` matches every resource that the resource of
 /// the exception `except` matches. A network host with a wildcard in an exception matches every
-/// address, also one that is not public, so the network class compares the patterns as written,
-/// without the rules of [`resource_contains`] for the addresses that a grant reaches. In an
-/// exception the port range `0-65535` blocks every port, as a pattern without ports does, so it
-/// is compared as one.
+/// address, also one that is not public, so the network class compares the hosts as written,
+/// without the rules of [`resource_contains`] for the addresses that a grant reaches. A network
+/// exception blocks every port from its lowest to its highest port, so the ports are compared by
+/// these bounds: `0-65535` blocks what a pattern without ports blocks, and `443-443` blocks what
+/// `443` blocks.
 fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
     use ResourcePattern as R;
     if kept.class() != Class::Network {
@@ -1557,26 +1560,35 @@ fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
     }
     match (kept.resource(), except.resource()) {
         (R::Any | R::Network(NetworkResourcePattern::Any), _) | (R::Empty, R::Empty) => true,
-        (R::Network(kept), R::Any) => every_port_as_any(kept) == NetworkResourcePattern::Any,
-        (R::Network(kept), R::Network(except)) => {
-            Subsumes::subsumes(&every_port_as_any(kept), &every_port_as_any(except))
-        }
-        _ => false,
+        (kept, except) => match (host_and_ports(kept), host_and_ports(except)) {
+            (Some((kept_host, kept_ports)), Some((host, ports))) => {
+                host_pattern_subsumes(kept_host, host)
+                    && kept_ports.start() <= ports.start()
+                    && ports.end() <= kept_ports.end()
+            }
+            _ => false,
+        },
     }
 }
 
-/// `pattern` with the port range `0-65535` written as no ports, and `*:0-65535` as `*`.
-fn every_port_as_any(pattern: &NetworkResourcePattern) -> NetworkResourcePattern {
-    let every_port = |ports: &PortPattern| *ports == PortPattern::range(0, u16::MAX);
-    match pattern {
-        NetworkResourcePattern::HostPort { host, ports } if every_port(ports) => {
-            if host == "*" {
-                NetworkResourcePattern::Any
-            } else {
-                NetworkResourcePattern::host(host.clone())
-            }
+/// The host of a network exception and the inclusive bounds of the ports that it blocks. A
+/// pattern without ports, and `*`, block every port from 0 to 65535. Only a request holds a
+/// socket address or a lookup, so neither has bounds here.
+fn host_and_ports(resource: &ResourcePattern) -> Option<(&str, RangeInclusive<u16>)> {
+    let every_port = 0..=u16::MAX;
+    match resource {
+        ResourcePattern::Any | ResourcePattern::Network(NetworkResourcePattern::Any) => {
+            Some(("*", every_port))
         }
-        other => other.clone(),
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, ports }) => {
+            let ports = match ports {
+                PortPattern::Any => every_port,
+                PortPattern::Single(port) => *port..=*port,
+                PortPattern::Range { start, end } => *start..=*end,
+            };
+            Some((host.as_str(), ports))
+        }
+        _ => None,
     }
 }
 
