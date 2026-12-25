@@ -1089,6 +1089,11 @@ async fn oauth_secret_service_manages_definitions(deps: &Deps) {
 }
 
 #[test]
+async fn oauth_secret_client_secret_cycles_are_rejected(deps: &Deps) {
+    crate::repo::oauth_secret::client_secret_cycles_are_rejected(deps).await;
+}
+
+#[test]
 async fn oauth_secret_deleted_environment_keeps_the_grant(deps: &Deps) {
     crate::repo::oauth_secret::deleted_environment_keeps_the_grant(deps).await;
 }

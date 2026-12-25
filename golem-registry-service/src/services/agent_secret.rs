@@ -58,6 +58,8 @@ pub enum AgentSecretError {
     AgentSecretValueDoesNotMatchType { errors: Vec<String> },
     #[error("Invalid OAuth-backed secret: {0}")]
     InvalidOAuthSecret(String),
+    #[error("The client secret of the OAuth-backed secret {path} leads back to the secret itself")]
+    OAuthClientSecretCycle { path: CanonicalAgentSecretPath },
     #[error("Agent secret for path {path} already exists in environment")]
     AgentSecretForPathAlreadyExists { path: CanonicalAgentSecretPath },
     #[error("Environment {0} not found")]
@@ -189,9 +191,17 @@ fn validate_oauth_definition(definition: &OAuthDefinition) -> Result<(), AgentSe
     definition
         .validate()
         .map_err(AgentSecretError::InvalidOAuthSecret)?;
-    oauth::authorization_metadata_urls(&definition.authorization_server)
-        .and_then(|_| oauth::https_url(&definition.resource))
-        .map_err(|error| AgentSecretError::InvalidOAuthSecret(error.to_string()))?;
+    if oauth::authorization_metadata_urls(&definition.authorization_server).is_err() {
+        return Err(AgentSecretError::InvalidOAuthSecret(
+            "authorizationServer must be an HTTPS URL without credentials, query or fragment"
+                .to_string(),
+        ));
+    }
+    if oauth::https_url(&definition.resource).is_err() {
+        return Err(AgentSecretError::InvalidOAuthSecret(
+            "resource must be an HTTPS URL without credentials or fragment".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -385,6 +395,7 @@ impl SafeDisplay for AgentSecretError {
         match self {
             Self::AgentSecretValueDoesNotMatchType { .. } => self.to_string(),
             Self::InvalidOAuthSecret(_) => self.to_string(),
+            Self::OAuthClientSecretCycle { .. } => self.to_string(),
             Self::AgentSecretForPathAlreadyExists { .. } => self.to_string(),
             Self::ParentEnvironmentNotFound(_) => self.to_string(),
             Self::AgentSecretNotFound(_) => self.to_string(),
@@ -553,6 +564,14 @@ impl AgentSecretService {
                         path: agent_secret_path,
                     }
                 }
+                AgentSecretRepoError::ConcurrentModification => {
+                    AgentSecretError::ConcurrentModification
+                }
+                AgentSecretRepoError::OAuthClientSecretCycle => {
+                    AgentSecretError::OAuthClientSecretCycle {
+                        path: agent_secret_path,
+                    }
+                }
                 other => other.into(),
             })?
             .signal_new_events_available(&self.registry_change_notifier)
@@ -628,6 +647,7 @@ impl AgentSecretService {
         }
 
         let audit = DeletableRevisionAuditFields::new(auth.actor_account_id().0);
+        let path = agent_secret.path.clone();
         let mut revision = AgentSecretRevisionRecord::from_model(agent_secret, audit)?;
         if let Some(destinations) = destinations {
             revision.destinations = AgentSecretDestinations::Set(destinations);
@@ -641,6 +661,9 @@ impl AgentSecretService {
             .map_err(|err| match err {
                 AgentSecretRepoError::ConcurrentModification => {
                     AgentSecretError::ConcurrentModification
+                }
+                AgentSecretRepoError::OAuthClientSecretCycle => {
+                    AgentSecretError::OAuthClientSecretCycle { path }
                 }
                 other => other.into(),
             })?

@@ -41,6 +41,8 @@ pub enum AgentSecretRepoError {
     ConcurrentModification,
     #[error("Only environment-owned secrets can store destinations")]
     DestinationsRequireEnvironmentOwner,
+    #[error("The client secret of an OAuth-backed secret leads back to the secret itself")]
+    OAuthClientSecretCycle,
     #[error(transparent)]
     InternalError(#[from] anyhow::Error),
 }

@@ -923,6 +923,72 @@ pub async fn service_manages_definitions(deps: &Deps) {
     ));
 }
 
+pub async fn client_secret_cycles_are_rejected(deps: &Deps) {
+    let fixture = Fixture::new(deps).await;
+    let environment = EnvironmentId(fixture.env.revision.environment_id);
+    let service = secret_service(deps);
+    let auth = AuthCtx::system();
+    let with_secret = |path: &str| OAuthDefinition {
+        client_secret: Some(SecretSelector { path: path.into() }),
+        ..definition("client")
+    };
+    let create = async |path: &str, client_secret: &str| {
+        let creation = creation(path, Some(with_secret(client_secret)));
+        service.create(environment, creation, vec![], &auth).await
+    };
+    let is_cycle = |result: Result<AgentSecret, AgentSecretError>| {
+        matches!(result, Err(AgentSecretError::OAuthClientSecretCycle { .. }))
+    };
+
+    assert!(is_cycle(create("a", "a").await));
+    // A client secret that does not exist yet is accepted, also with a chain behind it.
+    let a = create("a", "b").await.unwrap();
+    assert!(is_cycle(create("b", "a").await));
+    let b = create("b", "c").await.unwrap();
+    assert!(is_cycle(create("c", "a").await));
+    let plain = AgentSecretCreation {
+        secret_value: Some(SchemaValue::String("client secret".into())),
+        ..creation("c", None)
+    };
+    let c = service
+        .create(environment, plain, vec![], &auth)
+        .await
+        .unwrap();
+    create("d", "a").await.unwrap();
+
+    let update = async |secret: &AgentSecret, client_secret: &str| {
+        let update = redefinition(secret, with_secret(client_secret));
+        service.update(secret.id, update, None, &auth).await
+    };
+    assert!(is_cycle(update(&b, "b").await));
+    assert!(is_cycle(update(&b, "d").await));
+    assert_eq!(service.get(b.id, &auth).await.unwrap().oauth, b.oauth);
+    update(&a, "c").await.unwrap();
+    // `a` no longer leads to `b`, so the chain `b`, `d`, `a`, `c` is valid.
+    update(&b, "d").await.unwrap();
+
+    // A deleted secret does not take part, and another environment has its own paths.
+    service.delete(c.id, c.revision, &auth).await.unwrap();
+    assert!(is_cycle(create("c", "b").await));
+    let p = create("p", "q").await.unwrap();
+    service.delete(p.id, p.revision, &auth).await.unwrap();
+    create("q", "p").await.unwrap();
+    let other = Fixture::new(deps).await;
+    let other = EnvironmentId(other.env.revision.environment_id);
+    let elsewhere = creation("c", Some(with_secret("b")));
+    service
+        .create(other, elsewhere, vec![], &auth)
+        .await
+        .unwrap();
+
+    for round in 0..10 {
+        let (x, y) = (format!("x{round}"), format!("y{round}"));
+        let (left, right) = tokio::join!(create(&x, &y), create(&y, &x));
+        assert_ne!(left.is_ok(), right.is_ok());
+        assert!(is_cycle(if left.is_ok() { right } else { left }));
+    }
+}
+
 pub async fn deleted_environment_keeps_the_grant(deps: &Deps) {
     let fixture = Fixture::granted(deps).await;
     let (first, _) = fixture.current_token().await;
@@ -940,6 +1006,17 @@ pub async fn deleted_environment_keeps_the_grant(deps: &Deps) {
     assert!(fixture.claim_consent().await.is_none());
     assert_eq!(fixture.state().await, before);
     assert_eq!(fixture.current_token().await.0, first);
+    // Without the environment lock, two such writes could form a client secret cycle.
+    let current = fixture.current().await;
+    let redefined = deps
+        .oauth_secret_repo
+        .redefine(fixture.next_revision(current), definition("second"))
+        .await;
+    assert!(matches!(
+        redefined,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    assert_eq!(fixture.state().await, before);
 
     fixture.set_environment_deleted(None).await;
     let (claim, refresh) = fixture.claim(before.generation).await.unwrap();

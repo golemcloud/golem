@@ -15,10 +15,12 @@
 //! The unversioned state of OAuth-backed secrets: definition, consent and refresh token.
 //!
 //! Access tokens are ordinary revisions in `agent_secret_revisions`. Every transaction that
-//! writes both tables or emits a change event locks the secret row first. Change events take a
+//! writes both tables or emits a change event locks the secret row first, after the environment
+//! row if it needs that lock too. Change events take a
 //! global lock, so another order can deadlock.
 
 use super::agent_secret::DbAgentSecretRepo;
+use super::environment::DbEnvironmentRepo;
 use super::model::agent_secrets::{
     AgentSecretCreationRecord, AgentSecretDestinations, AgentSecretExtRevisionRecord,
     AgentSecretOAuthColumns, AgentSecretRepoError, AgentSecretRevisionData,
@@ -44,20 +46,23 @@ use indoc::{formatdoc, indoc};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::FromRow;
 use sqlx::types::Json;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 type RepoResult<T> = Result<T, AgentSecretRepoError>;
 
 #[async_trait]
 pub trait OAuthSecretRepo: Send + Sync {
-    /// Creates a secret whose value is pending consent.
+    /// Creates a secret whose value is pending consent. Fails when the client secret leads back
+    /// to this secret; a client secret that does not exist yet is accepted.
     async fn create(
         &self,
         record: AgentSecretCreationRecord,
         definition: OAuthDefinition,
     ) -> RepoResult<RequiresNotificationSignal<AgentSecretExtRevisionRecord>>;
 
-    /// Replaces the definition, which ends the current grant and any started consent.
+    /// Replaces the definition, which ends the current grant and any started consent. Checks
+    /// the client secret as `create` does.
     async fn redefine(
         &self,
         revision: AgentSecretRevisionRecord,
@@ -255,6 +260,45 @@ impl DbOAuthSecretRepo<PostgresPool> {
         Ok(columns.unwrap_or_default())
     }
 
+    /// Rejects a definition whose client secret leads back to the secret itself. The lock on
+    /// the environment stops two concurrent writes from each missing the other's definition.
+    async fn reject_client_secret_cycle(
+        tx: &mut PoolLabelledTransaction<PostgresPool>,
+        environment_id: Uuid,
+        path: &[String],
+        definition: &OAuthDefinition,
+    ) -> RepoResult<()> {
+        if !DbEnvironmentRepo::<PostgresPool>::lock_in_tx(tx, environment_id).await? {
+            return Err(AgentSecretRepoError::ConcurrentModification);
+        }
+        let stored: Vec<(Json<Vec<String>>, Json<OAuthDefinition>)> = tx
+            .fetch_all_as(
+                sqlx::query_as(indoc! {"
+                    SELECT sec.path, oa.definition
+                    FROM agent_secret_oauth oa
+                    JOIN agent_secrets sec ON sec.agent_secret_id = oa.agent_secret_id
+                    WHERE sec.environment_id = $1 AND sec.deleted_at IS NULL
+                        AND sec.owner_kind = 'environment'
+                "})
+                .bind(environment_id),
+            )
+            .await?;
+        let stored: HashMap<Vec<String>, OAuthDefinition> = stored
+            .into_iter()
+            .map(|(path, definition)| (path.0, definition.0))
+            .collect();
+        // The stored definitions have no cycle, so the walk ends unless it reaches `path`.
+        let mut definition = Some(definition);
+        while let Some(current) = definition {
+            let next = current.client_secret_path().map_err(anyhow::Error::msg)?;
+            if next.as_ref().is_some_and(|next| next.0 == path) {
+                return Err(AgentSecretRepoError::OAuthClientSecretCycle);
+            }
+            definition = next.and_then(|next| stored.get(&next.0));
+        }
+        Ok(())
+    }
+
     async fn current_revision(
         tx: &mut PoolLabelledTransaction<PostgresPool>,
         agent_secret_id: Uuid,
@@ -332,6 +376,13 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
         self.db_pool
             .with_tx_err(METRICS_SVC_NAME, "create", |tx| {
                 async move {
+                    Self::reject_client_secret_cycle(
+                        tx,
+                        record.environment_id,
+                        &record.path.0,
+                        &definition,
+                    )
+                    .await?;
                     let mut secret =
                         DbAgentSecretRepo::<PostgresPool>::create_within_transaction(tx, record)
                             .await?;
@@ -365,6 +416,16 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
         self.db_pool
             .with_tx_err(METRICS_SVC_NAME, "redefine", |tx| {
                 async move {
+                    let (environment_id, path): (Uuid, Json<Vec<String>>) = tx
+                        .fetch_one_as(
+                            sqlx::query_as(
+                                "SELECT environment_id, path FROM agent_secrets WHERE agent_secret_id = $1",
+                            )
+                            .bind(revision.agent_secret_id),
+                        )
+                        .await?;
+                    Self::reject_client_secret_cycle(tx, environment_id, &path.0, &definition)
+                        .await?;
                     let mut secret =
                         DbAgentSecretRepo::<PostgresPool>::update_within_transaction(tx, revision)
                             .await?;

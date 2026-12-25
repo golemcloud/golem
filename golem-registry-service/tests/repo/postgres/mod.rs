@@ -2005,6 +2005,13 @@ async fn oauth_secret_service_manages_definitions(#[dimension(postgres_variant)]
 }
 
 #[test]
+async fn oauth_secret_client_secret_cycles_are_rejected(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::oauth_secret::client_secret_cycles_are_rejected(deps).await;
+}
+
+#[test]
 async fn oauth_secret_deleted_environment_keeps_the_grant(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
