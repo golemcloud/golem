@@ -1,6 +1,7 @@
 mod attachments;
 mod commit;
 mod facts;
+mod history;
 mod io;
 mod metadata;
 mod reads;
@@ -13,6 +14,7 @@ pub use facts::{ClaimDelta, ClaimFacts};
 #[cfg(test)]
 pub use metadata::read_error_tests::{append, open_primary_oplog};
 use retained::host_internal_calls_are_replay_inert;
+pub use history::{FrameRef, FrameStore, ReplayHistory};
 pub(super) use selection::{
     head_owner, is_custom_invocation_start, is_entity_invocation_start, scope_entry_owner,
     start_parent, terminal_kind, terminal_start_index,

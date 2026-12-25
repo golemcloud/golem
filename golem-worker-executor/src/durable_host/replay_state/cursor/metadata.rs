@@ -1,6 +1,43 @@
 use super::super::owners::OpenCalls;
 use super::*;
 use crate::services::oplog::{CallTracker, CallTracking};
+use crate::services::agent_filesystem::ReplayScratch;
+use crate::services::oplog::{OplogReadError, OplogReadSource};
+use std::collections::BTreeMap;
+
+struct ForwardSource<'a> {
+    oplog: &'a dyn Oplog,
+    agent: &'a golem_common::model::AgentId,
+    next: Option<OplogIndex>,
+    target: OplogIndex,
+}
+
+impl ForwardSource<'_> {
+    async fn next_batch(
+        &mut self,
+    ) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, UnreadableOplog> {
+        let Some(next) = self.next.filter(|index| *index <= self.target) else {
+            return Ok(None);
+        };
+        let count = (self.target.as_u64() - next.as_u64() + 1).min(CHUNK_SIZE);
+        let entries = self.oplog.read_exact(next, count).await?;
+        let last = OplogIndex::from_u64(next.as_u64() + count - 1);
+        if entries.len() as u64 != count
+            || entries.first_key_value().map(|(&idx, _)| idx) != Some(next)
+            || entries.last_key_value().map(|(&idx, _)| idx) != Some(last)
+        {
+            return Err(UnreadableOplog::new(
+                self.agent,
+                OplogReadError::corruption(
+                    OplogReadSource::Other("replay"),
+                    format!("expected contiguous records {next}..={last}"),
+                ),
+            ));
+        }
+        self.next = (last < self.target).then(|| last.next());
+        Ok(Some(entries))
+    }
+}
 
 /// The first oplog index whose recovery metadata a new replay generation can need.
 ///
@@ -10,7 +47,8 @@ use crate::services::oplog::{CallTracker, CallTracking};
 /// remains (`PrivateDurableWorkerState::snapshot_boundary_blocker`). Therefore no `Start`,
 /// terminal, delivery marker, attachment write, attachment control or attachment re-observation
 /// after the snapshot refers to metadata before it, and the scan starts after the snapshot. A
-/// consumer stream re-observation reads its original record directly, wherever it is.
+/// consumer stream re-observation can still refer to the retained prefix. The reader captures
+/// that evidence without deriving visible recovery metadata from it.
 ///
 /// Revert regions after the snapshot stay in the scanned range, because a later
 /// re-observation can refer to an observation that such a region removed. When the skipped
@@ -62,6 +100,7 @@ impl ReplayState {
     }
 
     pub(crate) async fn new_for_owner(
+        scratch: Option<ReplayScratch>,
         owned_agent_id: OwnedAgentId,
         oplog: Arc<dyn Oplog>,
         skipped_regions: DeletedRegions,
@@ -73,6 +112,7 @@ impl ReplayState {
         overlap: ReplayOverlap,
     ) -> Result<Self, WorkerExecutorError> {
         Self::build(
+            scratch,
             owned_agent_id,
             oplog,
             skipped_regions,
@@ -93,6 +133,7 @@ impl ReplayState {
     /// starts exhausted; `tail` decides what a durable call after the block does.
     /// `never_live` is the mark of the owner.
     pub(crate) async fn new_for_bootstrap(
+        scratch: Option<ReplayScratch>,
         owned_agent_id: OwnedAgentId,
         oplog: Arc<dyn Oplog>,
         owner_tool_operations: Arc<crate::durable_host::tool::operation::OwnerToolOperations>,
@@ -109,6 +150,7 @@ impl ReplayState {
             ));
         }
         Self::build(
+            scratch,
             owned_agent_id,
             oplog,
             skipped_regions,
@@ -124,6 +166,7 @@ impl ReplayState {
     }
 
     async fn build(
+        scratch: Option<ReplayScratch>,
         owned_agent_id: OwnedAgentId,
         oplog: Arc<dyn Oplog>,
         skipped_regions: DeletedRegions,
@@ -145,6 +188,7 @@ impl ReplayState {
                 .await;
         }
         let ScannedRecoveryMetadata {
+            history,
             completion_markers,
             ordering_points,
             cancel_deliveries,
@@ -154,6 +198,8 @@ impl ReplayState {
             invocation_boundaries,
             http_frames,
         } = Self::scan_completion_markers(
+            FrameStore::new(scratch),
+            None,
             &oplog,
             &owned_agent_id.agent_id,
             metadata_floor,
@@ -183,6 +229,8 @@ impl ReplayState {
         let reconstruction_claims = starts.reconstruction_claims();
         let invocation_overlap = overlap.initial();
         let cursor = ReplayCursor {
+            history,
+            target_update: Mutex::new(()),
             owned_agent_id,
             oplog,
             open_calls,
@@ -266,6 +314,8 @@ impl ReplayState {
     /// `Start`; duplicates or a conflicting pair are oplog corruption. A stored payload of
     /// `agent_id` that does not read gives an unreadable oplog error at the index of its entry.
     pub(in crate::durable_host::replay_state) async fn scan_completion_markers(
+        store: FrameStore,
+        base: Option<&ReplayHistory>,
         oplog: &Arc<dyn Oplog>,
         agent_id: &golem_common::model::AgentId,
         from: OplogIndex,
@@ -274,7 +324,7 @@ impl ReplayState {
         attachments: &mut ToolAttachmentReconstruction,
         open_calls: Option<&OpenCalls>,
     ) -> Result<ScannedRecoveryMetadata, WorkerExecutorError> {
-        const CHUNK_SIZE: u64 = 1024;
+        let mut history = ReplayHistory::new(store);
         let mut markers = CompletionMarkers::default();
         let mut ordering_points = OrderingPoints::new();
         let mut cancel_deliveries = CancelDeliveries::new();
@@ -283,14 +333,22 @@ impl ReplayState {
         let mut claim_delta = facts::ClaimDelta::default();
         let mut invocation_boundaries = InvocationBoundaries::new();
         let mut http_frames = super::super::HttpFrameIndex::default();
-        let mut next = from;
-        while next <= to {
-            let available = u64::from(to) - u64::from(next) + 1;
-            let entries = oplog.read_exact(next, CHUNK_SIZE.min(available)).await?;
-            let last_read = *entries.last_key_value().unwrap().0;
+        let first = if base.is_none() {
+            from.min(oplog.retention().start())
+        } else {
+            from
+        };
+        let mut source = ForwardSource {
+            oplog: oplog.as_ref(),
+            agent: agent_id,
+            next: Some(first),
+            target: to,
+        };
+        while let Some(entries) = source.next_batch().await? {
+            history.ingest(&entries, from).await?;
             for (marker_idx, entry) in entries {
-                if marker_idx > to {
-                    break;
+                if marker_idx < from {
+                    continue;
                 }
                 if let Some(calls) = open_calls {
                     calls.append(marker_idx, &entry);
@@ -744,7 +802,6 @@ impl ReplayState {
                     )));
                 }
             }
-            next = last_read.next();
         }
         attachments.history.retain_history(skipped_regions);
         attachments.retain(|index| !skipped_regions.is_in_deleted_region(index));
@@ -756,6 +813,7 @@ impl ReplayState {
             })?;
         attachments.index_logical_observations();
         Ok(ScannedRecoveryMetadata {
+            history,
             completion_markers: markers,
             ordering_points,
             cancel_deliveries,
@@ -903,8 +961,38 @@ impl ReplayState {
         new_target: OplogIndex,
     ) -> Result<(), WorkerExecutorError> {
         let cursor = &*self.cursor;
+        // Serialize builders, not readers. The previous target remains usable for the
+        // entire source walk, including any payload downloads and scratch writes.
+        let _update = cursor.target_update.lock().await;
+        let base = cursor.replay_target();
+        let staged = if new_target > base {
+            let skipped = cursor.state.lock().await.skipped_regions.clone();
+            let mut attachments = cursor
+                .tool_attachment_reconstruction
+                .lock()
+                .unwrap()
+                .clone();
+            let delta = Self::scan_completion_markers(
+                cursor.history.frame_store(),
+                Some(&cursor.history),
+                &cursor.oplog,
+                &cursor.owned_agent_id.agent_id,
+                base.next(),
+                new_target,
+                &skipped,
+                &mut attachments,
+                cursor.bootstrap.is_none().then_some(&cursor.open_calls),
+            )
+            .await?;
+            Some((delta, attachments))
+        } else {
+            None
+        };
         self.with_tx(async |tx| {
             let old_target = cursor.replay_target();
+            if old_target != base {
+                return Err(WorkerExecutorError::recovery_required("replay target changed during staging"));
+            }
             if let Some(index) = tx.st.last_quota_credit_end
                 && index > new_target
             {
@@ -912,14 +1000,11 @@ impl ReplayState {
                     "cannot shrink replay target to {new_target} after applying quota credit at {index}"
                 )));
             }
-            if new_target != old_target
-                && let Some(wallet) = &cursor.wallet
-            {
-                wallet.reopen_replay_prefix()?;
-            }
             match new_target.cmp(&old_target) {
                 std::cmp::Ordering::Equal => {}
                 std::cmp::Ordering::Less => {
+                    if let Some(wallet) = &cursor.wallet { wallet.reopen_replay_prefix()?; }
+                    cursor.history.truncate(new_target);
                     tx.st.replay_buffer.clear();
                     tx.st.quota_starts.retain(|index, _| *index <= new_target);
                     tx.prune_retained_starts(|idx| idx > new_target);
@@ -944,8 +1029,9 @@ impl ReplayState {
                         .truncate(new_target);
                 }
                 std::cmp::Ordering::Greater => {
-                    let mut attachments = cursor.tool_attachment_reconstruction.lock().unwrap().clone();
+                    let (delta, attachments) = staged.expect("growth was staged");
                     let ScannedRecoveryMetadata {
+                        history,
                         completion_markers: additions,
                         ordering_points,
                         cancel_deliveries,
@@ -954,18 +1040,11 @@ impl ReplayState {
                         claim_delta,
                         invocation_boundaries,
                         http_frames,
-                    } = Self::scan_completion_markers(
-                        &cursor.oplog,
-                        &cursor.owned_agent_id.agent_id,
-                        old_target.next(),
-                        new_target,
-                        &tx.st.skipped_regions,
-                        &mut attachments,
-                        cursor.bootstrap.is_none().then_some(&cursor.open_calls),
-                    )
-                    .await?;
+                    } = delta;
+                    let mut markers = cursor.completion_markers.lock().unwrap();
+                    let mut points = cursor.ordering_points.lock().unwrap();
+                    let mut cancellations = cursor.cancel_deliveries.lock().unwrap();
                     if !additions.is_empty() {
-                        let mut markers = cursor.completion_markers.lock().unwrap();
                         for (start_index, marker) in additions.iter() {
                             // Rediscovering the exact marker already in the map (recorded live by
                             // this instance before the target
@@ -983,16 +1062,12 @@ impl ReplayState {
                                 )));
                             }
                         }
-                        for (start_index, marker) in additions.by_start {
-                            markers.insert(start_index, marker);
-                        }
                     }
                     {
-                        let mut current = cursor.ordering_points.lock().unwrap();
-                        for (key, index) in ordering_points {
+                        for (key, index) in &ordering_points {
                             // A marker this instance appended live is rediscovered at the same
                             // index; another index for the same point is oplog corruption.
-                            if let Some(previous) = current.insert(key, index)
+                            if let Some(previous) = points.get(key)
                                 && previous != index
                             {
                                 let (anchor, point) = key;
@@ -1003,11 +1078,10 @@ impl ReplayState {
                         }
                     }
                     {
-                        let mut current = cursor.cancel_deliveries.lock().unwrap();
-                        for (key, index) in cancel_deliveries {
+                        for (key, index) in &cancel_deliveries {
                             // A marker this instance appended live is rediscovered at the same
                             // index; another index for the same delivery is oplog corruption.
-                            if let Some(previous) = current.insert(key, index)
+                            if let Some(previous) = cancellations.get(key)
                                 && previous != index
                             {
                                 let (invocation_id, _) = key;
@@ -1017,6 +1091,13 @@ impl ReplayState {
                             }
                         }
                     }
+                    if let Some(wallet) = &cursor.wallet { wallet.reopen_replay_prefix()?; }
+                    for (start_index, marker) in additions.by_start {
+                        markers.insert(start_index, marker);
+                    }
+                    points.extend(ordering_points);
+                    cancellations.extend(cancel_deliveries);
+                    cursor.history.extend(history);
                     let st = &mut *tx.st;
                     st.facts.extend(claim_delta, &invocation_boundaries, &stream_observations, &st.skipped_regions, &st.custom_subtrees);
                     cursor.stream_observations.lock().unwrap().extend(stream_observations);
@@ -1204,6 +1285,8 @@ pub(super) mod read_error_tests {
         .await;
 
         let error = ReplayState::scan_completion_markers(
+            FrameStore::memory_only(),
+            None,
             &oplog,
             &owned_agent_id.agent_id,
             OplogIndex::INITIAL,

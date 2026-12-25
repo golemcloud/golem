@@ -253,6 +253,7 @@ async fn test_replay_state(
 ) -> Result<ReplayState, WorkerExecutorError> {
     let horizon = oplog.current_oplog_index().await;
     ReplayState::new_for_owner(
+        None,
         owned_agent_id,
         oplog,
         skipped_regions,
@@ -1612,6 +1613,7 @@ async fn replay_state_with_overlap_over(
     }
     let horizon = oplog.current_oplog_index().await;
     ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog as Arc<dyn Oplog>,
         DeletedRegions::default(),
@@ -2357,6 +2359,7 @@ async fn owner_failure_wins_when_reconstruction_barrier_is_already_empty() {
     let owner_operations = crate::durable_host::tool::operation::OwnerToolOperations::new();
     let horizon = oplog.current_oplog_index().await;
     let replay = ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog,
         DeletedRegions::default(),
@@ -2396,6 +2399,7 @@ async fn owner_lifecycle_change_during_reconstruction_remains_an_interrupt() {
     let owner_operations = crate::durable_host::tool::operation::OwnerToolOperations::new();
     let horizon = oplog.current_oplog_index().await;
     let replay = ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog,
         DeletedRegions::default(),
@@ -2451,6 +2455,7 @@ async fn owner_restart_interrupts_claim_and_delivery_behind_an_unconsumed_marker
         let owner = OwnerToolOperations::new();
         let horizon = oplog.current_oplog_index().await;
         let replay = ReplayState::new_for_owner(
+            None,
             test_agent_id(),
             oplog,
             DeletedRegions::default(),
@@ -2540,6 +2545,7 @@ async fn owner_lifecycle_interrupts_scope_resolution_without_crossing_delivery()
             let owner = OwnerToolOperations::new();
             let horizon = oplog.current_oplog_index().await;
             let replay = ReplayState::new_for_owner(
+                None,
                 test_agent_id(),
                 oplog,
                 DeletedRegions::default(),
@@ -2610,6 +2616,7 @@ async fn cancelled_owner_failure_unregister_keeps_historical_fence() {
     let owner = OwnerToolOperations::new();
     let horizon = oplog.current_oplog_index().await;
     let replay = ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog,
         DeletedRegions::default(),
@@ -2972,7 +2979,7 @@ async fn snapshot_prefix_suppresses_replayed_permission_events() {
 }
 
 #[test]
-async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
+async fn snapshot_start_captures_retained_evidence_but_excludes_replaced_metadata() {
     // 1..=4: an attachment write and its observation, 5..=8: a delivered call and a guest
     // stream observation, 9: the snapshot. 10..=13 repeat the call and the observation.
     let mut entries = attachment_index_fixture(OplogPayload::Inline(Box::new(b"abc".to_vec())));
@@ -3006,9 +3013,18 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
     };
 
     let (from_snapshot, reads) = build(skipped_prefix(9), Some(snapshot)).await;
+    assert_eq!(
+        reads,
+        (1..=13).map(OplogIndex::from_u64).collect::<Vec<_>>()
+    );
     assert!(
-        !reads_prefix(&reads),
-        "a snapshot start read the replaced prefix: {reads:?}"
+        from_snapshot
+            .cursor
+            .history
+            .session(OplogIndex::from_u64(8))
+            .await
+            .unwrap()
+            .is_some()
     );
     // Without a snapshot, and with a snapshot whose prefix is not fully skipped, the history
     // before it is replayed, so its metadata is scanned.
@@ -12585,6 +12601,7 @@ async fn wallet_replay_fixture(
     .unwrap();
     wallet.activate_interest().await;
     let replay = ReplayState::new_for_owner(
+        None,
         owner_id,
         oplog.clone(),
         DeletedRegions::default(),
@@ -15827,6 +15844,7 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
     assert!(oplog.reads.lock().unwrap().is_empty());
     let canonical = wallet.snapshot();
     let replay = ReplayState::new_for_owner(
+        None,
         owner,
         oplog.clone(),
         DeletedRegions::from_regions([OplogRegion::from_range(4..=6)]),
@@ -15985,6 +16003,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
     assert_eq!(*oplog.reads.lock().unwrap(), [OplogIndex::from_u64(3)]);
     wallet.activate_interest().await;
     let replay = ReplayState::new_for_owner(
+        None,
         owner_id,
         oplog.clone(),
         DeletedRegions::from_regions([OplogRegion::from_range(2..=3)]),
@@ -16115,6 +16134,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
         wallet.activate_interest().await;
         let canonical = wallet.snapshot();
         let replay = ReplayState::new_for_owner(
+            None,
             owner_id,
             oplog.clone(),
             DeletedRegions::default(),
@@ -16323,6 +16343,7 @@ async fn failed_wallet_publication_poison_is_local_and_rebuild_retains_the_entry
         .unwrap();
         replacement.activate_interest().await;
         let replay = ReplayState::new_for_owner(
+            None,
             owner_id,
             oplog.clone(),
             DeletedRegions::default(),
@@ -16426,6 +16447,7 @@ async fn bootstrap_cursor_over(
     tail: BootstrapTail,
 ) -> ReplayState {
     ReplayState::new_for_bootstrap(
+        None,
         test_agent_id(),
         oplog.clone() as Arc<dyn Oplog>,
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
@@ -16609,6 +16631,7 @@ async fn live_bootstrap_cursor_replays_a_partial_block_then_goes_live_locally() 
 async fn never_live_bootstrap_cursor_ends_at_its_tail_without_going_live() {
     let oplog = oplog_of(history_with_bootstrap_block()).await;
     let bootstrap = ReplayState::new_for_bootstrap(
+        None,
         test_agent_id(),
         oplog.clone() as Arc<dyn Oplog>,
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
@@ -17407,6 +17430,7 @@ async fn a_runtime_card_audit_survives_the_close_of_an_overlapping_invocation() 
     .unwrap();
     wallet.activate_interest().await;
     let rs = ReplayState::new_for_owner(
+        None,
         owner_id,
         oplog.clone(),
         DeletedRegions::default(),

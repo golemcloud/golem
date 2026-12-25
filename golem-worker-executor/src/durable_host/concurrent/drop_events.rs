@@ -1005,6 +1005,7 @@ pub(super) mod tests {
         tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
     ) {
         let replay = ReplayState::new_for_owner(
+            None,
             OwnedAgentId {
                 environment_id: EnvironmentId::new(),
                 agent_id: AgentId::from_parts(7, 1),

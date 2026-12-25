@@ -1,0 +1,563 @@
+use super::{DeletedRegions, OplogEntry, OplogIndex, ReplayCursor, WorkerExecutorError};
+use crate::services::agent_filesystem::ReplayScratch;
+use golem_common::serialization::{deserialize, serialize};
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const MIB: usize = 1024 * 1024;
+const BLOCK: usize = MIB;
+const MAX_RECORD: usize = 64 * MIB;
+const FILE_LIMIT: usize = 16 * MIB;
+const RESIDENT: usize = 8 * MIB;
+const SCRATCH: usize = 1024 * MIB;
+const RECORDS: usize = 2_000_000;
+
+// Separate the working set from long-lived storage. In particular a full resident pool
+// must never prevent reading back a page. Scratch permits count 4 KiB allocation units.
+static MEMORY: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
+static DISK: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(8 * 1024 * (MIB / 4096))));
+static DIRECTORY: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(8_000_000)));
+static FILES: Semaphore = Semaphore::const_new(768);
+static IO: Semaphore = Semaphore::const_new(16);
+static WORK: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
+
+fn failure(reason: impl std::fmt::Display) -> WorkerExecutorError {
+    WorkerExecutorError::recovery_required(format!("replay history: {reason}"))
+}
+
+fn reserve(
+    pool: &Arc<Semaphore>,
+    count: usize,
+    resource: &str,
+) -> Result<OwnedSemaphorePermit, WorkerExecutorError> {
+    pool.clone()
+        .try_acquire_many_owned(count as u32)
+        .map_err(|_| {
+            failure(format!(
+                "{resource} requires {count}, available {}",
+                pool.available_permits()
+            ))
+        })
+}
+
+#[derive(Debug)]
+struct Charge {
+    local: OwnedSemaphorePermit,
+    global: OwnedSemaphorePermit,
+}
+
+impl Charge {
+    fn new(
+        local: &Arc<Semaphore>,
+        global: &Arc<Semaphore>,
+        count: usize,
+        resource: &str,
+    ) -> Result<Self, WorkerExecutorError> {
+        Ok(Self {
+            local: reserve(local, count, resource)?,
+            global: reserve(global, count, resource)?,
+        })
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.local.merge(other.local);
+        self.global.merge(other.global);
+    }
+}
+
+#[derive(Debug)]
+struct SpillFile {
+    // Close the anonymous file before crediting its storage. A cancelled waiter leaves
+    // the blocking job's Arc alive, including the reservations for all earlier pages.
+    file: std::fs::File,
+    _handle: tokio::sync::SemaphorePermit<'static>,
+    charge: Charge,
+    len: usize,
+}
+
+type FileRef = Arc<Mutex<SpillFile>>;
+type PageCache = Arc<tokio::sync::Mutex<Option<(Weak<Spill>, Arc<Page>)>>>;
+
+#[derive(Debug)]
+struct Page {
+    bytes: Box<[u8]>,
+    _work: OwnedSemaphorePermit,
+}
+
+#[derive(Debug)]
+struct Spill {
+    file: FileRef,
+    offset: u64,
+    len: usize,
+    checksum: blake3::Hash,
+    cache: PageCache,
+}
+
+impl Spill {
+    async fn load(self: &Arc<Self>) -> Result<Arc<Page>, WorkerExecutorError> {
+        // The job owns the cache lock. A waiter disappearing cannot cancel a shared load.
+        let mut cache = self.cache.clone().lock_owned().await;
+        if let Some((key, page)) = &*cache
+            && key.ptr_eq(&Arc::downgrade(self))
+        {
+            return Ok(page.clone());
+        }
+        *cache = None;
+        let io = IO.acquire().await.map_err(failure)?;
+        let block = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _io = io;
+            let work = reserve(&WORK, block.len, "read bytes")?;
+            let mut bytes = vec![0; block.len].into_boxed_slice();
+            {
+                let mut file = block.file.lock().unwrap();
+                file.file
+                    .seek(SeekFrom::Start(block.offset))
+                    .map_err(failure)?;
+                file.file.read_exact(&mut bytes).map_err(failure)?;
+            }
+            if blake3::hash(&bytes) != block.checksum {
+                return Err(failure("scratch checksum mismatch"));
+            }
+            let page = Arc::new(Page { bytes, _work: work });
+            if block.len <= BLOCK {
+                *cache = Some((Arc::downgrade(&block), page.clone()));
+            }
+            Ok(page)
+        })
+        .await
+        .map_err(failure)?
+    }
+}
+
+#[derive(Debug)]
+enum Storage {
+    Memory { bytes: Box<[u8]>, _charge: Charge },
+    Disk(Arc<Spill>),
+}
+
+#[derive(Debug)]
+struct Block {
+    storage: Storage,
+    _directory: Charge,
+}
+
+#[derive(Clone, Debug)]
+struct Record {
+    block: Arc<Block>,
+    range: std::ops::Range<usize>,
+}
+
+impl Record {
+    async fn load(&self) -> Result<OplogEntry, WorkerExecutorError> {
+        let page;
+        let bytes = match &self.block.storage {
+            Storage::Memory { bytes, .. } => bytes,
+            Storage::Disk(spill) => {
+                page = spill.load().await?;
+                &page.bytes
+            }
+        };
+        deserialize(
+            bytes
+                .get(self.range.clone())
+                .ok_or_else(|| failure("invalid record range"))?,
+        )
+        .map_err(failure)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameRef(Record);
+
+impl FrameRef {
+    pub async fn load(&self) -> Result<OplogEntry, WorkerExecutorError> {
+        match self.0.load().await? {
+            frame @ OplogEntry::HostStreamFrame { .. } => Ok(frame),
+            _ => Err(failure("expected HostStreamFrame")),
+        }
+    }
+}
+
+/// The live recorder can allocate frames but cannot look up historical entries.
+#[derive(Clone, Debug)]
+pub struct FrameStore {
+    scratch: Option<ReplayScratch>,
+    resident: Arc<Semaphore>,
+    disk: Arc<Semaphore>,
+    directory: Arc<Semaphore>,
+    tail: Arc<Mutex<Weak<Mutex<SpillFile>>>>,
+    cache: PageCache,
+}
+
+impl FrameStore {
+    pub fn new(scratch: Option<ReplayScratch>) -> Self {
+        Self {
+            scratch,
+            resident: Arc::new(Semaphore::new(RESIDENT)),
+            disk: Arc::new(Semaphore::new(SCRATCH / 4096)),
+            directory: Arc::new(Semaphore::new(RECORDS)),
+            tail: Default::default(),
+            cache: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn memory_only() -> Self {
+        Self::new(None)
+    }
+
+    pub async fn store_frame(&self, entry: &OplogEntry) -> Result<FrameRef, WorkerExecutorError> {
+        if !matches!(entry, OplogEntry::HostStreamFrame { .. }) {
+            return Err(failure("expected HostStreamFrame"));
+        }
+        let bytes = encode(entry)?;
+        let range = 0..bytes.len();
+        Ok(FrameRef(Record {
+            block: self.seal(bytes, 1).await?,
+            range,
+        }))
+    }
+
+    async fn seal(
+        &self,
+        bytes: Vec<u8>,
+        records: usize,
+    ) -> Result<Arc<Block>, WorkerExecutorError> {
+        let directory = Charge::new(&self.directory, &DIRECTORY, records, "record slots")?;
+        let bytes = bytes.into_boxed_slice();
+        let storage = match Charge::new(&self.resident, &MEMORY, bytes.len(), "resident bytes") {
+            Ok(charge) => Storage::Memory {
+                bytes,
+                _charge: charge,
+            },
+            Err(error) => {
+                let scratch = self.scratch.clone().ok_or(error)?;
+                let io = IO.acquire().await.map_err(failure)?;
+                let work = reserve(&WORK, bytes.len(), "write bytes")?;
+                let store = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _io = io;
+                    let _work = work;
+                    store.write(&scratch, &bytes)
+                })
+                .await
+                .map_err(failure)??
+            }
+        };
+        Ok(Arc::new(Block {
+            storage,
+            _directory: directory,
+        }))
+    }
+
+    fn write(&self, scratch: &ReplayScratch, bytes: &[u8]) -> Result<Storage, WorkerExecutorError> {
+        let mut tail = self.tail.lock().unwrap();
+        let file = match tail.upgrade() {
+            Some(file) if file.lock().unwrap().len + bytes.len() <= FILE_LIMIT => file,
+            _ => {
+                let handle = FILES
+                    .try_acquire()
+                    .map_err(|_| failure("scratch file limit"))?;
+                Arc::new(Mutex::new(SpillFile {
+                    file: scratch.create_blocking().map_err(failure)?,
+                    _handle: handle,
+                    charge: Charge::new(&self.disk, &DISK, 0, "scratch pages")?,
+                    len: 0,
+                }))
+            }
+        };
+        let mut writer = file.lock().unwrap();
+        let offset = writer.len as u64;
+        let end = writer.len + bytes.len();
+        let extra = end.div_ceil(4096) - writer.len.div_ceil(4096);
+        let charge = Charge::new(&self.disk, &DISK, extra, "scratch pages (4096 bytes)")?;
+        // Even a short write can allocate space. Retire the tail on failure and keep its
+        // charge until the last published reference to this file goes away.
+        *tail = Weak::new();
+        writer.charge.merge(charge);
+        writer.file.seek(SeekFrom::Start(offset)).map_err(failure)?;
+        writer.file.write_all(bytes).map_err(failure)?;
+        writer.len = end;
+        drop(writer);
+        *tail = Arc::downgrade(&file);
+        Ok(Storage::Disk(Arc::new(Spill {
+            file,
+            offset,
+            len: bytes.len(),
+            checksum: blake3::hash(bytes),
+            cache: self.cache.clone(),
+        })))
+    }
+}
+
+fn encode(entry: &OplogEntry) -> Result<Vec<u8>, WorkerExecutorError> {
+    // The oplog codec never serializes a cached external payload.
+    let bytes = serialize(entry).map_err(failure)?;
+    if bytes.len() > MAX_RECORD {
+        return Err(failure(format!(
+            "record requires {} bytes, maximum {MAX_RECORD}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug, Default)]
+struct Directory {
+    records: BTreeMap<OplogIndex, Record>,
+    // Keep duplicates in physical order. A cancellation without a partial result is inert.
+    terminals: BTreeMap<(OplogIndex, OplogIndex), bool>,
+}
+
+#[derive(Debug)]
+pub struct ReplayHistory {
+    store: FrameStore,
+    directory: RwLock<Directory>,
+}
+
+impl ReplayHistory {
+    pub fn new(store: FrameStore) -> Self {
+        Self {
+            store,
+            directory: RwLock::default(),
+        }
+    }
+
+    pub fn frame_store(&self) -> FrameStore {
+        self.store.clone()
+    }
+
+    pub fn frame(&self, index: OplogIndex) -> Result<FrameRef, WorkerExecutorError> {
+        self.record(index).map(FrameRef)
+    }
+
+    pub async fn ingest(
+        &mut self,
+        entries: &BTreeMap<OplogIndex, OplogEntry>,
+        floor: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        let directory = self.directory.get_mut().unwrap();
+        let mut bytes = Vec::new();
+        let mut ranges = Vec::new();
+        for (&index, entry) in entries {
+            if index < floor
+                && !matches!(
+                    entry,
+                    OplogEntry::StreamSession { .. } | OplogEntry::Start { .. }
+                )
+            {
+                continue;
+            }
+            let encoded = encode(entry)?;
+            if !bytes.is_empty() && bytes.len() + encoded.len() > BLOCK {
+                let block = self
+                    .store
+                    .seal(std::mem::take(&mut bytes), ranges.len())
+                    .await?;
+                for (idx, range) in ranges.drain(..) {
+                    directory.records.insert(
+                        idx,
+                        Record {
+                            block: block.clone(),
+                            range,
+                        },
+                    );
+                }
+            }
+            let start = bytes.len();
+            bytes.extend_from_slice(&encoded);
+            ranges.push((index, start..bytes.len()));
+            if index >= floor
+                && let Some(owner) = super::terminal_start_index(entry)
+                && owner < index
+            {
+                directory.terminals.insert(
+                    (owner, index),
+                    matches!(entry, OplogEntry::Cancelled { partial: None, .. }),
+                );
+            }
+        }
+        if !bytes.is_empty() {
+            let block = self.store.seal(bytes, ranges.len()).await?;
+            for (idx, range) in ranges {
+                directory.records.insert(
+                    idx,
+                    Record {
+                        block: block.clone(),
+                        range,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn extend(&self, suffix: Self) {
+        let mut current = self.directory.write().unwrap();
+        let suffix = suffix.directory.into_inner().unwrap();
+        current.records.extend(suffix.records);
+        current.terminals.extend(suffix.terminals);
+    }
+
+    pub fn truncate(&self, target: OplogIndex) {
+        let mut current = self.directory.write().unwrap();
+        current.records.retain(|idx, _| *idx <= target);
+        current.terminals.retain(|(_, idx), _| *idx <= target);
+    }
+
+    fn record(&self, index: OplogIndex) -> Result<Record, WorkerExecutorError> {
+        self.directory
+            .read()
+            .unwrap()
+            .records
+            .get(&index)
+            .cloned()
+            .ok_or_else(|| failure(format!("missing buffered record at {index}")))
+    }
+
+    pub async fn start(&self, index: OplogIndex) -> Result<OplogEntry, WorkerExecutorError> {
+        match self.record(index)?.load().await? {
+            entry @ OplogEntry::Start { .. } => Ok(entry),
+            _ => Err(failure(format!("expected Start at {index}"))),
+        }
+    }
+
+    pub async fn attachment(&self, index: OplogIndex) -> Result<OplogEntry, WorkerExecutorError> {
+        match self.record(index)?.load().await? {
+            entry @ OplogEntry::ToolAttachmentRead { .. } => Ok(entry),
+            _ => Err(failure(format!("expected ToolAttachmentRead at {index}"))),
+        }
+    }
+
+    pub async fn returned(
+        &self,
+        index: OplogIndex,
+    ) -> Result<Option<OplogEntry>, WorkerExecutorError> {
+        let entry = self.record(index)?.load().await?;
+        Ok(matches!(entry, OplogEntry::AgentInvocationReturned { .. }).then_some(entry))
+    }
+
+    pub async fn session(
+        &self,
+        index: OplogIndex,
+    ) -> Result<Option<OplogEntry>, WorkerExecutorError> {
+        let entry = self.record(index)?.load().await?;
+        Ok(matches!(entry, OplogEntry::StreamSession { .. }).then_some(entry))
+    }
+
+    pub fn first_terminal(
+        &self,
+        start: OplogIndex,
+        skipped: &DeletedRegions,
+    ) -> Option<(OplogIndex, bool)> {
+        self.directory
+            .read()
+            .unwrap()
+            .terminals
+            .range((start, start)..)
+            .take_while(|((owner, _), _)| *owner == start)
+            .find(|((_, idx), _)| !skipped.is_in_deleted_region(*idx))
+            .map(|((_, idx), inert)| (*idx, *inert))
+    }
+
+    pub async fn terminal(
+        &self,
+        start: OplogIndex,
+        skipped: &DeletedRegions,
+        before: Option<OplogIndex>,
+    ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
+        let Some((index, _)) = self
+            .first_terminal(start, skipped)
+            .filter(|(index, _)| before.is_none_or(|end| *index < end))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((index, self.record(index)?.load().await?)))
+    }
+}
+
+impl ReplayCursor {
+    pub async fn head(&self) -> Result<OplogEntry, WorkerExecutorError> {
+        self.history
+            .record(self.last_replayed_index().next())?
+            .load()
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_common::model::Timestamp;
+    use golem_common::model::oplog::{HostStreamKind, OplogPayload};
+    use test_r::test;
+
+    fn frame(size: usize) -> OplogEntry {
+        OplogEntry::HostStreamFrame {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: OplogIndex::INITIAL,
+            kind: HostStreamKind::P3HttpRequestBody,
+            payload: OplogPayload::SerializedInline {
+                bytes: vec![37; size],
+                cached: None,
+            },
+        }
+    }
+
+    #[test]
+    async fn spill_pins_storage_until_the_last_reader_drops() {
+        let store = FrameStore::new(Some(ReplayScratch::temporary().await));
+        let resident = store.store_frame(&frame(200)).await.unwrap();
+        assert!(store.resident.available_permits() < RESIDENT);
+        let large = frame(RESIDENT);
+        let disk = store.store_frame(&large).await.unwrap();
+        let reader = disk.clone();
+        drop(disk);
+        drop(resident);
+        assert_eq!(store.resident.available_permits(), RESIDENT);
+        assert!(store.disk.available_permits() < SCRATCH / 4096);
+        assert_eq!(reader.load().await.unwrap(), large);
+        drop(reader);
+        assert_eq!(store.disk.available_permits(), SCRATCH / 4096);
+        assert_eq!(store.directory.available_permits(), RECORDS);
+    }
+
+    #[test]
+    async fn scratch_refusal_releases_reservations_and_allows_a_fresh_attempt() {
+        let store = FrameStore::new(Some(ReplayScratch::temporary().await));
+        let _resident = reserve(&store.resident, RESIDENT, "memory").unwrap();
+        let pressure = reserve(&store.disk, SCRATCH / 4096, "scratch").unwrap();
+        let entry = frame(17);
+        assert!(
+            matches!(store.store_frame(&entry).await, Err(WorkerExecutorError::RecoveryRequired { details, .. }) if details.contains("available 0"))
+        );
+        assert_eq!(store.directory.available_permits(), RECORDS);
+        drop(pressure);
+        let retry = store.store_frame(&entry).await.unwrap();
+        assert_eq!(retry.load().await.unwrap(), entry);
+    }
+
+    #[test]
+    async fn damaged_scratch_is_a_recovery_failure_before_decode() {
+        let store = FrameStore::new(Some(ReplayScratch::temporary().await));
+        let _resident = reserve(&store.resident, RESIDENT, "memory").unwrap();
+        let record = store.store_frame(&frame(83)).await.unwrap();
+        let file = store.tail.lock().unwrap().upgrade().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let mut file = file.lock().unwrap();
+            file.file.rewind().unwrap();
+            file.file.write_all(&[255]).unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(record.load().await, Err(WorkerExecutorError::RecoveryRequired { details, .. }) if details.contains("checksum"))
+        );
+        drop(record);
+        assert_eq!(store.disk.available_permits(), SCRATCH / 4096);
+    }
+}

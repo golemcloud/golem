@@ -987,6 +987,7 @@ impl CompletionDelivery {
         start_idx: OplogIndex,
     ) -> Result<Self, WorkerExecutorError> {
         let replay_state = ReplayState::new_for_owner(
+            None,
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
                 agent_id: golem_common::model::AgentId::from_parts(7, 1),

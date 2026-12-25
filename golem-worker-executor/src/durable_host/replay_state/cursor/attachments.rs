@@ -630,6 +630,7 @@ mod read_error_tests {
         )
         .await;
         let replay = ReplayState::new_for_owner(
+            None,
             owned_agent_id.clone(),
             oplog.clone(),
             DeletedRegions::new(),

@@ -1140,6 +1140,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             .await
             .unwrap();
         let replay_state = ReplayState::new_for_owner(
+            None,
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
                 agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -1279,6 +1280,7 @@ async fn replay_state_with(
         oplog.add(entry).await.unwrap();
     }
     crate::durable_host::replay_state::ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 1),

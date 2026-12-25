@@ -654,6 +654,7 @@ async fn recorded_input_observation() -> (
         .await
         .unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -8162,6 +8163,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     endpoint.complete_receive(&mut read);
     let observation = read.observation.take().unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -8257,6 +8259,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     assert_eq!(recorded.guest_bytes.as_deref(), Some(&[17, 23, 91][..]));
     recovered.complete_receive(&mut recorded);
     let recovered_replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -9088,6 +9091,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
     let before = oplog.current_oplog_index().await;
     let replay_at = |horizon, skipped| {
         ReplayState::new_for_owner(
+            None,
             OwnedAgentId {
                 environment_id: identity.environment_id,
                 agent_id: identity.agent_id,

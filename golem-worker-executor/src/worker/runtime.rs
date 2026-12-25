@@ -1203,6 +1203,7 @@ impl RunningWorker {
                 target,
                 tail,
             } => match ReplayState::new_for_bootstrap(
+                Some(filesystems.replay_scratch()),
                 parent.owned_agent_id.clone(),
                 parent.oplog.clone(),
                 parent.owner_execution().tool_operations(),

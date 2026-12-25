@@ -200,6 +200,7 @@ mod starts;
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
 pub use http::{HttpFrameIndex, HttpRequestFrames};
+pub use cursor::{FrameRef, FrameStore};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 
@@ -485,6 +486,7 @@ pub enum TerminalRead {
 
 /// The recovery metadata that one scan of a visible oplog range collects.
 struct ScannedRecoveryMetadata {
+    history: cursor::ReplayHistory,
     completion_markers: CompletionMarkers,
     ordering_points: OrderingPoints,
     cancel_deliveries: CancelDeliveries,
@@ -749,6 +751,8 @@ impl ToolAttachmentReconstruction {
 /// (`set_replay_target`, before replay resumes) rather than during an advance.
 #[derive(Debug)]
 struct ReplayCursor {
+    history: cursor::ReplayHistory,
+    target_update: Mutex<()>,
     owned_agent_id: OwnedAgentId,
     oplog: Arc<dyn Oplog>,
     open_calls: Arc<owners::OpenCalls>,
@@ -1070,7 +1074,7 @@ struct CursorState {
     /// until the delivery barrier is acknowledged, because doing so would advance replay beyond
     /// the recorded guest callback boundary.
     skip_hints_after_delivery: bool,
-    /// Entries prefetched from the oplog, beginning at the next speculative cursor position.
+    /// The speculative head parked by a positional reader.
     replay_buffer: VecDeque<(OplogIndex, OplogEntry)>,
     /// Retained Starts and claimed replay obligations, keyed by their Start index. All lifecycle
     /// mutations share the cursor lock: retention, ahead consumption, registration and terminal
