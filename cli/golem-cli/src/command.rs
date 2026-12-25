@@ -2447,8 +2447,49 @@ pub mod api {
 
     pub mod secret {
         use crate::args::{parse_secret_destination, parse_secret_path};
-        use clap::Subcommand;
-        use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath};
+        use clap::{Args, Subcommand};
+        use golem_common::model::agent_secret::{
+            AgentSecretId, AgentSecretPath, OAuthDefinition, SecretSelector,
+        };
+
+        /// Makes the secret OAuth-backed: an operator's consent and later refreshes set its value.
+        #[derive(Debug, Args)]
+        pub struct SecretOAuthArgs {
+            /// Make the secret OAuth-backed, with this authorization server (an HTTPS issuer URL).
+            /// Its value is an access token that Golem obtains by consent and refreshes, so no
+            /// value option applies.
+            #[arg(long, value_name = "URL", requires_all = ["oauth_client_id", "oauth_resource"], conflicts_with_all = ["value", "value_stdin", "no_value", "replace_on_type_change"])]
+            oauth_authorization_server: Option<String>,
+            /// Client ID that is registered with the authorization server
+            #[arg(long, value_name = "ID", requires = "oauth_authorization_server")]
+            oauth_client_id: Option<String>,
+            /// Path of the secret in the same environment that holds the OAuth client secret.
+            /// Its destinations must include the authorization server's token endpoint.
+            #[arg(long, value_name = "PATH", requires = "oauth_authorization_server")]
+            oauth_client_secret: Option<String>,
+            /// Scope to request. Repeat to request multiple scopes.
+            #[arg(
+                long = "oauth-scope",
+                value_name = "SCOPE",
+                requires = "oauth_authorization_server"
+            )]
+            oauth_scopes: Vec<String>,
+            /// HTTPS URL of the resource that the access token is for
+            #[arg(long, value_name = "URL", requires = "oauth_authorization_server")]
+            oauth_resource: Option<String>,
+        }
+
+        impl SecretOAuthArgs {
+            pub fn into_definition(self) -> Option<OAuthDefinition> {
+                Some(OAuthDefinition {
+                    authorization_server: self.oauth_authorization_server?,
+                    client_id: self.oauth_client_id?,
+                    client_secret: self.oauth_client_secret.map(|path| SecretSelector { path }),
+                    scopes: self.oauth_scopes,
+                    resource: self.oauth_resource?,
+                })
+            }
+        }
 
         #[derive(Debug, Subcommand)]
         pub enum SecretSubcommand {
@@ -2472,8 +2513,10 @@ pub mod api {
                 /// languages are tried as a fallback. There is no separate JSON
                 /// schema for this field; it is always a type expression in one of
                 /// the supported source languages.
-                #[arg(long = "type")]
-                secret_type: String,
+                ///
+                /// Not needed for an OAuth-backed secret, which is always a string.
+                #[arg(long = "type", required_unless_present = "oauth_authorization_server")]
+                secret_type: Option<String>,
                 /// Value of the secret. Must match `--type` and is parsed using the
                 /// project's source language syntax (e.g. `"my-key"` for strings,
                 /// `42` for integers, `true` for booleans). When no value option is
@@ -2486,6 +2529,8 @@ pub mod api {
                 /// Create the secret without a value
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 no_value: bool,
+                #[command(flatten)]
+                oauth: SecretOAuthArgs,
                 /// Allowed destination for the secret. Repeat to supply multiple destinations.
                 /// With `--update-existing`, replaces destinations when supplied; otherwise keeps them.
                 /// New secrets default to no destinations.
@@ -2494,6 +2539,8 @@ pub mod api {
                 /// If a secret already exists at the path, update its value instead of failing.
                 /// Fails if the existing secret has a different type, unless
                 /// `--replace-on-type-change` is also given.
+                /// For an OAuth-backed secret, replaces its definition. A different definition ends
+                /// the current grant, and the secret then needs a new consent.
                 #[arg(long)]
                 update_existing: bool,
                 /// With `--update-existing`: if the existing secret has a different type, delete it
@@ -3907,6 +3954,66 @@ mod test {
         };
         assert_eq!(derive_rule.len(), 2);
         assert_eq!(rust_dependency.len(), 2);
+    }
+
+    #[test]
+    fn secret_create_parses_an_oauth_definition() {
+        use crate::command::api::secret::SecretSubcommand;
+
+        let parse = |options: &[&str]| {
+            let args = ["golem", "secret", "create", "github"];
+            GolemCliCommand::try_parse_from(args.iter().chain(options))
+        };
+        let oauth = [
+            "--oauth-authorization-server",
+            "https://login.example.com",
+            "--oauth-client-id",
+            "client",
+            "--oauth-client-secret",
+            "clientSecret",
+            "--oauth-scope",
+            "read",
+            "--oauth-scope",
+            "write",
+            "--oauth-resource",
+            "https://api.example.com",
+        ];
+        let GolemCliSubcommand::Secret {
+            subcommand:
+                SecretSubcommand::Create {
+                    secret_type,
+                    oauth: definition,
+                    ..
+                },
+        } = parse(&oauth).unwrap().subcommand
+        else {
+            panic!("expected secret create");
+        };
+        assert_eq!(secret_type, None);
+        assert_eq!(
+            serde_json::to_value(definition.into_definition()).unwrap(),
+            serde_json::json!({
+                "authorizationServer": "https://login.example.com",
+                "clientId": "client",
+                "clientSecret": {"$secret": "clientSecret"},
+                "scopes": ["read", "write"],
+                "resource": "https://api.example.com"
+            })
+        );
+
+        for extra in [
+            &["--value", "typed"][..],
+            &["--value-stdin"],
+            &["--no-value"],
+            // The replacement deletes the secret before the server checks the definition.
+            &["--update-existing", "--replace-on-type-change"],
+        ] {
+            assert!(parse(&[&oauth, extra].concat()).is_err(), "{extra:?}");
+        }
+        // Without the client ID, without the resource, without the server, and without a type.
+        for options in [&oauth[..2], &oauth[..4], &oauth[2..], &[]] {
+            assert!(parse(options).is_err(), "{options:?}");
+        }
     }
 
     /// A cursor that is not valid is refused without its text: a cursor is long and names where

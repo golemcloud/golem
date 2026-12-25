@@ -399,6 +399,7 @@ async fn agent_reads_recreated_environment_secret(
                 path: AgentSecretPath(vec!["secret".to_string()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(external(SchemaValue::String("bar".to_string()))),
+                oauth: None,
             },
         )
         .await?;
@@ -504,6 +505,7 @@ pub async fn set_secret_string(
                 secret_value: OptionalFieldUpdate::Set(external(SchemaValue::String(
                     value.to_string(),
                 ))),
+                oauth: None,
             },
         )
         .await?;

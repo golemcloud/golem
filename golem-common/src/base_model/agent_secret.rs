@@ -22,6 +22,7 @@ use crate::schema::{SchemaGraph, SchemaValue};
 use crate::{
     declare_enums, declare_revision, declare_structs, declare_transparent_newtypes, newtype_uuid,
 };
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::Display;
 use std::str::FromStr;
@@ -421,6 +422,21 @@ declare_enums! {
     }
 }
 
+crate::declare_datetime_struct! {
+    crate::base_model::agent_secret::AgentSecretOAuthDto,
+    [
+        /// The definition and state of an OAuth-backed secret, without its tokens.
+    ],
+    [],
+    [],
+    pub struct AgentSecretOAuthDto {
+        pub definition: OAuthDefinition,
+        pub status: OAuthSecretStatus,
+        /// When the current access token expires, if the authorization server told.
+        pub access_expires_at: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
+    }
+}
+
 declare_structs! {
     pub struct AgentSecretDto {
         pub id: AgentSecretId,
@@ -430,6 +446,7 @@ declare_structs! {
         pub secret_type: SchemaGraph,
         pub has_value: bool,
         pub destinations: Vec<String>,
+        pub oauth: Option<AgentSecretOAuthDto>,
     }
 
     pub struct AgentSecretCreation {

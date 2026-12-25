@@ -29,7 +29,9 @@ use anyhow::{Context as AnyhowContext, bail};
 use golem_client::api::AgentSecretsClient;
 use golem_client::model::{AgentSecretCreation, AgentSecretDto, AgentSecretUpdate};
 use golem_common::base_model::api;
-use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath, CanonicalAgentSecretPath};
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretPath, CanonicalAgentSecretPath, OAuthDefinition,
+};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
@@ -55,6 +57,7 @@ impl SecretCommandHandler {
                 value,
                 value_stdin,
                 no_value,
+                oauth,
                 destinations,
                 update_existing,
                 replace_on_type_change,
@@ -63,6 +66,7 @@ impl SecretCommandHandler {
                     path,
                     secret_type,
                     SecretValueInput::from_args(value, value_stdin, no_value),
+                    oauth.into_definition(),
                     destinations,
                     update_existing,
                     replace_on_type_change,
@@ -137,8 +141,9 @@ impl SecretCommandHandler {
     async fn cmd_create(
         &self,
         path: AgentSecretPath,
-        secret_type: String,
+        secret_type: Option<String>,
         value_input: SecretValueInput,
+        oauth: Option<OAuthDefinition>,
         destinations: Vec<String>,
         update_existing: bool,
         replace_on_type_change: bool,
@@ -155,14 +160,19 @@ impl SecretCommandHandler {
         // The schema-typed parser returns `(SchemaGraph, SchemaType)` where the
         // graph's root is the parsed type; the REST DTO carries the secret type
         // as a schema-native `SchemaGraph` directly.
-        let secret_type: SchemaGraph = match parse_type_for_language(&secret_type, &source_language)
-        {
-            Ok((graph, _ty)) => graph,
-            Err(_) => {
+        let secret_type: SchemaGraph = match secret_type.as_ref().map(|secret_type| {
+            (
+                secret_type,
+                parse_type_for_language(secret_type, &source_language),
+            )
+        }) {
+            None => SchemaGraph::anonymous(SchemaType::string()),
+            Some((_, Ok((graph, _ty)))) => graph,
+            Some((secret_type, Err(_))) => {
                 // If the detected language parser fails, try all other parsers
-                match parse_type_for_language(&secret_type, &SourceLanguage::Other(String::new())) {
+                match parse_type_for_language(secret_type, &SourceLanguage::Other(String::new())) {
                     Ok((graph, _ty)) => graph,
-                    Err(_) => match serde_json::from_str::<SchemaGraph>(&secret_type) {
+                    Err(_) => match serde_json::from_str::<SchemaGraph>(secret_type) {
                         Ok(graph) => graph,
                         Err(json_err) => {
                             log_error(format!("Malformed secret type provided: {json_err}"));
@@ -215,12 +225,16 @@ impl SecretCommandHandler {
             }
         };
 
-        let secret_value = self.read_secret_value(
-            value_input,
-            &canonical_path.to_string(),
-            ShowClapHelpTarget::SecretCreate,
-            "--value, --value-stdin or --no-value",
-        )?;
+        let secret_value = if oauth.is_some() {
+            None
+        } else {
+            self.read_secret_value(
+                value_input,
+                &canonical_path.to_string(),
+                ShowClapHelpTarget::SecretCreate,
+                "--value, --value-stdin or --no-value",
+            )?
+        };
         let secret_value = self.parse_external_secret_value(
             secret_value.as_deref(),
             &secret_type,
@@ -235,6 +249,7 @@ impl SecretCommandHandler {
                     path,
                     secret_type,
                     secret_value,
+                    oauth,
                     destinations,
                     update_existing,
                 )
@@ -248,8 +263,13 @@ impl SecretCommandHandler {
                         &existing.id.0,
                         &AgentSecretUpdate {
                             current_revision: existing.revision,
-                            secret_value: OptionalFieldUpdate::update_from_option(secret_value),
+                            secret_value: if oauth.is_some() {
+                                OptionalFieldUpdate::NoChange
+                            } else {
+                                OptionalFieldUpdate::update_from_option(secret_value)
+                            },
                             destinations: (!destinations.is_empty()).then_some(destinations),
+                            oauth,
                         },
                     )
                     .await
@@ -273,6 +293,7 @@ impl SecretCommandHandler {
                         path,
                         secret_type,
                         secret_value,
+                        oauth,
                         destinations,
                         update_existing,
                     )
@@ -295,6 +316,7 @@ impl SecretCommandHandler {
         path: AgentSecretPath,
         secret_type: SchemaGraph,
         secret_value: Option<ExternalSchemaValue>,
+        oauth: Option<OAuthDefinition>,
         destinations: Vec<String>,
         update_existing: bool,
     ) -> anyhow::Result<AgentSecretDto> {
@@ -310,6 +332,7 @@ impl SecretCommandHandler {
                     secret_type,
                     secret_value,
                     destinations,
+                    oauth,
                 },
             )
             .await
@@ -321,7 +344,7 @@ impl SecretCommandHandler {
                     && err.is_already_exists(api::error_code::AGENT_SECRET_ALREADY_EXISTS)
                 {
                     log_error(format!(
-                        "Secret '{canonical_path}' already exists. Use --update-existing to update its value"
+                        "Secret '{canonical_path}' already exists. Use --update-existing to update it"
                     ));
                     bail!(NonSuccessfulExit);
                 }
@@ -352,6 +375,13 @@ impl SecretCommandHandler {
         destinations: Vec<String>,
     ) -> anyhow::Result<()> {
         let current = self.resolve_secret(path, id).await?;
+        if current.oauth.is_some() && destinations.is_empty() {
+            log_error(format!(
+                "Secret '{}' is OAuth-backed, so its value cannot be set. Use --destination to change its destinations",
+                current.path
+            ));
+            bail!(NonSuccessfulExit);
+        }
         let secret_value =
             if !destinations.is_empty() && matches!(&value_input, SecretValueInput::Prompt) {
                 OptionalFieldUpdate::NoChange
@@ -381,6 +411,7 @@ impl SecretCommandHandler {
                     current_revision: current.revision,
                     secret_value,
                     destinations: (!destinations.is_empty()).then_some(destinations),
+                    oauth: None,
                 },
             )
             .await

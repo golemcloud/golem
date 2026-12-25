@@ -13126,7 +13126,8 @@
         "revision": { "type": "integer", "minimum": 0 },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
         "hasValue": { "type": "boolean" },
-        "destinations": { "type": "array", "items": { "type": "string" } }
+        "destinations": { "type": "array", "items": { "type": "string" } },
+        "oauth": { "$ref": "#/definitions/AgentSecretOAuth" }
       },
       "additionalProperties": false
     },
@@ -13180,7 +13181,8 @@
         "revision": { "type": "integer", "minimum": 0 },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
         "hasValue": { "type": "boolean" },
-        "destinations": { "type": "array", "items": { "type": "string" } }
+        "destinations": { "type": "array", "items": { "type": "string" } },
+        "oauth": { "$ref": "#/definitions/AgentSecretOAuth" }
       },
       "additionalProperties": false
     },
@@ -13231,7 +13233,8 @@
         "revision": { "type": "integer", "minimum": 0 },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
         "hasValue": { "type": "boolean" },
-        "destinations": { "type": "array", "items": { "type": "string" } }
+        "destinations": { "type": "array", "items": { "type": "string" } },
+        "oauth": { "$ref": "#/definitions/AgentSecretOAuth" }
       },
       "additionalProperties": false
     },
@@ -13265,7 +13268,45 @@
         },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
         "hasValue": { "type": "boolean" },
-        "destinations": { "type": "array", "items": { "type": "string" } }
+        "destinations": { "type": "array", "items": { "type": "string" } },
+        "oauth": { "$ref": "#/definitions/AgentSecretOAuth" }
+      },
+      "additionalProperties": false
+    },
+    "AgentSecretOAuth": {
+      "description": "Definition and state of an OAuth-backed secret, without its tokens.",
+      "type": "object",
+      "required": ["definition", "status", "accessExpiresAt"],
+      "properties": {
+        "definition": { "$ref": "#/definitions/OAuthDefinition" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending-consent",
+            "granted",
+            "refreshing",
+            "reauthorization-required",
+            "disconnected"
+          ]
+        },
+        "accessExpiresAt": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    "OAuthDefinition": {
+      "type": "object",
+      "required": ["authorizationServer", "clientId", "scopes", "resource"],
+      "properties": {
+        "authorizationServer": { "type": "string" },
+        "clientId": { "type": "string" },
+        "clientSecret": {
+          "type": "object",
+          "required": ["$secret"],
+          "properties": { "$secret": { "type": "string" } },
+          "additionalProperties": false
+        },
+        "scopes": { "type": "array", "items": { "type": "string" } },
+        "resource": { "type": "string" }
       },
       "additionalProperties": false
     }

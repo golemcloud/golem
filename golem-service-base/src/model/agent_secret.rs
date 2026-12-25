@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
-    OAuthDefinition, OAuthSecretStatus, SecretDestination, SecretSelector,
+    AgentSecretId, AgentSecretOAuthDto, AgentSecretOwner, AgentSecretRevision,
+    CanonicalAgentSecretPath, OAuthDefinition, OAuthSecretStatus, SecretDestination,
+    SecretSelector,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::graph::SchemaGraph;
@@ -81,6 +82,11 @@ impl From<AgentSecret> for golem_common::model::agent_secret::AgentSecretDto {
                 .into_iter()
                 .map(|d| d.to_string())
                 .collect(),
+            oauth: value.oauth.map(|oauth| AgentSecretOAuthDto {
+                definition: oauth.definition,
+                status: oauth.status,
+                access_expires_at: oauth.access_expires_at,
+            }),
         }
     }
 }

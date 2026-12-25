@@ -14,8 +14,8 @@
 
 use crate::base_model::agent_secret::{
     AgentSecretCreation as DomainAgentSecretCreation, AgentSecretDto as DomainAgentSecretDto,
-    AgentSecretId, AgentSecretPath, AgentSecretRevision,
-    AgentSecretUpdate as DomainAgentSecretUpdate, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOAuthDto, AgentSecretPath, AgentSecretRevision,
+    AgentSecretUpdate as DomainAgentSecretUpdate, CanonicalAgentSecretPath, OAuthDefinition,
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::optional_field_update::OptionalFieldUpdate;
@@ -35,6 +35,9 @@ pub struct AgentSecretCreation {
     #[serde(default)]
     #[cfg_attr(feature = "full", oai(default))]
     pub destinations: Vec<String>,
+    /// Makes the secret OAuth-backed. It then has no `secretValue`: an operator's consent and
+    /// later refreshes set its value.
+    pub oauth: Option<OAuthDefinition>,
 }
 
 impl From<AgentSecretCreation> for DomainAgentSecretCreation {
@@ -43,7 +46,7 @@ impl From<AgentSecretCreation> for DomainAgentSecretCreation {
             path: value.path,
             secret_type: value.secret_type,
             secret_value: value.secret_value.map(ExternalSchemaValue::into_inner),
-            oauth: None,
+            oauth: value.oauth,
         }
     }
 }
@@ -61,6 +64,9 @@ pub struct AgentSecretUpdate {
     #[cfg_attr(feature = "full", oai(default))]
     pub secret_value: OptionalFieldUpdate<ExternalSchemaValue>,
     pub destinations: Option<Vec<String>>,
+    /// Replaces the definition of an OAuth-backed secret. A different definition ends the
+    /// current grant.
+    pub oauth: Option<OAuthDefinition>,
 }
 
 impl From<AgentSecretUpdate> for DomainAgentSecretUpdate {
@@ -72,7 +78,7 @@ impl From<AgentSecretUpdate> for DomainAgentSecretUpdate {
                 OptionalFieldUpdate::Unset => OptionalFieldUpdate::Unset,
                 OptionalFieldUpdate::NoChange => OptionalFieldUpdate::NoChange,
             },
-            oauth: None,
+            oauth: value.oauth,
         }
     }
 }
@@ -90,8 +96,10 @@ pub struct AgentSecretDto {
     pub path: CanonicalAgentSecretPath,
     pub revision: AgentSecretRevision,
     pub secret_type: SchemaGraph,
+    /// `true` for every OAuth-backed secret, also while its consent is pending.
     pub has_value: bool,
     pub destinations: Vec<String>,
+    pub oauth: Option<AgentSecretOAuthDto>,
 }
 
 impl From<DomainAgentSecretDto> for AgentSecretDto {
@@ -104,6 +112,7 @@ impl From<DomainAgentSecretDto> for AgentSecretDto {
             secret_type: value.secret_type,
             has_value: value.has_value,
             destinations: value.destinations,
+            oauth: value.oauth,
         }
     }
 }

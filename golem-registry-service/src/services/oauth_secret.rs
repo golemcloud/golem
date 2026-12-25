@@ -202,6 +202,11 @@ impl OAuthSecretService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn trust_certificate(&self, certificate: reqwest::Certificate) {
+        *self.trusted_certificate.write().unwrap() = Some(certificate);
+    }
+
     fn sender(
         &self,
         owner: AccountId,

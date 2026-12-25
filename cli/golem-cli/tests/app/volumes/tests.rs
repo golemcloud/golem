@@ -89,6 +89,7 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
                             .unwrap(),
                         ),
                         destinations: Vec::new(),
+                        oauth: None,
                     },
                 )
                 .await?;

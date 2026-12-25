@@ -672,6 +672,77 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
 
 #[test]
 #[timeout("5m")]
+async fn secret_create_and_update_oauth_definition(_tracing: &Tracing) {
+    let mut ctx = TestContext::new();
+    new_rust_app(&mut ctx).await;
+
+    let create = |client: &'static str, update_existing: bool| {
+        let mut args = vec![
+            cmd::SECRET,
+            "create",
+            "github",
+            "--oauth-authorization-server",
+            "https://login.example.com",
+            "--oauth-client-id",
+            client,
+            "--oauth-client-secret",
+            "clientSecret",
+            "--oauth-scope",
+            "read",
+            "--oauth-scope",
+            "write",
+            "--oauth-resource",
+            "https://api.example.com",
+            flag::FORMAT,
+            "json",
+        ];
+        if update_existing {
+            args.push("--update-existing");
+        } else {
+            args.extend(["--destination", "https://api.example.com"]);
+        }
+        args
+    };
+    let created = single_json(&ctx.cli(create("first", false)).await);
+    assert_eq!(created["action"], "created");
+    assert_metadata(&created, true, &["https://api.example.com"]);
+    assert_eq!(
+        created["oauth"],
+        serde_json::json!({
+            "definition": {
+                "authorizationServer": "https://login.example.com",
+                "clientId": "first",
+                "clientSecret": {"$secret": "clientSecret"},
+                "scopes": ["read", "write"],
+                "resource": "https://api.example.com"
+            },
+            "status": "pending-consent",
+            "accessExpiresAt": null
+        })
+    );
+
+    let same = single_json(&ctx.cli(create("first", true)).await);
+    assert_eq!(same["revision"], created["revision"]);
+    let changed = single_json(&ctx.cli(create("second", true)).await);
+    assert_eq!(changed["action"], "updated");
+    assert_eq!(changed["id"], created["id"]);
+    assert_ne!(changed["revision"], created["revision"]);
+    assert_eq!(changed["oauth"]["definition"]["clientId"], "second");
+    assert_metadata(&changed, true, &["https://api.example.com"]);
+
+    let output = ctx
+        .cli([cmd::SECRET, "update", "github", "--value", "typed"])
+        .await;
+    assert!(!output.success());
+    assert!(
+        output.stdout_contains("OAuth-backed"),
+        "{}",
+        output.stdout_text()
+    );
+}
+
+#[test]
+#[timeout("5m")]
 async fn create_update_existing_for_retry_policy_and_resource(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
     new_rust_app(&mut ctx).await;
