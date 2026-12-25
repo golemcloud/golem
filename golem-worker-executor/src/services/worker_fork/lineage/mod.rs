@@ -66,12 +66,20 @@ impl LineageSource<'_> {
         count: u64,
     ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         match self {
-            Self::Open(oplog) => oplog.read_exact(index, count).await,
+            Self::Open(oplog) => {
+                oplog
+                    .read_exact(&super::ForkRead(()).into(), index, count)
+                    .await
+            }
             Self::Service {
                 service,
                 owner,
                 mode,
-            } => service.read_exact(owner, *mode, index, count).await,
+            } => {
+                service
+                    .read_exact(&super::ForkRead(()).into(), owner, *mode, index, count)
+                    .await
+            }
         }
         .map_err(|error| error.error)
     }

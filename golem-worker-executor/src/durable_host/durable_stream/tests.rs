@@ -24,6 +24,7 @@ use super::{
     StreamAttachmentConsumerProbe, StreamAttachmentControl, StreamAttachmentState,
     StreamSegmentSource, StreamStoreError,
 };
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamOplogRecord, Oplog, OplogAddReceipt, OplogOps, OplogReadSource,
@@ -538,7 +539,11 @@ impl Oplog for TestOplog {
         Ok(true)
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        _permit: &crate::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         self.point_reads.fetch_add(1, Ordering::Relaxed);
         if self
             .unavailable_reads
@@ -566,6 +571,7 @@ impl Oplog for TestOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -664,7 +670,7 @@ async fn test_oplog_read_exact_includes_uncommitted_entries() {
     let entry = OplogEntry::interrupted();
     let index = oplog.add(entry.clone()).await.unwrap();
 
-    let entries = oplog.read_exact(index, 1).await.unwrap();
+    let entries = oplog.read_exact(TEST_READ, index, 1).await.unwrap();
 
     assert_eq!(entries.get(&index), Some(&entry));
 }
@@ -674,7 +680,7 @@ async fn test_oplog_read_exact_rejects_incomplete_range() {
     let oplog = TestOplog::default();
     let index = oplog.add(OplogEntry::interrupted()).await.unwrap();
 
-    let result = std::panic::AssertUnwindSafe(oplog.read_exact(index, 2))
+    let result = std::panic::AssertUnwindSafe(oplog.read_exact(TEST_READ, index, 2))
         .catch_unwind()
         .await;
 
@@ -696,7 +702,7 @@ async fn test_oplog_read_exact_accepts_single_entry_at_max_index() {
         .entries
         .insert(index, entry.clone());
 
-    let entries = oplog.read_exact(index, 1).await.unwrap();
+    let entries = oplog.read_exact(TEST_READ, index, 1).await.unwrap();
 
     assert_eq!(entries.get(&index), Some(&entry));
 }
@@ -5454,7 +5460,7 @@ async fn provisional_external_append_retains_entity_attribution() {
     for position in before.next().as_u64()..=after.as_u64() {
         assert_eq!(
             oplog
-                .read(OplogIndex::from_u64(position))
+                .read(TEST_READ, OplogIndex::from_u64(position))
                 .await
                 .unwrap()
                 .entity_parent_start_index(),
@@ -5736,6 +5742,7 @@ async fn attached_and_client_appends_interleave_and_reconstruct_multi_value_retr
 
     let item_records = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )
@@ -6776,7 +6783,7 @@ async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
     assert_eq!(committed, 1);
     assert!(returned.returned_value.stream_bindings.is_empty());
     assert!(matches!(
-        oplog.read(returned.oplog_index).await.unwrap(),
+        oplog.read(TEST_READ, returned.oplog_index).await.unwrap(),
         OplogEntry::AgentInvocationReturned { .. }
     ));
 
@@ -7400,7 +7407,10 @@ async fn nested_registration_and_enclosing_item_share_one_ordered_batch() {
             .replayed
     );
     assert_eq!(oplog.committed_length(), 3);
-    let entries = oplog.read_exact(OplogIndex::INITIAL, 3).await.unwrap();
+    let entries = oplog
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
+        .await
+        .unwrap();
     assert!(matches!(
         entries.get(&OplogIndex::from_u64(2)),
         Some(OplogEntry::StreamRegistered { .. })
@@ -8224,7 +8234,10 @@ async fn session_control_batch_validates_before_appending_any_record() {
     );
     for (offset, expected) in [cancel, tombstone].into_iter().enumerate() {
         let entry = oplog
-            .read(OplogIndex::from_u64(before.as_u64() + 1 + offset as u64))
+            .read(
+                TEST_READ,
+                OplogIndex::from_u64(before.as_u64() + 1 + offset as u64),
+            )
             .await
             .unwrap();
         let OplogEntry::StreamSession { record, .. } = entry else {
@@ -9236,7 +9249,8 @@ async fn session_finish_reserves_repeated_terminal_errors_before_appending() {
         finishing.await.unwrap();
         let finished_index = oplog.current_oplog_index().await;
         assert_eq!(finished_index.as_u64(), before.as_u64() + 4);
-        let OplogEntry::StreamSession { record, .. } = oplog.read(finished_index).await.unwrap()
+        let OplogEntry::StreamSession { record, .. } =
+            oplog.read(TEST_READ, finished_index).await.unwrap()
         else {
             panic!("terminal batch must end with Finished");
         };

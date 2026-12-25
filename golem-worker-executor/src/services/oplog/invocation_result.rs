@@ -30,7 +30,11 @@ use std::sync::Arc;
 
 #[async_trait]
 pub trait InvocationResultReader: Sync {
-    async fn read(&self, index: OplogIndex) -> anyhow::Result<OplogEntry>;
+    async fn read(
+        &self,
+        permit: &crate::services::oplog::ReadPermit,
+        index: OplogIndex,
+    ) -> anyhow::Result<OplogEntry>;
 
     async fn download<T: BinaryCodec + Debug + Clone + PartialEq + Send + Sync + 'static>(
         &self,
@@ -40,8 +44,14 @@ pub trait InvocationResultReader: Sync {
 
 #[async_trait]
 impl InvocationResultReader for Arc<dyn Oplog> {
-    async fn read(&self, index: OplogIndex) -> anyhow::Result<OplogEntry> {
-        Oplog::read(self.as_ref(), index).await.map_err(Into::into)
+    async fn read(
+        &self,
+        permit: &crate::services::oplog::ReadPermit,
+        index: OplogIndex,
+    ) -> anyhow::Result<OplogEntry> {
+        Oplog::read(self.as_ref(), permit, index)
+            .await
+            .map_err(Into::into)
     }
 
     async fn download<T: BinaryCodec + Debug + Clone + PartialEq + Send + Sync + 'static>(
@@ -56,9 +66,13 @@ impl InvocationResultReader for Arc<dyn Oplog> {
 
 #[async_trait]
 impl InvocationResultReader for (&dyn OplogService, &OwnedAgentId, AgentMode) {
-    async fn read(&self, index: OplogIndex) -> anyhow::Result<OplogEntry> {
+    async fn read(
+        &self,
+        permit: &crate::services::oplog::ReadPermit,
+        index: OplogIndex,
+    ) -> anyhow::Result<OplogEntry> {
         self.0
-            .read_exact(self.1, self.2, index, 1)
+            .read_exact(permit, self.1, self.2, index, 1)
             .await?
             .remove(&index)
             .ok_or_else(|| anyhow::anyhow!("missing invocation return {index}"))
@@ -86,7 +100,7 @@ pub async fn read_invocation_returned(
         index < terminal,
         "invocation result at {terminal} refers to non-earlier entry {index}"
     );
-    invocation_return_payload(invocation_id, index, Some(reader.read(index).await?))
+    invocation_return_payload(invocation_id, index, Some(reader.read(&super::ReadPermit(()), index).await?))
 }
 
 pub fn invocation_return_payload(
@@ -196,7 +210,11 @@ mod tests {
 
     #[async_trait]
     impl InvocationResultReader for Reader {
-        async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+        async fn read(
+            &self,
+            _permit: &crate::services::oplog::ReadPermit,
+            _: OplogIndex,
+        ) -> anyhow::Result<OplogEntry> {
             Ok(self.0.clone())
         }
 
@@ -329,7 +347,11 @@ mod tests {
 
     #[async_trait]
     impl InvocationResultReader for FailingReader {
-        async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+        async fn read(
+            &self,
+            _permit: &crate::services::oplog::ReadPermit,
+            _: OplogIndex,
+        ) -> anyhow::Result<OplogEntry> {
             match &self.1 {
                 Failure::Read(error) => Err(anyhow::Error::new(UnreadableOplog::new(
                     &AgentId::from_parts(5, 1628),

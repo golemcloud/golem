@@ -2,6 +2,10 @@ use super::*;
 use golem_common::model::AgentMetadata;
 use golem_common::model::component::InstalledPlugin;
 
+mod batches;
+use batches::StatusBatches;
+pub use batches::StatusFoldRead;
+
 /// The problem of a processor checkpoint at `index`, if it has one. A checkpoint whose batch is
 /// in flight must hold the delivery snapshot that its retry sends again. A delivery snapshot must
 /// decode.
@@ -82,25 +86,6 @@ impl<'a> StatusOplogReader<'a> {
             owned_agent_id,
             agent_mode,
             horizon,
-        }
-    }
-
-    pub(super) async fn read_exact(
-        &self,
-        first: OplogIndex,
-        count: u64,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        if first > self.horizon || count == 0 {
-            return Ok(BTreeMap::new());
-        }
-        let count = count.min(self.horizon.as_u64() - first.as_u64() + 1);
-        match self.opened {
-            Some(oplog) => oplog.read_exact(first, count).await,
-            None => {
-                self.service
-                    .read_exact(self.owned_agent_id, self.agent_mode, first, count)
-                    .await
-            }
         }
     }
 }
@@ -482,10 +467,8 @@ where
     // The fold continues from its baseline, so it reads every entry after the baseline and moves
     // no start.
     let original_baseline = baseline.clone();
-    let mut first = baseline.oplog_idx.next();
-    while first <= last_oplog_index {
-        let count = (last_oplog_index.as_u64() - first.as_u64() + 1).min(chunk_size);
-        let mut entries = reader.read_exact(first, count).await?;
+    let mut batches = StatusBatches::new(reader, baseline.oplog_idx.next(), chunk_size);
+    while let Some(mut entries) = batches.next().await? {
         if entries.is_empty() {
             return Ok(None);
         }
@@ -533,7 +516,6 @@ where
                 .await;
             }
         };
-        first = baseline.oplog_idx.next();
     }
     Ok(Some(baseline))
 }
@@ -578,10 +560,8 @@ where
     // between two chunks has no pending updates; nothing reads them.
     let mut final_pending_updates = Some(std::mem::take(&mut regions.queue).into_open().0);
 
-    let mut first = start;
-    while first <= last_oplog_index {
-        let count = (last_oplog_index.as_u64() - first.as_u64() + 1).min(chunk_size);
-        let mut entries = reader.read_exact(first, count).await?;
+    let mut batches = StatusBatches::new(reader, start, chunk_size);
+    while let Some(mut entries) = batches.next().await? {
         if entries.is_empty() {
             return Ok(None);
         }
@@ -622,7 +602,6 @@ where
             },
             pending_updates,
         )?;
-        first = baseline.oplog_idx.next();
     }
     Ok(Some(baseline))
 }
@@ -859,19 +838,16 @@ pub(crate) async fn skipped_regions_at(
 /// start fails as expired.
 pub(super) async fn read_region_entries(
     reader: &StatusOplogReader<'_>,
-    mut first: OplogIndex,
+    first: OplogIndex,
     chunk_size: u64,
     manual_admissions: bool,
 ) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, UnreadableOplog> {
     let mut regions = BTreeMap::new();
-    let horizon = reader.horizon;
-    while first <= horizon {
-        let count = (horizon.as_u64() - first.as_u64() + 1).min(chunk_size);
-        let entries = reader.read_exact(first, count).await?;
-        let Some(last) = entries.keys().next_back() else {
+    let mut batches = StatusBatches::new(reader, first, chunk_size);
+    while let Some(entries) = batches.next().await? {
+        if entries.is_empty() {
             return Ok(None);
-        };
-        first = last.next();
+        }
         regions.extend(entries.into_iter().filter(|(_, entry)| {
             matches!(
                 entry,

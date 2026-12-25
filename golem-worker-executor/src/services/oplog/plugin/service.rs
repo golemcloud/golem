@@ -477,25 +477,27 @@ impl OplogService for ForwardingOplogService {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
-            .read_exact(owned_agent_id, agent_mode, idx, n)
+            .read_exact(permit, owned_agent_id, agent_mode, idx, n)
             .await
     }
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
-            .read_source(owned_agent_id, agent_mode, idx, n)
+            .read_source(permit, owned_agent_id, agent_mode, idx, n)
             .await
     }
 

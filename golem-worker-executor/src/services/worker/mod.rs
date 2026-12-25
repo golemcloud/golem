@@ -18,6 +18,8 @@ pub mod recovery_index;
 mod running_workers;
 mod status;
 mod worker_service;
+pub use identity::IdentityRead;
+pub use worker_service::IndexCatchUpRead;
 
 #[cfg(test)]
 use running_workers::{StaleReason, stale_reason};

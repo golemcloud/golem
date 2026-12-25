@@ -22,6 +22,7 @@ use golem_common::serialization::serialize;
 mod indexed;
 mod projection;
 mod rows;
+pub use indexed::StreamTerminalRead;
 
 pub(super) use indexed::read_terminal_event;
 #[allow(unused_imports)]

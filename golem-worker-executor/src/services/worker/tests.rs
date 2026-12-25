@@ -219,6 +219,7 @@ impl OplogService for IndexTestOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -3504,6 +3505,7 @@ impl OplogService for FakeOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _idx: OplogIndex,
@@ -3523,6 +3525,7 @@ impl OplogService for FakeOplogService {
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         _idx: OplogIndex,

@@ -15,6 +15,8 @@
 use super::running_workers::stale_reason;
 use super::*;
 
+pub struct IndexCatchUpRead(());
+
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
@@ -635,7 +637,7 @@ impl WorkerService for DefaultWorkerService {
                     let start = chunk.start;
                     let entries = self
                         .oplog_service
-                        .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                        .read_exact(&IndexCatchUpRead(()).into(), owned_agent_id, agent_mode, start, chunk.count)
                         .await?;
                     if entries.is_empty() {
                         return Err(WorkerExecutorError::runtime(format!(
@@ -996,7 +998,13 @@ impl WorkerService for DefaultWorkerService {
                 let start = chunk.start;
                 let entries = self
                     .oplog_service
-                    .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                    .read_exact(
+                        &IndexCatchUpRead(()).into(),
+                        owned_agent_id,
+                        agent_mode,
+                        start,
+                        chunk.count,
+                    )
                     .await?;
                 let Some(last) = entries.keys().max().copied() else {
                     return Err(WorkerExecutorError::runtime(format!(

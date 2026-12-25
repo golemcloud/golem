@@ -704,7 +704,7 @@ impl ForwardingOplogState {
 
         Ok(self
             .inner
-            .read_exact(start, count as u64)
+            .read_exact(&crate::services::oplog::ReadPermit(()), start, count as u64)
             .await?
             .into_values()
             .collect())

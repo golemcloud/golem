@@ -37,6 +37,7 @@ mod execution;
 mod start;
 mod state;
 mod terminal;
+pub use terminal::EffectRead;
 mod tool_observer;
 pub(crate) use access_start::access_invocation_id;
 pub(in crate::durable_host::concurrent) use access_start::guest_import_invocation_id;

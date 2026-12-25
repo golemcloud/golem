@@ -14,6 +14,8 @@
 
 use crate::worker::*;
 
+pub struct DeletionRead(());
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// For a caller that pinned this incarnation by its expected fingerprint, an error is
     /// replaced by the answer the deletion of this generation gives, see
@@ -478,10 +480,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let current = self.oplog.current_oplog_index().await;
         let mut deleting_recorded = false;
         let mut dependencies = HashMap::new();
-        if current.is_defined() {
+        // Deletion must release even dependencies from a reverted attempt.
+        // A projection of the surviving sessions would omit those attachments.
+        for start in (1..=current.as_u64()).step_by(1024) {
             for (_, entry) in self
                 .oplog
-                .read_exact(OplogIndex::INITIAL, current.as_u64())
+                .read_exact(
+                    &DeletionRead(()).into(),
+                    OplogIndex::from_u64(start),
+                    (current.as_u64() - start + 1).min(1024),
+                )
                 .await?
             {
                 let OplogEntry::StreamSession { record, .. } = entry else {

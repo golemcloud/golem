@@ -14,6 +14,7 @@ use crate::durable_host::durable_stream::{
     tests::{attachment_key, identity},
 };
 use crate::services::oplog::OplogOps;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::worker_fork::lineage::StreamForkLineage;
 use golem_common::base_model::durable_stream::{
@@ -402,7 +403,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
         assert_eq!(cut.selected_stream_id, Some(root_local_id));
         let copied = Arc::new(TestOplog::default());
         for (_, entry) in history
-            .read_exact(OplogIndex::INITIAL, horizon.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, horizon.as_u64())
             .await
             .unwrap()
         {
@@ -558,7 +559,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
     assert_eq!(cut.creation_fingerprint, fingerprint);
     let copied = Arc::new(TestOplog::default());
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, cut_index.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, cut_index.as_u64())
         .await
         .unwrap()
     {
@@ -1036,7 +1037,9 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
             .await
             .unwrap();
         let horizon = oplog.current_oplog_index().await;
-        let OplogEntry::StreamSession { record, .. } = oplog.read(horizon).await.unwrap() else {
+        let OplogEntry::StreamSession { record, .. } =
+            oplog.read(TEST_READ, horizon).await.unwrap()
+        else {
             panic!("missing Attached")
         };
         let StreamSessionRecord::Attached(attached) = oplog.download_payload(record).await.unwrap()

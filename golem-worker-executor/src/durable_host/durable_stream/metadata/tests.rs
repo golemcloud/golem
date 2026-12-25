@@ -18,6 +18,7 @@ use crate::durable_host::durable_stream::tests::{TestIdentity, identity, registr
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
 use crate::services::golem_config::GolemConfig;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{
@@ -541,7 +542,7 @@ async fn persisted_metadata_restores_entity_attribution() {
     assert_eq!(
         fixture
             .oplog
-            .read(overlay_index)
+            .read(TEST_READ, overlay_index)
             .await
             .unwrap()
             .entity_parent_start_index(),
@@ -610,13 +611,13 @@ async fn persisted_metadata_restores_entity_attribution() {
     for position in 2..=tip.as_u64() {
         let entry = fixture
             .oplog
-            .read(OplogIndex::from_u64(position))
+            .read(TEST_READ, OplogIndex::from_u64(position))
             .await
             .unwrap();
         assert_eq!(entry.entity_parent_start_index(), entity_parent_start_index);
     }
     assert!(matches!(
-        fixture.oplog.read(tip).await.unwrap(),
+        fixture.oplog.read(TEST_READ, tip).await.unwrap(),
         OplogEntry::StreamSession { .. }
     ));
 }
@@ -642,7 +643,7 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
     assert_eq!(
         fixture
             .oplog
-            .read(result_index)
+            .read(TEST_READ, result_index)
             .await
             .unwrap()
             .entity_parent_start_index(),
@@ -664,7 +665,7 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
         .unwrap();
     let finished_index = fixture.oplog.current_oplog_index().await;
     assert_eq!(finished_index, result_index.next());
-    let entry = fixture.oplog.read(finished_index).await.unwrap();
+    let entry = fixture.oplog.read(TEST_READ, finished_index).await.unwrap();
     assert_eq!(entry.entity_parent_start_index(), attribution);
     let OplogEntry::StreamSession { record, .. } = entry else {
         panic!("expected session completion")
@@ -2052,7 +2053,13 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
     source.invocation.callee = source.agent_id;
     let oplog = Arc::new(TestOplog::default());
     oplog
-        .add(fixture.oplog.read(OplogIndex::INITIAL).await.unwrap())
+        .add(
+            fixture
+                .oplog
+                .read(TEST_READ, OplogIndex::INITIAL)
+                .await
+                .unwrap(),
+        )
         .await
         .unwrap();
     let producer = DurableStreamStore::load(
@@ -2165,6 +2172,7 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
     let copied = Arc::new(TestOplog::default());
     for (_, entry) in oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             retained.producer_oplog_index().as_u64(),
         )
@@ -2188,6 +2196,7 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
     let oplog = copied;
     for (_, entry) in oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL.next(),
             oplog.current_oplog_index().await.as_u64() - 1,
         )

@@ -8,6 +8,7 @@ mod reads;
 mod retained;
 mod selection;
 mod settling;
+pub use metadata::ReplayRead;
 
 pub(super) use commit::is_auto_skippable_hint;
 pub use facts::{ClaimDelta, ClaimFacts};
@@ -31,7 +32,7 @@ use super::{
     DeletedRegions, DurableInvocationId, EntityAttribution, Future, GuestReadOrder, HashMap,
     HashSet, Hasher, HostFunctionName, InvocationBoundaries, InvocationContextStack,
     InvocationOverlap, LivePublicationOutcome, LogLevel, MetroHash128, MissingStart, Mutex,
-    MutexGuard, Notify, Oplog, OplogEntry, OplogEntryLookupResult, OplogIndex, OplogOps,
+    MutexGuard, Notify, Oplog, OplogEntry, OplogIndex, OplogOps,
     OplogRegion, OplogScopeProjection, Ordering, OrderingPoints, OwnedAgentId, PublishedPosition,
     QuotaClass, RecordedBoundary, ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent,
     ReplayOverlap, ReplayStarts, ReplayState, ReplayStep, ReplayToLiveOutcome,

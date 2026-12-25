@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 mod effect;
+pub use effect::EffectRead;
 use effect::EffectPersistenceRecovery;
 
 pub(crate) struct PreparedEffectCompletion<Ctx: WorkerCtx> {

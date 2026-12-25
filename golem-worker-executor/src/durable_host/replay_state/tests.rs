@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::UnreadableOplog;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{CommitLevel, OplogAddReceipt, OrderedOplogStart, PendingUpload};
@@ -195,6 +196,7 @@ impl Oplog for InMemoryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -5020,7 +5022,7 @@ async fn a_fork_copy_repeats_the_entity_parent_its_target_replay_claims() {
     })
     .await;
     assert!(matches!(
-        oplog.read(OplogIndex::from_u64(4)).await.unwrap(),
+        oplog.read(TEST_READ, OplogIndex::from_u64(4)).await.unwrap(),
         OplogEntry::Start {
             function_name: HostFunctionName::GolemApiFork,
             parent_start_index: Some(parent),
@@ -20522,38 +20524,6 @@ async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
     assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
 }
 
-#[test]
-#[test_r::timeout("30s")]
-async fn a_scan_that_ends_at_index_0_reads_nothing() {
-    let (rs, oplog) = replay_state_and_oplog_over(vec![start_now()]).await;
-    let reads = oplog.reads.lock().unwrap().clone();
-
-    let result = rs
-        .cursor
-        .scan_oplog(
-            OplogIndex::INITIAL,
-            OplogIndex::NONE,
-            &DeletedRegions::default(),
-            None,
-            OplogIndex::INITIAL,
-            |_, _, _| true,
-            |_, _, _| true,
-        )
-        .await
-        .unwrap();
-
-    assert!(matches!(
-        result,
-        OplogEntryLookupResult::NotFound {
-            violates_for_all: false
-        }
-    ));
-    assert_eq!(
-        *oplog.reads.lock().unwrap(),
-        reads,
-        "a scan with no index before its end reads no entry"
-    );
-}
 
 #[test]
 #[test_r::timeout("30s")]

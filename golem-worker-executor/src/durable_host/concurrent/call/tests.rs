@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::attribution::InvocationAttribution;
+use crate::services::oplog::TEST_READ;
 use futures::FutureExt;
 use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
@@ -502,8 +503,10 @@ async fn dropped_call_reuses_its_cancellation_receipt_after_a_torn_wait() {
         release.send_replace(true);
         resumed.await.unwrap();
         assert_eq!(oplog.current_oplog_index().await, OplogIndex::INITIAL);
-        assert!(matches!(oplog.read(OplogIndex::INITIAL).await.unwrap(),
-        OplogEntry::Cancelled { start_index, .. } if start_index == OplogIndex::from_u64(8)));
+        assert!(
+            matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
+        OplogEntry::Cancelled { start_index, .. } if start_index == OplogIndex::from_u64(8))
+        );
         drop(drain);
         let event = events.try_recv().expect("scope cleanup retains the permit");
         assert!(matches!(
@@ -925,9 +928,11 @@ async fn tool_trap_disposal_entity_admission_records_typed_skipped_cancellation(
         )
         .await
         .unwrap();
-        assert!(matches!(oplog.read(OplogIndex::INITIAL).await.unwrap(),
+        assert!(
+            matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
             OplogEntry::Cancelled { start_index, partial: Some(OplogPayload::Inline(payload)), span_finished: Some(_), .. }
-            if start_index == OplogIndex::from_u64(8) && *payload == expected.into()));
+            if start_index == OplogIndex::from_u64(8) && *payload == expected.into())
+        );
         assert!(events.try_recv().is_err());
     }
 }

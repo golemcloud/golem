@@ -200,7 +200,7 @@ mod starts;
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
 pub use http::{HttpFrameIndex, HttpRequestFrames};
-pub use cursor::{FrameRef, FrameStore};
+pub use cursor::{FrameRef, FrameStore, ReplayRead};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 
@@ -1181,19 +1181,6 @@ impl RetainedStartCounts {
         };
         counter.load(Ordering::Acquire) > 0
     }
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-pub enum OplogEntryLookupResult {
-    Found {
-        index: OplogIndex,
-        entry: Box<OplogEntry>,
-        violates_for_all: bool,
-    },
-    NotFound {
-        violates_for_all: bool,
-    },
 }
 
 #[cfg(test)]

@@ -81,6 +81,8 @@ pub mod invocation;
 mod invocation_loop;
 pub mod invocations;
 mod lifecycle;
+pub use lifecycle::RevertRead;
+pub use lifecycle::deletion::DeletionRead;
 #[cfg(test)]
 mod lifecycle_tests;
 mod monthly_limits;

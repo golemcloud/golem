@@ -669,7 +669,7 @@ impl ReplayState {
                     if wait != LiveEndWait::Ending {
                         // The live run appends the terminal or the settlement after the replay
                         // target.
-                        st.close_invocation(ending, replay_target.next());
+                        st.close_invocation(ending, state.cursor.replay_target().next());
                     }
                 }
                 _ => st.forget_released(),

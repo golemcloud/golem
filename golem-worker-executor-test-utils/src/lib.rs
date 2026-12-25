@@ -8012,7 +8012,11 @@ impl Oplog for TestOplog {
         self.oplog.wait_for_replicas(replicas, timeout).await
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         let gate = {
             let mut gates = self.additional_test_deps.oplog_read_gates.lock().unwrap();
             let key = (self.owned_agent_id.agent_id, oplog_index);
@@ -8028,7 +8032,7 @@ impl Oplog for TestOplog {
         {
             return Ok(OplogEntry::grow_memory(0));
         }
-        let mut entry = self.oplog.read(oplog_index).await?;
+        let mut entry = self.oplog.read(permit, oplog_index).await?;
         if matches!(entry, OplogEntry::Snapshot { .. }) {
             self.additional_test_deps
                 .record_oplog_call(&self.owned_agent_id, "read_automatic_snapshot");
@@ -8071,6 +8075,7 @@ impl Oplog for TestOplog {
 
     async fn read_exact(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -8087,15 +8092,16 @@ impl Oplog for TestOplog {
             .record_oplog_call(&self.owned_agent_id, "read_exact");
         self.additional_test_deps
             .record_oplog_entries_read(&self.owned_agent_id, n);
-        self.oplog.read_exact(oplog_index, n).await
+        self.oplog.read_exact(permit, oplog_index, n).await
     }
 
     async fn read_source(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.oplog.read_source(oplog_index, n).await
+        self.oplog.read_source(permit, oplog_index, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {

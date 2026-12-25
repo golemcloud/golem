@@ -56,6 +56,7 @@ pub(crate) use fields::{
     InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
     fold_invocation_result_entries,
 };
+pub use reconstruction::StatusFoldRead;
 pub use reconstruction::calculate_last_known_status;
 pub use reconstruction::calculate_last_known_status_for_existing_worker;
 pub use reconstruction::calculate_last_known_status_with_checkpoint;

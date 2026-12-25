@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::TEST_READ;
 use golem_common::model::InvocationId;
 
 use super::*;
@@ -1197,6 +1198,7 @@ async fn a_quiet_ephemeral_layer_is_archived_on_the_second_tick() {
     let entries = layers
         .oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,

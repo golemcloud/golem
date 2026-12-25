@@ -21,6 +21,8 @@ use super::registration::{registration_matches, registration_record};
 use super::terminals::fenced_by_terminal;
 use super::*;
 
+pub struct StreamDataRead(());
+
 /// Latest committed position and terminal state of a durable stream.
 pub struct StreamHead {
     pub offset: Option<StreamOffset>,
@@ -269,8 +271,13 @@ impl DurableStreamStore {
         producer: &AgentId,
         oplog_index: OplogIndex,
     ) -> Result<StreamSessionRecord, StreamStoreError> {
-        Self::decode_session_record(oplog, producer, oplog_index, oplog.read(oplog_index).await?)
-            .await
+        Self::decode_session_record(
+            oplog,
+            producer,
+            oplog_index,
+            oplog.read(&StreamDataRead(()).into(), oplog_index).await?,
+        )
+        .await
     }
 
     pub(crate) async fn decode_session_record(
@@ -297,7 +304,11 @@ impl DurableStreamStore {
         &self,
         oplog_index: OplogIndex,
     ) -> Result<MaterializedStreamItemsRecord, StreamStoreError> {
-        let OplogEntry::StreamItems { record, .. } = self.oplog.read(oplog_index).await? else {
+        let OplogEntry::StreamItems { record, .. } = self
+            .oplog
+            .read(&StreamDataRead(()).into(), oplog_index)
+            .await?
+        else {
             return Err(StreamStoreError::CorruptHistory(
                 "stream batch index points at a non-item record".into(),
             ));

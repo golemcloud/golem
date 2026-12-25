@@ -799,6 +799,7 @@ impl Oplog for PrimaryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -814,6 +815,7 @@ impl Oplog for PrimaryOplog {
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -826,6 +828,7 @@ impl Oplog for PrimaryOplog {
 
     async fn try_read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
@@ -836,7 +839,11 @@ impl Oplog for PrimaryOplog {
             .map_err(|error| error.to_string())
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        _permit: &crate::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
         reader
             .read(oplog_index)

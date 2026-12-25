@@ -7,6 +7,7 @@
 //     http://license.golem.cloud/LICENSE
 
 use super::*;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{CommitLevel, PrimaryOplogService};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -303,7 +304,13 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
     );
     assert_eq!(live_instance(&service, &target).await, Some(live));
     let result = service
-        .read_exact(&target, AgentMode::Durable, OplogIndex::from_u64(5), 1)
+        .read_exact(
+            TEST_READ,
+            &target,
+            AgentMode::Durable,
+            OplogIndex::from_u64(5),
+            1,
+        )
         .await
         .unwrap();
     let OplogEntry::End {

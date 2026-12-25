@@ -1181,7 +1181,10 @@ pub(super) mod tests {
             cleanup.progress.await.unwrap();
             assert!(receiver.try_recv().is_err());
             assert_eq!(oplog.length().await.unwrap(), 3);
-            let hint = oplog.read(OplogIndex::from_u64(3)).await.unwrap();
+            let hint = oplog
+                .read(crate::services::oplog::TEST_READ, OplogIndex::from_u64(3))
+                .await
+                .unwrap();
             assert!(
                 matches!(hint, OplogEntry::SpanClosed { timestamp, entity_parent_start_index: Some(parent), resource_start_index: Some(start_index), span_finished }
                 if start_index == OplogIndex::from_u64(17) && parent == OplogIndex::from_u64(8) && timestamp == closed.finished_at && span_finished == closed)

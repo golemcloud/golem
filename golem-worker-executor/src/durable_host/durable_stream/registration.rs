@@ -18,6 +18,8 @@ use golem_common::model::InvocationId;
 use golem_common::model::durable_stream::StreamSessionRemoteResultRecord;
 use golem_common::model::oplog::ReturnedValue;
 
+pub struct StreamResultRead(());
+
 #[derive(Debug, PartialEq)]
 /// Durable handles and the invocation return produced while materializing result streams.
 pub struct ResultStreamRegistration {
@@ -898,7 +900,7 @@ impl DurableStreamStore {
     ) -> Result<ReturnedValue, StreamStoreError> {
         match self
             .oplog
-            .read(index)
+            .read(&StreamResultRead(()).into(), index)
             .await
             .map_err(StreamStoreError::from)?
         {
@@ -920,7 +922,7 @@ impl DurableStreamStore {
         use golem_common::model::oplog::FinishedResult;
         use prost::Message;
 
-        match self.oplog.read(index).await? {
+        match self.oplog.read(&StreamResultRead(()).into(), index).await? {
             OplogEntry::AgentInvocationReturned {
                 invocation_id: recorded,
                 result,

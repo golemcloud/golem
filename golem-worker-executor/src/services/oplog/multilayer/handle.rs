@@ -776,6 +776,7 @@ impl Oplog for MultiLayerOplog {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -783,7 +784,7 @@ impl Oplog for MultiLayerOplog {
         let mut read = OplogRead::new(idx, n).map_err(unreadable)?;
 
         if let Some((start, count)) = read.next_range() {
-            let entries = self.primary.read_source(start, count).await?;
+            let entries = self.primary.read_source(permit, start, count).await?;
             read.add_source(OplogReadSource::Primary, entries)
                 .map_err(unreadable)?;
         }
@@ -803,10 +804,11 @@ impl Oplog for MultiLayerOplog {
 
     async fn try_read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
-        self.primary.try_read_source(idx, n).await
+        self.primary.try_read_source(permit, idx, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {

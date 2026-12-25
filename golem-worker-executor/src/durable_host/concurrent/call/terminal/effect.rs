@@ -19,6 +19,8 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::{AgentFingerprint, OwnedAgentId, RetryConfig};
 use golem_common::serialization::serialize;
 
+pub struct EffectRead(());
+
 /// A failed append receipt is ambiguous even when the open oplog still holds the entry.
 /// Check only the positions assigned to this effect, against committed storage after settlement.
 pub struct EffectPersistenceRecovery {
@@ -58,7 +60,7 @@ impl EffectPersistenceRecovery {
 
     async fn stored(&self, index: OplogIndex) -> Result<OplogEntry, EffectRecoveryError> {
         self.service
-            .read_exact(&self.agent, self.mode, index, 1)
+            .read_exact(&EffectRead(()).into(), &self.agent, self.mode, index, 1)
             .await
             .map_err(EffectRecoveryError::Read)?
             .remove(&index)

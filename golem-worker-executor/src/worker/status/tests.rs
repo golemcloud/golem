@@ -2412,13 +2412,13 @@ async fn the_status_reader_reads_nothing_past_its_horizon() {
         None,
         OplogIndex::from_u64(1),
     );
-    assert!(
-        reader
-            .read_exact(OplogIndex::from_u64(2), 1)
+    let regions =
+        super::reconstruction::read_region_entries(&reader, OplogIndex::from_u64(2), 1, false)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+    assert!(regions.is_empty());
+    assert!(test_case.read_starts.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -8320,6 +8320,7 @@ impl OplogService for TestCase {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         idx: OplogIndex,

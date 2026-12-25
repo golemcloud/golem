@@ -18,6 +18,7 @@
 use super::{OplogRetention, RetentionOplog, RetentionOplogService};
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs, Oplog,
     OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogFence,
@@ -378,7 +379,13 @@ impl RetainedOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         self.service
-            .read_exact(&self.owned_agent_id, AgentMode::Durable, idx(start), n)
+            .read_exact(
+                TEST_READ,
+                &self.owned_agent_id,
+                AgentMode::Durable,
+                idx(start),
+                n,
+            )
             .await
             .map_err(|unreadable| unreadable.error)
     }
@@ -521,6 +528,7 @@ impl Oplog for RecordingOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _oplog_index: OplogIndex,
         _n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -858,6 +866,7 @@ impl OplogService for RecordingOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _idx: OplogIndex,
@@ -868,6 +877,7 @@ impl OplogService for RecordingOplogService {
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         start: OplogIndex,

@@ -2,25 +2,34 @@ use super::super::owners::OpenCalls;
 use super::*;
 use crate::services::oplog::{CallTracker, CallTracking};
 use crate::services::agent_filesystem::ReplayScratch;
+pub use source::ReplayRead;
+mod source {
+use super::*;
 use crate::services::oplog::{OplogReadError, OplogReadSource};
 use std::collections::BTreeMap;
 
-struct ForwardSource<'a> {
+pub struct ReplayRead(());
+
+pub struct ForwardSource<'a> {
     oplog: &'a dyn Oplog,
     agent: &'a golem_common::model::AgentId,
     next: Option<OplogIndex>,
     target: OplogIndex,
 }
 
-impl ForwardSource<'_> {
-    async fn next_batch(
+impl<'a> ForwardSource<'a> {
+    pub fn new(oplog: &'a dyn Oplog, agent: &'a golem_common::model::AgentId, first: OplogIndex, target: OplogIndex) -> Self {
+        Self { oplog, agent, next: Some(first), target }
+    }
+
+    pub async fn next_batch(
         &mut self,
     ) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, UnreadableOplog> {
         let Some(next) = self.next.filter(|index| *index <= self.target) else {
             return Ok(None);
         };
         let count = (self.target.as_u64() - next.as_u64() + 1).min(CHUNK_SIZE);
-        let entries = self.oplog.read_exact(next, count).await?;
+        let entries = self.oplog.read_exact(&ReplayRead(()).into(), next, count).await?;
         let last = OplogIndex::from_u64(next.as_u64() + count - 1);
         if entries.len() as u64 != count
             || entries.first_key_value().map(|(&idx, _)| idx) != Some(next)
@@ -37,6 +46,7 @@ impl ForwardSource<'_> {
         self.next = (last < self.target).then(|| last.next());
         Ok(Some(entries))
     }
+}
 }
 
 /// The first oplog index whose recovery metadata a new replay generation can need.
@@ -338,12 +348,7 @@ impl ReplayState {
         } else {
             from
         };
-        let mut source = ForwardSource {
-            oplog: oplog.as_ref(),
-            agent: agent_id,
-            next: Some(first),
-            target: to,
-        };
+        let mut source = source::ForwardSource::new(oplog.as_ref(), agent_id, first, to);
         while let Some(entries) = source.next_batch().await? {
             history.ingest(&entries, from).await?;
             for (marker_idx, entry) in entries {

@@ -988,7 +988,8 @@ pub(crate) async fn sleep_unless_interrupted(
 ///
 /// Such an error comes after its retry point, so the count reads from the retry point, or from
 /// the retained start of the oplog when the retry point is below it.
-pub async fn count_oplog_errors_for(
+#[cfg(test)]
+async fn count_oplog_errors_for(
     oplog: &Arc<dyn crate::services::oplog::Oplog>,
     retry_point: OplogIndex,
 ) -> Result<u32, crate::services::oplog::UnreadableOplog> {
@@ -998,7 +999,9 @@ pub async fn count_oplog_errors_for(
     else {
         return Ok(0);
     };
-    let entries = oplog.read_exact(range.start, range.count).await?;
+    let entries = oplog
+        .read_exact(crate::services::oplog::TEST_READ, range.start, range.count)
+        .await?;
     let mut count: u32 = 0;
     for entry in entries.values() {
         if let OplogEntry::Error { retry_from, .. } = entry

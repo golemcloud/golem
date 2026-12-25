@@ -31,7 +31,8 @@ mod terminals;
 pub(crate) mod tests;
 
 pub use catch_up::{DurableCatchUpReader, SourceWaitWake};
-pub use items::StreamHead;
+pub use fork::StreamForkRead;
+pub use items::{StreamDataRead, StreamHead};
 pub use metadata::{
     ProducerMetadataKey, ProducerMetadataRow, ProducerSessionMetadata, ProducerStreamMetadata,
 };
@@ -41,7 +42,7 @@ pub use probe::{
     StreamAttachmentConsumerProbe,
 };
 use publication::CommittedEventRetention;
-pub use registration::ResultStreamRegistration;
+pub use registration::{ResultStreamRegistration, StreamResultRead};
 pub use routing::{RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl};
 pub use session_state::{
     CancellationWork, RecoveredMappings, RecoveryTopology, ResultMaterializationState,

@@ -19,6 +19,8 @@ mod payload;
 pub(crate) mod publication;
 pub mod stream_cut;
 
+pub struct ForkRead(());
+
 use super::agent_webhooks::AgentWebhooksService;
 use super::environment_state::EnvironmentStateService;
 use super::external_durable_stream::ExternalDurableStreamService;
@@ -744,7 +746,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             async move {
                 Ok::<_, UnreadableOplog>(
                     self.oplog_service
-                        .read_exact(source, agent_mode, index, 1)
+                        .read_exact(&ForkRead(()).into(), source, agent_mode, index, 1)
                         .await?
                         .remove(&index)
                         .expect("fork source oplog entry is missing"),
@@ -776,6 +778,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             let batch = self
                 .oplog_service
                 .read_exact(
+                    &ForkRead(()).into(),
                     &owned_source_agent_id,
                     agent_mode,
                     OplogIndex::from_u64(start),
@@ -1724,7 +1727,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::oplog::InvocationResultReader for NoHistory {
-        async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+        async fn read(
+            &self,
+            _permit: &crate::services::oplog::ReadPermit,
+            _: OplogIndex,
+        ) -> anyhow::Result<OplogEntry> {
             panic!("an entry with a requester reads no history")
         }
 

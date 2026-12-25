@@ -33,6 +33,8 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
 
+pub struct CutRead(());
+
 /// Checks only the child's retained prefix. Source activity beyond the captured horizon must
 /// not let the child repair an awaited call under the source's dispatch identity.
 pub fn validate_forked_awaited_calls(
@@ -379,15 +381,22 @@ pub(crate) async fn streaming_acceptance_spans_cut(
     if cut >= horizon {
         return Ok(false);
     }
-    let left = oplog.read(cut).await.map_err(|error| error.to_string())?;
+    let left = oplog
+        .read(&CutRead(()).into(), cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let right = oplog
-        .read(cut.next())
+        .read(&CutRead(()).into(), cut.next())
         .await
         .map_err(|error| error.to_string())?;
     match (left, right) {
         (OplogEntry::StreamRegistered { .. }, _) => {
             for index in OplogIndexRange::new(cut.next(), horizon) {
-                match oplog.read(index).await.map_err(|error| error.to_string())? {
+                match oplog
+                    .read(&CutRead(()).into(), index)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
                     OplogEntry::StreamRegistered { .. } => continue,
                     OplogEntry::StreamSession { record, .. } => {
                         return Ok(matches!(oplog.download_payload(record).await?,

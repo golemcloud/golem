@@ -1,5 +1,6 @@
 use super::*;
 use crate::durable_host::durable_stream::tests::TestOplog;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{Oplog, OplogReadError};
 use crate::worker::interrupt::Interrupts;
 use crate::worker::{InterruptEstablishment, PendingWorkerInterrupt, UnloadReason, UnloadRequest};
@@ -1506,7 +1507,7 @@ async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
         "{first:?}"
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
         "{recorded:?}"
@@ -1570,7 +1571,7 @@ async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_re
     assert!(matches!(accepted, Ok(None)), "{accepted:?}");
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1696,7 +1697,7 @@ async fn a_resume_dropped_while_it_waits_for_the_instance_lock_still_takes_effec
     );
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1745,7 +1746,7 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
         Ok(WorkerCommand::WorkAvailable)
     ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1994,19 +1995,23 @@ async fn a_resume_published_after_a_suspension_during_instantiation_starts_the_a
         "the agent started again suspends again for the exhausted month"
     );
 
-    let suspension = resident.oplog.read(tail.next()).await.unwrap();
+    let suspension = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(suspension, OplogEntry::Suspend { .. }),
         "{suspension:?}"
     );
-    let recorded = resident.oplog.read(tail.next().next()).await.unwrap();
+    let recorded = resident
+        .oplog
+        .read(TEST_READ, tail.next().next())
+        .await
+        .unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
     );
     let again = resident
         .oplog
-        .read(tail.next().next().next())
+        .read(TEST_READ, tail.next().next().next())
         .await
         .unwrap();
     assert!(matches!(again, OplogEntry::Suspend { .. }), "{again:?}");
@@ -2076,7 +2081,7 @@ async fn a_resume_whose_stored_record_is_not_reported_still_takes_effect() {
         Ok(WorkerCommand::WorkAvailable)
     ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -2113,7 +2118,7 @@ async fn a_resume_dropped_while_it_commits_its_record_still_takes_effect() {
     );
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -2145,7 +2150,7 @@ async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
     .await
     .expect("the dropped simulated crash must register its restart");
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
         "{recorded:?}"
@@ -2201,7 +2206,7 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
         .await;
     resident.indexed.set_read_error(None);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == retry_point),
         "{recorded:?}"
@@ -2241,7 +2246,7 @@ async fn a_recovery_failure_over_a_history_that_fails_for_good_is_recorded_at_th
 
     assert!(history_read, "the history read must reach storage");
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == tail),
         "{recorded:?}"

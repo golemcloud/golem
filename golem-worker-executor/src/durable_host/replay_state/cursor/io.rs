@@ -74,13 +74,6 @@ impl ReplayCursor {
         !self.at_replay_tail()
     }
 
-    pub(in crate::durable_host::replay_state) async fn read_oplog(
-        &self,
-        idx: OplogIndex,
-        n: u64,
-    ) -> Result<Vec<(OplogIndex, OplogEntry)>, UnreadableOplog> {
-        Ok(self.oplog.read_exact(idx, n).await?.into_iter().collect())
-    }
 
     pub(in crate::durable_host::replay_state) fn hash_log_entry(
         level: LogLevel,
@@ -94,73 +87,6 @@ impl ReplayCursor {
         hasher.finish128()
     }
 
-    /// Forward-scans the oplog from `start` up to, but not including, `end`, skipping entries
-    /// inside deleted regions and running `end_check`/`for_all_intermediate` (and `update_state`)
-    /// over the rest. This is the shared core for replay scans that need to inspect entries without
-    /// advancing the cursor.
-    ///
-    /// It only reads the oplog (via [`Self::read_oplog`]); it never touches [`Self::state`], so it is
-    /// safe to call both from inside a held [`CursorTx`] (passing a borrow of the transaction's skip
-    /// state) and from outside it (passing a snapshot taken under a brief lock). This split is what
-    /// removes the old self-deadlock hazard of a scan that needed the cursor lock while the cursor
-    /// lock was already held.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::durable_host::replay_state) async fn scan_oplog(
-        &self,
-        mut start: OplogIndex,
-        end: OplogIndex,
-        skipped_regions: &DeletedRegions,
-        mut current_next_skip_region: Option<OplogRegion>,
-        begin_idx: OplogIndex,
-        end_check: impl Fn(&OplogEntry, OplogIndex, OplogIndex) -> bool,
-        for_all_intermediate: impl Fn(&OplogEntry, OplogIndex, OplogIndex) -> bool,
-    ) -> Result<OplogEntryLookupResult, UnreadableOplog> {
-        const CHUNK_SIZE: u64 = 1024;
-
-        let mut violation = false;
-
-        while start < end {
-            let available = end.as_u64() - start.as_u64();
-            let entries = self.read_oplog(start, CHUNK_SIZE.min(available)).await?;
-            for (idx, entry) in &entries {
-                if current_next_skip_region
-                    .as_ref()
-                    .map(|r| r.contains(*idx))
-                    .unwrap_or(false)
-                {
-                    // If we are in the current skip region, ignore the entry; when this is the last
-                    // entry of the region, look up the next region so later deleted regions are
-                    // skipped too.
-                    if current_next_skip_region
-                        .as_ref()
-                        .map(|r| &r.end == idx)
-                        .unwrap_or(false)
-                    {
-                        current_next_skip_region =
-                            skipped_regions.find_next_deleted_region(idx.next());
-                    }
-                    continue;
-                }
-
-                if end_check(entry, begin_idx, *idx) {
-                    return Ok(OplogEntryLookupResult::Found {
-                        index: *idx,
-                        entry: Box::new(entry.clone()),
-                        violates_for_all: violation,
-                    });
-                }
-
-                if !for_all_intermediate(entry, begin_idx, *idx) {
-                    violation = true;
-                }
-            }
-            start = entries.last().unwrap().0.next();
-        }
-
-        Ok(OplogEntryLookupResult::NotFound {
-            violates_for_all: violation,
-        })
-    }
 }
 
 impl CursorTx<'_> {

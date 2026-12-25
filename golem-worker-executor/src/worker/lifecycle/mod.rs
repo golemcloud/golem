@@ -33,6 +33,8 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+pub struct RevertRead(());
+
 /// How long the scheduled resume of a revert waits before it retries the start that the revert
 /// runs at once.
 const REVERT_START_RETRY_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
@@ -778,7 +780,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let oplog_service = oplog_service.clone();
             async move {
                 oplog_service
-                    .read_exact(owned_agent_id, agent_mode, index, 1)
+                    .read_exact(&RevertRead(()).into(), owned_agent_id, agent_mode, index, 1)
                     .await?
                     .remove(&index)
                     .ok_or_else(|| {
@@ -1989,7 +1991,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // expired.
         let entries = self
             .oplog
-            .read_exact(OplogIndex::INITIAL, region_end.as_u64())
+            .read_exact(
+                &RevertRead(()).into(),
+                OplogIndex::INITIAL,
+                region_end.as_u64(),
+            )
             .await?;
         if let Some(number_of_invocations) = number_of_invocations {
             // An invocation that the revert left pending and that started after it is progress
