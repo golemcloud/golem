@@ -1176,6 +1176,16 @@ fn anchored_error(entity_parent_start_index: u64, retry_from: u64) -> OplogEntry
     )
 }
 
+fn inline_response(payload: OplogPayload<HostResponse>) -> HostResponse {
+    match payload {
+        OplogPayload::Inline(response) => *response,
+        OplogPayload::SerializedInline { bytes, .. } => {
+            golem_common::serialization::deserialize(&bytes).unwrap()
+        }
+        OplogPayload::External { .. } => panic!("expected an inline response"),
+    }
+}
+
 fn end_for(start_index: u64, nanos: u64) -> OplogEntry {
     OplogEntry::End {
         timestamp: Timestamp::now_utc(),
@@ -1575,13 +1585,13 @@ async fn refused_or_typed_loss_repair_keeps_a_completed_write_sibling() {
                 .await
                 .unwrap();
             let Resolution::Completed {
-                response: Some(OplogPayload::Inline(response)),
+                response: Some(response),
                 ..
             } = recovered.await_resolution(owner).await.unwrap()
             else {
                 panic!("typed loss must replay under the original Start");
             };
-            assert_eq!(*response, loss);
+            assert_eq!(inline_response(response), loss);
             let sibling = recovered
                 .claim_concurrent_start(&sibling_name, &DurableFunctionType::WriteRemote)
                 .await
@@ -3013,6 +3023,23 @@ async fn snapshot_start_captures_retained_evidence_but_excludes_replaced_metadat
     };
 
     let (from_snapshot, reads) = build(skipped_prefix(9), Some(snapshot)).await;
+    // Consumer re-observation needs the original session below the metadata floor.
+    // A retained Start is neither session evidence nor a returned invocation.
+    let history = &from_snapshot.cursor.history;
+    assert!(
+        history
+            .session(OplogIndex::from_u64(5))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        history
+            .returned(OplogIndex::from_u64(5))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         reads,
         (1..=13).map(OplogIndex::from_u64).collect::<Vec<_>>()
@@ -3196,8 +3223,12 @@ async fn resolution_readiness_preserves_positional_entries_and_retained_tails() 
                 ResolutionOutcome::Incomplete => assert!(!completed),
                 ResolutionOutcome::Resolved(Resolution::Completed { response, .. }) => {
                     assert!(completed);
-                    assert!(matches!(response, Some(OplogPayload::Inline(payload))
-                        if matches!(*payload, HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp { nanos: 37 }))));
+                    assert!(matches!(
+                        inline_response(response.unwrap()),
+                        HostResponse::MonotonicClockTimestamp(
+                            HostResponseMonotonicClockTimestamp { nanos: 37 }
+                        )
+                    ));
                     assert!(matches!(
                         rs.get_oplog_entry(None).await.unwrap().1,
                         OplogEntry::RemoveRetryPolicy { .. }
@@ -3979,7 +4010,7 @@ async fn replay_resolves_cancelled_with_partial_result() {
         } => {
             assert_eq!(cancelled_idx, OplogIndex::from_u64(3));
             match partial {
-                Some(OplogPayload::Inline(response)) => match *response {
+                Some(response) => match inline_response(response) {
                     HostResponse::MonotonicClockTimestamp(
                         HostResponseMonotonicClockTimestamp { nanos },
                     ) => assert_eq!(nanos, 42),
@@ -5294,7 +5325,7 @@ async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
 
 #[test]
 #[test_r::timeout("10s")]
-async fn registration_lookahead_failure_preserves_committed_claim_effects() {
+async fn missing_marked_end_preserves_committed_claim_effects() {
     for path in ["head", "ahead", "retained"] {
         let retained = path == "retained";
         let start_index = OplogIndex::from_u64(if path == "head" { 2 } else { 3 });
@@ -5319,12 +5350,12 @@ async fn registration_lookahead_failure_preserves_committed_claim_effects() {
         }
         let positional_index = OplogIndex::from_u64(entries.len() as u64 + 1);
         entries.push(remove_retry_policy());
-        entries.push(end_for(start_index.into(), 73));
         entries.push(delivered_for(start_index.into()));
+        entries.push(end_for(start_index.into(), 73));
         if path != "head" {
             entries.push(end_for(2, 41));
         }
-        let (rs, oplog) = replay_state_and_oplog_over(entries).await;
+        let rs = replay_state_over(entries).await;
         let mut owner = if retained {
             let owner = rs
                 .claim_concurrent_start(
@@ -5345,9 +5376,7 @@ async fn registration_lookahead_failure_preserves_committed_claim_effects() {
             None
         };
 
-        // Identity scanning starts at 2. Registration alone scans from this Start's successor,
-        // so the injected read failure cannot be mistaken for a failed identity lookup.
-        *oplog.fail_next_read_at.lock().unwrap() = Some(start_index.next());
+        // The indexed End is after its marker. Only registration validates that ordering.
         let result = if path == "head" {
             rs.claim_concurrent_start(
                 &HostFunctionName::MonotonicClockNow,
@@ -5364,10 +5393,11 @@ async fn registration_lookahead_failure_preserves_committed_claim_effects() {
         };
         let error = result.unwrap_err();
         assert!(
-            error.to_string().contains("registration lookahead failed"),
+            error
+                .to_string()
+                .contains("without a matching End before the marker"),
             "{path}: {error}"
         );
-        assert!(oplog.fail_next_read_at.lock().unwrap().is_none(), "{path}");
         {
             let state = rs.cursor.state.lock().await;
             assert!(!state.starts.is_pending(start_index), "{path}");
@@ -7121,7 +7151,7 @@ async fn retained_resolution_survives_abandoning_its_ordinary_awaiter() {
         let outcome = cleanup.await.unwrap();
         let ResolutionOutcome::Resolved(Resolution::Completed {
             end_idx,
-            response: Some(OplogPayload::Inline(response)),
+            response: Some(response),
             ..
         }) = outcome
         else {
@@ -7129,7 +7159,7 @@ async fn retained_resolution_survives_abandoning_its_ordinary_awaiter() {
         };
         assert_eq!(end_idx, OplogIndex::from_u64(4));
         assert_eq!(
-            *response,
+            inline_response(response),
             HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
                 nanos: 73
             })
@@ -11310,13 +11340,13 @@ async fn transaction_failed_begin_cannot_steal_later_successful_begin() {
         .is_none()
     );
     let Resolution::Completed {
-        response: Some(OplogPayload::Inline(response)),
+        response: Some(response),
         ..
     } = rs.await_resolution(handle).await.unwrap()
     else {
         panic!("failed begin must resolve its own terminal");
     };
-    let HostResponse::GolemRdbmsTransactionTerminal(response) = *response else {
+    let HostResponse::GolemRdbmsTransactionTerminal(response) = inline_response(response) else {
         panic!("failed begin must preserve the terminal discriminator");
     };
     assert_eq!(response.outcome, failed);
@@ -11509,13 +11539,16 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
         .unwrap();
     assert_eq!(handle.start_idx(), original);
     let Resolution::Completed {
-        response: Some(OplogPayload::Inline(response)),
+        response: Some(response),
         ..
     } = recovered.await_resolution(handle).await.unwrap()
     else {
         panic!("stream repair must persist its typed terminal");
     };
-    assert_eq!(*response, HostResponse::GolemRdbmsRequest(loss));
+    assert_eq!(
+        inline_response(response),
+        HostResponse::GolemRdbmsRequest(loss)
+    );
     recovered.await_resolution(scope_handle).await.unwrap();
     let entries = oplog.entries.lock().unwrap();
     assert_eq!(
@@ -12461,8 +12494,8 @@ async fn pre_migration_adjacent_pair_oplog_replays_through_concurrent_resolver()
         } => {
             assert_eq!(end_idx, OplogIndex::from_u64(3));
             match response {
-                Some(OplogPayload::Inline(boxed)) => assert_eq!(
-                    *boxed,
+                Some(payload) => assert_eq!(
+                    inline_response(payload),
                     HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
                         nanos: 41
                     })

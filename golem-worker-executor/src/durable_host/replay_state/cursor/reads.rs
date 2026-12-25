@@ -847,33 +847,22 @@ impl ReplayState {
         &self,
         start_index: OplogIndex,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
-        let replay_target = self.replay_target();
-        if start_index >= replay_target {
-            return Ok(None);
-        }
-        let skipped_regions = {
+        loop {
+            let terminal = {
+                let state = self.cursor.state.lock().await;
+                self.cursor
+                    .history
+                    .terminal(start_index, &state.skipped_regions)?
+            };
+            let Some(terminal) = terminal else {
+                return Ok(None);
+            };
+            let entry = terminal.load().await;
             let state = self.cursor.state.lock().await;
-            state.skipped_regions.clone()
-        };
-        let mut next = start_index.next();
-        while next <= replay_target {
-            let available = u64::from(replay_target) - u64::from(next) + 1;
-            let entries = self
-                .cursor
-                .oplog
-                .read_exact(next, CHUNK_SIZE.min(available))
-                .await?;
-            let last_read = *entries.last_key_value().unwrap().0;
-            if let Some((index, entry)) = entries.into_iter().find(|(index, entry)| {
-                *index <= replay_target
-                    && !skipped_regions.is_in_deleted_region(*index)
-                    && terminal_start_index(entry) == Some(start_index)
-            }) {
-                return Ok(Some((index, entry)));
+            if terminal.current(&self.cursor.history, start_index, &state.skipped_regions) {
+                return Ok(Some((terminal.index, entry?)));
             }
-            next = last_read.next();
         }
-        Ok(None)
     }
 
     /// Waits until the replay cursor is blocked on a record in `root`'s call tree that no still

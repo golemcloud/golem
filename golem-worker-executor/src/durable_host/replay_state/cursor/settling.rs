@@ -114,35 +114,16 @@ impl CursorTx<'_> {
         }
 
         let mut incomplete_reconstructions = self.st.starts.pending_reconstruction_starts();
-        if let Some(first_start) = incomplete_reconstructions.iter().min().copied() {
-            let mut next = first_start.next();
-            while next <= replay_target && !incomplete_reconstructions.is_empty() {
-                let available = u64::from(replay_target) - u64::from(next) + 1;
-                let entries = self
-                    .cursor
-                    .read_oplog(next, CHUNK_SIZE.min(available))
-                    .await?;
-                let last_read = entries
-                    .last()
-                    .expect("the fixed replay target must remain readable")
-                    .0;
-                for (index, entry) in entries {
-                    if index > replay_target {
-                        break;
-                    }
-                    if !self.st.skipped_regions.is_in_deleted_region(index)
-                        && let Some(start_index) = terminal_start_index(&entry)
-                    {
-                        incomplete_reconstructions.remove(&start_index);
-                    }
-                }
-                next = last_read.next();
-            }
-        }
+        incomplete_reconstructions.retain(|start| {
+            self.cursor
+                .history
+                .first_terminal(*start, &self.st.skipped_regions)
+                .is_none()
+        });
 
         // Reconstruction registration and terminal routing use this same cursor transaction. An
         // unresolved claim may be classified as incomplete only while the target is still the one
-        // scanned above. Every claim with a visible terminal remains a publication fence until its
+        // indexed above. Every claim with a visible terminal remains a publication fence until its
         // body has validated and dropped the reconstruction guard.
         if !self
             .st

@@ -165,11 +165,13 @@ pub struct ReplayScratch {
 }
 
 impl ReplayScratch {
-    pub fn create_blocking(&self) -> std::io::Result<std::fs::File> {
-        let _work = self
-            .admission
+    pub fn enter(&self) -> std::io::Result<tokio_util::task::task_tracker::TaskTrackerToken> {
+        self.admission
             .enter()
-            .ok_or_else(|| std::io::Error::other("executor filesystem shutdown during replay"))?;
+            .ok_or_else(|| std::io::Error::other("executor filesystem shutdown during replay"))
+    }
+
+    pub fn create_blocking(&self) -> std::io::Result<std::fs::File> {
         tempfile::tempfile_in(self.scratch.path().as_path())
     }
 

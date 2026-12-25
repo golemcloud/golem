@@ -239,12 +239,11 @@ impl ReplayStarts {
         true
     }
 
-    pub(crate) fn resolve_prefetched(
+    pub fn reserve_prefetch(
         &mut self,
         start_idx: OplogIndex,
         terminal_idx: OplogIndex,
-        resolution: Resolution,
-    ) {
+    ) -> ReplayableOneshot<ResolutionOutcome> {
         let Some(ReplayStart::Claimed { terminal, .. }) = self.entries.get_mut(&start_idx) else {
             panic!("a completion is prefetched only while registering its claimed Start");
         };
@@ -257,7 +256,7 @@ impl ReplayStarts {
         ) else {
             unreachable!();
         };
-        let _ = claim.tx.send(ResolutionOutcome::Resolved(resolution));
+        claim.tx
     }
 
     /// Explicit finalization only. Natural cursor exhaustion must not discard obligations.

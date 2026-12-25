@@ -5,35 +5,19 @@ use tokio::sync::oneshot;
 
 /// Whether replay parks the outer call without reconstructing its host-internal observations:
 /// cancellation without a partial result, or an opted-in incomplete call abandoned by a
-/// completed tool. The scan skips deleted regions and consumes nothing.
+/// completed tool. The lookup skips deleted regions and consumes nothing.
 pub(super) async fn host_internal_calls_are_replay_inert(
     cursor: &ReplayCursor,
     state: &CursorState,
     start_index: OplogIndex,
     abandon_if_incomplete: bool,
 ) -> Result<bool, UnreadableOplog> {
-    let replay_target = cursor.replay_target();
-    let mut next = start_index.next();
-    while next <= replay_target {
-        let available = u64::from(replay_target) - u64::from(next) + 1;
-        let entries = cursor
-            .oplog
-            .read_exact(next, CHUNK_SIZE.min(available))
-            .await?;
-        let last_read = *entries.last_key_value().unwrap().0;
-        if let Some((_, terminal)) = entries.into_iter().find(|(index, entry)| {
-            *index <= replay_target
-                && !state.skipped_regions.is_in_deleted_region(*index)
-                && terminal_start_index(entry) == Some(start_index)
-        }) {
-            return Ok(matches!(
-                terminal,
-                OplogEntry::Cancelled { partial: None, .. }
-            ));
-        }
-        next = last_read.next();
-    }
-    Ok(abandon_if_incomplete)
+    Ok(cursor
+        .history
+        .first_terminal(start_index, &state.skipped_regions)
+        .map_or(abandon_if_incomplete, |(_, kind)| {
+            kind == history::TerminalKind::Cancelled
+        }))
 }
 
 impl CursorTx<'_> {
@@ -42,6 +26,7 @@ impl CursorTx<'_> {
             cursor: self.cursor,
             st: &mut self.st,
             resolved_retained_claim: &mut self.resolved_retained_claim,
+            prefetch: &mut self.prefetch,
             notify_progress: &mut self.notify_progress,
         }
     }
@@ -497,49 +482,21 @@ impl RetainedClaims<'_> {
     ) -> Result<ReplayCallHandle, WorkerExecutorError> {
         let prefetched = if let Some(marker) = self.completion_marker(start_idx) {
             let marker_idx = marker.index();
-            let scan = self
+            match self
                 .cursor
-                .scan_oplog(
-                    start_idx.next(),
-                    marker_idx,
-                    &self.st.skipped_regions,
-                    self.st
-                        .skipped_regions
-                        .find_next_deleted_region(start_idx.next()),
-                    OplogIndex::NONE,
-                    |entry, _, index| {
-                        terminal_start_index(entry) == Some(start_idx) && index < marker_idx
-                    },
-                    |_, _, _| true,
-                )
-                .await?;
-            match scan {
-                OplogEntryLookupResult::Found { index, entry, .. } => match *entry {
-                    OplogEntry::End { response, .. } => Some((
-                        index,
-                        match marker {
-                            CompletionMarker::Delivered(marker_idx) => Resolution::Completed {
-                                end_idx: index,
-                                response,
-                                delivery_marker: Some(marker_idx),
-                            },
-                            CompletionMarker::Discarded(marker_idx) => {
-                                Resolution::CompletedButDiscarded {
-                                    end_idx: index,
-                                    marker_idx,
-                                    response,
-                                }
-                            }
-                        },
-                    )),
-                    OplogEntry::Cancelled { .. } => {
-                        return Err(WorkerExecutorError::runtime(format!(
-                            "corrupt oplog: successful-completion marker at {marker_idx} references cancelled durable call Start at {start_idx}"
-                        )));
-                    }
-                    _ => unreachable!("the prefetch scan accepts only matching terminals"),
-                },
-                OplogEntryLookupResult::NotFound { .. } => {
+                .history
+                .terminal(start_idx, &self.st.skipped_regions)?
+                .filter(|terminal| terminal.index < marker_idx)
+            {
+                Some(terminal) if terminal.kind == history::TerminalKind::End => {
+                    Some((terminal, marker))
+                }
+                Some(_) => {
+                    return Err(WorkerExecutorError::runtime(format!(
+                        "corrupt oplog: successful-completion marker at {marker_idx} references cancelled durable call Start at {start_idx}"
+                    )));
+                }
+                None => {
                     return Err(WorkerExecutorError::runtime(format!(
                         "corrupt oplog: successful-completion marker at {marker_idx} references durable call Start at {start_idx} without a matching End before the marker"
                     )));
@@ -550,13 +507,67 @@ impl RetainedClaims<'_> {
         };
 
         let receiver = self.st.starts.register(start_idx, parent_start_index)?;
-        if let Some((terminal_idx, resolution)) = prefetched {
-            self.st
-                .starts
-                .resolve_prefetched(start_idx, terminal_idx, resolution);
+        if let Some((terminal, marker)) = prefetched {
+            let sender = self.st.starts.reserve_prefetch(start_idx, terminal.index);
+            *self.prefetch = Some(Prefetch {
+                start_idx,
+                terminal,
+                marker,
+                sender,
+            });
         }
         *self.notify_progress = true;
         Ok(ReplayCallHandle::new(start_idx, receiver))
+    }
+}
+
+/// Registration transfers drainage to the cursor. The owned claim task materializes the
+/// response after releasing both locks and before handing the receiver to its caller.
+pub struct Prefetch {
+    start_idx: OplogIndex,
+    terminal: history::TerminalRef,
+    marker: CompletionMarker,
+    sender: oneshot::Sender<ResolutionOutcome>,
+}
+
+impl Prefetch {
+    pub async fn resolve(self, cursor: &ReplayCursor) -> Result<(), WorkerExecutorError> {
+        let OplogEntry::End { response, .. } = self.terminal.load().await? else {
+            return Err(WorkerExecutorError::recovery_required(
+                "invalid buffered End",
+            ));
+        };
+        let st = cursor.state.lock().await;
+        if !self
+            .terminal
+            .current(&cursor.history, self.start_idx, &st.skipped_regions)
+            || st.skipped_regions.is_in_deleted_region(self.marker.index())
+            || cursor
+                .completion_markers
+                .lock()
+                .unwrap()
+                .get(&self.start_idx)
+                != Some(&self.marker)
+        {
+            return Err(WorkerExecutorError::recovery_required(
+                "completion changed during prefetch",
+            ));
+        }
+        let end_idx = self.terminal.index;
+        let resolution = match self.marker {
+            CompletionMarker::Delivered(marker_idx) => Resolution::Completed {
+                end_idx,
+                response,
+                delivery_marker: Some(marker_idx),
+            },
+            CompletionMarker::Discarded(marker_idx) => Resolution::CompletedButDiscarded {
+                end_idx,
+                marker_idx,
+                response,
+            },
+        };
+        let _ = self.sender.send(ResolutionOutcome::Resolved(resolution));
+        Ok(())
     }
 }
 
@@ -621,31 +632,7 @@ impl ReplayState {
                 .copied()
                 .filter(|idx| st.starts.get_retained(idx).unwrap().terminal.is_none())
                 .collect();
-            let replay_target = state.cursor.replay_target();
-            if let Some(first_unclosed) = unclosed.iter().min().copied() {
-                let mut next = first_unclosed.next();
-                while next <= replay_target && !unclosed.is_empty() {
-                    let available = u64::from(replay_target) - u64::from(next) + 1;
-                    let entries = state
-                        .cursor
-                        .read_oplog(next, CHUNK_SIZE.min(available))
-                        .await?;
-                    let Some(&(last_read, _)) = entries.last() else {
-                        break;
-                    };
-                    for (index, entry) in entries {
-                        if index > replay_target {
-                            break;
-                        }
-                        if !st.skipped_regions.is_in_deleted_region(index)
-                            && let Some(start_index) = terminal_start_index(&entry)
-                        {
-                            unclosed.remove(&start_index);
-                        }
-                    }
-                    next = last_read.next();
-                }
-            }
+            unclosed.retain(|idx| state.cursor.history.first_terminal(*idx, &st.skipped_regions).is_none());
             if !unclosed.is_empty() {
                 let mut unclosed: Vec<_> = unclosed.into_iter().collect();
                 unclosed.sort();

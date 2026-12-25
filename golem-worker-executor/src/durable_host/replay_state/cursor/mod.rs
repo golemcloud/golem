@@ -71,6 +71,7 @@ pub(super) struct CursorTx<'a> {
     /// Set when this transaction claimed a retained `Start` whose terminal the cursor had already
     /// committed: the claim was resolved on the spot, so no resolver awaiter remains for it.
     resolved_retained_claim: Option<OplogIndex>,
+    prefetch: Option<retained::Prefetch>,
     /// Set while this transaction commits a retained `Start` or its attached terminal: the replay
     /// events recorded meanwhile (by the entry itself and the hints skipped after it) are deferred
     /// to that `Start` ([`RetainedStart::deferred_events`]) instead of being published. Holds the
@@ -85,6 +86,7 @@ pub(super) struct RetainedClaims<'a> {
     pub(super) cursor: &'a ReplayCursor,
     pub(super) st: &'a mut CursorState,
     resolved_retained_claim: &'a mut Option<OplogIndex>,
+    prefetch: &'a mut Option<retained::Prefetch>,
     notify_progress: &'a mut bool,
 }
 

@@ -89,6 +89,7 @@ struct Page {
 
 #[derive(Debug)]
 struct Spill {
+    scratch: ReplayScratch,
     file: FileRef,
     offset: u64,
     len: usize,
@@ -107,8 +108,10 @@ impl Spill {
         }
         *cache = None;
         let io = IO.acquire().await.map_err(failure)?;
+        let lease = self.scratch.enter().map_err(failure)?;
         let block = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _lease = lease;
             let _io = io;
             let work = reserve(&WORK, block.len, "read bytes")?;
             let mut bytes = vec![0; block.len].into_boxed_slice();
@@ -123,7 +126,7 @@ impl Spill {
                 return Err(failure("scratch checksum mismatch"));
             }
             let page = Arc::new(Page { bytes, _work: work });
-            if block.len <= BLOCK {
+            if block.len <= BLOCK && WORK.available_permits() > 2 * MAX_RECORD {
                 *cache = Some((Arc::downgrade(&block), page.clone()));
             }
             Ok(page)
@@ -236,10 +239,12 @@ impl FrameStore {
             },
             Err(error) => {
                 let scratch = self.scratch.clone().ok_or(error)?;
-                let io = IO.acquire().await.map_err(failure)?;
                 let work = reserve(&WORK, bytes.len(), "write bytes")?;
+                let io = IO.acquire().await.map_err(failure)?;
+                let lease = scratch.enter().map_err(failure)?;
                 let store = self.clone();
                 tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
                     let _io = io;
                     let _work = work;
                     store.write(&scratch, &bytes)
@@ -285,6 +290,7 @@ impl FrameStore {
         drop(writer);
         *tail = Arc::downgrade(&file);
         Ok(Storage::Disk(Arc::new(Spill {
+            scratch: scratch.clone(),
             file,
             offset,
             len: bytes.len(),
@@ -306,11 +312,19 @@ fn encode(entry: &OplogEntry) -> Result<Vec<u8>, WorkerExecutorError> {
     Ok(bytes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalKind {
+    End,
+    Cancelled,
+    Partial,
+}
+
 #[derive(Debug, Default)]
 struct Directory {
+    positional: BTreeMap<OplogIndex, Record>,
     records: BTreeMap<OplogIndex, Record>,
     // Keep duplicates in physical order. A cancellation without a partial result is inert.
-    terminals: BTreeMap<(OplogIndex, OplogIndex), bool>,
+    terminals: BTreeMap<(OplogIndex, OplogIndex), TerminalKind>,
 }
 
 #[derive(Debug)]
@@ -320,7 +334,10 @@ pub struct ReplayHistory {
 }
 
 impl ReplayHistory {
-    pub fn new(store: FrameStore) -> Self {
+    pub fn new(mut store: FrameStore) -> Self {
+        // Never append a staged suffix to a published file. Failed staging must release
+        // its entire disk reservation even while the previous generation stays pinned.
+        store.tail = Default::default();
         Self {
             store,
             directory: RwLock::default(),
@@ -347,7 +364,9 @@ impl ReplayHistory {
             if index < floor
                 && !matches!(
                     entry,
-                    OplogEntry::StreamSession { .. } | OplogEntry::Start { .. }
+                    OplogEntry::StreamSession { .. }
+                        | OplogEntry::Start { .. }
+                        | OplogEntry::AgentInvocationReturned { .. }
                 )
             {
                 continue;
@@ -358,8 +377,13 @@ impl ReplayHistory {
                     .store
                     .seal(std::mem::take(&mut bytes), ranges.len())
                     .await?;
-                for (idx, range) in ranges.drain(..) {
-                    directory.records.insert(
+                for (idx, range, positional) in ranges.drain(..) {
+                    let records = if positional {
+                        &mut directory.positional
+                    } else {
+                        &mut directory.records
+                    };
+                    records.insert(
                         idx,
                         Record {
                             block: block.clone(),
@@ -370,21 +394,39 @@ impl ReplayHistory {
             }
             let start = bytes.len();
             bytes.extend_from_slice(&encoded);
-            ranges.push((index, start..bytes.len()));
+            let positional = !matches!(
+                entry,
+                OplogEntry::Start { .. }
+                    | OplogEntry::End { .. }
+                    | OplogEntry::Cancelled { .. }
+                    | OplogEntry::StreamSession { .. }
+                    | OplogEntry::AgentInvocationReturned { .. }
+                    | OplogEntry::ToolAttachmentRead { .. }
+            );
+            ranges.push((index, start..bytes.len(), positional));
             if index >= floor
                 && let Some(owner) = super::terminal_start_index(entry)
                 && owner < index
             {
                 directory.terminals.insert(
                     (owner, index),
-                    matches!(entry, OplogEntry::Cancelled { partial: None, .. }),
+                    match entry {
+                        OplogEntry::Cancelled { partial: None, .. } => TerminalKind::Cancelled,
+                        OplogEntry::Cancelled { .. } => TerminalKind::Partial,
+                        _ => TerminalKind::End,
+                    },
                 );
             }
         }
         if !bytes.is_empty() {
             let block = self.store.seal(bytes, ranges.len()).await?;
-            for (idx, range) in ranges {
-                directory.records.insert(
+            for (idx, range, positional) in ranges {
+                let records = if positional {
+                    &mut directory.positional
+                } else {
+                    &mut directory.records
+                };
+                records.insert(
                     idx,
                     Record {
                         block: block.clone(),
@@ -399,23 +441,42 @@ impl ReplayHistory {
     pub fn extend(&self, suffix: Self) {
         let mut current = self.directory.write().unwrap();
         let suffix = suffix.directory.into_inner().unwrap();
+        current.positional.extend(suffix.positional);
         current.records.extend(suffix.records);
         current.terminals.extend(suffix.terminals);
     }
 
     pub fn truncate(&self, target: OplogIndex) {
         let mut current = self.directory.write().unwrap();
+        current.positional.retain(|idx, _| *idx <= target);
         current.records.retain(|idx, _| *idx <= target);
         current.terminals.retain(|(_, idx), _| *idx <= target);
     }
 
-    fn record(&self, index: OplogIndex) -> Result<Record, WorkerExecutorError> {
-        self.directory
-            .read()
-            .unwrap()
+    // Frames captured during ingestion carry independent pins. Other positional entries
+    // have no remaining consumer after the transaction publishes their position.
+    pub fn retire_through(&self, index: OplogIndex) {
+        let mut directory = self.directory.write().unwrap();
+        while directory
+            .positional
+            .first_key_value()
+            .is_some_and(|(&idx, _)| idx <= index)
+        {
+            directory.positional.pop_first();
+        }
+    }
+
+    fn find(&self, index: OplogIndex) -> Option<Record> {
+        let directory = self.directory.read().unwrap();
+        directory
             .records
             .get(&index)
+            .or_else(|| directory.positional.get(&index))
             .cloned()
+    }
+
+    fn record(&self, index: OplogIndex) -> Result<Record, WorkerExecutorError> {
+        self.find(index)
             .ok_or_else(|| failure(format!("missing buffered record at {index}")))
     }
 
@@ -437,7 +498,10 @@ impl ReplayHistory {
         &self,
         index: OplogIndex,
     ) -> Result<Option<OplogEntry>, WorkerExecutorError> {
-        let entry = self.record(index)?.load().await?;
+        let Some(record) = self.find(index) else {
+            return Ok(None);
+        };
+        let entry = record.load().await?;
         Ok(matches!(entry, OplogEntry::AgentInvocationReturned { .. }).then_some(entry))
     }
 
@@ -445,7 +509,10 @@ impl ReplayHistory {
         &self,
         index: OplogIndex,
     ) -> Result<Option<OplogEntry>, WorkerExecutorError> {
-        let entry = self.record(index)?.load().await?;
+        let Some(record) = self.find(index) else {
+            return Ok(None);
+        };
+        let entry = record.load().await?;
         Ok(matches!(entry, OplogEntry::StreamSession { .. }).then_some(entry))
     }
 
@@ -453,7 +520,7 @@ impl ReplayHistory {
         &self,
         start: OplogIndex,
         skipped: &DeletedRegions,
-    ) -> Option<(OplogIndex, bool)> {
+    ) -> Option<(OplogIndex, TerminalKind)> {
         self.directory
             .read()
             .unwrap()
@@ -461,22 +528,46 @@ impl ReplayHistory {
             .range((start, start)..)
             .take_while(|((owner, _), _)| *owner == start)
             .find(|((_, idx), _)| !skipped.is_in_deleted_region(*idx))
-            .map(|((_, idx), inert)| (*idx, *inert))
+            .map(|((_, idx), kind)| (*idx, *kind))
     }
 
-    pub async fn terminal(
+    pub fn terminal(
         &self,
         start: OplogIndex,
         skipped: &DeletedRegions,
-        before: Option<OplogIndex>,
-    ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
-        let Some((index, _)) = self
-            .first_terminal(start, skipped)
-            .filter(|(index, _)| before.is_none_or(|end| *index < end))
-        else {
+    ) -> Result<Option<TerminalRef>, WorkerExecutorError> {
+        let Some((index, kind)) = self.first_terminal(start, skipped) else {
             return Ok(None);
         };
-        Ok(Some((index, self.record(index)?.load().await?)))
+        Ok(Some(TerminalRef {
+            index,
+            kind,
+            record: self.record(index)?,
+        }))
+    }
+}
+
+pub struct TerminalRef {
+    pub index: OplogIndex,
+    pub kind: TerminalKind,
+    record: Record,
+}
+
+impl TerminalRef {
+    pub async fn load(&self) -> Result<OplogEntry, WorkerExecutorError> {
+        self.record.load().await
+    }
+
+    pub fn current(
+        &self,
+        history: &ReplayHistory,
+        start: OplogIndex,
+        skipped: &DeletedRegions,
+    ) -> bool {
+        history.first_terminal(start, skipped) == Some((self.index, self.kind))
+            && history
+                .find(self.index)
+                .is_some_and(|record| Arc::ptr_eq(&record.block, &self.record.block))
     }
 }
 
@@ -539,6 +630,43 @@ mod tests {
         drop(pressure);
         let retry = store.store_frame(&entry).await.unwrap();
         assert_eq!(retry.load().await.unwrap(), entry);
+    }
+
+    #[test]
+    async fn staged_spill_releases_only_unpublished_pages_and_frame_pins_survive_retirement() {
+        let store = FrameStore::new(Some(ReplayScratch::temporary().await));
+        let _resident = reserve(&store.resident, RESIDENT, "memory").unwrap();
+        let mut history = ReplayHistory::new(store.clone());
+        let index = OplogIndex::INITIAL;
+        let entry = frame(128);
+        history
+            .ingest(&BTreeMap::from([(index, entry.clone())]), index)
+            .await
+            .unwrap();
+        let pin = history.frame(index).unwrap();
+        let mut staged = ReplayHistory::new(history.frame_store());
+        staged
+            .ingest(&BTreeMap::from([(index.next(), frame(200))]), index)
+            .await
+            .unwrap();
+        assert_eq!(store.disk.available_permits(), SCRATCH / 4096 - 2);
+        drop(staged);
+        history.retire_through(index);
+        assert!(history.frame(index).is_err());
+        assert_eq!(store.disk.available_permits(), SCRATCH / 4096 - 1);
+        assert_eq!(pin.load().await.unwrap(), entry);
+        drop(pin);
+        assert_eq!(store.disk.available_permits(), SCRATCH / 4096);
+    }
+
+    #[test]
+    async fn memory_exhaustion_without_scratch_is_not_missing_history() {
+        let store = FrameStore::memory_only();
+        let _resident = reserve(&store.resident, RESIDENT, "memory").unwrap();
+        assert!(
+            matches!(store.store_frame(&frame(7)).await, Err(WorkerExecutorError::RecoveryRequired { details, .. }) if details.contains("resident bytes"))
+        );
+        assert_eq!(store.directory.available_permits(), RECORDS);
     }
 
     #[test]

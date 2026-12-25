@@ -35,6 +35,7 @@ impl ReplayCursor {
             advance_gate: Some(advance_gate),
             blocked_on_completion_delivery: false,
             resolved_retained_claim: None,
+            prefetch: None,
             retaining_for: None,
             notify_progress: false,
         })
@@ -46,6 +47,7 @@ impl ReplayCursor {
     /// is about to take.
     pub(in crate::durable_host::replay_state) fn finish_tx(&self, tx: CursorTx<'_>) {
         let notify = tx.notify_progress;
+        self.history.retire_through(self.last_replayed_index());
         drop(tx);
         if notify {
             self.progress.notify_waiters();
@@ -178,38 +180,12 @@ impl CursorTx<'_> {
     ) -> Result<(OplogIndex, OplogEntry), WorkerExecutorError> {
         let read_idx = self.cursor.last_replayed_index().next();
 
-        while self
-            .st
-            .replay_buffer
-            .front()
-            .is_some_and(|(idx, _)| *idx < read_idx)
-        {
-            self.st.replay_buffer.pop_front();
-        }
-        if self
-            .st
-            .replay_buffer
-            .front()
-            .is_some_and(|(idx, _)| *idx > read_idx)
-        {
-            self.st.replay_buffer.clear();
-        }
-        if self.st.replay_buffer.is_empty() {
-            let remaining = u64::from(self.cursor.replay_target())
-                .saturating_sub(u64::from(read_idx))
-                .saturating_add(1);
-            self.st.replay_buffer = self
-                .cursor
-                .read_oplog(read_idx, remaining.min(CHUNK_SIZE))
-                .await?
-                .into_iter()
-                .collect();
-        }
-
         let oplog_entry = if let Some((idx, oplog_entry)) = self.st.replay_buffer.pop_front()
             && idx == read_idx
         {
             oplog_entry
+        } else if read_idx <= self.cursor.replay_target() {
+            self.cursor.head().await?
         } else {
             // Use `unexpected_oplog_entry` so the typing survives the wasmtime
             // round-trip and `TrapType::from_error` classifies it as a
@@ -266,8 +242,7 @@ impl ReplayState {
         gated: impl AsyncFnOnce(&mut CursorTx<'_>) -> Result<R, WorkerExecutorError>,
     ) -> Result<R, WorkerExecutorError> {
         let mut on_retained = Some(on_retained);
-        let gate = self.cursor.advance_gate.clone().lock_owned();
-        tokio::pin!(gate);
+        let mut gate = Box::pin(self.cursor.advance_gate.clone().lock_owned());
         let gate = loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
@@ -306,9 +281,11 @@ impl ReplayState {
             }
             let mut notify_progress = false;
             let mut resolved_retained_claim = None;
+            let mut prefetch = None;
             let mut retained = RetainedClaims {
                 cursor: &self.cursor,
                 st: &mut st,
+                prefetch: &mut prefetch,
                 resolved_retained_claim: &mut resolved_retained_claim,
                 notify_progress: &mut notify_progress,
             };
@@ -321,6 +298,10 @@ impl ReplayState {
                 self.cursor.progress.notify_waiters();
             }
             if let Some(result) = result? {
+                drop(gate);
+                if let Some(prefetch) = prefetch {
+                    prefetch.resolve(&self.cursor).await?;
+                }
                 return Ok(result);
             }
             #[cfg(test)]
@@ -362,7 +343,11 @@ impl ReplayState {
             return Err(error);
         }
         let result = gated(&mut tx).await;
+        let prefetch = tx.prefetch.take();
         self.cursor.finish_tx(tx);
+        if let Some(prefetch) = prefetch {
+            prefetch.resolve(&self.cursor).await?;
+        }
         result
     }
 

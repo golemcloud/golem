@@ -66,12 +66,18 @@ impl ReplayState {
             }
             (read.clone(), history.observations[&source].clone())
         };
-        let entries = self.cursor.oplog.read_exact(source, 1).await?;
-        let Some(OplogEntry::ToolAttachmentRead {
+        let check_retention = || {
+            self.cursor
+                .oplog
+                .retention()
+                .check_agent_from(&self.cursor.owned_agent_id.agent_id, source)
+        };
+        check_retention()?;
+        let OplogEntry::ToolAttachmentRead {
             observation,
             payload,
             ..
-        }) = entries.get(&source)
+        } = self.cursor.history.attachment(source).await?
         else {
             return Err(WorkerExecutorError::runtime(
                 "missing original attachment entry",
@@ -86,7 +92,7 @@ impl ReplayState {
             Some(payload) => Some(
                 self.cursor
                     .oplog
-                    .download_payload_classified(payload.clone())
+                    .download_payload_classified(payload)
                     .await
                     .map_err(|error| {
                         super::metadata::unreadable_history_payload(
@@ -101,6 +107,7 @@ impl ReplayState {
         };
         // Re-read acceptance after the download: a change to the replay target can remove it.
         let current = self.cursor.tool_attachment_reconstruction.lock().unwrap();
+        check_retention()?;
         if current.history.observations.get(&source) != Some(&read)
             || current.history.observations.get(&requested_index) != Some(&requested_read)
         {

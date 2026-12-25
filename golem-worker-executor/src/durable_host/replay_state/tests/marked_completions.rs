@@ -76,13 +76,65 @@ async fn outstanding_marked_calls_resolve_before_ordered_delivery() {
         acknowledge_delivery(&replay, start, marker).await;
     }
     assert!(replay.at_replay_tail());
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        (1..=10).map(OplogIndex::from_u64).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn reversed_completions_need_one_forward_walk_across_batch_boundaries() {
+    for count in [1023, 1024, 1025] {
+        let starts = 2..=count + 1;
+        let mut entries = vec![OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        }];
+        entries.extend(starts.clone().map(|_| start_now()));
+        entries.extend(starts.clone().rev().map(|start| end_for(start, start)));
+        entries.extend(starts.clone().map(delivered_for));
+        let expected = (1..=entries.len() as u64)
+            .map(OplogIndex::from_u64)
+            .collect::<Vec<_>>();
+        let (replay, oplog) = replay_state_and_oplog_over(entries).await;
+        assert_eq!(*oplog.reads.lock().unwrap(), expected);
+        let mut handles = Vec::new();
+        for start in starts.clone() {
+            let handle = replay
+                .claim_concurrent_start(
+                    &HostFunctionName::MonotonicClockNow,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle.start_idx(), OplogIndex::from_u64(start));
+            handles.push(handle);
+        }
+        for (start, handle) in starts.zip(handles) {
+            let Resolution::Completed {
+                end_idx,
+                delivery_marker,
+                ..
+            } = replay.await_resolution(handle).await.unwrap()
+            else {
+                panic!("expected marked End")
+            };
+            assert_eq!(end_idx, OplogIndex::from_u64(2 * count + 3 - start));
+            assert_eq!(
+                delivery_marker,
+                Some(OplogIndex::from_u64(2 * count + start))
+            );
+            acknowledge_delivery(&replay, start, 2 * count + start).await;
+        }
+        assert!(replay.at_replay_tail());
+        assert_eq!(*oplog.reads.lock().unwrap(), expected);
+    }
 }
 
 #[test]
 #[test_r::timeout("30s")]
 async fn marked_external_completion_resolves_across_registration_chunk_boundary() {
-    // Start is at 2. Registration scans from 3, so its first 1024-entry batch ends at 1026.
-    for end_index in [1025, 1026, 1027] {
+    for end_index in [1023, 1024, 1025, 1026, 1027] {
         let oplog = Arc::new(InMemoryOplog::new());
         let payload_id = PayloadId::new();
         let hash = vec![1; 16];
@@ -157,5 +209,11 @@ async fn marked_external_completion_resolves_across_registration_chunk_boundary(
         }
         acknowledge_delivery(&replay, 2, end_index + 1).await;
         assert!(replay.at_replay_tail());
+        assert_eq!(
+            *oplog.reads.lock().unwrap(),
+            (1..=end_index + 1)
+                .map(OplogIndex::from_u64)
+                .collect::<Vec<_>>()
+        );
     }
 }
