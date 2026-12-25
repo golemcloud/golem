@@ -342,7 +342,10 @@ pub const AGENT_UPDATE: &str = "Examples:
   golem-cli actor update 'Counter(\"my-counter\")' automatic 3 --await
 
   # Do not wake suspended agents; update applies on next wake-up
-  golem-cli actor update 'Counter(\"my-counter\")' --disable-wakeup";
+  golem-cli actor update 'Counter(\"my-counter\")' --disable-wakeup
+
+  # Cancel the running invocations, and fail if they do not end within 5 minutes
+  golem-cli actor update 'Counter(\"my-counter\")' manual --cancel-in-flight --drain-timeout 5m";
 
 pub const AGENT_RESUME: &str = "Examples:
   # Resume an interrupted agent

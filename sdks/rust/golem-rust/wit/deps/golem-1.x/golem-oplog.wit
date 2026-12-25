@@ -774,6 +774,8 @@ interface oplog {
         interrupted,
         /// An operational failure, such as storage, load or quota
         operational,
+        /// The agent did not become idle within the drain timeout of a manual update
+        drain-timeout,
         /// Snapshot, restore and other failures
         other,
     }
@@ -808,6 +810,8 @@ interface oplog {
         /// The oplog indexes of the automatic snapshots that the recovery rejected before it, in
         /// ascending order
         rejected-snapshots: list<oplog-index>,
+        /// The invocation tasks that waited only on in-guest state when the snapshot was taken
+        parked-tasks: u32,
     }
 
     /// One step of a replay
@@ -986,6 +990,9 @@ interface oplog {
         filesystem-snapshot: option<string>,
         /// The entries of the durable calls that the running revision's initializer made, if any
         bootstrap: option<oplog-region>,
+        /// The invocation tasks that waited only on in-guest state when the snapshot was taken.
+        /// The snapshot does not hold them.
+        parked-tasks: u32,
     }
 
     /// The store holds the named filesystem snapshot from this point
@@ -1532,6 +1539,8 @@ interface oplog {
         filesystem-snapshot: option<string>,
         /// The entries of the durable calls that the running revision's initializer made, if any
         bootstrap: option<oplog-region>,
+        /// The invocation tasks that waited only on in-guest state when the snapshot was taken
+        parked-tasks: u32,
     }
 
     record raw-oplog-processor-checkpoint-parameters {

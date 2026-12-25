@@ -556,6 +556,11 @@ catalog! {
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
     LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
+    /// Cancelling every running invocation of an agent, as an update that does not wait for them
+    /// asks for. It needs `cancel` on all invocations of the agent.
+    CancelAgentInvocations("cancel-agent-invocations") => [
+        (Verb::Invocation(InvocationVerb::Cancel), None, [Agent]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class

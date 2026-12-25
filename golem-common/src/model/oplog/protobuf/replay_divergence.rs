@@ -109,6 +109,7 @@ impl From<ReplayStart> for proto::ReplayStart {
                     .into_iter()
                     .map(Into::into)
                     .collect(),
+                parked_tasks: start.parked_tasks,
             }),
             ReplayStart::FullReplay(start) => Start::FullReplay(proto::ReplayFullStart {
                 rejected_snapshots: start
@@ -135,6 +136,7 @@ impl TryFrom<proto::ReplayStart> for ReplayStart {
                     .into_iter()
                     .map(OplogIndex::from_u64)
                     .collect(),
+                parked_tasks: start.parked_tasks,
             }),
             Start::FullReplay(start) => ReplayStart::FullReplay(ReplayFullStart {
                 rejected_snapshots: start
@@ -257,6 +259,7 @@ impl From<UpdateFailureClass> for proto::UpdateFailureClass {
             UpdateFailureClass::TargetRejected => Self::TargetRejected,
             UpdateFailureClass::Interrupted => Self::Interrupted,
             UpdateFailureClass::Operational => Self::Operational,
+            UpdateFailureClass::DrainTimeout => Self::DrainTimeout,
             UpdateFailureClass::Other => Self::Other,
         }
     }
@@ -271,6 +274,7 @@ impl From<proto::UpdateFailureClass> for UpdateFailureClass {
             proto::UpdateFailureClass::TargetRejected => Self::TargetRejected,
             proto::UpdateFailureClass::Interrupted => Self::Interrupted,
             proto::UpdateFailureClass::Operational => Self::Operational,
+            proto::UpdateFailureClass::DrainTimeout => Self::DrainTimeout,
             proto::UpdateFailureClass::Other => Self::Other,
         }
     }

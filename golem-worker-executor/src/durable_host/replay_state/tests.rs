@@ -2772,6 +2772,7 @@ async fn selected_snapshot_leaves_only_post_snapshot_invocation_pin_for_root() {
             wallet_generation: 7,
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_tasks: 0,
         },
         invocation_started(pin.clone()),
         start_now(),
@@ -15930,6 +15931,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
             wallet_generation: 7,
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_tasks: 0,
         },
         start_now(),
         OplogEntry::CardDerived {
@@ -16881,7 +16883,7 @@ async fn open_anchor_keeps_retained_starts_claimable_after_the_invocation_termin
     );
 
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(8))
@@ -16910,7 +16912,7 @@ async fn replay_does_not_end_while_a_terminal_read_is_in_progress() {
         .expect("the invocation terminal is recorded");
     assert!(rs.at_replay_tail());
 
-    let mut head = Box::pin(rs.wait_for_agent_invocation_started_at_head());
+    let mut head = Box::pin(rs.wait_for_agent_invocation_started_at_head(|| ()));
     assert!(
         tokio::time::timeout(Duration::from_millis(200), head.as_mut())
             .await
@@ -16964,7 +16966,7 @@ async fn ordinary_reader_waits_for_the_open_anchor_terminal_once_the_export_retu
     assert_eq!(index, OplogIndex::from_u64(5));
     assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(6))
@@ -17012,7 +17014,7 @@ async fn closing_an_anchor_tolerates_a_never_claimed_closed_start_before_the_set
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(6))
@@ -17066,7 +17068,7 @@ async fn closing_an_anchor_rejects_history_that_ended_background_work_cannot_con
             .unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            rs.close_invocation_anchor(anchor, &replayed_invocation_id()),
+            rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ()),
         )
         .await
         .expect("closing an anchor must not hang");
@@ -17139,7 +17141,7 @@ async fn closing_an_anchor_at_the_replay_tail_keeps_the_retained_starts() {
     let call = claim_anchored(&rs, 2, 0).await;
     rs.await_resolution(call).await.unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::ReplayTail
@@ -17172,7 +17174,7 @@ async fn closing_an_anchor_finds_a_settlement_skipped_with_the_terminal() {
         "the settlement hint is skipped together with the terminal"
     );
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(4))
@@ -17209,7 +17211,7 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
         .unwrap();
     rs.await_resolution(call).await.unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(6))
@@ -17235,7 +17237,7 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
         .unwrap();
     assert_eq!(index, OplogIndex::from_u64(12));
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(13))
@@ -17289,13 +17291,13 @@ async fn overlapping_invocations_read_their_own_terminals_and_settlements() {
     assert_eq!(index, OplogIndex::from_u64(6));
     assert!(matches!(entry, OplogEntry::AgentInvocationFinished { .. }));
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(5))
     );
     assert_eq!(
-        rs.close_invocation_anchor(anchor_a, &invocation_a)
+        rs.close_invocation_anchor(anchor_a, &invocation_a, || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
@@ -17392,7 +17394,7 @@ async fn a_runtime_card_audit_survives_the_close_of_an_overlapping_invocation() 
         .unwrap()
         .expect("B's terminal is recorded");
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(6))
@@ -17420,7 +17422,7 @@ async fn a_runtime_card_audit_survives_the_close_of_an_overlapping_invocation() 
         "a consumed audit refuses a second consumption until the next close"
     );
     assert_eq!(
-        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(8))
@@ -17467,13 +17469,13 @@ async fn a_settlement_walk_drains_retained_calls_after_another_invocation_settle
             .unwrap()
             .unwrap();
         assert_eq!(
-            rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+            rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
                 .await
                 .unwrap(),
             SettledAt::Recorded(OplogIndex::from_u64(7))
         );
         assert_eq!(
-            rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+            rs.close_invocation_anchor(anchor_a, &replayed_invocation_id(), || ())
                 .await
                 .unwrap(),
             SettledAt::Recorded(OplogIndex::from_u64(10))
@@ -17499,7 +17501,7 @@ async fn a_serial_settlement_walk_rejects_a_passed_foreign_settlement() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id()).await,
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ()).await,
         Err(WorkerExecutorError::UnexpectedOplogEntry { divergence })
             if divergence.oplog_index == OplogIndex::from_u64(4)
     ));
@@ -17585,13 +17587,13 @@ async fn invocations_overlap_after_an_update_that_makes_the_agent_type_not_seria
         .expect("A's terminal is recorded");
     assert_eq!(index, OplogIndex::from_u64(7));
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(6))
     );
     assert_eq!(
-        rs.close_invocation_anchor(anchor_a, &invocation_a)
+        rs.close_invocation_anchor(anchor_a, &invocation_a, || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(8))
@@ -17649,7 +17651,7 @@ async fn a_guest_stream_read_of_another_overlapping_invocation_holds_the_settlem
         .unwrap()
         .expect("A's terminal is recorded");
     assert_eq!(index, OplogIndex::from_u64(4));
-    let mut close_a = Box::pin(rs.close_invocation_anchor(anchor_a, &invocation_a));
+    let mut close_a = Box::pin(rs.close_invocation_anchor(anchor_a, &invocation_a, || ()));
     assert_pending(&mut close_a, "A's close at B's guest read").await;
 }
 
@@ -17754,7 +17756,7 @@ async fn a_retry_policy_change_of_an_exited_invocation_is_a_divergence() {
         .unwrap()
         .expect("B's terminal is recorded");
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(5))
@@ -17868,7 +17870,7 @@ async fn delivery_marker_in_the_next_invocation_parks_until_that_invocation_star
         "a marker in the next invocation must not keep the draining invocation active"
     );
     assert_eq!(
-        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
@@ -17884,7 +17886,7 @@ async fn delivery_marker_in_the_next_invocation_parks_until_that_invocation_star
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(11))
@@ -18023,7 +18025,7 @@ async fn a_background_start_after_the_open_terminal_resolves_once_the_terminal_i
         Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(6)
     ));
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
@@ -18054,7 +18056,7 @@ async fn closing_an_anchor_rejects_a_reserved_delivery_marker_before_the_settlem
     rs.await_resolution(call).await.unwrap();
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id()),
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ()),
     )
     .await
     .expect("closing an anchor must not wait at a delivery marker")
@@ -18087,7 +18089,7 @@ async fn closing_an_anchor_waits_for_an_entity_body_that_can_still_consume_the_h
         .unwrap();
     let (body, mut reconstruction) = claim_replaying_body(&rs, 2).await;
     let invocation_id = replayed_invocation_id();
-    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id, || ()));
     assert_pending(&mut close, "closing the anchor behind an entity body entry").await;
 
     let (index, entry) = rs
@@ -18126,7 +18128,7 @@ async fn closing_an_anchor_rejects_an_entry_of_an_entity_body_nobody_replays() {
         .unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id()),
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ()),
     )
     .await
     .expect("closing an anchor must not wait for an entity body nobody replays");
@@ -18193,7 +18195,7 @@ async fn a_marked_export_makes_background_work_wait_for_the_open_terminal_read()
         Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(6)
     ));
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
@@ -18496,7 +18498,7 @@ async fn a_child_under_a_pruned_parent_resolves_through_its_invocation_id() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor_x, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor_x, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(6))
@@ -18524,7 +18526,7 @@ async fn a_child_under_a_pruned_parent_resolves_through_its_invocation_id() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(11))
@@ -18559,7 +18561,7 @@ async fn a_child_under_an_entry_that_is_no_start_is_a_divergence() {
         .await
         .unwrap()
         .unwrap();
-    rs.close_invocation_anchor(anchor_x, &replayed_invocation_id())
+    rs.close_invocation_anchor(anchor_x, &replayed_invocation_id(), || ())
         .await
         .unwrap();
 
@@ -18643,7 +18645,7 @@ async fn closed_invocations_leave_no_owners_in_the_owner_map() {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+            rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
                 .await
                 .unwrap(),
             SettledAt::Recorded(_)
@@ -18739,7 +18741,7 @@ async fn the_live_end_after_a_replay_tail_settlement_drops_the_released_owner() 
     let call = claim_anchored(&rs, 2, 0).await;
     rs.await_resolution(call).await.unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::ReplayTail
@@ -18809,7 +18811,7 @@ async fn closing_an_anchor_does_not_wait_for_a_body_nobody_can_dispatch() {
         .unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id()),
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ()),
     )
     .await
     .expect("closing an anchor must not wait for a body nobody can dispatch");
@@ -18878,7 +18880,7 @@ async fn closing_an_anchor_waits_for_an_active_body_marker() {
         .unwrap()
         .unwrap();
     let invocation_id = replayed_invocation_id();
-    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id, || ()));
     assert_pending(&mut close, "closing the anchor at an active body's marker").await;
 
     let call = claim_body_call(&rs, 3).await;
@@ -18924,7 +18926,7 @@ async fn closing_an_anchor_folds_a_closed_child_of_a_claimed_entity_start() {
         .unwrap();
     rs.await_resolution(body).await.unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(8))
@@ -18965,7 +18967,7 @@ async fn closing_an_anchor_waits_for_an_active_body_stream_observation() {
         .unwrap()
         .unwrap();
     let invocation_id = replayed_invocation_id();
-    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id, || ()));
     assert_pending(
         &mut close,
         "closing the anchor at an active body's stream observation",
@@ -19024,7 +19026,7 @@ async fn closing_an_anchor_folds_a_closed_start_numbered_under_a_claimed_custom_
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(8))
@@ -19113,7 +19115,7 @@ async fn a_record_of_the_closing_invocation_under_an_active_body_waits() {
         .unwrap()
         .unwrap();
     let invocation_id = replayed_invocation_id();
-    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id, || ()));
     assert_pending(
         &mut close,
         "closing the anchor under an active body's record",
@@ -19160,7 +19162,7 @@ async fn two_open_anchors_keep_the_other_invocations_active_body_entry() {
     assert_eq!(
         tokio::time::timeout(
             Duration::from_secs(2),
-            rs.close_invocation_anchor(anchor_x, &replayed_invocation_id()),
+            rs.close_invocation_anchor(anchor_x, &replayed_invocation_id(), || ()),
         )
         .await
         .expect("closing X does not wait for Y's body")
@@ -19234,7 +19236,7 @@ async fn a_fork_of_an_open_invocation_is_retained_and_claimed_by_identity() {
     assert_eq!(handle.start_idx(), OplogIndex::from_u64(4));
     rs.await_resolution(handle).await.unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
@@ -19260,7 +19262,7 @@ async fn closing_an_anchor_folds_nothing_and_rejects_an_unclaimed_own_fork() {
         .unwrap()
         .unwrap();
     let error = rs
-        .close_invocation_anchor(anchor, &replayed_invocation_id())
+        .close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
         .await
         .expect_err("an unclaimed fork of the closing invocation is a divergence");
     assert!(
@@ -19293,7 +19295,7 @@ async fn live_end_keeps_a_record_of_an_active_body() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::ReplayTail
@@ -19371,7 +19373,7 @@ async fn live_end_rejects_an_unclaimed_fork() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::ReplayTail
@@ -19423,7 +19425,7 @@ async fn store_task_records_of_a_settled_path_invocation_stay_retained_at_a_late
             .unwrap()
             .unwrap();
         let closed_b = rs
-            .close_invocation_anchor(anchor_b, &other_invocation_id())
+            .close_invocation_anchor(anchor_b, &other_invocation_id(), || ())
             .await;
         assert_eq!(
             closed_b.unwrap(),
@@ -19559,7 +19561,7 @@ async fn retained_set_is_empty_after_each_close_so_durable_calls_become_live() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        rs.close_invocation_anchor(anchor, &replayed_invocation_id())
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id(), || ())
             .await
             .unwrap(),
         SettledAt::ReplayTail

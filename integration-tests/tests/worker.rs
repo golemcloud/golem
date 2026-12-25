@@ -48,13 +48,14 @@ use golem_common::schema::{
     build_input_record,
 };
 use golem_common::{agent_key, data_value};
+use golem_service_base::model::UpdateDrainOptions;
 use golem_service_base::storage::blob::BlobStorageNamespace;
 use golem_test_framework::components::TEST_GOLEM_ISSUER;
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{
-    SETTLE_TIMEOUT, TestDsl, TestDslExtended, UpdateCounts, WorkerLogEventStream, poll_until,
-    schema_value, within,
+    SETTLE_TIMEOUT, TestDsl, TestDslExtended, UpdateCounts, WorkerLogEventStream, failed_updates,
+    poll_until, schema_value, within,
 };
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::model::IFSEntry;
@@ -1881,6 +1882,73 @@ async fn rest_manual_update_records_the_requester(
     for requester in &requesters {
         assert_requested_by_the_account(requester, &user.account_id);
     }
+    Ok(())
+}
+
+/// A manual update through REST waits for the running invocation only for the drain timeout of the
+/// request, and with `cancelInFlight` it asks that invocation to cancel.
+#[test]
+#[tracing::instrument]
+#[timeout(300000)]
+async fn rest_manual_update_takes_the_drain_timeout_and_cancel_in_flight(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_sdk_rust_release")
+        .name("golem-it:agent-sdk-rust")
+        .unique()
+        .store()
+        .await?;
+    let agent = agent_key!("SnapshotTally", "rest-drain");
+    let agent_id = user.start_agent(&component.id, agent.clone()).await?;
+    let target = user
+        .update_component_with_env(
+            &component.id,
+            "SnapshotTally",
+            "golem_it_agent_sdk_rust_release",
+            &[("REVISION".to_string(), "2".to_string())],
+        )
+        .await?;
+    let release: PromiseId = user
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let method = "add_unless_cancelled";
+    user.invoke_agent(&component, &agent, method, data_value!(release, 1u64))
+        .await?;
+    user.wait_for_oplog(&agent_id, UPDATE_TIMEOUT, "the call to start", |oplog| {
+        !oplog.method_starts(method).is_empty()
+    })
+    .await?;
+
+    let drain = UpdateDrainOptions {
+        timeout_nanos: Some(Duration::from_secs(1).as_nanos() as u64),
+        cancel_in_flight: false,
+    };
+    user.manual_update_worker_with_drain(&agent_id, target.revision, false, drain)
+        .await?;
+    let metadata = user
+        .wait_for_update_counts(&agent_id, UpdateCounts::new(0, 0, 1), UPDATE_TIMEOUT)
+        .await?;
+    let details = failed_updates(&metadata)
+        .next()
+        .and_then(|failure| failure.details.as_deref())
+        .expect("the failed update has details");
+    assert!(details.starts_with("update-drain-timeout: "), "{details}");
+    assert_eq!(metadata.component_revision, component.revision);
+
+    let drain = UpdateDrainOptions {
+        timeout_nanos: None,
+        cancel_in_flight: true,
+    };
+    user.manual_update_worker_with_drain(&agent_id, target.revision, false, drain)
+        .await?;
+    let metadata = user
+        .wait_for_update_counts(&agent_id, UpdateCounts::new(0, 1, 1), UPDATE_TIMEOUT)
+        .await?;
+    assert_eq!(metadata.component_revision, target.revision);
     Ok(())
 }
 

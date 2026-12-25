@@ -2038,6 +2038,7 @@ fn snapshot_record(name: Option<&FilesystemSnapshotName>) -> OplogEntry {
         wallet_generation: 0,
         filesystem_snapshot: name.cloned(),
         bootstrap: None,
+        parked_tasks: 0,
     }
 }
 

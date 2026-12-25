@@ -967,6 +967,12 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
                     ));
                 }
+                if params.parked_tasks > 0 {
+                    logln(format!(
+                        "{pad}parked tasks:      {}",
+                        format_id(&params.parked_tasks)
+                    ));
+                }
                 log_snapshot_data(pad, &params.data);
             }
             PublicOplogEntry::SnapshotConfirmed(params) => {

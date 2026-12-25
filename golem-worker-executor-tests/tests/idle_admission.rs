@@ -1,0 +1,728 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Work that needs an idle agent and stops admission to get one: due automatic snapshots and
+//! manual updates. Exercises the `SnapshotTally` agent of the shared `agent_sdk_rust` component,
+//! which is not serial.
+
+use crate::Tracing;
+use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::{ComponentDto, ComponentRevision};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::{AgentEvent, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
+use golem_common::schema::{FromSchema, TypedSchemaValue};
+use golem_common::{agent_key, data_value};
+use golem_service_base::model::UpdateDrainOptions;
+use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts, failed_updates, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
+use golem_worker_executor_test_utils::{
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies,
+};
+use pretty_assertions::assert_eq;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+use test_r::{inherit_test_dep, test, timeout};
+
+inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(Tracing);
+
+const COMPONENT: &str = "golem_it_agent_sdk_rust_release";
+/// A pause or a drain timeout that ends in no test: only an idle agent ends the wait.
+const UNREACHED: Duration = Duration::from_secs(600);
+/// The pause or the drain timeout of an agent that never becomes idle.
+const SHORT: Duration = Duration::from_secs(3);
+
+/// The configuration of an executor that takes a snapshot every second invocation. The
+/// constructor counts as one.
+fn snapshot_every_second_invocation(config: &mut GolemConfig, pause: Duration) {
+    config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 2 };
+    config.snapshots.default_idle_admission_pause = pause;
+}
+
+/// Drains for at most `timeout`.
+fn drain(timeout: Duration, cancel_in_flight: bool) -> UpdateDrainOptions {
+    UpdateDrainOptions {
+        timeout_nanos: Some(timeout.as_nanos() as u64),
+        cancel_in_flight,
+    }
+}
+
+/// A started `SnapshotTally` agent.
+struct Tally {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    key: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+}
+
+/// Where the entries of an invocation lie in the agent's oplog.
+struct InvocationEntries {
+    started: OplogIndex,
+    finished: OplogIndex,
+    settled: OplogIndex,
+}
+
+impl Tally {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        agent_sdk_rust: &PrecompiledComponent,
+        configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start_with_overrides(
+            deps,
+            last_unique_id,
+            agent_sdk_rust,
+            TestExecutorOverrides::configured(configure),
+        )
+        .await?;
+        let key = agent_key!("SnapshotTally", "tally");
+        let agent_id = executor.start_agent(&component.id, key.clone()).await?;
+        Ok(Self {
+            executor,
+            component,
+            key,
+            agent_id,
+        })
+    }
+
+    async fn restart(self) -> anyhow::Result<Self> {
+        Ok(Self {
+            executor: self.executor.restart(Teardown::Drop).await?,
+            ..self
+        })
+    }
+
+    /// Calls `method` and waits for its result.
+    async fn call<T: FromSchema + Send>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.executor
+            .invoke_and_await_typed(&self.component, &self.key, method, params)
+            .await
+    }
+
+    /// Calls `method` and returns once the call is accepted.
+    async fn accept(&self, method: &str, params: TypedSchemaValue) -> anyhow::Result<InvocationId> {
+        let key = IdempotencyKey::fresh();
+        self.executor
+            .invoke_agent_with_key(&self.component, &self.key, &key, method, params)
+            .await?;
+        self.executor
+            .external_invocation_key(&self.agent_id.agent_id, &key, method)
+            .await
+    }
+
+    /// Calls `add_when_released` with a new promise, and returns once the call runs and waits for
+    /// the promise.
+    async fn hold(&self, amount: u64) -> anyhow::Result<Held> {
+        let release: PromiseId = self.call("create_release", data_value!()).await?;
+        let invocation = self
+            .accept(
+                "add_when_released",
+                data_value!(Some(release.clone()), amount),
+            )
+            .await?;
+        self.wait_until_started(&invocation).await?;
+        Ok(Held {
+            release,
+            invocation,
+        })
+    }
+
+    async fn release(&self, release: &PromiseId) -> anyhow::Result<()> {
+        self.executor
+            .complete_promise(&self.component.environment_id, release, vec![1])
+            .await?;
+        Ok(())
+    }
+
+    async fn additions(&self) -> anyhow::Result<Vec<u64>> {
+        self.call("additions", data_value!()).await
+    }
+
+    async fn oplog(&self) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        self.executor
+            .get_oplog(&self.agent_id, OplogIndex::INITIAL)
+            .await
+    }
+
+    async fn wait_until_started(&self, invocation: &InvocationId) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_oplog(
+                &self.agent_id,
+                SETTLE_TIMEOUT,
+                format!("{invocation} to start"),
+                |oplog| !oplog.invocation(invocation).started.is_empty(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until `invocation` finished with a result and settled, and gives its entries.
+    async fn settled(&self, invocation: &InvocationId) -> anyhow::Result<InvocationEntries> {
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.agent_id,
+                SETTLE_TIMEOUT,
+                format!("{invocation} to settle"),
+                |oplog| !oplog.invocation(invocation).settled.is_empty(),
+            )
+            .await?;
+        let record = oplog.invocation(invocation);
+        let ([started], [finished], [settled]) = (
+            &record.started[..],
+            &record.terminals[..],
+            &record.settled[..],
+        ) else {
+            panic!("{invocation} runs once: {record:?}");
+        };
+        Ok(InvocationEntries {
+            started: started.oplog_index,
+            finished: finished.oplog_index,
+            settled: settled.oplog_index,
+        })
+    }
+
+    /// Waits until the oplog has `count` snapshots, and gives the last one.
+    async fn snapshot(&self, count: usize) -> anyhow::Result<OplogIndex> {
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.agent_id,
+                SETTLE_TIMEOUT,
+                format!("{count} snapshots"),
+                |oplog| oplog.snapshot_indexes().len() >= count,
+            )
+            .await?;
+        let snapshots = oplog.snapshot_indexes();
+        assert_eq!(snapshots.len(), count, "{}", oplog.describe());
+        Ok(snapshots[count - 1])
+    }
+
+    /// Stores another revision of the component, with the same code.
+    async fn new_revision(&self) -> anyhow::Result<ComponentRevision> {
+        Ok(self
+            .executor
+            .update_component(&self.component.id, COMPONENT)
+            .await?
+            .revision)
+    }
+
+    async fn request_manual_update(
+        &self,
+        revision: ComponentRevision,
+        drain: UpdateDrainOptions,
+    ) -> anyhow::Result<OplogIndex> {
+        self.executor
+            .manual_update_worker_with_drain(&self.agent_id, revision, false, drain)
+            .await
+    }
+
+    /// Waits until the agent's one update ended, and checks that it succeeded.
+    async fn updated_to(&self, revision: ComponentRevision) -> anyhow::Result<OplogIndex> {
+        let metadata = self
+            .executor
+            .wait_for_update_counts(&self.agent_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+            .await?;
+        assert_eq!(metadata.component_revision, revision);
+        Ok(self
+            .oplog()
+            .await?
+            .first_index_of(|entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_)))
+            .expect("the update succeeded"))
+    }
+
+    /// Waits until the agent's one update failed because its drain timed out, and checks that the
+    /// agent keeps its revision.
+    async fn drain_timed_out(&self) -> anyhow::Result<()> {
+        let metadata = self
+            .executor
+            .wait_for_update_counts(&self.agent_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+            .await?;
+        let details = failed_updates(&metadata)
+            .next()
+            .and_then(|failure| failure.details.clone())
+            .expect("the failed update has details");
+        assert!(details.starts_with("update-drain-timeout: "), "{details}");
+        assert_eq!(metadata.component_revision, self.component.revision);
+        Ok(())
+    }
+
+    /// Restarts the executor, starts the agent with a call, and gives the error of the snapshot
+    /// recovery that failed.
+    async fn failed_snapshot_recovery(
+        self,
+        snapshot: OplogIndex,
+    ) -> anyhow::Result<(Self, String)> {
+        let tally = self.restart().await?;
+        let mut events = tally.executor.capture_output(&tally.agent_id).await?;
+        tally.additions().await?;
+        let error = within(SETTLE_TIMEOUT, "the failed snapshot recovery", async {
+            while let Some(event) = events.recv().await {
+                if let Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) = AgentEvent::try_from(event)
+                {
+                    assert_eq!(snapshot_index, snapshot);
+                    return error;
+                }
+            }
+            panic!("the output ended without a failed snapshot recovery");
+        })
+        .await?;
+        Ok((tally, error))
+    }
+}
+
+/// An `add_when_released` invocation that waits for `release`.
+struct Held {
+    release: PromiseId,
+    invocation: InvocationId,
+}
+
+/// Checks that `accepted` was refused because the agent has too many pending invocations.
+fn assert_pending_bound_full(accepted: anyhow::Result<InvocationId>) {
+    let refused = accepted.expect_err("the pending bound is full");
+    assert_eq!(
+        refused
+            .invocation_error()
+            .expect("a typed rejection")
+            .rejection_reason(),
+        Some(InvocationRejectionReason::PendingBoundFull)
+    );
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_due_snapshot_waits_for_the_background_work_of_a_returned_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, UNREACHED)
+    })
+    .await?;
+    let release: PromiseId = tally.call("create_release", data_value!()).await?;
+    tally.snapshot(1).await?;
+
+    // The second of these invocations makes a snapshot due while the first one's work waits.
+    let background = tally
+        .accept("add_in_background", data_value!(release.clone(), 1u64))
+        .await?;
+    let sum: u64 = tally
+        .call("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    assert_eq!(sum, 2);
+    tally.release(&release).await?;
+
+    let background = tally.settled(&background).await?;
+    let snapshot = tally.snapshot(2).await?;
+    assert!(
+        snapshot > background.settled,
+        "the snapshot at {snapshot} is before the end of the background work at {}",
+        background.settled
+    );
+
+    let tally = tally.restart().await?;
+    assert_eq!(tally.additions().await?, vec![2, 1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn calls_that_arrive_during_a_snapshot_pause_run_after_the_snapshot_in_arrival_order(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, UNREACHED)
+    })
+    .await?;
+    let held = tally.hold(1).await?;
+    tally.snapshot(1).await?;
+
+    // Two invocations overlap the held one, and the second makes a snapshot due.
+    for amount in [2u64, 3] {
+        let _: u64 = tally
+            .call("add_when_released", data_value!(None::<PromiseId>, amount))
+            .await?;
+    }
+    let mut later = Vec::new();
+    for amount in [4u64, 5, 6] {
+        later.push(
+            tally
+                .accept("add_when_released", data_value!(None::<PromiseId>, amount))
+                .await?,
+        );
+    }
+    tally.release(&held.release).await?;
+
+    let held = tally.settled(&held.invocation).await?;
+    let snapshot = tally.snapshot(2).await?;
+    assert!(held.settled < snapshot);
+    let mut previous = snapshot;
+    for invocation in &later {
+        let entries = tally.settled(invocation).await?;
+        assert!(
+            previous < entries.started,
+            "{invocation} started at {}, before {previous}",
+            entries.started
+        );
+        previous = entries.started;
+    }
+
+    let tally = tally.restart().await?;
+    assert_eq!(tally.additions().await?, vec![2, 3, 1, 4, 5, 6]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_agent_that_is_never_idle_goes_on_without_a_snapshot_after_each_pause(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, SHORT)
+    })
+    .await?;
+
+    // The constructor and this invocation make the first snapshot due.
+    let _: () = tally.call("start_interval", data_value!(10u64)).await?;
+    let add = |amount: u64| data_value!(None::<PromiseId>, amount);
+    // Both run after the first pause, and the second one makes the next snapshot due.
+    let first = tally.accept("add_when_released", add(1)).await?;
+    tally.settled(&first).await?;
+    let second = tally.accept("add_when_released", add(2)).await?;
+    let second = tally.settled(&second).await?;
+    let third = tally.accept("add_when_released", add(3)).await?;
+    let third = tally.settled(&third).await?;
+
+    let oplog = tally.oplog().await?;
+    let time = |index: OplogIndex| {
+        oplog
+            .iter()
+            .find(|entry| entry.oplog_index == index)
+            .map(|entry| entry.entry.timestamp().to_millis())
+            .expect("the oplog has the entry")
+    };
+    let second_pause = time(third.started) - time(second.finished);
+    // The clock of an entry is in milliseconds, and the pause starts a little after the result.
+    assert!(
+        second_pause + 100 >= SHORT.as_millis() as u64,
+        "the third invocation started {second_pause} ms after the second returned"
+    );
+    assert_eq!(oplog.snapshot_indexes(), vec![], "{}", oplog.describe());
+
+    let tally = tally.restart().await?;
+    assert_eq!(tally.additions().await?, vec![1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn calls_that_arrive_during_a_snapshot_pause_count_against_the_pending_bound(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, UNREACHED);
+        config.limits.max_pending_invocations_per_agent = NonZeroUsize::new(1).unwrap();
+    })
+    .await?;
+    let held = tally.hold(1).await?;
+    tally.snapshot(1).await?;
+    for amount in [2u64, 3] {
+        let _: u64 = tally
+            .call("add_when_released", data_value!(None::<PromiseId>, amount))
+            .await?;
+    }
+
+    let add = |amount: u64| data_value!(None::<PromiseId>, amount);
+    let pending = tally.accept("add_when_released", add(4)).await?;
+    assert_pending_bound_full(tally.accept("add_when_released", add(5)).await);
+
+    tally.release(&held.release).await?;
+    tally.settled(&pending).await?;
+    assert_eq!(tally.additions().await?, vec![2, 3, 1, 4]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_waits_for_the_running_invocations_and_holds_later_ones(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        config.limits.max_pending_invocations_per_agent = NonZeroUsize::new(1).unwrap();
+    })
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    tally
+        .request_manual_update(revision, drain(UNREACHED, false))
+        .await?;
+    let add = |amount: u64| data_value!(None::<PromiseId>, amount);
+    let later = tally.accept("add_when_released", add(2)).await?;
+    assert_pending_bound_full(tally.accept("add_when_released", add(3)).await);
+    tally.release(&held.release).await?;
+
+    let updated_at = tally.updated_to(revision).await?;
+    let held = tally.settled(&held.invocation).await?;
+    let later = tally.settled(&later).await?;
+    let saved_at = tally
+        .oplog()
+        .await?
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the update saved a snapshot");
+    assert!(held.settled < saved_at);
+    assert!(updated_at < later.started);
+
+    let tally = tally.restart().await?;
+    assert_eq!(tally.additions().await?, vec![1, 2]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_fails_when_its_drain_times_out_and_the_agent_goes_on(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |_| {}).await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    tally
+        .request_manual_update(revision, drain(SHORT, false))
+        .await?;
+    tally.drain_timed_out().await?;
+
+    // Admission resumed: an invocation runs beside the one that the drain waited for.
+    let sum: u64 = tally
+        .call("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    assert_eq!(sum, 2);
+    tally.release(&held.release).await?;
+    tally.settled(&held.invocation).await?;
+
+    let tally = tally.restart().await?;
+    assert_eq!(tally.additions().await?, vec![2, 1]);
+    tally.drain_timed_out().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_that_cancels_in_flight_applies_when_the_code_honours_the_requests(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |_| {}).await?;
+    let revision = tally.new_revision().await?;
+    let never: PromiseId = tally.call("create_release", data_value!()).await?;
+
+    let running = tally
+        .accept("add_unless_cancelled", data_value!(never, 1u64))
+        .await?;
+    tally.wait_until_started(&running).await?;
+    let _: () = tally
+        .call("add_in_background_when_cancelled", data_value!(2u64))
+        .await?;
+
+    tally
+        .request_manual_update(revision, drain(UNREACHED, true))
+        .await?;
+    tally.updated_to(revision).await?;
+
+    // The running invocation stopped before its effect, and the background work saw the request.
+    assert_eq!(tally.additions().await?, vec![2]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_that_cancels_in_flight_stops_no_code_that_ignores_the_request(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |_| {}).await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    tally
+        .request_manual_update(revision, drain(SHORT, true))
+        .await?;
+    tally.drain_timed_out().await?;
+
+    tally.release(&held.release).await?;
+    tally.settled(&held.invocation).await?;
+    assert_eq!(tally.additions().await?, vec![1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_automatic_update_applies_while_an_invocation_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |_| {}).await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    tally
+        .executor
+        .auto_update_worker(&tally.agent_id, revision, false)
+        .await?;
+    let updated_at = tally.updated_to(revision).await?;
+    tally.release(&held.release).await?;
+
+    let held = tally.settled(&held.invocation).await?;
+    assert!(held.started < updated_at && updated_at < held.finished);
+    assert_eq!(tally.additions().await?, vec![1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_divergence_after_a_snapshot_with_a_parked_task_names_the_parked_task(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, UNREACHED)
+    })
+    .await?;
+
+    // The task that waits on in-guest state does not keep the agent busy.
+    let _: () = tally.call("leave_waiter", data_value!()).await?;
+    let snapshot = tally.snapshot(1).await?;
+    assert_eq!(parked_tasks(&tally.oplog().await?), vec![1]);
+
+    // The woken task makes a host call that a replay from the snapshot cannot make.
+    let _: () = tally.call("wake_waiters", data_value!()).await?;
+    tally
+        .executor
+        .wait_for_oplog(
+            &tally.agent_id,
+            SETTLE_TIMEOUT,
+            "the woken task to receive its promise",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > snapshot
+                        && matches!(entry.entry, PublicOplogEntry::CompletionDelivered(_))
+                })
+            },
+        )
+        .await?;
+    let (tally, error) = tally.failed_snapshot_recovery(snapshot).await?;
+    assert!(
+        error.contains("1 invocation task(s) waited only on in-guest state"),
+        "{error}"
+    );
+    assert_eq!(tally.additions().await?, Vec::<u64>::new());
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_divergence_after_a_snapshot_without_a_parked_task_names_no_parked_task(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, UNREACHED)
+    })
+    .await?;
+
+    let _: () = tally.call("leave_note", data_value!()).await?;
+    let snapshot = tally.snapshot(1).await?;
+    assert_eq!(parked_tasks(&tally.oplog().await?), vec![0]);
+
+    // The snapshot misses the note, so a replay from it makes no host call here.
+    let _: () = tally.call("create_promise_for_note", data_value!()).await?;
+    let (_tally, error) = tally.failed_snapshot_recovery(snapshot).await?;
+    assert!(
+        error.contains("diverged from the recorded oplog"),
+        "{error}"
+    );
+    assert!(!error.contains("in-guest state"), "{error}");
+    Ok(())
+}
+
+/// The parked-task count of each snapshot, in oplog order.
+fn parked_tasks(oplog: &[PublicOplogEntryWithIndex]) -> Vec<u32> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) => Some(params.parked_tasks),
+            _ => None,
+        })
+        .collect()
+}

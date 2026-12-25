@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::base_model::agent::{
-    AgentHttpAuthDetails, AgentTypeName, CorsOptions, HttpEndpointDetails, SnapshottingConfig,
+    AgentHttpAuthDetails, AgentTypeName, CorsOptions, HttpEndpointDetails, SnapshottingTrigger,
 };
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, InputSchema,
@@ -254,7 +254,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
         },
         serial: true,
         snapshotting: if input["snapshot"] == true {
-            Snapshotting::Enabled(SnapshottingConfig::Default(Empty {}))
+            Snapshotting::Enabled(SnapshottingTrigger::Default(Empty {}).into())
         } else {
             Snapshotting::Disabled(Empty {})
         },

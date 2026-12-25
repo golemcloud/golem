@@ -31,6 +31,7 @@ import golem.runtime.{
   ReadOnlyConfig,
   Snapshotting,
   SnapshottingConfig,
+  SnapshottingTrigger,
   WireAgentMetadata
 }
 import golem.schema.{IntoSchema, SchemaGraph}
@@ -242,10 +243,7 @@ object AgentDefinitionMacro {
     if (configTypes.size > 1) report.errorAndAbort("Agent trait may extend at most one AgentConfig[T]")
     val snapshotting =
       if (router) Snapshotting.Disabled
-      else
-        Snapshotting
-          .parse(extractAgentDefinitionStringArg(sym, "snapshotting", 7).getOrElse("disabled"))
-          .fold(error => report.errorAndAbort(error), value => value)
+      else extractSnapshotting(sym)
     val metadata = AgentMetadata(
       name,
       if (router) AgentTypeKind.HttpRouter else AgentTypeKind.Regular,
@@ -365,22 +363,18 @@ object AgentDefinitionMacro {
 
     val configExpr: Expr[List[AgentConfigDeclaration]] = detectAgentConfig(typeRepr).getOrElse('{ Nil })
 
-    val snapshottingStr =
-      extractAgentDefinitionStringArg(typeSymbol, "snapshotting", positionalIndex = 7).getOrElse("disabled")
-    val snapshottingValue: Snapshotting = Snapshotting.parse(snapshottingStr) match {
-      case Right(v)  => v
-      case Left(err) =>
-        report.errorAndAbort(s"Invalid snapshotting on @agentDefinition for ${typeSymbol.fullName}: $err")
-    }
+    val snapshottingValue: Snapshotting = extractSnapshotting(typeSymbol)
     if (!router && isEphemeral && snapshottingValue != Snapshotting.Disabled)
       report.errorAndAbort(HttpAgentValidation.ephemeralSnapshotting(agentTypeName))
     val snapshottingExpr: Expr[Snapshotting] = snapshottingValue match {
       case Snapshotting.Disabled                                    => '{ Snapshotting.Disabled }
-      case Snapshotting.Enabled(SnapshottingConfig.Default)         => '{ Snapshotting.Enabled(SnapshottingConfig.Default) }
-      case Snapshotting.Enabled(SnapshottingConfig.Periodic(nanos)) =>
-        '{ Snapshotting.Enabled(SnapshottingConfig.Periodic(${ Expr(nanos) })) }
-      case Snapshotting.Enabled(SnapshottingConfig.EveryN(count)) =>
-        '{ Snapshotting.Enabled(SnapshottingConfig.EveryN(${ Expr(count) })) }
+      case Snapshotting.Enabled(SnapshottingConfig(trigger, pause)) =>
+        val triggerExpr: Expr[SnapshottingTrigger] = trigger match {
+          case SnapshottingTrigger.Default         => '{ SnapshottingTrigger.Default }
+          case SnapshottingTrigger.Periodic(nanos) => '{ SnapshottingTrigger.Periodic(${ Expr(nanos) }) }
+          case SnapshottingTrigger.EveryN(count)   => '{ SnapshottingTrigger.EveryN(${ Expr(count) }) }
+        }
+        '{ Snapshotting.Enabled(SnapshottingConfig($triggerExpr, ${ Expr(pause) })) }
     }
 
     val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
@@ -877,6 +871,23 @@ object AgentDefinitionMacro {
   // ---------------------------------------------------------------------------
   // HTTP support helpers
   // ---------------------------------------------------------------------------
+
+  /**
+   * The `snapshotting` and `idleAdmissionPause` parameters of
+   * `@agentDefinition`.
+   */
+  private def extractSnapshotting(using Quotes)(symbol: quotes.reflect.Symbol): Snapshotting = {
+    import quotes.reflect.*
+    Snapshotting
+      .parse(
+        extractAgentDefinitionStringArg(symbol, "snapshotting", positionalIndex = 7).getOrElse("disabled"),
+        extractAgentDefinitionStringArg(symbol, "idleAdmissionPause", positionalIndex = 15)
+      )
+      .fold(
+        error => report.errorAndAbort(s"Invalid snapshotting on @agentDefinition for ${symbol.fullName}: $error"),
+        identity
+      )
+  }
 
   /**
    * Extract a named String argument from the @agentDefinition annotation, with

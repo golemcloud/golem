@@ -2515,6 +2515,7 @@ fn manual_update_payload_round_trips_the_requester() {
 
     let target_revision = ComponentRevision::new(3).unwrap();
     let invocation = AgentInvocation::ManualUpdate {
+        idempotency_key: InvocationId(uuid::Uuid::from_u128(17)),
         target_revision,
         requester: sample_caller(),
     };
@@ -2527,6 +2528,11 @@ fn manual_update_payload_round_trips_the_requester() {
             target_revision,
             requester: sample_caller(),
         }
+    );
+    assert_eq!(
+        idempotency_key,
+        InvocationId(uuid::Uuid::from_u128(17)),
+        "the admission of a manual update keeps the ID of its request"
     );
     let decoded: AgentInvocationPayload = deserialize(&serialize(&payload).unwrap()).unwrap();
     assert_eq!(decoded, payload);

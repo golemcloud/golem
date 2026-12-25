@@ -722,6 +722,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     data,
                     filesystem_snapshot: snapshot.filesystem_snapshot,
                     bootstrap: snapshot.bootstrap.map(OplogRegion::from),
+                    parked_tasks: snapshot.parked_tasks,
                 }))
             }
             oplog_entry::Entry::SnapshotConfirmed(value) => Ok(
@@ -1657,6 +1658,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             data: Some(data),
                             filesystem_snapshot: snapshot.filesystem_snapshot,
                             bootstrap: snapshot.bootstrap.map(Into::into),
+                            parked_tasks: snapshot.parked_tasks,
                         },
                     )),
                 }
@@ -2760,6 +2762,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                         .map(|name| name.parse())
                         .transpose()?,
                     bootstrap: p.bootstrap,
+                    parked_tasks: p.parked_tasks,
                 })
             }
             PublicOplogEntry::SnapshotConfirmed(p) => Ok(OplogEntry::SnapshotConfirmed {

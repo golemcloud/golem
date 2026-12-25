@@ -24,25 +24,33 @@ object SnapshottingParseSpec extends ZIOSpecDefault {
       assertTrue(Snapshotting.parse("disabled") == Right(Snapshotting.Disabled))
     },
     test("enabled") {
-      assertTrue(Snapshotting.parse("enabled") == Right(Snapshotting.Enabled(SnapshottingConfig.Default)))
+      assertTrue(
+        Snapshotting.parse("enabled") == Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.Default)))
+      )
     },
     test("periodic with seconds") {
       val result = Snapshotting.parse("periodic(5 seconds)")
-      assertTrue(result == Right(Snapshotting.Enabled(SnapshottingConfig.Periodic(5000000000L))))
+      assertTrue(result == Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.Periodic(5000000000L)))))
     },
     test("periodic with millis") {
       val result = Snapshotting.parse("periodic(500 millis)")
-      assertTrue(result == Right(Snapshotting.Enabled(SnapshottingConfig.Periodic(500000000L))))
+      assertTrue(result == Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.Periodic(500000000L)))))
     },
     test("periodic with minutes") {
       val result = Snapshotting.parse("periodic(1 minute)")
-      assertTrue(result == Right(Snapshotting.Enabled(SnapshottingConfig.Periodic(60000000000L))))
+      assertTrue(result == Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.Periodic(60000000000L)))))
     },
     test("every with valid count") {
-      assertTrue(Snapshotting.parse("every(10)") == Right(Snapshotting.Enabled(SnapshottingConfig.EveryN(10))))
+      assertTrue(
+        Snapshotting.parse("every(10)") == Right(
+          Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.EveryN(10)))
+        )
+      )
     },
     test("every(1)") {
-      assertTrue(Snapshotting.parse("every(1)") == Right(Snapshotting.Enabled(SnapshottingConfig.EveryN(1))))
+      assertTrue(
+        Snapshotting.parse("every(1)") == Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.EveryN(1))))
+      )
     },
     test("invalid value") {
       assertTrue(Snapshotting.parse("bogus").isLeft)
@@ -68,8 +76,24 @@ object SnapshottingParseSpec extends ZIOSpecDefault {
     test("case insensitive") {
       assertTrue(Snapshotting.parse("Disabled") == Right(Snapshotting.Disabled))
     },
+    test("parses the idle admission pause") {
+      assertTrue(
+        Snapshotting.parse("every(5)", Some("250 millis")) ==
+          Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.EveryN(5), Some(250000000L)))),
+        Snapshotting.parse("every(5)", Some("0s")) ==
+          Right(Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.EveryN(5), Some(0L)))),
+        Snapshotting.parse("every(5)", None) == Snapshotting.parse("every(5)"),
+        Snapshotting.parse("every(5)", Some("-1s")).isLeft,
+        Snapshotting.parse("every(5)", Some("soon")).isLeft,
+        Snapshotting.parse("disabled", Some("1s")).isLeft
+      )
+    },
     test("whitespace trimmed") {
-      assertTrue(Snapshotting.parse("  enabled  ") == Right(Snapshotting.Enabled(SnapshottingConfig.Default)))
+      assertTrue(
+        Snapshotting.parse("  enabled  ") == Right(
+          Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.Default))
+        )
+      )
     }
   )
 }

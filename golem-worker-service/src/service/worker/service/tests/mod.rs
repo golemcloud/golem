@@ -1388,6 +1388,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: golem_common::model::agent::AgentUpdateMode,
         _: ComponentRevision,
         _: bool,
+        _: golem_service_base::model::UpdateDrainOptions,
         requester: Caller,
         _: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
@@ -3273,6 +3274,7 @@ async fn service_operations_use_exact_agent_oplog_and_filesystem_resources() {
             AgentUpdateMode::Automatic,
             ComponentRevision::new(1).unwrap(),
             false,
+            Default::default(),
             None,
             None,
             auth_ctx.clone(),
@@ -4402,6 +4404,7 @@ async fn rest_update_sends_the_account_caller() {
                 mode,
                 ComponentRevision::new(1).unwrap(),
                 false,
+                Default::default(),
                 None,
                 None,
                 auth.clone(),
@@ -4420,6 +4423,56 @@ async fn rest_update_sends_the_account_caller() {
     let account = harness.worker_service.rest_caller(&auth);
     assert_eq!(requesters, vec![account.clone(), account]);
     assert!(matches!(requesters[0].original, Principal::Account(_)));
+}
+
+/// Cancelling the running invocations for an update needs `cancel` on all invocations of the
+/// agent, and the update alone does not.
+#[test]
+async fn an_update_that_cancels_in_flight_needs_the_cancel_permission() {
+    let harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    let agent_id = harness.keyed_agent_id();
+    let update = agent_target(
+        &agent_id,
+        AgentVerb::UpdateRevision,
+        AgentResourcePattern::Empty,
+    );
+    let cancel = |resource| agent_target(&agent_id, AgentVerb::CancelInvocation, resource);
+    let one_invocation = AgentResourcePattern::InvocationId(AgentInvocationIdPattern::Uuid(
+        uuid::Uuid::from_u128(1),
+    ));
+
+    for (permissions, cancel_in_flight, allowed) in [
+        (vec![update.clone()], false, true),
+        (vec![update.clone()], true, false),
+        (vec![update.clone(), cancel(one_invocation)], true, false),
+        (vec![cancel(AgentResourcePattern::Any)], true, false),
+        (vec![update, cancel(AgentResourcePattern::Any)], true, true),
+    ] {
+        let before = harness.worker_client.updated_callers.lock().unwrap().len();
+        let result = harness
+            .worker_service
+            .update(
+                &harness.owned(&agent_id),
+                AgentUpdateMode::Manual,
+                ComponentRevision::new(1).unwrap(),
+                false,
+                golem_service_base::model::UpdateDrainOptions {
+                    cancel_in_flight,
+                    ..Default::default()
+                },
+                None,
+                None,
+                auth_ctx_with_permissions(permissions.clone()),
+                Surface::Rest,
+            )
+            .await;
+        let sent = harness.worker_client.updated_callers.lock().unwrap().len() - before;
+        assert_eq!(result.is_ok(), allowed, "{permissions:?}: {result:?}");
+        assert_eq!(sent, usize::from(allowed), "{permissions:?}");
+    }
 }
 
 #[test]
@@ -4444,6 +4497,7 @@ async fn update_keeps_the_given_requester() {
             AgentUpdateMode::Automatic,
             ComponentRevision::new(1).unwrap(),
             false,
+            Default::default(),
             None,
             Some(requester.clone()),
             AuthCtx::system(),
@@ -4580,6 +4634,7 @@ async fn send_every_control(
             AgentUpdateMode::Automatic,
             ComponentRevision::new(1).unwrap(),
             false,
+            Default::default(),
             None,
             None,
             auth.clone(),
@@ -7419,6 +7474,7 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                         AgentUpdateMode::Automatic,
                         ComponentRevision::INITIAL,
                         false,
+                        Default::default(),
                         None,
                         None,
                         auth.clone(),
@@ -9555,6 +9611,7 @@ async fn tool_addresses_are_not_agents_even_when_metadata_exists() {
                 AgentUpdateMode::Automatic,
                 harness.component_revision,
                 false,
+                Default::default(),
                 None,
                 None,
                 AuthCtx::system(),
@@ -9903,6 +9960,10 @@ fn call_site_accesses() -> Vec<(&'static str, super::AgentAccess)> {
             agent(Op::ResumeAgent, AgentVerb::Resume, R::Empty),
         ),
         ("update the revision", AgentAccess::update_revision(None)),
+        (
+            "cancel the running invocations for an update",
+            AgentAccess::cancel_invocations(None),
+        ),
         ("fork", AgentAccess::fork(None)),
         ("revert", agent(Op::RevertAgent, AgentVerb::Revert, R::Any)),
         (

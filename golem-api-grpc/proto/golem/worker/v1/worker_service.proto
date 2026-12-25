@@ -159,6 +159,12 @@ message UpdateWorkerRequest {
   golem.common.EnvironmentId environment_id = 6;
   // Who requested the update. Required: a request without it is refused.
   golem.component.Caller caller = 7;
+  // How long a manual update waits for the agent to become idle. The default applies when it is
+  // absent.
+  optional uint64 drain_timeout_nanos = 8;
+  // Whether a manual update requests the cancellation of every running invocation and its
+  // background work.
+  bool cancel_in_flight = 9;
 }
 
 message UpdateWorkerResponse {

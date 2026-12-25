@@ -28,6 +28,7 @@ import {
   InputSchema,
   OutputSchema,
   Snapshotting,
+  SnapshottingTrigger,
 } from 'golem:agent/common@2.0.0';
 import { Result } from 'golem:agent/host@2.0.0';
 import { AgentError, SchemaValueTree } from 'golem:core/types@2.0.0';
@@ -360,24 +361,40 @@ function compileNamedInputReader(
  * into one pool and encode each root into a shared `schema-graph` via
  * `GraphEncoder`. The decorator-SDK analog is `buildAgentType`.
  */
-/** Extract the WHEN-policy from a snapshotting spec (the `{ policy, state }` form defaults to `'default'`). */
-function snapshotPolicyOf(spec: SnapshottingSpec | undefined): SnapshotPolicy | undefined {
-  if (spec !== undefined && typeof spec === 'object' && ('state' in spec || 'multipart' in spec))
-    return spec.policy ?? 'default';
-  return spec;
+/** Extract the WHEN-policy from a snapshotting spec (the `{ policy, … }` forms default to `'default'`). */
+export function snapshotPolicyOf(spec: SnapshottingSpec | undefined): SnapshotPolicy | undefined {
+  if (typeof spec !== 'object' || 'periodicSeconds' in spec || 'everyNInvocations' in spec)
+    return spec;
+  return spec.policy ?? 'default';
+}
+
+/** A WIT `duration` (u64 nanoseconds). */
+function secondsToDuration(seconds: number): bigint {
+  return BigInt(Math.round(Math.max(seconds, 0) * 1e9));
 }
 
 /** Map the {@link SnapshottingSpec} to the WIT `snapshotting` variant. */
 function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
   const policy = snapshotPolicyOf(spec);
   if (policy === undefined || policy === 'disabled') return { tag: 'disabled' };
-  if (policy === 'default') return { tag: 'enabled', val: { tag: 'default' } };
-  if ('periodicSeconds' in policy) {
-    // WIT `periodic` takes a `duration` (u64 nanoseconds).
-    const seconds = policy.periodicSeconds < 0 ? 0 : policy.periodicSeconds;
-    return { tag: 'enabled', val: { tag: 'periodic', val: BigInt(Math.round(seconds * 1e9)) } };
-  }
-  return { tag: 'enabled', val: { tag: 'every-n-invocation', val: policy.everyNInvocations } };
+  const pause =
+    typeof spec === 'object' && 'idleAdmissionPauseSeconds' in spec
+      ? spec.idleAdmissionPauseSeconds
+      : undefined;
+  return {
+    tag: 'enabled',
+    val: {
+      trigger: toWitTrigger(policy),
+      idleAdmissionPause: pause === undefined ? undefined : secondsToDuration(pause),
+    },
+  };
+}
+
+function toWitTrigger(policy: Exclude<SnapshotPolicy, 'disabled'>): SnapshottingTrigger {
+  if (policy === 'default') return { tag: 'default' };
+  if ('periodicSeconds' in policy)
+    return { tag: 'periodic', val: secondsToDuration(policy.periodicSeconds) };
+  return { tag: 'every-n-invocation', val: policy.everyNInvocations };
 }
 
 /**
@@ -664,7 +681,7 @@ function assembleAgentType(
     if (
       idCodecs.length ||
       metadata.mode !== 'ephemeral' ||
-      (metadata.snapshotting !== undefined && metadata.snapshotting !== 'disabled') ||
+      toWitSnapshotting(metadata.snapshotting).tag === 'enabled' ||
       metadata.http
     ) {
       throw new Error(

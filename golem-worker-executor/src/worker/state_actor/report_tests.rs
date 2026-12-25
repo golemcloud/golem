@@ -26,7 +26,7 @@ use crate::storage::indexed::{
 use crate::storage::keyvalue::{KeyValueStorageLabelledApi, KeyValueStorageNamespace};
 use crate::test_callers::TEST_ISSUER;
 use crate::worker::status::calculate_last_known_status_for_existing_worker;
-use crate::worker::{GetOrCreateWorkerResult, ResolvedOwnerContext};
+use crate::worker::{AutomaticSnapshots, GetOrCreateWorkerResult, ResolvedOwnerContext};
 use crate::workerctx::default::Context;
 use futures::StreamExt;
 use golem_common::model::account::AccountEmail;
@@ -468,6 +468,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     wallet_generation: 0,
                     filesystem_snapshot: Some(name.clone()),
                     bootstrap: None,
+                    parked_tasks: 0,
                 };
                 oplog.add(snapshot(&previous)).await.unwrap();
                 assert_eq!(
@@ -815,7 +816,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
             },
         )),
         owner_context: ResolvedOwnerContext::Agent(Box::new(parsed)),
-        snapshot_policy: SnapshotPolicy::Disabled,
+        automatic_snapshots: AutomaticSnapshots::disabled(),
         oplog: oplog.clone(),
         initial_component: Some(Arc::new(component)),
         reconstructed_ephemeral: false,

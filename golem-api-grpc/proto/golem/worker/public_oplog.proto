@@ -273,6 +273,8 @@ message ReplayStart {
 message ReplaySnapshotStart {
   uint64 snapshot_index = 1;
   repeated uint64 rejected_snapshots = 2;
+  // The invocation tasks that waited only on in-guest state when the snapshot was taken.
+  uint32 parked_tasks = 3;
 }
 
 // A replay without a snapshot, after the recovery rejected these snapshots.
@@ -320,6 +322,7 @@ enum UpdateFailureClass {
   UPDATE_FAILURE_CLASS_INTERRUPTED = 4;
   UPDATE_FAILURE_CLASS_OPERATIONAL = 5;
   UPDATE_FAILURE_CLASS_OTHER = 6;
+  UPDATE_FAILURE_CLASS_DRAIN_TIMEOUT = 7;
 }
 
 message StartParameters {
@@ -1020,6 +1023,8 @@ message SnapshotDataParameters {
   }
   optional string filesystem_snapshot = 5;
   optional OplogRegion bootstrap = 6;
+  // The invocation tasks that waited only on in-guest state when the snapshot was taken.
+  uint32 parked_tasks = 7;
 }
 
 message SnapshotConfirmedParameters {

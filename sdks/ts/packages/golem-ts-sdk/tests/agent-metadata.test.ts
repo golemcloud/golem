@@ -164,7 +164,10 @@ describe('agent metadata (Phase 3)', () => {
       id: { name: z.string() },
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    expect(get('snapDefault')!.snapshotting).toEqual({ tag: 'enabled', val: { tag: 'default' } });
+    expect(get('snapDefault')!.snapshotting).toEqual({
+      tag: 'enabled',
+      val: { trigger: { tag: 'default' }, idleAdmissionPause: undefined },
+    });
 
     defineAgent({
       name: 'snapPeriodic',
@@ -174,7 +177,10 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapPeriodic')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { tag: 'periodic', val: 30_000_000_000n },
+      val: {
+        trigger: { tag: 'periodic', val: 30_000_000_000n },
+        idleAdmissionPause: undefined,
+      },
     });
 
     defineAgent({
@@ -185,7 +191,35 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapEveryN')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { tag: 'every-n-invocation', val: 5 },
+      val: {
+        trigger: { tag: 'every-n-invocation', val: 5 },
+        idleAdmissionPause: undefined,
+      },
+    });
+
+    defineAgent({
+      name: 'snapPause',
+      snapshotting: { policy: { everyNInvocations: 5 }, idleAdmissionPauseSeconds: 0.25 },
+      id: { name: z.string() },
+      methods: { ping: method({ input: {}, returns: z.string() }) },
+    });
+    expect(get('snapPause')!.snapshotting).toEqual({
+      tag: 'enabled',
+      val: {
+        trigger: { tag: 'every-n-invocation', val: 5 },
+        idleAdmissionPause: 250_000_000n,
+      },
+    });
+
+    defineAgent({
+      name: 'snapStatePause',
+      snapshotting: { state: z.object({ count: z.number() }), idleAdmissionPauseSeconds: 2 },
+      id: { name: z.string() },
+      methods: { ping: method({ input: {}, returns: z.string() }) },
+    });
+    expect(get('snapStatePause')!.snapshotting).toEqual({
+      tag: 'enabled',
+      val: { trigger: { tag: 'default' }, idleAdmissionPause: 2_000_000_000n },
     });
 
     defineAgent({

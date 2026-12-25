@@ -753,6 +753,35 @@ impl SchedulerServiceDefault {
                     }
                 }
             }
+            ScheduledAction::ExpireUpdateDrain {
+                owned_agent_id,
+                target_worker_fingerprint,
+                update,
+                drain_timeout_nanos,
+            } => {
+                match self
+                    .worker_access
+                    .enqueue_exact_existing(
+                        &owned_agent_id,
+                        target_worker_fingerprint,
+                        ExactExistingDelivery::ExpireUpdateDrain {
+                            update,
+                            drain_timeout: Duration::from_nanos(drain_timeout_nanos),
+                        },
+                    )
+                    .await
+                {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        info!(agent_id = %owned_agent_id, "Dropping stale update drain timeout");
+                        true
+                    }
+                    Err(error) => {
+                        error!(agent_id = %owned_agent_id, error = %error, "Failed to apply an update drain timeout");
+                        false
+                    }
+                }
+            }
         }
     }
 }

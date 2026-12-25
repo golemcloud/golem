@@ -541,6 +541,7 @@ impl RunningWorker {
             filesystem_activity,
             filesystem_snapshot_slot,
             last_periodic_attempt: None,
+            snapshot_given_up_at: 0,
             unload_request,
             idle_since_millis,
             start_attempt,

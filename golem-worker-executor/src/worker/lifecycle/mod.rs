@@ -511,6 +511,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         mode: UpdateMode,
         target_revision: ComponentRevision,
         disable_wakeup: bool,
+        drain: UpdateDrain,
         caller: Caller,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<OplogIndex, WorkerExecutorError>
@@ -657,8 +658,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             (UpdateMode::Manual, decision) => {
                 let update_attempt_index = worker
-                    .enqueue_manual_update(target_revision, requester)
+                    .enqueue_manual_update(target_revision, requester, drain.timeout)
                     .await?;
+                if drain.cancel_in_flight {
+                    worker.cancel_running_invocations().await?;
+                }
 
                 match decision {
                     UpdateDecision::Queue => {
@@ -1119,6 +1123,24 @@ mod tests {
 
 use crate::worker::*;
 
+/// How a manual update waits for the agent to become idle. An automatic update does not wait.
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateDrain {
+    /// The update fails when the agent is not idle within this time.
+    pub timeout: Duration,
+    /// Request the cancellation of all running invocations and their background work.
+    pub cancel_in_flight: bool,
+}
+
+impl Default for UpdateDrain {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(60),
+            cancel_in_flight: false,
+        }
+    }
+}
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Starts the worker for the automatic update that the `PendingUpdate` at `admission_index`
     /// admitted. Unlike an ordinary start, the admitted update may already be applied: a
@@ -1233,19 +1255,139 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Enqueues a manual update.
     ///
     /// This enqueues a special function invocation that saves the component's state and
-    /// triggers a restart immediately.
+    /// triggers a restart immediately. From its acceptance no other invocation starts, and it
+    /// runs once the agent is idle. When the agent is not idle within `drain_timeout`, the update
+    /// fails ([`Self::expire_update_drain`]).
+    ///
+    /// The timeout is scheduled before the update is accepted, so every accepted update has it. A
+    /// failed acceptance leaves the schedule in place: the error can follow a stored update, and
+    /// the timeout of an update that was not stored changes nothing.
     pub async fn enqueue_manual_update(
         &self,
         target_revision: ComponentRevision,
         requester: Caller,
+        drain_timeout: Duration,
     ) -> Result<OplogIndex, WorkerExecutorError> {
         self.ensure_component_agent_ingress("manual update")?;
+        let update = InvocationId::new();
+        let drain_timeout_nanos = u64::try_from(drain_timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.deps
+            .scheduler_service()
+            .schedule(
+                jiff::Timestamp::now() + Duration::from_nanos(drain_timeout_nanos),
+                golem_common::model::ScheduledAction::ExpireUpdateDrain {
+                    owned_agent_id: self.owned_agent_id.clone(),
+                    target_worker_fingerprint: self.initial_worker_metadata.fingerprint,
+                    update,
+                    drain_timeout_nanos,
+                },
+            )
+            .await;
         self.enqueue_worker_invocation(AgentInvocation::ManualUpdate {
+            idempotency_key: update,
             target_revision,
             requester,
         })
         .await
     }
+
+    /// Requests the cancellation of every invocation that runs, and of the background work of
+    /// every invocation that returned, for a manual update that is accepted already, so nothing
+    /// starts after the requests. Code that ignores its request goes on.
+    async fn cancel_running_invocations(self: &Arc<Self>) -> Result<(), WorkerExecutorError> {
+        let status = self.try_get_repaired_status().await?;
+        for running in status.running.executing().chain(status.running.settling()) {
+            self.cancel_invocation(*running.key(), None).await?;
+        }
+        Ok(())
+    }
+
+    /// Ends the drain of the manual update admitted at `admission_index`: the agent is idle, so
+    /// the invocation loop starts the update. Gives `false` when the update is no longer pending,
+    /// because its drain timed out first.
+    pub(in crate::worker) async fn end_update_drain(
+        &self,
+        admission_index: OplogIndex,
+    ) -> Result<bool, WorkerExecutorError> {
+        // Taken like in `end_reentrant_pending_invocations`: the running loop must not wait for a
+        // stopping instance to join this loop.
+        let _instance = self.instance.lock().await;
+        let status = self.try_get_repaired_status().await?;
+        let pending = status
+            .pending_invocations
+            .iter()
+            .any(|pending| pending.oplog_index == admission_index);
+        if pending {
+            *self.drained_update.lock().unwrap() = Some(admission_index);
+        }
+        Ok(pending)
+    }
+
+    /// Fails the manual update that the request `update` asked for with `update-drain-timeout`
+    /// when `drain_timeout` passed and the agent is still busy. The agent keeps its revision, and
+    /// its pending invocations start again. An update that found the agent idle goes on, and so
+    /// does the update of an idle agent that is not loaded: its next start applies it.
+    pub(crate) async fn expire_update_drain(
+        self: &Arc<Self>,
+        update: InvocationId,
+        drain_timeout: Duration,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker().await;
+        if instance_guard.ensure_not_deleting().is_err() {
+            return Ok(());
+        }
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
+        }
+        let status = self.try_get_repaired_status().await?;
+        let mut expired = None;
+        for pending in &status.pending_invocations {
+            if let Some(target_revision) = pending.manual_update_target_revision
+                && let OplogEntry::PendingAgentInvocation { invocation_id, .. } =
+                    self.oplog.read(pending.oplog_index).await?
+                && invocation_id == update
+            {
+                expired = Some((pending.oplog_index, target_revision));
+                break;
+            }
+        }
+        if let Some((admission_index, target_revision)) = expired {
+            let drained = *self.drained_update.lock().unwrap() == Some(admission_index);
+            // The constructor goes before the update. A loaded agent that only waits for its start
+            // to finish is not known to be busy: its first work is the update.
+            let busy = !status.running.is_empty()
+                || status.pending_invocations.iter().any(|pending| {
+                    pending.operation == Some(golem_common::model::InvocationOperation::Constructor)
+                })
+                || (matches!(instance_guard.state(), super::WorkerInstance::Running(_))
+                    && self.pending_startup_attempt().is_none());
+            if drained || !busy {
+                return Ok(());
+            }
+            let failed = super::start_outcome::failed_admission_of(
+                target_revision,
+                admission_index,
+                format!(
+                    "update-drain-timeout: the agent did not become idle for the update within \
+                     {drain_timeout:?}"
+                ),
+                golem_common::model::oplog::UpdateFailureClass::DrainTimeout,
+            );
+            warn!(agent_id = %self.owned_agent_id.agent_id, %target_revision, "The drain of a manual update timed out");
+            self.add_and_commit_oplog_internal(
+                &instance_guard,
+                failed,
+                Some(WorkerCommand::WorkAvailable),
+            )
+            .await?;
+        }
+        drop(instance_guard);
+        // The invocations that the drain held can belong to an agent that suspended meanwhile. A
+        // redelivery finds no pending update and only repeats this start.
+        Worker::start_for_pending_work(self.clone()).await?;
+        Ok(())
+    }
+
     /// Reads the `PendingUpdate` oplog entry referenced by `pending` and reconstructs the full
     /// update description, including any snapshot payload reference. The status record only keeps
     /// a lightweight reference, so callers that apply the update hydrate it on demand.

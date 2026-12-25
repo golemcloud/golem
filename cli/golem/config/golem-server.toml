@@ -626,6 +626,9 @@ max_jitter_factor = 0.15
 min_delay = "100ms"
 multiplier = 2.0
 
+[advanced.worker_executor.snapshots]
+default_idle_admission_pause = "5s"
+
 [advanced.worker_executor.suspend]
 ephemeral_max_sleep = "1m"
 rpc_poll_after = "5s"
@@ -1515,6 +1518,9 @@ username = "golem"
 # max_jitter_factor = 0.15
 # min_delay = "100ms"
 # multiplier = 2.0
+#
+# [advanced.worker_executor.snapshots]
+# default_idle_admission_pause = "5s"
 #
 # [advanced.worker_executor.suspend]
 # ephemeral_max_sleep = "1m"

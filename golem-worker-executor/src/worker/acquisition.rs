@@ -1078,7 +1078,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             mut persisted_status,
             execution_status,
             owner_context,
-            snapshot_policy,
+            automatic_snapshots,
             oplog,
             initial_component,
             reconstructed_ephemeral,
@@ -1292,7 +1292,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             stream_session_creation_lock: Arc::new(Mutex::new(())),
             published_authority_generation,
             oom_retry_config: deps.config().memory.oom_retry_config.clone(),
-            snapshot_policy,
+            automatic_snapshots,
             state_actor,
             owner_execution,
             owner_runtime_resources,
@@ -1310,6 +1310,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
             agent_work_window: Arc::default(),
+            drained_update: std::sync::Mutex::new(None),
             held_invocations: Arc::default(),
             awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
@@ -1553,11 +1554,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .map_err(WorkerExecutorError::invalid_request)?,
         };
-        let snapshot_policy = match &initial_component {
+        let automatic_snapshots = match &initial_component {
             Some(component) if initial_worker_metadata.owner_kind != OwnerKind::StandaloneTool => {
-                resolve_agent_properties(this, &owner_context, &component.metadata).snapshot_policy
+                resolve_agent_properties(this, &owner_context, &component.metadata)
+                    .automatic_snapshots
             }
-            _ => SnapshotPolicy::Disabled,
+            _ => AutomaticSnapshots::disabled(),
         };
         let execution_status = Arc::new(std::sync::RwLock::new(ExecutionStatus::Suspended {
             agent_mode,
@@ -1583,7 +1585,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             persisted_status,
             execution_status,
             owner_context,
-            snapshot_policy,
+            automatic_snapshots,
             oplog,
             initial_component,
             reconstructed_ephemeral: agent_mode == AgentMode::Ephemeral,
@@ -1749,14 +1751,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
                 let ResolvedAgentProperties {
                     agent_mode,
-                    snapshot_policy,
+                    automatic_snapshots,
                 } = match &component {
                     Some(component) => {
                         resolve_agent_properties(this, &owner_context, &component.metadata)
                     }
                     None => ResolvedAgentProperties {
                         agent_mode: AgentMode::Durable,
-                        snapshot_policy: SnapshotPolicy::Disabled,
+                        automatic_snapshots: AutomaticSnapshots::disabled(),
                     },
                 };
 
@@ -2007,7 +2009,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     persisted_status: None,
                     execution_status,
                     owner_context,
-                    snapshot_policy,
+                    automatic_snapshots,
                     oplog,
                     initial_component: component.map(Arc::new),
                     reconstructed_ephemeral: false,
@@ -2026,7 +2028,7 @@ pub(in crate::worker) fn resolve_agent_properties<T: HasConfig>(
     match owner_context {
         ResolvedOwnerContext::StandaloneTool(_) => ResolvedAgentProperties {
             agent_mode: AgentMode::Durable,
-            snapshot_policy: SnapshotPolicy::Disabled,
+            automatic_snapshots: AutomaticSnapshots::disabled(),
         },
         ResolvedOwnerContext::Agent(agent_id) => {
             let agent_type = metadata
@@ -2038,15 +2040,24 @@ pub(in crate::worker) fn resolve_agent_properties<T: HasConfig>(
             );
             ResolvedAgentProperties {
                 agent_mode: agent_type.mode,
-                snapshot_policy: snapshot_policy_of_mode(agent_type.mode, configured_policy),
+                automatic_snapshots: AutomaticSnapshots {
+                    policy: snapshot_policy_of_mode(agent_type.mode, configured_policy),
+                    idle_admission_pause: idle_admission_pause(
+                        deps.config().snapshots.default_idle_admission_pause,
+                        &agent_type.snapshotting,
+                    ),
+                },
             }
         }
         ResolvedOwnerContext::OplogProcessor => ResolvedAgentProperties {
             agent_mode: AgentMode::Durable,
-            snapshot_policy: if metadata.has_save_snapshot() && metadata.has_load_snapshot() {
-                deps.config().oplog.oplog_processor_snapshotting.clone()
-            } else {
-                deps.config().oplog.default_snapshotting.clone()
+            automatic_snapshots: AutomaticSnapshots {
+                policy: if metadata.has_save_snapshot() && metadata.has_load_snapshot() {
+                    deps.config().oplog.oplog_processor_snapshotting.clone()
+                } else {
+                    deps.config().oplog.default_snapshotting.clone()
+                },
+                idle_admission_pause: deps.config().snapshots.default_idle_admission_pause,
             },
         },
     }
@@ -2069,12 +2080,14 @@ pub(in crate::worker) fn resolve_snapshot_policy(
     default_config: &SnapshotPolicy,
     agent_snapshotting: Option<&Snapshotting>,
 ) -> SnapshotPolicy {
-    match agent_snapshotting {
-        None | Some(Snapshotting::Enabled(SnapshottingConfig::Default(_))) => {
-            default_config.clone()
-        }
-        Some(Snapshotting::Disabled(_)) => SnapshotPolicy::Disabled,
-        Some(Snapshotting::Enabled(SnapshottingConfig::Periodic(p))) => {
+    let config = match agent_snapshotting {
+        None => return default_config.clone(),
+        Some(Snapshotting::Disabled(_)) => return SnapshotPolicy::Disabled,
+        Some(Snapshotting::Enabled(config)) => config,
+    };
+    match &config.trigger {
+        SnapshottingTrigger::Default(_) => default_config.clone(),
+        SnapshottingTrigger::Periodic(p) => {
             let period = Duration::from_nanos(p.duration_nanos);
             if period.is_zero() {
                 warn!("Agent snapshot periodic duration is zero, disabling");
@@ -2083,7 +2096,7 @@ pub(in crate::worker) fn resolve_snapshot_policy(
                 SnapshotPolicy::Periodic { period }
             }
         }
-        Some(Snapshotting::Enabled(SnapshottingConfig::EveryNInvocation(n))) => {
+        SnapshottingTrigger::EveryNInvocation(n) => {
             if n.count == 0 {
                 warn!("Agent snapshot every-n-invocation count is zero, disabling");
                 SnapshotPolicy::Disabled
@@ -2091,6 +2104,20 @@ pub(in crate::worker) fn resolve_snapshot_policy(
                 SnapshotPolicy::EveryNInvocation { count: n.count }
             }
         }
+    }
+}
+
+/// The idle admission pause of an agent type with `snapshotting`: its own one, or the `default`
+/// of the executor.
+pub(in crate::worker) fn idle_admission_pause(
+    default: Duration,
+    snapshotting: &Snapshotting,
+) -> Duration {
+    match snapshotting {
+        Snapshotting::Enabled(config) => config
+            .idle_admission_pause_nanos
+            .map_or(default, Duration::from_nanos),
+        Snapshotting::Disabled(_) => default,
     }
 }
 

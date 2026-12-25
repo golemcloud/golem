@@ -9080,7 +9080,7 @@
     },
     "UpdateFailureClass": {
       "type": "string",
-      "enum": ["divergence", "target-trap", "not-replayable", "target-rejected", "interrupted", "operational", "other"]
+      "enum": ["divergence", "target-trap", "not-replayable", "target-rejected", "interrupted", "operational", "drain-timeout", "other"]
     },
     "ReplayDivergence": {
       "type": "object",
@@ -9096,7 +9096,7 @@
     },
     "ReplayStart": {
       "oneOf": [
-        { "type": "object", "required": ["type", "snapshotIndex", "rejectedSnapshots"], "properties": { "type": { "const": "Snapshot" }, "snapshotIndex": { "type": "integer", "minimum": 0 }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "snapshotIndex", "rejectedSnapshots", "parkedTasks"], "properties": { "type": { "const": "Snapshot" }, "snapshotIndex": { "type": "integer", "minimum": 0 }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } }, "parkedTasks": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
         { "type": "object", "required": ["type", "rejectedSnapshots"], "properties": { "type": { "const": "FullReplay" }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } } }, "additionalProperties": false }
       ]
     },
@@ -9276,8 +9276,8 @@
     },
     "PublicOplogEntrySnapshot": {
       "type": "object",
-      "required": ["type", "timestamp", "data"],
-      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] } },
+      "required": ["type", "timestamp", "data", "parkedTasks"],
+      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] }, "parkedTasks": { "type": "integer", "minimum": 0 } },
       "additionalProperties": false
     },
     "PublicOplogEntrySnapshotConfirmed": {
@@ -10448,9 +10448,14 @@
     "Snapshotting": {
       "oneOf": [
         { "type": "object", "required": ["type"], "properties": { "type": { "const": "Disabled" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "configType"], "properties": { "type": { "const": "Enabled" }, "configType": { "const": "Default" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "configType", "durationNanos"], "properties": { "type": { "const": "Enabled" }, "configType": { "const": "Periodic" }, "durationNanos": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "configType", "count"], "properties": { "type": { "const": "Enabled" }, "configType": { "const": "EveryNInvocation" }, "count": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }
+        { "type": "object", "required": ["type", "trigger", "idleAdmissionPauseNanos"], "properties": { "type": { "const": "Enabled" }, "trigger": { "$ref": "#/definitions/SnapshottingTrigger" }, "idleAdmissionPauseNanos": { "type": ["integer", "null"], "minimum": 0 } }, "additionalProperties": false }
+      ]
+    },
+    "SnapshottingTrigger": {
+      "oneOf": [
+        { "type": "object", "required": ["triggerType"], "properties": { "triggerType": { "const": "Default" } }, "additionalProperties": false },
+        { "type": "object", "required": ["triggerType", "durationNanos"], "properties": { "triggerType": { "const": "Periodic" }, "durationNanos": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
+        { "type": "object", "required": ["triggerType", "count"], "properties": { "triggerType": { "const": "EveryNInvocation" }, "count": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }
       ]
     },
     "AgentConfigDeclaration": {

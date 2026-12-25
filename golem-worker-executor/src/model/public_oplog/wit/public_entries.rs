@@ -322,6 +322,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                     data,
                     filesystem_snapshot,
                     bootstrap,
+                    parked_tasks,
                 })) => Ok({
                     let (snapshot_bytes, mime_type) = match data {
                         PublicSnapshotData::Raw(RawSnapshotData { data, mime_type }) => {
@@ -341,6 +342,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                         },
                         filesystem_snapshot,
                         bootstrap: bootstrap.map(oplog_region_to_wit),
+                        parked_tasks,
                     })
                 }) }
     OplogProcessorCheckpoint { record OplogProcessorCheckpointParams => OplogProcessorCheckpointParameters {

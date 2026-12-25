@@ -186,6 +186,7 @@ pub(super) async fn agent_invocation_to_public(
             ))
         }
         AgentInvocation::ManualUpdate {
+            idempotency_key: _,
             target_revision,
             requester,
         } => Ok(PublicAgentInvocation::ManualUpdate(

@@ -32,7 +32,7 @@ import {
 
 /**
  * Snapshotting policy mirroring the WIT
- * `golem:agent/common.snapshotting-config` variant. `manual` is an
+ * `golem:agent/common.snapshotting-trigger` variant. `manual` is an
  * alias for `default` (the official TS SDK names it that way).
  *
  * @since 1.5.0
@@ -71,7 +71,7 @@ export const policy = {
 /**
  * Local WIT-drift exhaustiveness witness for {@link policy} +
  * {@link policyToWit}: every tag in
- * `golem:agent/common@2.0.0.snapshotting-config` must have a corresponding
+ * `golem:agent/common@2.0.0.snapshotting-trigger` must have a corresponding
  * SDK constructor. If `golem-types/*.d.ts` is regenerated with a new
  * variant, this `satisfies` clause fails to compile and points directly
  * at the wrapper that needs updating.
@@ -80,22 +80,25 @@ void ({
   default: policyDefault,
   periodic: policyPeriodic,
   "every-n-invocation": policyEveryN,
-} satisfies Record<AgentCommon.SnapshottingConfig["tag"], unknown>)
+} satisfies Record<AgentCommon.SnapshottingTrigger["tag"], unknown>)
 
 const isFiniteInteger = (n: number): boolean => Number.isInteger(n) && Number.isFinite(n)
+
+/** `wasi:clocks/monotonic-clock.duration` = u64 nanoseconds. */
+const durationToWit = (duration: Duration.Input): bigint => {
+  const nanos = Duration.toNanosUnsafe(Duration.fromInputUnsafe(duration))
+  return nanos < 0n ? 0n : nanos
+}
 
 const policyToWit = (
   p: SnapshotPolicy,
   ctxLabel: string,
-): Effect.Effect<AgentCommon.SnapshottingConfig, InvalidSnapshotError> => {
+): Effect.Effect<AgentCommon.SnapshottingTrigger, InvalidSnapshotError> => {
   switch (p._tag) {
     case "Default":
       return Effect.succeed({ tag: "default" })
     case "Periodic": {
-      const d = Duration.fromInputUnsafe(p.duration)
-      const nanos = Duration.toNanosUnsafe(d)
-      // wasi:clocks/monotonic-clock.duration = u64 nanoseconds.
-      return Effect.succeed({ tag: "periodic", val: nanos < 0n ? 0n : nanos })
+      return Effect.succeed({ tag: "periodic", val: durationToWit(p.duration) })
     }
     case "EveryN": {
       if (!isFiniteInteger(p.n) || p.n < 1 || p.n > 0xffff) {
@@ -264,6 +267,23 @@ declare const snapshotDefBrand: unique symbol
 const DB_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 
 /**
+ * Options shared by every snapshot definition.
+ *
+ * @since 1.6.0
+ * @category models
+ */
+export interface SnapshotOptions {
+  /** When the agent takes an automatic snapshot. */
+  readonly policy: SnapshotPolicy
+  /**
+   * How long an automatic snapshot that is due may stop the start of new
+   * invocations, so that a busy agent becomes idle for it. The server default
+   * applies when it is absent.
+   */
+  readonly idleAdmissionPause?: Duration.Input
+}
+
+/**
  * Schema-driven snapshot definition. Produced by {@link Snapshot.define}.
  *
  * The schema describes the plain saved value produced by the agent's state
@@ -280,10 +300,12 @@ const DB_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
  * @since 1.5.0
  * @category models
  */
-export interface AutoSnapshotDef<S extends Schema.Top, DBs extends ReadonlyArray<string> = []> {
+export interface AutoSnapshotDef<
+  S extends Schema.Top,
+  DBs extends ReadonlyArray<string> = [],
+> extends SnapshotOptions {
   readonly _tag: "AutoSnapshotDef"
   readonly schema: S
-  readonly policy: SnapshotPolicy
   readonly databases?: DBs
   /** Phantom marker preserving the schema's decoded state type. */
   readonly [snapshotDefBrand]?: S["Type"]
@@ -341,9 +363,8 @@ export const requirePart = (
  * @since 1.5.0
  * @category models
  */
-export interface CustomSnapshotDef {
+export interface CustomSnapshotDef extends SnapshotOptions {
   readonly _tag: "CustomSnapshotDef"
-  readonly policy: SnapshotPolicy
 }
 
 /**
@@ -457,23 +478,12 @@ export const ref = <Saved>(): Strategy<Ref.Ref<Saved>, Saved> => ({
  * @since 1.5.0
  * @category constructors
  */
-export const define = <S extends Schema.Top, const DBs extends ReadonlyArray<string> = []>(spec: {
-  readonly schema: S
-  readonly policy: SnapshotPolicy
-  readonly databases?: DBs
-}): AutoSnapshotDef<S, DBs> =>
-  spec.databases !== undefined
-    ? {
-        _tag: "AutoSnapshotDef",
-        schema: spec.schema,
-        policy: spec.policy,
-        databases: spec.databases,
-      }
-    : {
-        _tag: "AutoSnapshotDef",
-        schema: spec.schema,
-        policy: spec.policy,
-      }
+export const define = <S extends Schema.Top, const DBs extends ReadonlyArray<string> = []>(
+  spec: SnapshotOptions & {
+    readonly schema: S
+    readonly databases?: DBs
+  },
+): AutoSnapshotDef<S, DBs> => ({ _tag: "AutoSnapshotDef", ...spec })
 
 /**
  * Binary snapshot definition for a strategy that directly saves and restores
@@ -482,9 +492,9 @@ export const define = <S extends Schema.Top, const DBs extends ReadonlyArray<str
  * @since 1.5.0
  * @category constructors
  */
-export const custom = (spec: { readonly policy: SnapshotPolicy }): CustomSnapshotDef => ({
+export const custom = (spec: SnapshotOptions): CustomSnapshotDef => ({
   _tag: "CustomSnapshotDef",
-  policy: spec.policy,
+  ...spec,
 })
 
 /**
@@ -498,14 +508,12 @@ export const custom = (spec: { readonly policy: SnapshotPolicy }): CustomSnapsho
  * @since 1.6.0
  * @category constructors
  */
-export const multipart = <
-  S extends Schema.Top,
-  const DBs extends ReadonlyArray<string> = [],
->(spec: {
-  readonly schema: S
-  readonly policy: SnapshotPolicy
-  readonly databases?: DBs
-}): MultipartSnapshotDef<S, DBs> => ({ _tag: "MultipartSnapshotDef", ...spec })
+export const multipart = <S extends Schema.Top, const DBs extends ReadonlyArray<string> = []>(
+  spec: SnapshotOptions & {
+    readonly schema: S
+    readonly databases?: DBs
+  },
+): MultipartSnapshotDef<S, DBs> => ({ _tag: "MultipartSnapshotDef", ...spec })
 
 // ---------------------------------------------------------------------------
 // Compiled bundle (consumed by agent.ts)
@@ -550,7 +558,11 @@ export const compileSnapshot = (
   def: SnapshotDef,
 ): Effect.Effect<CompiledSnapshot, InvalidSnapshotError> =>
   Effect.gen(function* () {
-    const witConfig = yield* policyToWit(def.policy, `agent '${agentName}' snapshot`)
+    const witConfig: AgentCommon.SnapshottingConfig = {
+      trigger: yield* policyToWit(def.policy, `agent '${agentName}' snapshot`),
+      idleAdmissionPause:
+        def.idleAdmissionPause === undefined ? undefined : durationToWit(def.idleAdmissionPause),
+    }
     if (def._tag === "AutoSnapshotDef" || def._tag === "MultipartSnapshotDef") {
       const rawDbs = def.databases ?? []
       const seenNames = new Set<string>()

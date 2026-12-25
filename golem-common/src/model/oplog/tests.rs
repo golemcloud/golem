@@ -3109,6 +3109,7 @@ fn oplog_page_entries_roundtrip_through_serde_and_protobuf() {
         }),
         filesystem_snapshot: None,
         bootstrap: None,
+        parked_tasks: 3,
     });
     let page_entries = vec![
         PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
@@ -3164,6 +3165,7 @@ fn snapshot_raw_serialization_poem_serde_equivalence() {
         }),
         filesystem_snapshot: None,
         bootstrap: None,
+        parked_tasks: 3,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3182,6 +3184,7 @@ fn raw_snapshot_protobuf_roundtrip_preserves_active_cards() {
         wallet_generation: 73,
         filesystem_snapshot: None,
         bootstrap: None,
+        parked_tasks: 3,
     };
 
     let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
@@ -3270,6 +3273,7 @@ fn raw_snapshot_with_filesystem_snapshot_roundtrips() {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(7),
         }),
+        parked_tasks: 3,
     };
     let expected = (
         Some(name),
@@ -3277,17 +3281,23 @@ fn raw_snapshot_with_filesystem_snapshot_roundtrips() {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(7),
         }),
+        3,
     );
 
     fn snapshot_fields(
         entry: &OplogEntry,
-    ) -> (Option<FilesystemSnapshotName>, Option<OplogRegion>) {
+    ) -> (Option<FilesystemSnapshotName>, Option<OplogRegion>, u32) {
         match entry {
             OplogEntry::Snapshot {
                 filesystem_snapshot,
                 bootstrap,
+                parked_tasks,
                 ..
-            } => (filesystem_snapshot.clone(), bootstrap.clone()),
+            } => (
+                filesystem_snapshot.clone(),
+                bootstrap.clone(),
+                *parked_tasks,
+            ),
             other => panic!("expected snapshot entry, got {other:?}"),
         }
     }
@@ -3660,6 +3670,7 @@ fn public_snapshot_with_filesystem_snapshot_roundtrips() {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(7),
         }),
+        parked_tasks: 3,
     });
 
     let serialized = entry.to_json_string();
@@ -4153,6 +4164,7 @@ fn snapshot_json_serialization_poem_serde_equivalence() {
         }),
         filesystem_snapshot: None,
         bootstrap: None,
+        parked_tasks: 3,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -4185,6 +4197,7 @@ fn snapshot_multipart_serialization_poem_serde_equivalence() {
         }),
         filesystem_snapshot: None,
         bootstrap: None,
+        parked_tasks: 3,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();

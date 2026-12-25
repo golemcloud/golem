@@ -298,11 +298,30 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
     use CatalogOperation::*;
     match operation {
         // Invocations.
-        CreateAgent | InvokeAgent | UpsertAgent | InvokeTool | HostedExec
-        | RetryAgentInvocation | RetryToolInvocation | ReadInvocation | CancelInvocation
-        | SendInvocationInput | SendToolInput | SendHostedExecInput | ListInvocations
-        | ReadTask | CancelTask | SendTaskInput | ReadStream | AppendStream | SendToPromise
-        | SendToWebhook | ReadArtifact | ReadToolFiles | ReadAgentOutput => false,
+        CreateAgent
+        | InvokeAgent
+        | UpsertAgent
+        | InvokeTool
+        | HostedExec
+        | RetryAgentInvocation
+        | RetryToolInvocation
+        | ReadInvocation
+        | CancelInvocation
+        | CancelAgentInvocations
+        | SendInvocationInput
+        | SendToolInput
+        | SendHostedExecInput
+        | ListInvocations
+        | ReadTask
+        | CancelTask
+        | SendTaskInput
+        | ReadStream
+        | AppendStream
+        | SendToPromise
+        | SendToWebhook
+        | ReadArtifact
+        | ReadToolFiles
+        | ReadAgentOutput => false,
         // Host calls.
         FilesystemRead
         | FilesystemWrite

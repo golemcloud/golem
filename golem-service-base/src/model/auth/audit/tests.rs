@@ -582,7 +582,7 @@ fn invocations_and_host_calls_are_recorded_only_when_denied() {
         .iter()
         .filter(|operation| !audited_when_allowed(**operation))
         .count();
-    assert!(not_audited == 46);
+    assert!(not_audited == 47);
 }
 
 #[test]

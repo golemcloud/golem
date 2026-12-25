@@ -3662,6 +3662,7 @@ fn snapshot_data_removed() {
             ),
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_tasks: 0,
         }),
     );
     let text = json(&rendered(KeepFlags::default(), &entry, None).entry);
@@ -4522,6 +4523,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 start: OplogIndex::from_u64(1),
                 end: OplogIndex::from_u64(2),
             }),
+            parked_tasks: 0,
         }),
         PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
             timestamp: ts(),

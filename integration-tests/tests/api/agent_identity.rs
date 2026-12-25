@@ -1276,6 +1276,8 @@ async fn management_statuses(
                             mode: AgentUpdateMode::Automatic,
                             target_revision: revision,
                             disable_wakeup: None,
+                            drain_timeout_nanos: None,
+                            cancel_in_flight: None,
                         },
                     )
                     .await,

@@ -136,17 +136,20 @@ func TestSnapshotReflectiveDefaultDropsUnexportedFields(t *testing.T) {
 }
 
 func TestSnapshotPolicyMapsToWit(t *testing.T) {
+	pause := uint64(250_000_000)
 	cases := []struct {
 		name    string
 		policy  SnapshotPolicy
 		enabled bool
 		cfgTag  uint8
 		amount  uint64
+		pause   *uint64
 	}{
-		{"disabled", SnapshotDisabled, false, 0, 0},
-		{"default", SnapshotDefault, true, common.SnapshottingConfigDefault, 0},
-		{"periodic", SnapshotPeriodic(2 * time.Second), true, common.SnapshottingConfigPeriodic, uint64(2 * time.Second)},
-		{"everyN", SnapshotEveryN(5), true, common.SnapshottingConfigEveryNInvocation, 5},
+		{"disabled", SnapshotDisabled, false, 0, 0, nil},
+		{"default", SnapshotDefault, true, common.SnapshottingTriggerDefault, 0, nil},
+		{"periodic", SnapshotPeriodic(2 * time.Second), true, common.SnapshottingTriggerPeriodic, uint64(2 * time.Second), nil},
+		{"everyN", SnapshotEveryN(5), true, common.SnapshottingTriggerEveryNInvocation, 5, nil},
+		{"everyN with a pause", SnapshotEveryN(5).WithIdleAdmissionPause(250 * time.Millisecond), true, common.SnapshottingTriggerEveryNInvocation, 5, &pause},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -170,16 +173,20 @@ func TestSnapshotPolicyMapsToWit(t *testing.T) {
 				if s.Tag() != common.SnapshottingEnabled {
 					t.Fatalf("want enabled, got tag %d", s.Tag())
 				}
-				cfg := s.Enabled()
+				config := s.Enabled()
+				if got := config.IdleAdmissionPause; got.IsSome() != (c.pause != nil) || got.IsSome() && got.Some() != *c.pause {
+					t.Errorf("idle admission pause = %v, want %v", got, c.pause)
+				}
+				cfg := config.Trigger
 				if cfg.Tag() != c.cfgTag {
-					t.Fatalf("config tag = %d, want %d", cfg.Tag(), c.cfgTag)
+					t.Fatalf("trigger tag = %d, want %d", cfg.Tag(), c.cfgTag)
 				}
 				switch c.cfgTag {
-				case common.SnapshottingConfigPeriodic:
+				case common.SnapshottingTriggerPeriodic:
 					if cfg.Periodic() != c.amount {
 						t.Errorf("periodic = %d, want %d", cfg.Periodic(), c.amount)
 					}
-				case common.SnapshottingConfigEveryNInvocation:
+				case common.SnapshottingTriggerEveryNInvocation:
 					if uint64(cfg.EveryNInvocation()) != c.amount {
 						t.Errorf("everyN = %d, want %d", cfg.EveryNInvocation(), c.amount)
 					}

@@ -26,7 +26,9 @@
 //! While the busy period lasts, resident requests that only read the Store run between its runs.
 //! A guest snapshot, a pending update and an invocation that runs alone (an oplog-processor
 //! batch) wait for its end; admission stops behind a pending update and behind
-//! an invocation that runs alone, so the busy period ends. An interrupt stops it at its next run.
+//! an invocation that runs alone, so the busy period ends. A due automatic snapshot stops
+//! admission too, at most for its pause ([`super::admission::SnapshotPause`]). An interrupt stops
+//! the busy period at its next run.
 
 use super::invocation::{AgentStart, BusyInvocation, BusyStep, StartIn};
 use super::*;
@@ -46,6 +48,15 @@ pub struct BusyPeriod<Ctx: WorkerCtx> {
     alone_waits: bool,
     /// The command channel closed, so the busy period no longer waits for commands.
     commands_closed: bool,
+}
+
+/// What wakes the loop while the Store runs the busy period.
+enum BusyWake {
+    Command(WorkerCommand),
+    /// The command channel closed.
+    CommandsClosed,
+    /// The admission pause of a due snapshot ended.
+    SnapshotPauseEnded,
 }
 
 impl<Ctx: WorkerCtx> BusyPeriod<Ctx> {
@@ -105,7 +116,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// Store runs.
     pub async fn drive_busy_period(&mut self) -> CommandOutcome {
         let stop = match self.deferred_wakeups.pop_front() {
-            Some(command) => Ok(BusyStop::Woken(Some(command))),
+            Some(command) => Ok(BusyStop::Woken(BusyWake::Command(command))),
             None => {
                 let mut store = self.store.lock().await;
                 let mut in_flight = self
@@ -116,11 +127,19 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     .collect::<Vec<_>>();
                 let receiver = &mut *self.receiver;
                 let commands_closed = self.busy.commands_closed;
+                let pause_ends_at = self.snapshot_pause.ends_at();
                 let wake = async move {
-                    if commands_closed {
-                        std::future::pending().await
-                    } else {
-                        receiver.recv().await
+                    tokio::select! {
+                        biased;
+                        command = receiver.recv(), if !commands_closed => {
+                            command.map_or(BusyWake::CommandsClosed, BusyWake::Command)
+                        }
+                        () = async {
+                            match pause_ends_at {
+                                Some(end) => tokio::time::sleep_until(end).await,
+                                None => std::future::pending().await,
+                            }
+                        } => BusyWake::SnapshotPauseEnded,
                     }
                 };
                 match store.wasm_mut() {
@@ -132,14 +151,17 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             }
         };
         match stop {
-            Ok(BusyStop::Woken(Some(
-                WorkerCommand::WorkAvailable | WorkerCommand::InternalStatusChanged,
-            ))) => CommandOutcome::Continue,
-            Ok(BusyStop::Woken(Some(command))) => {
+            Ok(BusyStop::Woken(
+                BusyWake::SnapshotPauseEnded
+                | BusyWake::Command(
+                    WorkerCommand::WorkAvailable | WorkerCommand::InternalStatusChanged,
+                ),
+            )) => CommandOutcome::Continue,
+            Ok(BusyStop::Woken(BusyWake::Command(command))) => {
                 self.busy.held.push(command);
                 CommandOutcome::Continue
             }
-            Ok(BusyStop::Woken(None)) => {
+            Ok(BusyStop::Woken(BusyWake::CommandsClosed)) => {
                 self.busy.commands_closed = true;
                 CommandOutcome::Continue
             }
@@ -189,6 +211,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         waited: Result<Waited, GuestCallSettlementError>,
     ) -> CommandOutcome {
         let invocation = self.busy.invocations.remove(index);
+        let completed_before = self.completed_since_snapshot().await;
         let mut store = self.store.lock().await;
         let step = self
             .invocation(&mut store)
@@ -198,10 +221,22 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         match step {
             BusyStep::Waiting(invocation) => {
                 self.busy.invocations.insert(index, invocation);
+                // The invocation completed with its result. Its background work can go on without
+                // an end, so the due point of a snapshot does not wait for it.
+                if self.completed_since_snapshot().await > completed_before {
+                    self.on_external_invocation_completed().await;
+                }
                 CommandOutcome::Continue
             }
             BusyStep::Ended(outcome) => self.busy_invocation_ended(outcome).await,
         }
+    }
+
+    async fn completed_since_snapshot(&self) -> u64 {
+        self.parent
+            .get_last_known_status()
+            .await
+            .invocations_since_snapshot
     }
 
     /// What the loop does after an invocation of the busy period ended with `outcome`: at the
