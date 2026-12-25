@@ -708,7 +708,15 @@ async fn mapping_free_return_is_idempotent_after_cold_load() {
     fixture.persist().await;
     drop(producer);
     let cold = fixture.producer().await;
+    let reads = fixture.indexed.reads();
+    let downloads = fixture.blobs.reads();
     let replay = register(cold).await.unwrap();
+    assert_eq!(
+        fixture.indexed.reads(),
+        reads + 1,
+        "only the metadata horizon lookup"
+    );
+    assert_eq!(fixture.blobs.reads(), downloads);
     assert_eq!(replay.oplog_index, first.oplog_index);
     assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
 }
@@ -736,16 +744,78 @@ async fn remote_result_replay_downloads_the_payload_without_retaining_a_decoded_
     fixture.persist().await;
     drop(live);
     let cold = fixture.producer().await;
-    assert_eq!(register(&cold, 17).await.unwrap(), first);
     let reads = fixture.indexed.reads();
     let downloads = fixture.blobs.reads();
+    assert_eq!(register(&cold, 17).await.unwrap(), first);
+    assert_eq!(
+        fixture.indexed.reads(),
+        reads + 1,
+        "only the metadata horizon lookup"
+    );
+    assert_eq!(fixture.blobs.reads(), downloads + 1);
     assert_eq!(
         register(&cold, 29).await.unwrap_err(),
         StreamStoreError::RegistrationDivergence
     );
-    assert_eq!(fixture.indexed.reads(), reads);
-    assert_eq!(fixture.blobs.reads(), downloads + 1);
+    assert_eq!(fixture.indexed.reads(), reads + 1);
+    assert_eq!(fixture.blobs.reads(), downloads + 2);
     assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+}
+
+#[test]
+#[timeout("60s")]
+async fn incomplete_result_evidence_cannot_authorize_a_second_append() {
+    use crate::storage::keyvalue::{KeyValueStorageLabelledApi, KeyValueStorageNamespace};
+
+    let storage = Arc::new(InMemoryKeyValueStorage::new());
+    let fixture = Fixture::with_storage(false, storage.clone()).await;
+    let identity = &fixture.identity;
+    let register = async |producer: Arc<DurableStreamStore>| {
+        producer
+            .register_result_streams(None, identity.invocation.clone(), vec![7], vec![], None)
+            .await
+    };
+    let first = register(fixture.producer().await).await.unwrap();
+    fixture.persist().await;
+    let namespace = KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
+        owned_agent_id: OwnedAgentId::new(identity.environment_id, &identity.agent_id),
+        fingerprint: identity.fingerprint,
+    };
+    let key = ProducerMetadataKey::Result(identity.invocation.clone());
+    let field = key.field().unwrap();
+    let rows = storage.with_entity("worker", "test", "metadata");
+    let bytes = rows
+        .get_raw(namespace.clone(), &field)
+        .await
+        .unwrap()
+        .unwrap();
+    let ProducerMetadataRow::Result(index, evidence) =
+        ProducerMetadataRow::decode_for_key(&key, &bytes).unwrap()
+    else {
+        panic!("expected persisted result evidence")
+    };
+    for replacement in [
+        None,
+        Some(ProducerMetadataRow::Retired),
+        Some(ProducerMetadataRow::Result(index.next(), evidence)),
+    ] {
+        if let Some(row) = replacement {
+            rows.set_raw(namespace.clone(), &field, &serialize(&row).unwrap())
+                .await
+                .unwrap();
+        } else {
+            storage
+                .with("worker", "test")
+                .del(namespace.clone(), &field)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            register(fixture.producer().await).await,
+            Err(StreamStoreError::RecoveryRequired | StreamStoreError::CorruptHistory(_))
+        ));
+        assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+    }
 }
 
 #[test]

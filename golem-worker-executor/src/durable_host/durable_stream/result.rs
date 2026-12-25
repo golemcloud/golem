@@ -9,8 +9,7 @@
 use super::*;
 use golem_common::model::InvocationId;
 use golem_common::model::oplog::ReturnedValue;
-use golem_common::serialization::{decode, serialize};
-use std::io::{Read, Seek, SeekFrom, Write};
+use golem_common::serialization::serialize;
 
 #[derive(Clone, desert_rust::BinaryCodec)]
 pub enum ResultEvidence {
@@ -23,80 +22,26 @@ pub enum ResultEvidence {
     Remote(OplogPayload<StreamSessionRecord>),
 }
 
+// The session offset survives independent eviction or loss of the evidence row. Staged
+// index clones share the immutable payload, never a downloaded external value.
 #[derive(Clone)]
 pub struct IndexedResult {
     pub index: OplogIndex,
-    evidence: EvidenceLocation,
-}
-
-#[derive(Clone)]
-enum EvidenceLocation {
-    Resident(Arc<ResultEvidence>),
-    Spilled {
-        spool: Arc<ResultSpool>,
-        start: u64,
-        len: usize,
-    },
-}
-
-// Full folds have no metadata eviction. Share one anonymous file across staged index clones,
-// and keep only a range per inline result. A failed read must never authorize a new append.
-#[derive(Default)]
-pub struct ResultSpool(std::sync::Mutex<Option<std::fs::File>>);
-
-impl ResultSpool {
-    async fn with_file<T: Send + 'static>(
-        self: Arc<Self>,
-        operation: impl FnOnce(&mut std::fs::File) -> std::io::Result<T> + Send + 'static,
-    ) -> Result<T, StreamStoreError> {
-        tokio::task::spawn_blocking(move || {
-            let mut file = self
-                .0
-                .lock()
-                .map_err(|_| std::io::Error::other("result spool lock poisoned"))?;
-            let file = match file.as_mut() {
-                Some(file) => file,
-                None => file.insert(tempfile::tempfile()?),
-            };
-            operation(file)
-        })
-        .await
-        .map_err(|error| StreamStoreError::Oplog(error.to_string()))?
-        .map_err(|error| StreamStoreError::Oplog(format!("stream result spool: {error}")))
-    }
+    pub evidence: Option<Arc<ResultEvidence>>,
 }
 
 impl IndexedResult {
+    pub fn unloaded(index: OplogIndex) -> Self {
+        Self {
+            index,
+            evidence: None,
+        }
+    }
+
     pub fn resident(index: OplogIndex, evidence: ResultEvidence) -> Self {
         Self {
             index,
-            evidence: EvidenceLocation::Resident(Arc::new(evidence)),
-        }
-    }
-
-    pub fn projected(&self) -> &ResultEvidence {
-        match &self.evidence {
-            EvidenceLocation::Resident(evidence) => evidence,
-            EvidenceLocation::Spilled { .. } => unreachable!("projection never uses a full fold"),
-        }
-    }
-
-    pub async fn resolve(self) -> Result<ResultEvidence, StreamStoreError> {
-        match self.evidence {
-            EvidenceLocation::Resident(evidence) => Ok(Arc::unwrap_or_clone(evidence)),
-            EvidenceLocation::Spilled { spool, start, len } => {
-                let bytes = spool
-                    .with_file(move |file| {
-                        file.seek(SeekFrom::Start(start))?;
-                        let mut bytes = vec![0; len];
-                        file.read_exact(&mut bytes)?;
-                        Ok(bytes)
-                    })
-                    .await?;
-                decode(&bytes).map_err(|error| {
-                    StreamStoreError::Oplog(format!("decode stream result spool: {error}"))
-                })
-            }
+            evidence: Some(Arc::new(evidence)),
         }
     }
 }
@@ -118,7 +63,7 @@ fn clear_cache<T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq
 }
 
 impl ProducerStreamIndex {
-    pub async fn index_result(
+    pub fn index_result(
         &mut self,
         key: StreamSessionKey,
         index: OplogIndex,
@@ -137,29 +82,14 @@ impl ProducerStreamIndex {
             ResultEvidence::Returned { result, .. } => clear_cache(result),
             ResultEvidence::Remote(record) => clear_cache(record),
         };
-        let result = if inline && let Some(spool) = &self.result_spool {
-            let bytes = serialize(&evidence).map_err(StreamStoreError::Oplog)?;
-            let len = bytes.len();
-            let start = spool
-                .clone()
-                .with_file(move |file| {
-                    let start = file.seek(SeekFrom::End(0))?;
-                    file.write_all(&bytes)?;
-                    Ok(start)
-                })
-                .await?;
-            IndexedResult {
-                index,
-                evidence: EvidenceLocation::Spilled {
-                    spool: spool.clone(),
-                    start,
-                    len,
-                },
-            }
-        } else {
-            IndexedResult::resident(index, evidence)
-        };
-        slot.insert(result);
+        // Complete replay indexes cannot evict keys and reload them from metadata.
+        if inline && let Some(remaining) = &mut self.remaining_inline_result_bytes {
+            let size = serialize(&evidence).map_err(StreamStoreError::Oplog)?.len();
+            *remaining = remaining
+                .checked_sub(size)
+                .ok_or(StreamStoreError::RecoveryRequired)?;
+        }
+        slot.insert(IndexedResult::resident(index, evidence));
         Ok(())
     }
 }

@@ -178,7 +178,18 @@ impl Projection<'_> {
                 .read("producer_projection_read", "metadata", &key)
                 .await?
             {
-                self.index.hydrate_metadata_row(key, row)?;
+                let result_row = matches!(key, ProducerMetadataKey::Result(_));
+                self.index.hydrate_metadata_row(key, row).map_err(|error| {
+                    if result_row {
+                        ProjectionError::CacheMiss
+                    } else {
+                        error.into()
+                    }
+                })?;
+            } else if let ProducerMetadataKey::Result(session) = &key {
+                if self.index.invocation_results.contains_key(session) {
+                    return Err(ProjectionError::CacheMiss);
+                }
             } else if let ProducerMetadataKey::Session(session) = key {
                 self.new_sessions.insert(session);
             }
@@ -491,10 +502,8 @@ impl Projection<'_> {
             &author.agent_id,
             fingerprint,
         ) {
-            match key {
-                ProducerMetadataKey::Stream(stream) => self.stream(stream).await?,
-                ProducerMetadataKey::Result(_) => self.load(key).await?,
-                _ => {}
+            if let ProducerMetadataKey::Stream(stream) = key {
+                self.stream(stream).await?;
             }
         }
         if let Some(session) = crate::worker::stream_session_record_key(
@@ -503,7 +512,11 @@ impl Projection<'_> {
             &author.agent_id,
             fingerprint,
         ) {
-            self.load(ProducerMetadataKey::Session(session)).await?;
+            self.load(ProducerMetadataKey::Session(session.clone()))
+                .await?;
+            if matches!(record, StreamSessionRecord::RemoteResult(_)) {
+                self.load(ProducerMetadataKey::Result(session)).await?;
+            }
         }
         let attachment = match record {
             StreamSessionRecord::AttachmentPrepared(record) => Some(&record.key),
@@ -673,7 +686,6 @@ pub(crate) async fn project_producer_metadata(
                             result: payload.clone(),
                         },
                     )
-                    .await
                     .map_err(|error| error.to_string())?;
                 projection
                     .index
@@ -878,7 +890,6 @@ pub(crate) async fn project_producer_metadata(
                     projection
                         .index
                         .index_result(key, *index, ResultEvidence::Remote(payload.clone()))
-                        .await
                         .map_err(|error| error.to_string())?;
                 }
                 if let StreamSessionRecord::ExternalProducerState(value) = &record {

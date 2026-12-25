@@ -216,6 +216,7 @@ pub struct ProducerSessionMetadata {
     open_streams: HashSet<StreamId>,
     consumer_streams: HashSet<LocalStreamReaderId>,
     entity_parent_start_index: Option<OplogIndex>,
+    invocation_result: Option<OplogIndex>,
     finished: bool,
 }
 

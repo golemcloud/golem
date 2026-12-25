@@ -6901,6 +6901,27 @@ async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
             StreamStoreError::RegistrationDivergence
         );
     }
+    assert_eq!(
+        producer
+            .register_invocation_return(
+                None,
+                identity.invocation.clone(),
+                value,
+                vec![ProducerOutputRegistration {
+                    transport_stream_id: 31,
+                    source: ProducerOutputSource::New(root_registration(&identity)),
+                    cancellation_epoch: None,
+                    role: SessionStreamRole::Output,
+                }],
+                None,
+                None,
+                ComponentRevision::INITIAL,
+            )
+            .await
+            .unwrap_err(),
+        StreamStoreError::RegistrationDivergence
+    );
+    assert_eq!(oplog.committed_length(), committed);
     assert_eq!(oplog.point_read_count(), reads);
 }
 

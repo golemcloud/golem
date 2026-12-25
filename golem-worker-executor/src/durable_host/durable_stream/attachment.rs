@@ -433,7 +433,8 @@ impl DurableStreamStore {
     pub async fn deletion_diagnostics(
         &self,
     ) -> Result<StreamDeletionDiagnostics, StreamStoreError> {
-        let index = self.index_for_cleanup().await?;
+        let (live, snapshot) = self.index_for_cleanup().await?;
+        let index = snapshot.as_ref().unwrap_or(&live);
         let mut cascade_completed = index
             .cascade_outbox
             .iter()
@@ -558,8 +559,12 @@ impl DurableStreamStore {
         now_millis: u64,
         require_no_dependents: bool,
     ) -> Result<(), StreamStoreError> {
-        let mut index = self.index_for_cleanup().await?;
+        let (mut live, mut snapshot) = self.index_for_cleanup().await?;
+        let index = snapshot.as_mut().unwrap_or(&mut live);
         if index.deleting {
+            if let Some(snapshot) = snapshot {
+                *live = snapshot;
+            }
             crate::metrics::durable_stream::record_producer_operation("deletion_barrier", true);
             return Ok(());
         }
@@ -671,6 +676,9 @@ impl DurableStreamStore {
             }
         }
         index.complete_for_deletion = true;
+        if let Some(snapshot) = snapshot {
+            *live = snapshot;
+        }
         let terminal_count = terminal_events.len();
         for event in terminal_events {
             self.cancel_source(event.stream_id);
@@ -679,7 +687,7 @@ impl DurableStreamStore {
             drop(self.enqueue_events(Some(context), event.stream_id, vec![event], false)?);
         }
         self.record_terminal_streams(terminal_count);
-        drop(index);
+        drop(live);
         crate::metrics::durable_stream::record_producer_operation("deletion_barrier", false);
         tracing::debug!(
             terminal_streams = terminal_count,

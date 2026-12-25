@@ -426,6 +426,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
             &target.agent_id,
             target_fingerprint,
             copied.current_oplog_index().await,
+            None,
         )
         .await
         .unwrap();
@@ -2025,6 +2026,7 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
             &target_agent,
             target_fingerprint,
             oplog.current_oplog_index().await,
+            None,
         )
         .await;
         if sub_index == 3 {

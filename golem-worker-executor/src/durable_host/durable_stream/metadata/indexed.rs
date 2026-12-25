@@ -292,8 +292,14 @@ impl DurableStreamStore {
 
     pub(in crate::durable_host::durable_stream) async fn index_for_cleanup(
         &self,
-    ) -> Result<MutexGuard<'_, ProducerStreamIndex>, StreamStoreError> {
-        let mut index = self.index.lock().await;
+    ) -> Result<
+        (
+            MutexGuard<'_, ProducerStreamIndex>,
+            Option<ProducerStreamIndex>,
+        ),
+        StreamStoreError,
+    > {
+        let index = self.index.lock().await;
         self.ensure_healthy()?;
         if self.control_metadata_provider.get().is_some() && !index.complete_for_deletion {
             let mut complete = Self::read_complete_index(
@@ -302,6 +308,7 @@ impl DurableStreamStore {
                 &self.producer,
                 self.producer_fingerprint,
                 self.oplog.current_oplog_index().await,
+                None,
             )
             .await?;
             complete.complete_for_deletion = complete.deleting;
@@ -315,9 +322,9 @@ impl DurableStreamStore {
                         state.last_offset,
                     )?));
             }
-            *index = complete;
+            return Ok((index, Some(complete)));
         }
-        Ok(index)
+        Ok((index, None))
     }
 
     pub(in crate::durable_host::durable_stream) async fn load_index_keys(
@@ -407,6 +414,8 @@ impl DurableStreamStore {
             if batch.is_empty() {
                 continue;
             }
+            // Hydrate the independent session offset before checking its result evidence.
+            batch.sort_unstable_by_key(|key| matches!(key, ProducerMetadataKey::Result(_)));
             let (_, rows) = service
                 .lookup_durable_stream_producer_metadata(&owner, *mode, *fingerprint, batch.clone())
                 .await
@@ -440,6 +449,10 @@ impl DurableStreamStore {
                     index
                         .hydrate_metadata_row(key.clone(), row)
                         .map_err(StreamStoreError::CorruptHistory)?;
+                } else if let ProducerMetadataKey::Result(session) = &key
+                    && index.invocation_results.contains_key(session)
+                {
+                    return Err(StreamStoreError::RecoveryRequired);
                 }
                 index.loaded_metadata.insert(key);
             }

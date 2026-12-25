@@ -622,9 +622,7 @@ impl DurableStreamStore {
                     "expected a stream session result".into(),
                 ));
             };
-            staged
-                .index_result(key, *offset, ResultEvidence::Remote(record.clone()))
-                .await?;
+            staged.index_result(key, *offset, ResultEvidence::Remote(record.clone()))?;
         }
         self.commit(context).await?;
         *index = staged;

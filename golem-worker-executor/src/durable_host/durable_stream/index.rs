@@ -81,7 +81,7 @@ impl ProducerStreamIndex {
             session_entity_parent_start_indices: Default::default(),
             open_session_streams: Default::default(),
             invocation_results: Default::default(),
-            result_spool: None,
+            remaining_inline_result_bytes: None,
             finished_sessions: Default::default(),
             attachments: Default::default(),
             active_attachments_by_session_stream: Default::default(),

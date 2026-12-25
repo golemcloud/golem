@@ -385,9 +385,9 @@ impl DurableStreamStore {
         }) {
             return Err(StreamStoreError::RegistrationDivergence);
         }
-        let existing_handles = requests
+        let registered_handles = requests
             .iter()
-            .map(|request| {
+            .filter_map(|request| {
                 index
                     .coordinates
                     .get(&request.coordinate)
@@ -396,51 +396,45 @@ impl DurableStreamStore {
                     .map(|registration| registration.issue(self.generation()))
             })
             .collect::<Vec<_>>();
-        let mut registered_handles = Vec::new();
-        if existing_handles.iter().any(Option::is_some) || existing_handles.is_empty() {
-            if existing_handles.iter().any(Option::is_none) {
-                return Err(StreamStoreError::RegistrationDivergence);
-            }
-            let handles = existing_handles
-                .into_iter()
-                .map(Option::unwrap)
-                .collect::<Vec<_>>();
-            if let Some(recorded) = recorded_result {
-                let offset = recorded.index;
-                let sources = handles
-                    .iter()
-                    .map(|handle| {
-                        let registration = index.registrations.get(&handle.stream_id).unwrap();
-                        StreamRecordReference::Local(LocalStreamId(
-                            registration.registration_oplog_index,
-                        ))
-                    })
-                    .collect();
-                let expected = make_result(outputs, sources);
-                drop(index);
-                let record = self
-                    .validate_result_registration(
-                        recorded,
-                        result_session_key.idempotency_key,
-                        &expected,
-                        &invocation,
-                    )
-                    .await?;
-                if !handles.is_empty() {
-                    crate::metrics::durable_stream::record_producer_operation(
-                        "register_result",
-                        true,
-                    );
-                }
-                return Ok(ResultStreamRegistration {
-                    handles,
-                    returned_value: record,
-                    oplog_index: offset,
+        if !registered_handles.is_empty() && registered_handles.len() != requests.len() {
+            return Err(StreamStoreError::RegistrationDivergence);
+        }
+        if let Some(recorded) = recorded_result {
+            if registered_handles.len() != requests.len() {
+                return Err(if invalid_existing_handle {
+                    StreamStoreError::InvalidHandle
+                } else {
+                    StreamStoreError::RegistrationDivergence
                 });
             }
-            registered_handles = handles;
-        } else if recorded_result.is_some() && !invalid_existing_handle {
-            return Err(StreamStoreError::RegistrationDivergence);
+            let offset = recorded.index;
+            let sources = registered_handles
+                .iter()
+                .map(|handle| {
+                    let registration = index.registrations.get(&handle.stream_id).unwrap();
+                    StreamRecordReference::Local(LocalStreamId(
+                        registration.registration_oplog_index,
+                    ))
+                })
+                .collect();
+            let expected = make_result(outputs, sources);
+            drop(index);
+            let record = self
+                .validate_result_registration(
+                    recorded,
+                    result_session_key.idempotency_key,
+                    &expected,
+                    &invocation,
+                )
+                .await?;
+            if !registered_handles.is_empty() {
+                crate::metrics::durable_stream::record_producer_operation("register_result", true);
+            }
+            return Ok(ResultStreamRegistration {
+                handles: registered_handles,
+                returned_value: record,
+                oplog_index: offset,
+            });
         }
         // Exact committed replay preserves foreign handles without granting live authority.
         if invalid_existing_handle {
@@ -735,18 +729,16 @@ impl DurableStreamStore {
                     let value = self
                         .download_result_payload(oplog_index, result.clone())
                         .await?;
-                    index
-                        .index_result(
-                            result_session_key.clone(),
-                            oplog_index,
-                            ResultEvidence::Returned {
-                                invocation_id,
-                                method_name,
-                                component_revision,
-                                result,
-                            },
-                        )
-                        .await?;
+                    index.index_result(
+                        result_session_key.clone(),
+                        oplog_index,
+                        ResultEvidence::Returned {
+                            invocation_id,
+                            method_name,
+                            component_revision,
+                            result,
+                        },
+                    )?;
                     index.apply_returned_bindings(&result_session_key, &value.stream_bindings)?;
                     if invocation_id != result_session_key.idempotency_key {
                         return Err(StreamStoreError::RegistrationDivergence);
@@ -771,13 +763,11 @@ impl DurableStreamStore {
                         self.producer_fingerprint,
                     )?;
                     if let StreamSessionRecord::RemoteResult(record) = record {
-                        index
-                            .index_result(
-                                self.qualify_session(&record.session_key),
-                                oplog_index,
-                                ResultEvidence::Remote(payload),
-                            )
-                            .await?;
+                        index.index_result(
+                            self.qualify_session(&record.session_key),
+                            oplog_index,
+                            ResultEvidence::Remote(payload),
+                        )?;
                         invocation_returned = Some((
                             oplog_index,
                             ReturnedValue {
@@ -846,7 +836,11 @@ impl DurableStreamStore {
         )>,
     ) -> Result<ReturnedValue, StreamStoreError> {
         let index = recorded.index;
-        let evidence = recorded.resolve().await?;
+        let evidence = Arc::unwrap_or_clone(
+            recorded
+                .evidence
+                .ok_or(StreamStoreError::RecoveryRequired)?,
+        );
         if invocation.is_none() {
             let ResultEvidence::Remote(record) = evidence else {
                 return Err(StreamStoreError::RegistrationDivergence);
