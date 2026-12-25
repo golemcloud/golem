@@ -71,6 +71,32 @@ impl WorkerService for DefaultWorkerService {
             .await
     }
 
+    async fn durable_stream_session_payloads(
+        &self,
+        owner: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        positions: &[OplogIndex],
+    ) -> Result<Vec<OplogPayload<StreamSessionRecord>>, SessionError> {
+        self.stream_session_index
+            .session_payloads(owner, mode, fingerprint, positions)
+            .await
+    }
+
+    async fn durable_stream_consumer_positions(
+        &self,
+        owner: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        key: &StreamSessionKey,
+        reader: golem_common::model::durable_stream::LocalStreamReaderId,
+        page: u64,
+    ) -> Result<Vec<crate::services::stream_session_index::ConsumerPosition>, SessionError> {
+        self.stream_session_index
+            .consumer_positions(owner, mode, fingerprint, key, reader, page)
+            .await
+    }
+
     async fn read_durable_stream_consumer_page(
         &self,
         owned_agent_id: &OwnedAgentId,

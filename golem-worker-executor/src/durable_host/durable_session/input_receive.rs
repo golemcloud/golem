@@ -280,18 +280,7 @@ impl PrepareInputObservation {
                 .retention()
                 .check_agent_from(self.streams.producer.agent_id(), recorded.original_index)
                 .map_err(SessionError::from)?;
-            let original;
-            let original = match &recorded.original {
-                Some(original) => original.as_ref(),
-                None => {
-                    original = self
-                        .streams
-                        .session_record_at(recorded.original_index)
-                        .await?;
-                    &original
-                }
-            };
-            if !record.matches_reobserved(original) {
+            if !record.matches_reobserved(&recorded.original) {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
                     recorded.original_index,
                     "unchanged logical consumer input",

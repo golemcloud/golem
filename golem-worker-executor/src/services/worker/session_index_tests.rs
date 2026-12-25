@@ -6783,6 +6783,59 @@ fn test_invocation_id(value: String) -> InvocationId {
     InvocationId(Uuid::new_v5(&Uuid::NAMESPACE_OID, value.as_bytes()))
 }
 
+#[test]
+async fn queued_attachment_keeps_the_exact_pending_request_across_index_publications() {
+    let (service, _kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("queued-attachment");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = test_invocation_id("queued".into());
+    let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let index = &service.stream_session_index;
+    let mode = AgentMode::Durable;
+    let fingerprint = test_fingerprint();
+    let (position, request) = index
+        .lookup_pending(&id, mode, fingerprint, pending, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(position, pending);
+    assert_eq!(request.invocation_id, key);
+
+    let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+        unreachable!()
+    };
+    let attached = append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+            format_version: 1,
+            session_key: key,
+            acceptance: prepared.acceptance(),
+            attachment_id: prepared.attempt.attachment_id,
+            attempt_id: prepared.attempt.attempt_id,
+            epoch: 1,
+            pending_invocation_oplog_index: pending,
+        }),
+    )
+    .await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = index
+        .lookup_persisted(&id, mode, fingerprint, attached, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.lifecycle_error, None);
+    assert_eq!(status.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(status.initial_request.as_deref(), Some(&request));
+    assert!(
+        index
+            .lookup_pending(&id, mode, fingerprint, attached, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// A pending invocation that a later catch-up folds applies to the session status that an earlier
 /// catch-up stored in the index.
 #[test]

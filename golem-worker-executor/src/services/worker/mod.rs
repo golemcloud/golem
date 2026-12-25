@@ -49,7 +49,7 @@ use crate::worker::status::{
 use async_trait::async_trait;
 use desert_rust::BinarySerializer;
 use futures::future::BoxFuture;
-use golem_common::base_model::durable_stream::StreamSessionKey;
+use golem_common::base_model::durable_stream::{StreamSessionKey, StreamSessionRecord};
 use golem_common::model::InvocationEnd;
 use golem_common::model::agent::{
     AgentMode, FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord,
@@ -57,7 +57,7 @@ use golem_common::model::agent::{
 };
 use golem_common::model::card::CardTransferIndex;
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
 use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatus, AgentStatusRecord,
@@ -333,6 +333,28 @@ pub trait WorkerService: Send + Sync {
         _keys: Vec<ProducerMetadataKey>,
     ) -> Result<(OplogIndex, Vec<Option<ProducerMetadataRow>>), SessionError> {
         Err("durable stream producer metadata is unavailable".into())
+    }
+
+    async fn durable_stream_session_payloads(
+        &self,
+        _owner: &OwnedAgentId,
+        _mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+        _positions: &[OplogIndex],
+    ) -> Result<Vec<OplogPayload<StreamSessionRecord>>, SessionError> {
+        Err("durable session payload references are unavailable".into())
+    }
+
+    async fn durable_stream_consumer_positions(
+        &self,
+        _owner: &OwnedAgentId,
+        _mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+        _key: &StreamSessionKey,
+        _reader: golem_common::model::durable_stream::LocalStreamReaderId,
+        _page: u64,
+    ) -> Result<Vec<crate::services::stream_session_index::ConsumerPosition>, SessionError> {
+        Err("durable stream consumer index is unavailable".into())
     }
 
     async fn read_durable_stream_consumer_page(

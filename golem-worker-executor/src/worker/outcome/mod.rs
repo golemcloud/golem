@@ -217,7 +217,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if initialization_finished_below_start(self.oplog.retention(), position.as_ref()) {
                 return Ok(true);
             }
-            return match self.oplog.read(index).await? {
+            return match self.oplog.read(&OutcomeRead(()).into(), index).await? {
                 OplogEntry::AgentInvocationFinished {
                     invocation_id,
                     result: golem_common::model::oplog::FinishedResult::Payload(result),
@@ -1576,7 +1576,7 @@ impl InvocationResult {
         {
             let oplog_idx = *oplog_idx;
             let background_failure_idx = *background_failure;
-            let entry = services.oplog().read(oplog_idx).await?;
+            let entry = services.oplog().read(&OutcomeRead(()).into(), oplog_idx).await?;
 
             if matches!(entry, OplogEntry::CancelPendingInvocation { .. }) {
                 *self = Self::Cancelled;
@@ -1696,6 +1696,8 @@ impl InvocationResult {
     }
 }
 
+pub struct OutcomeRead(());
+
 /// The background failure recorded at `failure_idx`: the give-up `Error` or `Exited` of a
 /// [`InvocationEnd::BackgroundFailed`] result.
 async fn read_background_failure<
@@ -1707,7 +1709,7 @@ async fn read_background_failure<
     failure_idx: OplogIndex,
     stderr: &VecDeque<(OplogIndex, OplogIndex)>,
 ) -> Result<BackgroundFailure, UnreadableOplog> {
-    match services.oplog().read(failure_idx).await? {
+    match services.oplog().read(&OutcomeRead(()).into(), failure_idx).await? {
         OplogEntry::Error { error, .. } => {
             let stderr = recover_stderr_logs(services, owned_agent_id, agent_mode, stderr).await;
             Ok(BackgroundFailure::Trapped { error, stderr })

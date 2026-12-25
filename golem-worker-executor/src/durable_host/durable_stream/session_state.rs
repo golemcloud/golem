@@ -75,9 +75,14 @@ pub struct ResultMaterializationState {
 /// Local refreshes include the append buffer; persisted projections cover committed history.
 pub struct SessionControlMetadata {
     covered_through: OplogIndex,
+    last_update: OplogIndex,
     recovery_slot: Option<u64>,
     prepared: Option<OplogIndex>,
+    prepared_target: Option<golem_common::model::durable_stream::PersistedInvocationTarget>,
     initial_attached: Option<OplogIndex>,
+    prepared_identity: Option<(AttemptId, AttachmentId)>,
+    attached_identity: Option<(AttemptId, AttachmentId, OplogIndex)>,
+    reader_sessions: HashMap<OplogIndex, StreamRegistrationInvocation>,
     malformed_record: bool,
     explicit_mappings: HashSet<StreamBindingRecord>,
     persisted_mappings: HashSet<StreamBindingRecord>,
@@ -88,6 +93,7 @@ pub struct SessionControlMetadata {
     caller_attempt_conflict: bool,
     invocation_result: Option<OplogIndex>,
     finished: Option<OplogIndex>,
+    finished_reference: Option<StreamRegistrationInvocation>,
     root_outputs: Vec<u64>,
     topology_epoch: Option<u64>,
     topologies: HashMap<
@@ -134,6 +140,10 @@ impl SessionControlMetadata {
     pub fn covered_through(&self) -> OplogIndex {
         self.covered_through
     }
+    /// Unlike coverage, this does not advance on unrelated commits.
+    pub fn last_update(&self) -> OplogIndex {
+        self.last_update
+    }
     /// Records the examined horizon, including spans containing no records for this session.
     pub fn advance_coverage(&mut self, index: OplogIndex) {
         self.covered_through = index;
@@ -172,6 +182,11 @@ impl SessionControlMetadata {
     /// Returns the durable Prepared record position.
     pub fn prepared_position(&self) -> Option<OplogIndex> {
         self.prepared
+    }
+    pub fn prepared_target(
+        &self,
+    ) -> Option<&golem_common::model::durable_stream::PersistedInvocationTarget> {
+        self.prepared_target.as_ref()
     }
     /// Returns the initial Attached record position.
     pub fn attached_position(&self) -> Option<OplogIndex> {
@@ -223,6 +238,9 @@ impl SessionControlMetadata {
     pub fn finished_position(&self) -> Option<OplogIndex> {
         self.finished
     }
+    pub fn finished_reference(&self) -> Option<&StreamRegistrationInvocation> {
+        self.finished_reference.as_ref()
+    }
     /// Returns the currently folded attachment epoch.
     pub fn topology_epoch(&self) -> Option<u64> {
         self.topology_epoch
@@ -250,6 +268,27 @@ impl SessionControlMetadata {
             .find(|(_, candidate)| candidate == binding)
             .map(|(id, _)| *id)
             .ok_or_else(|| "stream reader has no durable binding".to_string())
+    }
+
+    pub fn validates_initial_attachment(&self, pending: OplogIndex) -> bool {
+        self.prepared_identity.is_some_and(|(attempt, attachment)| {
+            self.attached_identity == Some((attempt, attachment, pending))
+        })
+    }
+
+    pub fn reader_session(
+        &self,
+        reader: LocalStreamReaderId,
+        key: &StreamSessionKey,
+    ) -> Option<StreamRegistrationInvocation> {
+        self.reader_binding(reader).ok()?;
+        self.reader_sessions
+            .get(&reader.introducing_oplog_index)
+            .cloned()
+            .or_else(|| {
+                (self.invocation_result == Some(reader.introducing_oplog_index))
+                    .then_some(StreamRegistrationInvocation::Local(key.idempotency_key))
+            })
     }
 
     /// Looks up the source recorded when a reader was introduced.
@@ -852,7 +891,7 @@ impl SessionControlMetadata {
         {
             self.cancellation_requested = true;
         }
-        if let StreamSessionRecord::Prepared(_) = record
+        if let StreamSessionRecord::Prepared(prepared) = record
             && record_matches
         {
             if self.prepared.is_some() {
@@ -861,6 +900,9 @@ impl SessionControlMetadata {
                 });
             } else {
                 self.prepared = Some(index);
+                self.prepared_target = Some(prepared.attempt.invocation.target.clone());
+                self.prepared_identity =
+                    Some((prepared.attempt.attempt_id, prepared.attempt.attachment_id));
             }
         }
         if let StreamSessionRecord::AttachmentFinalized(record) = record
@@ -928,6 +970,13 @@ impl SessionControlMetadata {
                     });
                 } else {
                     self.initial_attached = Some(index);
+                    if record.epoch != 0 {
+                        self.attached_identity = Some((
+                            record.attempt_id,
+                            record.attachment_id,
+                            record.pending_invocation_oplog_index,
+                        ));
+                    }
                 }
                 self.topology_epoch = Some(record.epoch);
             }
@@ -1057,6 +1106,8 @@ impl SessionControlMetadata {
             }
             StreamSessionRecord::Finished(record) if record_matches => {
                 self.finished.get_or_insert(index);
+                self.finished_reference
+                    .get_or_insert_with(|| record.session_key.clone());
                 vec![]
             }
             _ => vec![],
@@ -1071,6 +1122,15 @@ impl SessionControlMetadata {
             for (slot, binding) in bindings.iter().enumerate() {
                 if self.reader_id(binding).is_ok() {
                     continue;
+                }
+                if let Some(session) = crate::worker::stream_session_record_reference(
+                    record,
+                    LocalStreamReaderId {
+                        introducing_oplog_index: index,
+                        binding_slot: slot as u32,
+                    },
+                ) {
+                    self.reader_sessions.insert(index, session);
                 }
                 self.reader_bindings.push((
                     LocalStreamReaderId {
@@ -1113,6 +1173,7 @@ impl SessionControlMetadata {
             }
         }
         self.persisted_mappings.extend(bindings);
+        self.last_update = index;
         self.covered_through = index;
     }
 }
@@ -1145,6 +1206,7 @@ impl SessionControlMetadata {
             .revert
             .as_ref()
             .map_or(cut.cut_index.next(), |region| region.end.next().next());
+        result.last_update = result.covered_through;
         result.recovery_slot = None;
         if result.topology_epoch.is_some() {
             result.topology_epoch = Some(cut.epoch_floor);

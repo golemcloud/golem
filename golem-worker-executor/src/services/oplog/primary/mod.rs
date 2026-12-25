@@ -240,6 +240,9 @@ enum OplogJob {
         request: super::CallTracking,
         done: tokio::sync::oneshot::Sender<(OplogIndex, bool)>,
     },
+    StreamTail {
+        done: tokio::sync::oneshot::Sender<super::StreamTail>,
+    },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
         done: tokio::sync::oneshot::Sender<RawSessionLookup>,

@@ -89,6 +89,8 @@ pub mod plugin;
 mod primary;
 pub mod rate_limited;
 mod raw_session;
+mod stream_tail;
+pub use stream_tail::{StreamFact, StreamTail};
 mod reader;
 pub mod retention;
 
@@ -153,6 +155,11 @@ macro_rules! read_owners {
 }
 
 read_owners!(
+    crate::worker::OutcomeRead,
+    crate::durable_host::StderrRead,
+    crate::durable_host::durable_session::InputDataRead,
+    crate::durable_host::durable_stream::StreamFoldRead,
+    crate::services::stream_session_index::SessionFoldRead,
     crate::durable_host::concurrent::EffectRead,
     crate::durable_host::replay_state::ReplayRead,
     crate::durable_host::durable_stream::StreamDataRead,
@@ -1044,6 +1051,11 @@ pub trait Oplog: Any + Debug + Send + Sync {
 
     async fn try_current_oplog_index(&self) -> Result<OplogIndex, String> {
         Ok(self.current_oplog_index().await)
+    }
+
+    /// Captures the append owner's uncommitted stream facts and their committed base together.
+    async fn stream_tail(&self) -> StreamTail {
+        StreamTail::committed(self.current_oplog_index().await)
     }
 
     /// Returns actor-ordered lifecycle metadata including buffered raw appends. Absence is proven

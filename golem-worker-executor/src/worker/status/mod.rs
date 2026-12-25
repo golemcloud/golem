@@ -63,8 +63,6 @@ pub use reconstruction::calculate_last_known_status_with_checkpoint;
 pub use reconstruction::calculate_last_known_status_with_checkpoint_reader;
 pub(super) use reconstruction::calculate_status_with_reader;
 pub(super) use reconstruction::fold_committed_status;
-#[cfg(test)]
-use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
 pub(crate) use reconstruction::latest_agent_status;
@@ -351,6 +349,12 @@ fn update_status_with_precomputed_regions(
             _ => None,
         })
         .or(last_known.agent_id);
+    let durable_stream_sessions = calculate_durable_stream_sessions(
+        last_known.durable_stream_sessions,
+        &last_known.history,
+        deleted_regions,
+        &new_entries,
+    )?;
     let pending_invocations = calculate_pending_invocations(
         last_known.pending_invocations,
         agent_id.as_ref(),
@@ -403,11 +407,6 @@ fn update_status_with_precomputed_regions(
     let resolved_names = resolved_names::calculate_resolved_names(
         last_known.resolved_names,
         &unreplayed,
-        deleted_regions,
-        &new_entries,
-    )?;
-    let durable_stream_sessions = calculate_durable_stream_sessions(
-        last_known.durable_stream_sessions,
         deleted_regions,
         &new_entries,
     )?;

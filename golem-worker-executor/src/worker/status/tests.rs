@@ -34,8 +34,8 @@ use crate::worker::status::{
     calculate_last_known_status_for_existing_worker,
     calculate_last_known_status_with_checkpoint_reader, calculate_latest_worker_status,
     calculate_plugin_status, calculate_status_with_reader, calculate_total_linear_memory_size,
-    fold_committed_status, fold_invocation_result_entries, hydrate_initial_pending_evidence,
-    try_fold_status_from, try_fold_status_from_reader,
+    fold_committed_status, fold_invocation_result_entries, try_fold_status_from,
+    try_fold_status_from_reader,
 };
 use crate::worker::status::{RegionFold, fold_regions_from};
 use async_trait::async_trait;
@@ -176,7 +176,7 @@ async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
 }
 
 #[test]
-async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
+fn invalid_initial_pending_evidence_rejects_attachment() {
     let test_case = TestCase::builder(0).build();
     let key = InvocationId(Uuid::new_v4());
     let session_key = StreamInvocationId {
@@ -188,6 +188,7 @@ async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
     let attempt = AttemptId::fresh();
     for pending in [
         OplogIndex::NONE,
+        OplogIndex::from_u64(12),
         OplogIndex::from_u64(13),
         OplogIndex::from_u64(14),
     ] {
@@ -226,18 +227,18 @@ async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
                 summary: None,
             },
         )]);
-        test_case.read_starts.lock().unwrap().clear();
-        let reader = StatusOplogReader::new(
-            &test_case,
-            &test_case.owned_agent_id,
-            AgentMode::Durable,
-            None,
-            OplogIndex::from_u64(13),
+        let mut entries = entries;
+        entries.insert(
+            OplogIndex::from_u64(12),
+            pending_invocation_entry(&InvocationId(Uuid::new_v4())),
         );
-        hydrate_initial_pending_evidence(&reader, &mut baseline, &entries)
-            .await
-            .unwrap();
-        assert!(test_case.read_starts.lock().unwrap().is_empty());
+        baseline.durable_stream_sessions = super::calculate_durable_stream_sessions(
+            baseline.durable_stream_sessions,
+            &baseline.history,
+            &baseline.deleted_regions,
+            &entries,
+        )
+        .unwrap();
         assert!(
             baseline
                 .durable_stream_sessions

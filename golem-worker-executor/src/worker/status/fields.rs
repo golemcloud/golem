@@ -1,11 +1,11 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationRequestOperation;
-use golem_common::model::agent::RpcWaiter;
 use golem_common::model::agent::{
     FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
     QueuedWebhookDelivery, WebhookRecord, WebhookState,
 };
+use golem_common::model::agent::{InvocationPayloadRef, RpcWaiter, WorkerHistory};
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
@@ -347,11 +347,42 @@ pub(super) fn calculate_source_card_transfers(
 // Reverts discard stream effects in the removed history.
 pub(super) fn calculate_durable_stream_sessions(
     mut sessions: DurableStreamSessionIndex,
+    history: &WorkerHistory,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<DurableStreamSessionIndex, String> {
     for (oplog_idx, entry) in entries {
         if !deleted_regions.is_in_deleted_region(*oplog_idx) {
+            // Queued methods attach before preparation. The pending entry can belong to the
+            // previous checkpoint, or to this batch even when a later Start consumes it.
+            if let OplogEntry::StreamSession {
+                record: OplogPayload::Inline(record),
+                ..
+            } = entry
+                && let StreamSessionRecord::Attached(attached) = record.as_ref()
+                && sessions
+                    .get(&attached.session_key)
+                    .is_none_or(|s| s.validated_initial_pending_invocation.is_none())
+            {
+                let key = attached.session_key;
+                let index = attached.pending_invocation_oplog_index;
+                let mut status = sessions.get(&key).cloned().unwrap_or_default();
+                if index < *oplog_idx && !deleted_regions.is_in_deleted_region(index) {
+                    if let Some(entry @ OplogEntry::PendingAgentInvocation { invocation_id, .. }) =
+                        entries.get(&index)
+                        && *invocation_id == key
+                        && let Some(request) = InvocationPayloadRef::from_entry(entry)
+                    {
+                        status.apply_pending_request(index, &request);
+                    } else if history.pending_contexts.contains_key(&index)
+                        && let Some(request) = history.requests.get(&index)
+                        && request.invocation_id == key
+                    {
+                        status.apply_pending_request(index, request);
+                    }
+                }
+                sessions.insert(key, status);
+            }
             sessions.apply_oplog_entry(*oplog_idx, entry)?;
         }
     }

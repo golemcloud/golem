@@ -604,6 +604,9 @@ pub(crate) async fn project_producer_metadata(
     let mut pending = Vec::new();
     let mut fork = None;
     for (index, entry) in entries {
+        if lineage.deleted_regions().is_in_deleted_region(*index) {
+            continue;
+        }
         if !pending.is_empty()
             && !matches!(
                 entry,
@@ -803,17 +806,28 @@ pub(crate) async fn project_producer_metadata(
                             "consumer re-observation must reference an earlier record".into()
                         );
                     }
-                    let original = oplog.read_exact(owner, mode, original_index, 1).await?;
-                    let Some(OplogEntry::StreamSession {
-                        record: original, ..
-                    }) = original.get(&original_index)
-                    else {
-                        return Err(
-                            "consumer re-observation has no original consumer record".into()
-                        );
+                    retention
+                        .check_agent_from(&owner.agent_id, original_index)
+                        .map_err(SessionError::from)?;
+                    let original = match entries.get(&original_index) {
+                        Some(OplogEntry::StreamSession { record, .. }) => record.clone(),
+                        Some(_) => {
+                            return Err(
+                                "consumer re-observation has no original consumer record".into()
+                            );
+                        }
+                        None => read_projection(
+                            storage,
+                            projection.namespace.clone(),
+                            "read_session",
+                            "payload",
+                            &format!("session-record:{original_index}"),
+                        )
+                        .await?
+                        .ok_or("consumer re-observation has no original consumer record")?,
                     };
                     let original = oplog
-                        .download_payload(owner, mode, original.clone())
+                        .download_payload(owner, mode, original)
                         .await
                         .map_err(|error| payload_error(original_index, error))?;
                     if !record.has_supported_format() || !record.matches_reobserved(&original) {
@@ -823,7 +837,10 @@ pub(crate) async fn project_producer_metadata(
                     }
                 }
                 if let StreamSessionRecord::ForkCut(cut) = &record {
-                    if entries.len() != 1 {
+                    if entries.keys().any(|position| {
+                        position != index
+                            && !lineage.deleted_regions().is_in_deleted_region(*position)
+                    }) {
                         return Err("fork marker must occupy its own projection transaction".into());
                     }
                     if lineage

@@ -757,6 +757,10 @@ impl Oplog for MultiLayerOplog {
         self.primary.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.primary.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+pub struct StderrRead(());
 use std::collections::VecDeque;
 
 pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
@@ -79,7 +80,7 @@ pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
             break;
         }
         let Ok(mut entries) = service
-            .read_exact(owned_agent_id, agent_mode, index, 1)
+            .read_exact(&StderrRead(()).into(), owned_agent_id, agent_mode, index, 1)
             .await
         else {
             break;

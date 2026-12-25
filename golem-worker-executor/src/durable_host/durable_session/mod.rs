@@ -105,6 +105,7 @@ mod attachment;
 mod cancellation;
 mod forwarding;
 mod input;
+pub use input::InputDataRead;
 mod input_outcome;
 mod input_producer;
 mod input_receive;
@@ -717,7 +718,7 @@ struct ConsumerHistory {
 
 struct ConsumerObservations {
     original_index: OplogIndex,
-    original: Option<Arc<StreamSessionRecord>>,
+    original: Arc<StreamSessionRecord>,
     boundaries: Vec<(OplogIndex, StreamConsumerObservation)>,
 }
 

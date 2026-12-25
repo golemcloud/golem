@@ -154,25 +154,14 @@ impl DroppedDurableInput {
                 .current_control_metadata()
                 .await?
                 .reader_id(&binding)?;
-            for index in self.streams.consumer_history_positions(reader).await? {
-                if index > replay.replay_target() || replay.is_in_skipped_region(index).await? {
-                    continue;
-                }
-                let record = self.streams.session_record_at(index).await?;
-                let missing = match record {
-                    StreamSessionRecord::ConsumerItemValue(record) => {
-                        matches!(record.observation, StreamConsumerObservation::Guest { .. })
-                            && record.consumer_read_ordinal + record.logical_item_count() as u64
-                                > self.consumer_read_ordinal
-                    }
-                    StreamSessionRecord::ConsumerTerminal(record) => {
-                        matches!(record.observation, StreamConsumerObservation::Guest { .. })
-                            && record.consumer_read_ordinal >= self.consumer_read_ordinal
-                    }
-                    _ => false,
-                };
-                if missing {
-                    return Ok::<_, SessionError>(Some(index));
+            for position in self.streams.consumer_positions(reader).await? {
+                if position
+                    .guest_last_ordinal
+                    .is_some_and(|last| last >= self.consumer_read_ordinal)
+                    && position.index <= replay.replay_target()
+                    && !replay.is_in_skipped_region(position.index).await?
+                {
+                    return Ok::<_, SessionError>(Some(position.index));
                 }
             }
             Ok(None)

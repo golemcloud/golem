@@ -128,6 +128,9 @@ enum EphemeralJob {
         request: super::CallTracking,
         done: tokio::sync::oneshot::Sender<(OplogIndex, bool)>,
     },
+    StreamTail {
+        done: tokio::sync::oneshot::Sender<super::StreamTail>,
+    },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
         done: tokio::sync::oneshot::Sender<RawSessionLookup>,
@@ -524,6 +527,16 @@ impl EphemeralOplog {
                     }
                     EphemeralJob::TrackCalls { request, done } => {
                         let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
+                    }
+                    EphemeralJob::StreamTail { done } => {
+                        let _ = done.send(super::StreamTail::capture(
+                            state.last_committed_idx,
+                            state
+                                .handed_off
+                                .iter()
+                                .map(|(_, entry)| entry)
+                                .chain(state.buffer.iter()),
+                        ));
                     }
                     EphemeralJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
@@ -1318,6 +1331,10 @@ impl Oplog for EphemeralOplog {
     async fn track_calls(&self, request: super::CallTracking) -> (OplogIndex, bool) {
         self.run_job(|done| EphemeralJob::TrackCalls { request, done })
             .await
+    }
+
+    async fn stream_tail(&self) -> super::StreamTail {
+        self.run_job(|done| EphemeralJob::StreamTail { done }).await
     }
 
     async fn raw_durable_stream_session_status(

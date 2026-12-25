@@ -685,7 +685,7 @@ async fn recorded_input_observation() -> (
                 record: record.clone(),
                 recorded: Some(ConsumerObservations {
                     original_index: OplogIndex::from_u64(3),
-                    original: Some(Arc::new(record)),
+                    original: Arc::new(record),
                     boundaries: vec![(
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
@@ -8241,12 +8241,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         .endpoint(handle, 0, SessionStreamRole::Input)
         .await
         .unwrap();
-    let original = Arc::downgrade(
-        recovered.observations[&0]
-            .original
-            .as_ref()
-            .expect("packed guest history shares its original"),
-    );
+    let original = Arc::downgrade(&recovered.observations[&0].original);
     let mut recorded = recovered
         .receive_observed(None, None, guest.clone(), 3)
         .await
@@ -14531,7 +14526,7 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
             reads: AtomicU64::new(0),
         };
         let proof = StreamSession::has_committed_finished_for(
-            oplog.as_ref(),
+            producer.as_ref(),
             &proof_journal,
             &identity.invocation,
             &StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),

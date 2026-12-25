@@ -14,6 +14,8 @@
 
 use super::*;
 
+pub struct InputDataRead(());
+
 impl StreamSession {
     /// Commits activation of a prepared cross-agent mapping and its attachment epoch.
     pub async fn activate_foreign_mapping(
@@ -1113,47 +1115,59 @@ impl StreamSession {
         &self,
         reader_id: LocalStreamReaderId,
     ) -> Result<Vec<OplogIndex>, SessionError> {
-        let (mut covered, mut positions) = self
+        Ok(self
+            .consumer_positions(reader_id)
+            .await?
+            .into_iter()
+            .map(|position| position.index)
+            .collect())
+    }
+
+    pub async fn consumer_positions(
+        &self,
+        reader_id: LocalStreamReaderId,
+    ) -> Result<Vec<crate::services::stream_session_index::ConsumerPosition>, SessionError> {
+        let tail = self.oplog.stream_tail().await;
+        let (covered, mut positions) = self
             .producer
             .persisted_consumer_positions(&self.session_key, reader_id)
             .await?
             .unwrap_or((OplogIndex::NONE, Vec::new()));
-        let horizon = self.oplog.current_oplog_index().await;
-        let retention = self.oplog.retention();
-        while let Some(chunk) = retention.chunk(covered.next(), horizon, 1024) {
-            for (index, entry) in self.oplog.read_exact(chunk.start, chunk.count).await? {
-                if self
-                    .producer
-                    .fork_lineage
-                    .deleted_regions()
-                    .is_in_deleted_region(index)
-                {
-                    covered = index;
-                    continue;
-                }
-                if let OplogEntry::StreamSession { record, .. } = entry {
-                    let record = self.download_record(record).await?;
-                    let matches = match record {
-                        StreamSessionRecord::ConsumerItemValue(record) => {
-                            record.session_key == self.session_reference
-                                && record.reader_id == reader_id
-                        }
-                        StreamSessionRecord::ConsumerTerminal(record)
-                        | StreamSessionRecord::ConsumerOutcome(record) => {
-                            record.session_key == self.session_reference
-                                && record.reader_id == reader_id
-                        }
-                        StreamSessionRecord::SourceUnavailable(record) => {
-                            record.session_key == self.session_reference
-                                && record.reader_id == reader_id
-                        }
-                        _ => false,
-                    };
-                    if matches {
-                        positions.push(index);
+        let mut facts = tail.after(self.oplog.as_ref(), covered);
+        while let Some((index, entry)) = facts.next().await? {
+            if self
+                .producer
+                .fork_lineage
+                .deleted_regions()
+                .is_in_deleted_region(index)
+            {
+                continue;
+            }
+            if let crate::services::oplog::StreamFact::Session(record) = entry {
+                let record = self.download_record(record).await?;
+                let matches = match &record {
+                    StreamSessionRecord::ConsumerItemValue(record) => {
+                        record.session_key == self.session_reference
+                            && record.reader_id == reader_id
                     }
+                    StreamSessionRecord::ConsumerTerminal(record)
+                    | StreamSessionRecord::ConsumerOutcome(record) => {
+                        record.session_key == self.session_reference
+                            && record.reader_id == reader_id
+                    }
+                    StreamSessionRecord::SourceUnavailable(record) => {
+                        record.session_key == self.session_reference
+                            && record.reader_id == reader_id
+                    }
+                    _ => false,
+                };
+                if matches {
+                    positions.push(
+                        crate::services::stream_session_index::ConsumerPosition::new(
+                            index, &record,
+                        ),
+                    );
                 }
-                covered = index;
             }
         }
         Ok(positions)
@@ -1197,7 +1211,7 @@ impl StreamSession {
                         selected.as_u64() == index.as_u64() + *offset as u64
                     })
                     .count();
-                entries = self.oplog.read_exact(index, count as u64).await?;
+                entries = self.oplog.read_exact(&InputDataRead(()).into(), index, count as u64).await?;
             }
             let record = DurableStreamStore::decode_session_record(
                 self.oplog.as_ref(),
@@ -1223,20 +1237,11 @@ impl StreamSession {
             } else {
                 None
             };
-            // Only packed guest reads share an original across multiple logical ordinals.
-            // Unpacked payloads move into the replay queue without retaining a second copy.
-            let original = if matches!(
-                original.as_ref().unwrap_or(&record),
-                StreamSessionRecord::ConsumerItemValue(record)
-                    if record.packed_u8
-                        && matches!(record.observation, StreamConsumerObservation::Guest { .. })
-            ) {
-                Some(Arc::new(original.unwrap_or_else(|| record.clone())))
-            } else {
-                None
-            };
+            // Each pending delivery carries its evidence. Packed ordinals share one original.
+            let original = || Arc::new(original.unwrap_or_else(|| record.clone()));
             match &record {
                 StreamSessionRecord::ConsumerItemValue(record) => {
+                    let original = original();
                     for offset in 0..record.logical_item_count() {
                         let ordinal = record.consumer_read_ordinal + offset as u64;
                         let observed =
@@ -1257,7 +1262,7 @@ impl StreamSession {
                         .entry(record.consumer_read_ordinal)
                         .or_insert_with(|| ConsumerObservations {
                             original_index: record.reobserves.unwrap_or(index),
-                            original: original.clone(),
+                            original: original(),
                             boundaries: Vec::new(),
                         });
                     observed

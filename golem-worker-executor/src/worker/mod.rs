@@ -87,6 +87,7 @@ pub use lifecycle::deletion::DeletionRead;
 mod lifecycle_tests;
 mod monthly_limits;
 mod outcome;
+pub use outcome::OutcomeRead;
 pub mod owner_lane;
 pub(crate) mod owner_wallet;
 pub mod read_only_cache;

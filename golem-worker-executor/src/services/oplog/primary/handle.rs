@@ -314,6 +314,12 @@ impl PrimaryOplog {
                     OplogJob::TrackCalls { request, done } => {
                         let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
                     }
+                    OplogJob::StreamTail { done } => {
+                        let _ = done.send(crate::services::oplog::StreamTail::capture(
+                            state.last_committed_idx,
+                            state.buffer.iter(),
+                        ));
+                    }
                     OplogJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
                             .durable_stream_sessions
@@ -723,6 +729,10 @@ impl Oplog for PrimaryOplog {
 
     async fn try_current_oplog_index(&self) -> Result<OplogIndex, String> {
         Ok(self.current_oplog_index().await)
+    }
+
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.run_job(|done| OplogJob::StreamTail { done }).await
     }
 
     async fn raw_durable_stream_session_status(

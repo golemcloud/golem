@@ -300,7 +300,7 @@ pub(in crate::worker) async fn fold_committed_status<T>(
     agent_mode: AgentMode,
     commit_level: CommitLevel,
     appended_through: OplogIndex,
-    mut baseline: AgentStatusRecord,
+    baseline: AgentStatusRecord,
     mut entries: BTreeMap<OplogIndex, OplogEntry>,
 ) -> (
     Result<Option<AgentStatusRecord>, StatusError>,
@@ -363,9 +363,6 @@ where
                 &mut entries,
             )
             .await?;
-            let reader =
-                StatusOplogReader::new(this, owned_agent_id, agent_mode, Some(oplog), horizon);
-            hydrate_initial_pending_evidence(&reader, &mut baseline, &entries).await?;
             update_status_with_new_entries(agent_mode, baseline, entries, &this.config().retry)
                 .map_err(StatusError::from)
         }
@@ -493,7 +490,6 @@ where
                 &mut entries,
             )
             .await?;
-            hydrate_initial_pending_evidence(reader, &mut baseline, &entries).await?;
             update_status_with_new_entries_internal(
                 agent_mode,
                 baseline,
@@ -596,7 +592,6 @@ where
             &mut entries,
         )
         .await?;
-        hydrate_initial_pending_evidence(reader, &mut baseline, &entries).await?;
         let pending_updates = std::mem::take(&mut baseline.pending_updates);
         baseline = update_status_with_precomputed_regions(
             agent_mode,
@@ -756,77 +751,6 @@ where
     Ok(())
 }
 
-pub(super) async fn hydrate_initial_pending_evidence(
-    reader: &StatusOplogReader<'_>,
-    baseline: &mut AgentStatusRecord,
-    entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> Result<(), StatusError> {
-    let deleted = deleted_regions(baseline.deleted_regions.clone(), entries);
-    for (attached_idx, entry) in entries {
-        if deleted.is_in_deleted_region(*attached_idx) {
-            continue;
-        }
-        let OplogEntry::StreamSession {
-            record: OplogPayload::Inline(record),
-            ..
-        } = entry
-        else {
-            continue;
-        };
-        let StreamSessionRecord::Attached(attached) = record.as_ref() else {
-            continue;
-        };
-        let status = baseline
-            .durable_stream_sessions
-            .get(&attached.session_key)
-            .cloned()
-            .unwrap_or_default();
-        if status.lifecycle_error.is_some() || status.validated_initial_pending_invocation.is_some()
-        {
-            continue;
-        }
-        let mut status = status;
-        if !status.validate_initial_attachment_reference(*attached_idx, attached) {
-            baseline
-                .durable_stream_sessions
-                .insert(attached.session_key, status);
-            continue;
-        }
-        let persisted_referent;
-        let referent = if let Some(entry) = entries.get(&attached.pending_invocation_oplog_index) {
-            Some(entry)
-        } else {
-            persisted_referent = reader
-                .read_exact(attached.pending_invocation_oplog_index, 1)
-                .await?;
-            persisted_referent.get(&attached.pending_invocation_oplog_index)
-        };
-        match referent {
-            Some(OplogEntry::PendingAgentInvocation {
-                invocation_id: idempotency_key,
-                ..
-            }) => {
-                status.apply_pending_invocation(
-                    attached.pending_invocation_oplog_index,
-                    idempotency_key,
-                );
-                baseline
-                    .durable_stream_sessions
-                    .insert(attached.session_key, status);
-            }
-            _ => {
-                status.lifecycle_error = Some(
-                    "durable Attached record references a missing or invalid pending invocation"
-                        .into(),
-                );
-                baseline
-                    .durable_stream_sessions
-                    .insert(attached.session_key, status);
-            }
-        }
-    }
-    Ok(())
-}
 /// Resolve replay exclusions from a fixed committed horizon, independent of later reverts.
 pub(crate) async fn skipped_regions_at(
     this: &(impl HasOplogService + Sync),

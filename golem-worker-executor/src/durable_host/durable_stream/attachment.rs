@@ -66,45 +66,13 @@ impl DurableStreamStore {
         if !metadata.readers_for_attachment(&key).contains(&reader_id) {
             return Err(StreamStoreError::InvalidAttachmentState);
         }
-        let introducing = self
-            .oplog
-            .read_exact(reader_id.introducing_oplog_index, 1)
-            .await?
-            .into_iter()
-            .next()
-            .filter(|(index, _)| *index == reader_id.introducing_oplog_index)
+        let session_key = metadata
+            .reader_session(reader_id, &key.session_key)
             .ok_or_else(|| {
                 StreamStoreError::CorruptHistory(
-                    "consumer reader introducing record is missing".to_string(),
+                    "consumer reader introducing record has no matching binding".to_string(),
                 )
             })?;
-        let session_key = match introducing.1 {
-            OplogEntry::AgentInvocationReturned {
-                invocation_id,
-                result,
-                ..
-            } => {
-                let value = self
-                    .download_result_payload(reader_id.introducing_oplog_index, result)
-                    .await?;
-                ((reader_id.binding_slot as usize) < value.stream_bindings.len())
-                    .then_some(StreamRegistrationInvocation::Local(invocation_id))
-            }
-            OplogEntry::StreamSession { record, .. } => {
-                let introducing = self
-                    .oplog
-                    .download_payload(record)
-                    .await
-                    .map_err(StreamStoreError::Oplog)?;
-                crate::worker::stream_session_record_reference(&introducing, reader_id)
-            }
-            _ => None,
-        }
-        .ok_or_else(|| {
-            StreamStoreError::CorruptHistory(
-                "consumer reader introducing record has no matching binding".to_string(),
-            )
-        })?;
         if session_key.qualify(
             self.environment_id,
             &self.producer,

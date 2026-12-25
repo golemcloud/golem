@@ -21,6 +21,7 @@ mod items;
 pub(crate) mod metadata;
 mod mutation;
 mod probe;
+pub struct StreamFoldRead(());
 mod publication;
 mod registration;
 mod result;
@@ -1019,11 +1020,15 @@ impl DurableStreamStore {
         let mut index = ProducerStreamIndex::retained_by(*producer, retention);
         index.result_spool = Some(Arc::default());
         let mut pending_nested_registrations = Vec::new();
+        let mut session_records = HashMap::new();
         let mut covered = OplogIndex::NONE;
         while let Some(chunk) = retention.chunk(covered.next(), current_index, 1024) {
-            let entries = oplog.read_exact(chunk.start, chunk.count).await?;
+            let entries = oplog.read_exact(&StreamFoldRead(()).into(), chunk.start, chunk.count).await?;
             for (oplog_index, entry) in entries {
                 covered = oplog_index;
+                if let OplogEntry::StreamSession { record, .. } = &entry {
+                    session_records.insert(oplog_index, record.reference());
+                }
                 if lineage.deleted_regions().is_in_deleted_region(oplog_index) {
                     continue;
                 }
@@ -1156,13 +1161,24 @@ impl DurableStreamStore {
                         let record =
                             download_history_record(oplog, producer, oplog_index, payload.clone())
                                 .await?;
-                        Self::validate_consumer_reobservation(
-                            producer,
-                            oplog,
-                            oplog_index,
-                            &record,
-                        )
-                        .await?;
+                        if let Some(original_index) = record.reobserves() {
+                            retention.check_agent_from(producer, original_index)?;
+                            let original = session_records.get(&original_index).filter(|_| original_index < oplog_index).ok_or_else(|| StreamStoreError::CorruptHistory("consumer re-observation does not reference an earlier session record".into()))?;
+                            let original = download_history_record(
+                                oplog,
+                                producer,
+                                original_index,
+                                original.clone(),
+                            )
+                            .await?;
+                            if !record.has_supported_format()
+                                || !record.matches_reobserved(&original)
+                            {
+                                return Err(StreamStoreError::CorruptHistory(format!(
+                                    "consumer re-observation at {oplog_index} differs from original at {original_index}"
+                                )));
+                            }
+                        }
                         if lineage.resets_control(oplog_index, &record) {
                             continue;
                         }

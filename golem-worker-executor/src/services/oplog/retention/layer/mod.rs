@@ -169,6 +169,10 @@ impl Oplog for RetentionOplog {
         self.inner.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.inner.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &StreamSessionKey,
