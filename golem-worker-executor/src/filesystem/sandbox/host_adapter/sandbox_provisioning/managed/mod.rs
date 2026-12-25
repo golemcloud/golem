@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use super::super::sandbox_cleanup::{
-    LeaseState, NativeCleanup, acquire_filesystem_lease, remove_and_verify,
-    remove_and_verify_blocking, rollback_created_filesystem, rollback_creation,
+    LeaseState, NativeCleanup, acquire_filesystem_lease, creation_error_after_cleanup,
+    remove_and_verify, remove_and_verify_blocking, rollback_created_filesystem, rollback_creation,
     verify_fresh_open_directory,
 };
-use super::super::{NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem};
+use super::super::{
+    AGENT_DIRECTORY, NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem,
+};
 use super::SandboxFilesystemName;
 use crate::filesystem::blocking::BlockingTask;
 use crate::filesystem::errors::OperationContext;
@@ -236,24 +238,45 @@ impl ManagedSandboxProvisioning {
                 .await);
             }
         };
-        let root = PathBuf::from(format!("/proc/self/fd/{}", root_fd.as_raw_fd()));
-        let assignment_result = assign_project(&root_fd, project_id).map_err(|error| {
-            FilesystemStorageError::io("assign managed XFS project", Some(&root), error)
-        });
-        let native_root =
-            NativeRoot::from_directory(root, Arc::new(cap_std::fs::Dir::from_std_file(root_fd)));
-        let lease = LeaseState {
+        let mut lease = LeaseState {
             lifecycle: lifecycle.expect("managed XFS lifecycle owner must exist"),
             cleanup: NativeCleanup::Managed(Box::new(ManagedProjectCleanup {
                 project: ProjectCleanup::new(
                     self.projects.clone(),
                     project_id,
-                    cleanup_path,
+                    cleanup_path.clone(),
                     self.cleanup_retry.clone(),
                 ),
                 _parent: parent,
             })),
         };
+        // The agent directory inherits the project, so it is created after the assignment.
+        let agent_fd = assign_project(&root_fd, project_id)
+            .map_err(|error| {
+                FilesystemStorageError::io("assign managed XFS project", Some(&cleanup_path), error)
+            })
+            .and_then(|()| {
+                open_or_create_directory(&root_fd, AGENT_DIRECTORY).map_err(|error| {
+                    FilesystemStorageError::io(
+                        "create fresh managed agent directory",
+                        Some(&cleanup_path),
+                        error,
+                    )
+                })
+            });
+        let agent_fd = match agent_fd {
+            Ok(agent_fd) => agent_fd,
+            Err(error) => {
+                drop(root_fd);
+                return Err(creation_error_after_cleanup(
+                    error,
+                    lease.cleanup.delete().await,
+                ));
+            }
+        };
+        let root = PathBuf::from(format!("/proc/self/fd/{}", agent_fd.as_raw_fd()));
+        let native_root =
+            NativeRoot::from_directory(root, Arc::new(cap_std::fs::Dir::from_std_file(agent_fd)));
         let created = SandboxFilesystem::new(
             native_root,
             lease,
@@ -264,9 +287,6 @@ impl ManagedSandboxProvisioning {
             },
             NativeNameModeSource::ValidatedXfs(self.projects.validated_name_mode()),
         );
-        if let Err(error) = assignment_result {
-            return Err(rollback_created_filesystem(created, error).await);
-        }
         if let Err(error) = verify_fresh_open_directory(created.root()).await {
             return Err(rollback_created_filesystem(created, error).await);
         }

@@ -74,6 +74,10 @@ pub(in crate::filesystem::sandbox) use platform::QuotaAuthority;
 pub(crate) use sandbox_provisioning::{SandboxFilesystemName, SandboxFilesystemProvisioning};
 pub(crate) use tree_copy::TreeExclusions;
 
+/// The directory of a sandbox that holds the files of the agent. The sandbox root itself is only
+/// the container that is charged, limited and deleted as a whole.
+const AGENT_DIRECTORY: &str = "agent";
+
 pub(crate) struct SandboxFilesystem {
     pub(in crate::filesystem::sandbox) root: NativeRoot,
     pub(in crate::filesystem::sandbox) lease: ExclusiveFilesystemLease,
@@ -84,6 +88,7 @@ pub(crate) struct SandboxFilesystem {
     pub(in crate::filesystem::sandbox) append_coordinators: Arc<AppendCoordinatorRegistry>,
 }
 
+/// The root of the agent's files in a sandbox.
 pub(in crate::filesystem::sandbox) struct NativeRoot {
     pub(in crate::filesystem::sandbox) path: Box<Path>,
     pub(in crate::filesystem::sandbox) directory: Arc<Mutex<Option<NativeRootHandles>>>,

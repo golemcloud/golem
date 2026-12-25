@@ -3630,12 +3630,12 @@ mod native {
         ///
         /// XFS keeps an unlinked inode, with its blocks, charged to its project until background
         /// inactivation frees it. The reading is the first one whose object count equals the inodes
-        /// that are reachable from the root. The readings are 25 ms apart. After 5 s the function
+        /// that are reachable from the sandbox root. The readings are 25 ms apart. After 5 s the function
         /// panics with the last reading and the reachable count.
         async fn settled_allocation(filesystem: &SandboxFilesystem) -> FilesystemAllocation {
             use futures::StreamExt as _;
 
-            let reachable = reachable_inodes(filesystem.root());
+            let reachable = reachable_inodes(&filesystem.root().join(".."));
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let last = futures::stream::unfold(Some(Duration::ZERO), move |delay| async move {
                 tokio::time::sleep(delay?).await;
