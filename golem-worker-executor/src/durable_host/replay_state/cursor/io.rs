@@ -160,7 +160,6 @@ impl ReplayCursor {
         !self.at_replay_tail()
     }
 
-
     pub(in crate::durable_host::replay_state) fn hash_log_entry(
         level: LogLevel,
         context: &str,
@@ -172,7 +171,6 @@ impl ReplayCursor {
         hasher.write(message.as_bytes());
         hasher.finish128()
     }
-
 }
 
 impl CursorTx<'_> {
@@ -189,13 +187,15 @@ impl CursorTx<'_> {
     /// the executor process.
     pub(in crate::durable_host::replay_state) async fn raw_read_next_oplog_entry(
         &mut self,
-    ) -> Result<(OplogIndex, OplogEntry), WorkerExecutorError> {
+    ) -> Result<(OplogIndex, OplogEntry, tokio::sync::OwnedSemaphorePermit), WorkerExecutorError>
+    {
         let read_idx = self.cursor.last_replayed_index().next();
 
-        let oplog_entry = if let Some((idx, oplog_entry)) = self.st.replay_buffer.pop_front()
-            && idx == read_idx
+        let (oplog_entry, bytes) = if let Some(((index, entry), bytes)) =
+            self.st.replay_buffer.head.take().map(|head| *head)
+            && index == read_idx
         {
-            oplog_entry
+            (entry, bytes)
         } else if read_idx <= self.cursor.replay_target() {
             let cursor = self.cursor;
             let head = cursor.head()?;
@@ -260,7 +260,7 @@ impl CursorTx<'_> {
             ));
         };
 
-        Ok((read_idx, oplog_entry))
+        Ok((read_idx, oplog_entry, bytes))
     }
 }
 

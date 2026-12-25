@@ -1211,7 +1211,10 @@ impl StreamSession {
                         selected.as_u64() == index.as_u64() + *offset as u64
                     })
                     .count();
-                entries = self.oplog.read_exact(&InputDataRead(()).into(), index, count as u64).await?;
+                entries = self
+                    .oplog
+                    .read_exact(&InputDataRead(()).into(), index, count as u64)
+                    .await?;
             }
             let record = DurableStreamStore::decode_session_record(
                 self.oplog.as_ref(),

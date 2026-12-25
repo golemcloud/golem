@@ -1,52 +1,65 @@
 use super::super::owners::OpenCalls;
 use super::*;
-use crate::services::oplog::{CallTracker, CallTracking};
 use crate::services::agent_filesystem::ReplayScratch;
+use crate::services::oplog::{CallTracker, CallTracking};
 pub use source::ReplayRead;
 mod source {
-use super::*;
-use crate::services::oplog::{OplogReadError, OplogReadSource};
-use std::collections::BTreeMap;
+    use super::*;
+    use crate::services::oplog::{OplogReadError, OplogReadSource};
+    use std::collections::BTreeMap;
 
-pub struct ReplayRead(());
+    pub struct ReplayRead(());
 
-pub struct ForwardSource<'a> {
-    oplog: &'a dyn Oplog,
-    agent: &'a golem_common::model::AgentId,
-    next: Option<OplogIndex>,
-    target: OplogIndex,
-}
-
-impl<'a> ForwardSource<'a> {
-    pub fn new(oplog: &'a dyn Oplog, agent: &'a golem_common::model::AgentId, first: OplogIndex, target: OplogIndex) -> Self {
-        Self { oplog, agent, next: Some(first), target }
+    pub struct ForwardSource<'a> {
+        oplog: &'a dyn Oplog,
+        agent: &'a golem_common::model::AgentId,
+        next: Option<OplogIndex>,
+        target: OplogIndex,
     }
 
-    pub async fn next_batch(
-        &mut self,
-    ) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, UnreadableOplog> {
-        let Some(next) = self.next.filter(|index| *index <= self.target) else {
-            return Ok(None);
-        };
-        let count = (self.target.as_u64() - next.as_u64() + 1).min(CHUNK_SIZE);
-        let entries = self.oplog.read_exact(&ReplayRead(()).into(), next, count).await?;
-        let last = OplogIndex::from_u64(next.as_u64() + count - 1);
-        if entries.len() as u64 != count
-            || entries.first_key_value().map(|(&idx, _)| idx) != Some(next)
-            || entries.last_key_value().map(|(&idx, _)| idx) != Some(last)
-        {
-            return Err(UnreadableOplog::new(
-                self.agent,
-                OplogReadError::corruption(
-                    OplogReadSource::Other("replay"),
-                    format!("expected contiguous records {next}..={last}"),
-                ),
-            ));
+    impl<'a> ForwardSource<'a> {
+        pub fn new(
+            oplog: &'a dyn Oplog,
+            agent: &'a golem_common::model::AgentId,
+            first: OplogIndex,
+            target: OplogIndex,
+        ) -> Self {
+            Self {
+                oplog,
+                agent,
+                next: Some(first),
+                target,
+            }
         }
-        self.next = (last < self.target).then(|| last.next());
-        Ok(Some(entries))
+
+        pub async fn next_batch(
+            &mut self,
+        ) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, UnreadableOplog> {
+            let Some(next) = self.next.filter(|index| *index <= self.target) else {
+                return Ok(None);
+            };
+            let count = (self.target.as_u64() - next.as_u64() + 1).min(CHUNK_SIZE);
+            let entries = self
+                .oplog
+                .read_exact(&ReplayRead(()).into(), next, count)
+                .await?;
+            let last = OplogIndex::from_u64(next.as_u64() + count - 1);
+            if entries.len() as u64 != count
+                || entries.first_key_value().map(|(&idx, _)| idx) != Some(next)
+                || entries.last_key_value().map(|(&idx, _)| idx) != Some(last)
+            {
+                return Err(UnreadableOplog::new(
+                    self.agent,
+                    OplogReadError::corruption(
+                        OplogReadSource::Other("replay"),
+                        format!("expected contiguous records {next}..={last}"),
+                    ),
+                ));
+            }
+            self.next = (last < self.target).then(|| last.next());
+            Ok(Some(entries))
+        }
     }
-}
 }
 
 /// The first oplog index whose recovery metadata a new replay generation can need.
@@ -190,12 +203,23 @@ impl ReplayState {
     ) -> Result<Self, WorkerExecutorError> {
         let next_skipped_region = skipped_regions.find_next_deleted_region(OplogIndex::NONE);
         let mut tool_attachment_reconstruction = ToolAttachmentReconstruction::default();
-        let metadata_floor = recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end);
+        // The initializer owns a self-contained block. Only the primary cursor needs
+        // retained evidence from before its snapshot for consumer re-observations.
+        let metadata_floor = match (bootstrap, initial_snapshot_skip_end) {
+            (Some(_), Some(anchor)) => anchor.next(),
+            _ => recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end),
+        };
+        let first = if bootstrap.is_some() {
+            metadata_floor
+        } else {
+            metadata_floor.min(oplog.retention().start())
+        };
         let open_calls = Arc::new(OpenCalls::new(&skipped_regions, metadata_floor));
         let installation_horizon = if bootstrap.is_none() && !never_live {
             oplog
                 .track_calls(CallTracking::Install(open_calls.tracker()))
-                .await.0
+                .await
+                .0
         } else {
             OplogIndex::NONE
         };
@@ -214,6 +238,7 @@ impl ReplayState {
             None,
             &oplog,
             &owned_agent_id.agent_id,
+            first,
             metadata_floor,
             last_oplog_index,
             &skipped_regions,
@@ -227,7 +252,7 @@ impl ReplayState {
             } else {
                 "snapshot"
             },
-            (last_oplog_index.as_u64() + 1).saturating_sub(metadata_floor.as_u64()),
+            (last_oplog_index.as_u64() + 1).saturating_sub(first.as_u64()),
         );
         let starts = ReplayStarts::default();
         let mut facts = facts::ClaimFacts::default();
@@ -282,7 +307,7 @@ impl ReplayState {
                 entity_start_routes: HashMap::new(),
                 entity_route_members: HashMap::new(),
                 skip_hints_after_delivery: false,
-                replay_buffer: VecDeque::new(),
+                replay_buffer: Default::default(),
                 starts,
                 custom_subtrees: HashMap::new(),
                 owners: Default::default(),
@@ -334,6 +359,7 @@ impl ReplayState {
         base: Option<&ReplayHistory>,
         oplog: &Arc<dyn Oplog>,
         agent_id: &golem_common::model::AgentId,
+        first: OplogIndex,
         from: OplogIndex,
         to: OplogIndex,
         skipped_regions: &DeletedRegions,
@@ -349,11 +375,6 @@ impl ReplayState {
         let mut claim_delta = facts::ClaimDelta::default();
         let mut invocation_boundaries = InvocationBoundaries::new();
         let mut http_frames = super::super::HttpFrameIndex::default();
-        let first = if base.is_none() {
-            from.min(oplog.retention().start())
-        } else {
-            from
-        };
         let through = open_calls.map_or(to, |(_, horizon)| to.max(horizon));
         let mut source = source::ForwardSource::new(oplog.as_ref(), agent_id, first, through);
         while let Some(mut entries) = source.next_batch().await? {
@@ -368,17 +389,28 @@ impl ReplayState {
             }
             history.ingest(&entries, from, skipped_regions).await?;
             for (marker_idx, entry) in entries {
+                let deleted = skipped_regions.is_in_deleted_region(marker_idx);
+                if (deleted && matches!(entry, OplogEntry::Start { .. }))
+                    || matches!(
+                        entry,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::Custom(_),
+                            ..
+                        }
+                    )
+                {
+                    history.charge_evidence(marker_idx, &entry)?;
+                }
                 if marker_idx < from {
-                    if skipped_regions.is_in_deleted_region(marker_idx) {
+                    if deleted {
                         claim_delta.record_deleted_start(marker_idx, &entry);
                     }
                     continue;
                 }
-                claim_delta.record(
-                    marker_idx,
-                    &entry,
-                    skipped_regions.is_in_deleted_region(marker_idx),
-                );
+                if deleted && matches!(entry, OplogEntry::ToolAttachmentControl { .. }) {
+                    history.charge_evidence(marker_idx, &entry)?;
+                }
+                claim_delta.record(marker_idx, &entry, deleted, &mut history)?;
                 // Request-body repair merges physical attempts, including frames from
                 // deleted regions. They are not positional replay events.
                 if let OplogEntry::HostStreamFrame {
@@ -562,6 +594,9 @@ impl ReplayState {
                                 "invalid output write chronology",
                             ));
                         }
+                        if deleted {
+                            history.charge_metadata(marker_idx, 0)?;
+                        }
                         attachments.history.writes.insert(marker_idx, metadata);
                         if response.outcome == golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome::HostResourceExhausted {
                             use golem_common::model::oplog::attachment::{ToolAttachmentControlMetadata, ToolAttachmentControl, ToolAttachmentTerminal};
@@ -615,6 +650,13 @@ impl ReplayState {
                             .map_err(WorkerExecutorError::runtime)?;
                         if let ToolAttachmentTerminalOutcome::Selected(terminal) = response.outcome
                         {
+                            if deleted {
+                                let bytes =
+                                    desert_rust::serialized_size(&terminal).map_err(|error| {
+                                        WorkerExecutorError::runtime(error.to_string())
+                                    })?;
+                                history.charge_metadata(marker_idx, bytes)?;
+                            }
                             attachments.history.controls.insert(
                                 marker_idx,
                                 ToolAttachmentControlMetadata {
@@ -1021,6 +1063,9 @@ impl ReplayState {
         let _update = cursor.target_update.lock().await;
         let base = cursor.replay_target();
         let staged = if new_target > base {
+            if let Some(wallet) = &cursor.wallet {
+                wallet.check_replay_extension()?;
+            }
             let skipped = cursor.state.lock().await.skipped_regions.clone();
             let mut attachments = cursor
                 .tool_attachment_reconstruction
@@ -1032,6 +1077,7 @@ impl ReplayState {
                 Some(&cursor.history),
                 &cursor.oplog,
                 &cursor.owned_agent_id.agent_id,
+                base.next(),
                 base.next(),
                 new_target,
                 &skipped,
@@ -1059,7 +1105,7 @@ impl ReplayState {
                 std::cmp::Ordering::Equal => {}
                 std::cmp::Ordering::Less => {
                     if let Some(wallet) = &cursor.wallet { wallet.reopen_replay_prefix()?; }
-                    cursor.history.truncate(new_target);
+                    cursor.history.truncate(new_target, &tx.st);
                     tx.st.replay_buffer.clear();
                     tx.st.quota_starts.retain(|index, _| *index <= new_target);
                     tx.prune_retained_starts(|idx| idx > new_target);
@@ -1146,7 +1192,11 @@ impl ReplayState {
                             }
                         }
                     }
+                    let charges = history.reserve_growth(&cursor.history, &tx.st)?;
                     if let Some(wallet) = &cursor.wallet { wallet.reopen_replay_prefix()?; }
+                    for (bytes, extra) in charges {
+                        bytes.lock().unwrap().merge(extra);
+                    }
                     for (start_index, marker) in additions.by_start {
                         markers.insert(start_index, marker);
                     }
@@ -1346,6 +1396,7 @@ pub(super) mod read_error_tests {
             None,
             &oplog,
             &owned_agent_id.agent_id,
+            OplogIndex::INITIAL,
             OplogIndex::INITIAL,
             OplogIndex::from_u64(7),
             &DeletedRegions::new(),

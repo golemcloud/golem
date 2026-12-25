@@ -896,14 +896,19 @@ impl OwnerWallet {
         self.replay_progress.notify_waiters();
     }
 
-    pub(crate) fn reopen_replay_prefix(&self) -> Result<(), WorkerExecutorError> {
-        let _latest = self.latest_replay.lock().unwrap();
+    pub fn check_replay_extension(&self) -> Result<(), WorkerExecutorError> {
         if self.replay_published.load(Ordering::Acquire) {
             self.retire();
             return Err(WorkerExecutorError::Interrupted {
                 kind: InterruptKind::Jump,
             });
         }
+        Ok(())
+    }
+
+    pub fn reopen_replay_prefix(&self) -> Result<(), WorkerExecutorError> {
+        let _latest = self.latest_replay.lock().unwrap();
+        self.check_replay_extension()?;
         self.replay_complete.store(false, Ordering::Release);
         Ok(())
     }

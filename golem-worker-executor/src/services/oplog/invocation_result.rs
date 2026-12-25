@@ -100,7 +100,11 @@ pub async fn read_invocation_returned(
         index < terminal,
         "invocation result at {terminal} refers to non-earlier entry {index}"
     );
-    invocation_return_payload(invocation_id, index, Some(reader.read(&super::ReadPermit(()), index).await?))
+    invocation_return_payload(
+        invocation_id,
+        index,
+        Some(reader.read(&super::ReadPermit(()), index).await?),
+    )
 }
 
 pub fn invocation_return_payload(

@@ -9,7 +9,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 /// Per-Start replay obligations, mutated only under the replay cursor lock.
 #[derive(Debug, Default)]
@@ -134,6 +134,7 @@ enum ClaimTerminal {
 struct PendingClaim {
     tx: ReplayableOneshot<ResolutionOutcome>,
     parent_start_index: Option<OplogIndex>,
+    buffered_bytes: Weak<std::sync::Mutex<OwnedSemaphorePermit>>,
 }
 
 impl ReplayStarts {
@@ -190,6 +191,7 @@ impl ReplayStarts {
         &mut self,
         start_idx: OplogIndex,
         parent_start_index: Option<OplogIndex>,
+        buffered_bytes: Weak<std::sync::Mutex<OwnedSemaphorePermit>>,
     ) -> Result<oneshot::Receiver<ResolutionOutcome>, WorkerExecutorError> {
         let position = match self.entries.get(&start_idx) {
             Some(ReplayStart::UnregisteredAhead) => ClaimPosition::AheadOfCursor,
@@ -204,10 +206,22 @@ impl ReplayStarts {
                 terminal: ClaimTerminal::Waiting(PendingClaim {
                     tx,
                     parent_start_index,
+                    buffered_bytes,
                 }),
             },
         );
         Ok(rx)
+    }
+
+    pub fn call_bytes(
+        &self,
+        start: OplogIndex,
+    ) -> Option<crate::durable_host::concurrent::ReplayCallBytes> {
+        if let Some(retained) = self.get_retained(&start) {
+            Some(retained.buffered_bytes.clone())
+        } else {
+            self.waiting(start)?.buffered_bytes.upgrade()
+        }
     }
 
     fn waiting(&self, start_idx: OplogIndex) -> Option<&PendingClaim> {

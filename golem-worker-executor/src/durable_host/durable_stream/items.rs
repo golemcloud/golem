@@ -268,7 +268,9 @@ impl DurableStreamStore {
                 self.oplog.as_ref(),
                 &self.producer,
                 oplog_index,
-                self.oplog.read(&StreamDataRead(()).into(), oplog_index).await?,
+                self.oplog
+                    .read(&StreamDataRead(()).into(), oplog_index)
+                    .await?,
             )
             .await;
         };

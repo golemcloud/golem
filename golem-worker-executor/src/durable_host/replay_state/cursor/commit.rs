@@ -272,7 +272,7 @@ impl CursorTx<'_> {
             // `move_replay_idx`) only when a hint entry is actually skipped past below; the first
             // non-hint entry leaves the cursor untouched, so no speculative position is ever
             // globally observable.
-            let (read_idx, entry) = self.raw_read_next_oplog_entry().await?;
+            let (read_idx, entry, bytes) = self.raw_read_next_oplog_entry().await?;
             match self.should_skip_to(read_idx, &entry).await {
                 Some(skip_to) => {
                     // This hint entry is being permanently consumed, so its commit-only side
@@ -301,12 +301,7 @@ impl CursorTx<'_> {
                     self.move_replay_idx(skip_to).await?;
                 }
                 None => {
-                    // We've found the first non-hint entry; the speculative peek advanced nothing, so
-                    // the cursor and skipped-region state already point just before it. Hand the
-                    // peeked entry back to the prefetch buffer: dropping it would leave the buffer
-                    // head past the cursor, and the next read would discard the whole prefetched
-                    // chunk and fetch it again from the oplog.
-                    self.st.replay_buffer.push_front((read_idx, entry));
+                    self.st.replay_buffer.park(read_idx, entry, bytes);
                     break;
                 }
             }

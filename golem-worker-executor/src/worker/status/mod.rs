@@ -211,7 +211,8 @@ fn update_status_with_new_entries_internal(
     }
 
     let pending_updates = queue.into_open().0;
-    Ok(Some(update_status_with_precomputed_regions(
+    let through = last_known.oplog_idx;
+    let status = update_status_with_precomputed_regions(
         agent_mode,
         last_known,
         new_entries,
@@ -224,7 +225,24 @@ fn update_status_with_new_entries_internal(
             promoted: None,
         },
         pending_updates,
-    )?))
+    )?;
+    Ok((!validate_baseline || !missing_selected_snapshot(&status, through)).then_some(status))
+}
+
+// A later strategy can select a snapshot that had already left the checkpoint's
+// candidate set. Only a fold covering that snapshot can supply its payload.
+fn missing_selected_snapshot(status: &AgentStatusRecord, through: OplogIndex) -> bool {
+    let missing = |index: OplogIndex| {
+        index <= through
+            && !status.deleted_regions.is_in_deleted_region(index)
+            && !status.history.snapshots.contains_key(&index)
+    };
+    status.authoritative_snapshot.as_ref().is_some_and(|snapshot| {
+        matches!(snapshot.kind, AuthoritativeSnapshotKind::SnapshotAssistedAutomatic { .. })
+            && missing(snapshot.index)
+    }) || status.pending_updates.iter().any(|update| {
+        matches!(&update.kind, PendingUpdateKind::SnapshotAssistedAutomatic(selection) if missing(selection.snapshot.index))
+    })
 }
 
 fn baseline_is_invalidated(

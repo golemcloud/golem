@@ -12,10 +12,10 @@ pub use metadata::ReplayRead;
 
 pub(super) use commit::is_auto_skippable_hint;
 pub use facts::{ClaimDelta, ClaimFacts};
+pub use history::{FrameRef, FrameStore, ReplayHistory};
 #[cfg(test)]
 pub use metadata::read_error_tests::{append, open_primary_oplog};
 use retained::host_internal_calls_are_replay_inert;
-pub use history::{FrameRef, FrameStore, ReplayHistory};
 pub(super) use selection::{
     head_owner, is_custom_invocation_start, is_entity_invocation_start, scope_entry_owner,
     start_parent, terminal_kind, terminal_start_index,
@@ -32,13 +32,13 @@ use super::{
     DeletedRegions, DurableInvocationId, EntityAttribution, Future, GuestReadOrder, HashMap,
     HashSet, Hasher, HostFunctionName, InvocationBoundaries, InvocationContextStack,
     InvocationOverlap, LivePublicationOutcome, LogLevel, MetroHash128, MissingStart, Mutex,
-    MutexGuard, Notify, Oplog, OplogEntry, OplogIndex, OplogOps,
-    OplogRegion, OplogScopeProjection, Ordering, OrderingPoints, OwnedAgentId, PublishedPosition,
-    QuotaClass, RecordedBoundary, ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent,
-    ReplayOverlap, ReplayStarts, ReplayState, ReplayStep, ReplayToLiveOutcome,
-    ReplayTransitionPhase, Resolution, RetainedStart, RetainedStartCounts, ScannedRecoveryMetadata,
-    SettledAt, StartClaimAttempt, StreamObservationOwner, StreamObservationPositions, TerminalRead,
-    ToolAttachmentReconstruction, TransactionMarkers, VecDeque, WorkerExecutorError, debug, warn,
+    MutexGuard, Notify, Oplog, OplogEntry, OplogIndex, OplogOps, OplogRegion, OplogScopeProjection,
+    Ordering, OrderingPoints, OwnedAgentId, PublishedPosition, QuotaClass, RecordedBoundary,
+    ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent, ReplayOverlap, ReplayStarts,
+    ReplayState, ReplayStep, ReplayToLiveOutcome, ReplayTransitionPhase, Resolution, RetainedStart,
+    RetainedStartCounts, ScannedRecoveryMetadata, SettledAt, StartClaimAttempt,
+    StreamObservationOwner, StreamObservationPositions, TerminalRead, ToolAttachmentReconstruction,
+    TransactionMarkers, WorkerExecutorError, debug, warn,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use super::{CardId, StoredCard};
@@ -91,15 +91,16 @@ pub(super) struct RetainedClaims<'a> {
     notify_progress: &'a mut bool,
 }
 
-/// What a cursor read does with an unclaimed durable-call `Start` its predicate did not accept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnclaimedStarts {
+/// What a cursor read does with an unclaimed durable-call `Start`.
+enum UnclaimedStarts<'a> {
     /// Commit past the `Start` and retain it for its owner's claim (positional consumers, terminal
     /// drains, tail waits: readers that must not park on another operation's record).
     Retain,
     /// Leave the `Start` at the head and return `None` (a claim's head fast path: the head is
     /// simply not this claim's `Start`).
     Leave,
+    /// Like `Leave`, but reserve a matching call before committing its Start.
+    Claim(&'a mut Option<crate::durable_host::concurrent::ReplayCallBytes>),
 }
 
 /// The invocation-boundary rules a cursor read applies.

@@ -266,11 +266,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 self.oplog.clone(),
                 self.owned_agent_id.clone(),
                 self.initial_worker_metadata.fingerprint,
-                    self.deps
-                        .config()
-                        .limits
-                        .live_stream_event_broadcast_capacity
-                        .get(),
+                self.deps
+                    .config()
+                    .limits
+                    .live_stream_event_broadcast_capacity
+                    .get(),
                 self.durable_stream_commit(),
             )
             .await

@@ -31,6 +31,7 @@ use crate::services::oplog::{
     OrderedOplogStart, PendingUpload, RawDurableStreamSessionStatus, UnreadableOplog,
     checked_range_end, exact_from_source,
 };
+use crate::services::worker_fork::lineage::StreamForkLineage;
 use async_trait::async_trait;
 use futures::FutureExt;
 use golem_common::base_model::component::ComponentRevision;
@@ -1902,7 +1903,26 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     live.append_session_record(None, replacement.clone())
         .await
         .unwrap();
+    let StreamSessionRecord::ConsumerItemValue(item) = &mut replacement else {
+        unreachable!()
+    };
+    item.observation = StreamConsumerObservation::Guest {
+        parent_start_index: Some(OplogIndex::from_u64(43)),
+        invocation: None,
+    };
+    live.append_session_record(None, replacement.clone())
+        .await
+        .unwrap();
     let horizon = oplog.current_oplog_index().await;
+    let (_, last_reobservations) = StreamForkLineage::load_for_stream_fold(
+        oplog.as_ref(),
+        &OwnedAgentId::new(owner.environment_id, &owner.agent_id),
+        horizon,
+    )
+    .await
+    .unwrap();
+    assert_eq!(last_reobservations.len(), 1);
+    assert_eq!(last_reobservations[&original_index], horizon);
     let mut mismatch = replacement.clone();
     let StreamSessionRecord::ConsumerItemValue(item) = &mut mismatch else {
         unreachable!()

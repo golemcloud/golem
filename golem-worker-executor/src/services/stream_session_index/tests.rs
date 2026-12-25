@@ -28,9 +28,12 @@ use crate::storage::keyvalue::fault_injecting::{
 use golem_common::base_model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionCancelRequestedRecord,
 };
-use golem_common::model::RetryConfig;
 use golem_common::model::account::AccountId;
+use golem_common::model::caller::Caller;
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::TraceId;
+use golem_common::model::{AgentInvocationPayload, RetryConfig};
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use test_r::test;
 
@@ -120,6 +123,49 @@ async fn add_create_entry(fixture: &Fixture, oplog: &Arc<dyn Oplog>) {
 fn unanswered_read(error: &SessionError, id: &OwnedAgentId) -> bool {
     matches!(error, SessionError::Unreadable(unreadable)
         if unreadable.agent_id == id.agent_id && unreadable.is_transient())
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_manual_update_has_no_pending_stream_request() {
+    let fixture = fixture("index-manual-update").await;
+    let oplog = open_oplog(&fixture).await;
+    add_create_entry(&fixture, &oplog).await;
+    let storage_key = InvocationId::new();
+    let (operation, payload) = AgentInvocationPayload::ManualUpdate {
+        target_revision: ComponentRevision::new(2).unwrap(),
+        requester: Caller::anonymous(),
+    }
+    .into_stored();
+    let admission = oplog
+        .add(OplogEntry::pending_agent_invocation(
+            None,
+            storage_key,
+            Box::new(operation),
+            OplogPayload::Inline(Box::new(payload)),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+            false,
+        ))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let pending = fixture
+        .index
+        .lookup_pending(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            admission,
+            &storage_key,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(pending, None);
 }
 
 #[test]

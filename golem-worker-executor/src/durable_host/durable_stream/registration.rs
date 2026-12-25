@@ -836,6 +836,9 @@ impl DurableStreamStore {
         )>,
     ) -> Result<ReturnedValue, StreamStoreError> {
         let index = recorded.index;
+        self.oplog
+            .retention()
+            .check_agent_from(&self.producer, index)?;
         let evidence = Arc::unwrap_or_clone(
             recorded
                 .evidence

@@ -32,13 +32,20 @@ impl ClaimDelta {
         }
     }
 
-    pub fn record(&mut self, index: OplogIndex, entry: &OplogEntry, deleted: bool) {
+    pub fn record(
+        &mut self,
+        index: OplogIndex,
+        entry: &OplogEntry,
+        deleted: bool,
+        history: &mut ReplayHistory,
+    ) -> Result<(), WorkerExecutorError> {
         if deleted {
             self.record_deleted_start(index, entry);
             if let Some(event) = commit::wallet_event(entry) {
+                history.charge_evidence(index, entry)?;
                 self.wallet.insert(index, event);
             }
-            return;
+            return Ok(());
         }
         let start = matches!(entry, OplogEntry::Start { .. });
         if let Some(identity) = RecordedStart::of(entry) {
@@ -75,6 +82,7 @@ impl ClaimDelta {
                 },
             );
         }
+        Ok(())
     }
 }
 

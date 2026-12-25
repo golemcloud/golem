@@ -1,6 +1,7 @@
 use super::super::ResolutionOutcome;
 use super::super::owners::LiveEndWait;
 use super::*;
+use crate::durable_host::concurrent::ReplayCallBytes;
 use tokio::sync::oneshot;
 
 /// Whether replay parks the outer call without reconstructing its host-internal observations:
@@ -116,10 +117,10 @@ impl CursorTx<'_> {
         idx: OplogIndex,
         entry: &OplogEntry,
     ) -> Result<(), WorkerExecutorError> {
-        let buffered_bytes = self
-            .cursor
-            .history
-            .reserve_call(idx, &self.st.skipped_regions)?;
+        let buffered_bytes =
+            self.cursor
+                .history
+                .reserve_call(idx, &self.st.skipped_regions, None)?;
         if matches!(
             entry,
             OplogEntry::Start {
@@ -342,7 +343,12 @@ impl RetainedClaims<'_> {
             // An inert ancestor adopts descendants through either ownership edge. It
             // cannot publish their events while the cursor is still appending hints.
             if let Some(suspended) = self.st.suspended_retention
-                && (idx == suspended || self.st.starts.retained_descendants(idx).contains(&suspended))
+                && (idx == suspended
+                    || self
+                        .st
+                        .starts
+                        .retained_descendants(idx)
+                        .contains(&suspended))
             {
                 return Ok(None);
             }
@@ -374,9 +380,12 @@ impl RetainedClaims<'_> {
                         .with_buffered_bytes(retained.buffered_bytes)
                 }
                 None => {
-                    drop(retained.buffered_bytes);
-                    self.register_claimed_start(idx, start_parent(&retained.entry))
-                        .await?
+                    self.register_claimed_start(
+                        idx,
+                        start_parent(&retained.entry),
+                        retained.buffered_bytes,
+                    )
+                    .await?
                 }
             };
             return Ok(Some((handle, Box::new(retained.entry))));
@@ -488,9 +497,10 @@ impl CursorTx<'_> {
         &mut self,
         start_idx: OplogIndex,
         parent_start_index: Option<OplogIndex>,
+        buffered_bytes: ReplayCallBytes,
     ) -> Result<ReplayCallHandle, WorkerExecutorError> {
         self.retained_claims()
-            .register_claimed_start(start_idx, parent_start_index)
+            .register_claimed_start(start_idx, parent_start_index, buffered_bytes)
             .await
     }
 }
@@ -500,6 +510,7 @@ impl RetainedClaims<'_> {
         &mut self,
         start_idx: OplogIndex,
         parent_start_index: Option<OplogIndex>,
+        buffered_bytes: ReplayCallBytes,
     ) -> Result<ReplayCallHandle, WorkerExecutorError> {
         let prefetched = if let Some(marker) = self.completion_marker(start_idx) {
             let marker_idx = marker.index();
@@ -527,11 +538,11 @@ impl RetainedClaims<'_> {
             None
         };
 
-        let buffered_bytes = self
-            .cursor
-            .history
-            .reserve_call(start_idx, &self.st.skipped_regions)?;
-        let receiver = self.st.starts.register(start_idx, parent_start_index)?;
+        let receiver = self.st.starts.register(
+            start_idx,
+            parent_start_index,
+            Arc::downgrade(&buffered_bytes),
+        )?;
         if let Some((terminal, marker)) = prefetched {
             *self.prefetch = Some(Prefetch {
                 start_idx,

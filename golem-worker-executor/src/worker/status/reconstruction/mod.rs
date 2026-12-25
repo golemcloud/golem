@@ -607,7 +607,7 @@ where
             pending_updates,
         )?;
     }
-    Ok(Some(baseline))
+    Ok((!missing_selected_snapshot(&baseline, start.previous())).then_some(baseline))
 }
 
 pub(crate) async fn hydrate_stream_session_payloads<T>(

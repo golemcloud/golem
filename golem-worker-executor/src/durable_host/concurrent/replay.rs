@@ -308,12 +308,15 @@ pub type RetainedReplayResolution = futures::future::Shared<
     futures::future::BoxFuture<'static, Result<ResolutionOutcome, WorkerExecutorError>>,
 >;
 
+/// The cursor can extend a pending receiver's reservation when its End becomes visible.
+pub type ReplayCallBytes = Arc<Mutex<tokio::sync::OwnedSemaphorePermit>>;
+
 #[derive(Debug)]
 pub enum ReplayCallResolution {
     Cursor {
         receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
         historical_reconstruction: Option<HistoricalReconstruction>,
-        buffered_bytes: Option<tokio::sync::OwnedSemaphorePermit>,
+        buffered_bytes: Option<ReplayCallBytes>,
     },
     Retained(RetainedReplayResolution),
 }
@@ -333,7 +336,7 @@ impl ReplayCallHandle {
         }
     }
 
-    pub fn with_buffered_bytes(mut self, charge: tokio::sync::OwnedSemaphorePermit) -> Self {
+    pub fn with_buffered_bytes(mut self, charge: ReplayCallBytes) -> Self {
         let ReplayCallResolution::Cursor { buffered_bytes, .. } = &mut self.resolution else {
             unreachable!("only a newly registered cursor claim reserves bytes")
         };

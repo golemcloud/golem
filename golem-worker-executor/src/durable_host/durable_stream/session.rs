@@ -355,7 +355,9 @@ impl DurableStreamStore {
         metadata: &mut SessionControlMetadata,
     ) -> Result<(), SessionError> {
         let tail = self.oplog.stream_tail().await;
-        if (!metadata.is_loaded() || metadata.covered_through() < tail.committed)
+        if (!metadata.is_loaded()
+            || (self.control_metadata_provider.get().is_some()
+                && metadata.covered_through() < tail.committed))
             && let Some(persisted) = self.persisted_control_metadata(session_key).await?
             && persisted.covered_through() >= metadata.covered_through()
         {

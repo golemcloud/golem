@@ -1,4 +1,5 @@
 use super::{DeletedRegions, OplogEntry, OplogIndex, ReplayCursor, WorkerExecutorError};
+use crate::durable_host::concurrent::ReplayCallBytes;
 use crate::services::agent_filesystem::ReplayScratch;
 use golem_common::serialization::{SERIALIZATION_VERSION_V3, deserialize};
 use std::collections::BTreeMap;
@@ -24,6 +25,8 @@ static FILES: Semaphore = Semaphore::const_new(768);
 static IO: Semaphore = Semaphore::const_new(16);
 static WORK: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
 static ACTIVE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
+// A full call pool must still allow the cursor to drain its terminals.
+static HEADS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
 
 fn failure(reason: impl std::fmt::Display) -> WorkerExecutorError {
     WorkerExecutorError::recovery_required(format!("replay history: {reason}"))
@@ -213,6 +216,7 @@ pub struct FrameStore {
     resident: Arc<Semaphore>,
     disk: Arc<Semaphore>,
     directory: Arc<Semaphore>,
+    evidence: Arc<Semaphore>,
     tail: Arc<Mutex<Weak<Mutex<SpillFile>>>>,
     cache: PageCache,
 }
@@ -224,6 +228,7 @@ impl FrameStore {
             resident: Arc::new(Semaphore::new(RESIDENT)),
             disk: Arc::new(Semaphore::new(SCRATCH / 4096)),
             directory: Arc::new(Semaphore::new(RECORDS)),
+            evidence: Arc::new(Semaphore::new(MAX_RECORD)),
             tail: Default::default(),
             cache: Default::default(),
         }
@@ -348,6 +353,7 @@ pub enum TerminalKind {
 
 #[derive(Debug, Default)]
 struct Directory {
+    evidence: BTreeMap<OplogIndex, (Option<Charge>, Option<Charge>)>,
     positional: BTreeMap<OplogIndex, Record>,
     records: BTreeMap<OplogIndex, Record>,
     // Keep duplicates in physical order. A cancellation without a partial result is inert.
@@ -377,6 +383,54 @@ impl ReplayHistory {
 
     pub fn frame(&self, index: OplogIndex) -> Result<FrameRef, WorkerExecutorError> {
         self.record(index).map(FrameRef)
+    }
+
+    // Skipped identities and wallet events can outlive the source batch without a
+    // backing record. A custom name lives in both the identity and position indexes.
+    pub fn charge_evidence(
+        &mut self,
+        index: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<(), WorkerExecutorError> {
+        let bytes = match entry {
+            OplogEntry::Start {
+                function_name: super::HostFunctionName::Custom(name),
+                ..
+            } => name.len().saturating_mul(2),
+            OplogEntry::Start { .. } => 0,
+            _ => desert_rust::serialized_size(entry).map_err(failure)?,
+        };
+        self.charge_metadata(index, bytes)
+    }
+
+    pub fn charge_metadata(
+        &mut self,
+        index: OplogIndex,
+        bytes: usize,
+    ) -> Result<(), WorkerExecutorError> {
+        let directory = self.directory.get_mut().unwrap();
+        let slot = if directory.records.contains_key(&index)
+            || directory.positional.contains_key(&index)
+        {
+            None
+        } else {
+            Some(Charge::new(
+                &self.store.directory,
+                &DIRECTORY,
+                1,
+                "record slots",
+            )?)
+        };
+        if bytes > MAX_RECORD {
+            return Err(failure("oversized replay evidence"));
+        }
+        let charge = (bytes != 0)
+            .then(|| Charge::new(&self.store.evidence, &ACTIVE, bytes, "evidence bytes"))
+            .transpose()?;
+        if slot.is_some() || charge.is_some() {
+            directory.evidence.insert(index, (slot, charge));
+        }
+        Ok(())
     }
 
     pub async fn ingest(
@@ -486,13 +540,33 @@ impl ReplayHistory {
         current.positional.extend(suffix.positional);
         current.records.extend(suffix.records);
         current.terminals.extend(suffix.terminals);
+        current.evidence.extend(suffix.evidence);
     }
 
-    pub fn truncate(&self, target: OplogIndex) {
+    pub fn truncate(&self, target: OplogIndex, state: &super::CursorState) {
         let mut current = self.directory.write().unwrap();
+        // Only retained and waiting calls expose their charge. A terminal already
+        // sent to a receiver must remain charged even when the target moves back.
+        let mut previous = None;
+        for &(start, end) in current.terminals.keys() {
+            if previous == Some(start) || state.skipped_regions.is_in_deleted_region(end) {
+                continue;
+            }
+            previous = Some(start);
+            if end > target
+                && let Some(bytes) = state.starts.call_bytes(start)
+            {
+                let mut bytes = bytes.lock().unwrap();
+                let extra = bytes
+                    .num_permits()
+                    .saturating_sub(current.records[&start].range.len());
+                drop(bytes.split(extra));
+            }
+        }
         current.positional.retain(|idx, _| *idx <= target);
         current.records.retain(|idx, _| *idx <= target);
         current.terminals.retain(|(_, idx), _| *idx <= target);
+        current.evidence.retain(|idx, _| *idx <= target);
     }
 
     // Frames captured during ingestion carry independent pins. Other positional entries
@@ -558,18 +632,79 @@ impl ReplayHistory {
         Ok(matches!(entry, OplogEntry::StreamSession { .. }).then_some(entry))
     }
 
+    pub async fn candidate(
+        &self,
+        index: OplogIndex,
+    ) -> Result<(Box<OplogEntry>, OwnedSemaphorePermit), WorkerExecutorError> {
+        let record = self.record(index)?;
+        let bytes = reserve(&ACTIVE, record.range.len(), "candidate Start bytes")?;
+        match record.load().await? {
+            entry @ OplogEntry::Start { .. } => Ok((Box::new(entry), bytes)),
+            _ => Err(failure(format!("expected Start at {index}"))),
+        }
+    }
+
     /// Retained Starts and registered receivers can outlive both the positional read
     /// and its decode reservation. Account for their inline data until consumption.
     pub fn reserve_call(
         &self,
         start: OplogIndex,
         skipped: &DeletedRegions,
-    ) -> Result<OwnedSemaphorePermit, WorkerExecutorError> {
+        candidate: Option<OwnedSemaphorePermit>,
+    ) -> Result<ReplayCallBytes, WorkerExecutorError> {
         let mut size = self.record(start)?.range.len();
         if let Some((terminal, _)) = self.first_terminal(start, skipped) {
             size += self.record(terminal)?.range.len();
         }
-        reserve(&ACTIVE, size, "outstanding replay call bytes")
+        let charge = if let Some(mut bytes) = candidate {
+            let extra = size
+                .checked_sub(bytes.num_permits())
+                .ok_or_else(|| failure("candidate Start changed during load"))?;
+            if extra != 0 {
+                bytes.merge(reserve(&ACTIVE, extra, "replay terminal bytes")?);
+            }
+            bytes
+        } else {
+            reserve(&ACTIVE, size, "outstanding replay call bytes")?
+        };
+        Ok(Arc::new(Mutex::new(charge)))
+    }
+
+    /// Reserve only newly exposed terminals. Do not change published reservations until
+    /// every growth check has succeeded. The suffix directory is private to this builder.
+    pub fn reserve_growth(
+        &self,
+        prefix: &ReplayHistory,
+        state: &super::CursorState,
+    ) -> Result<Vec<(ReplayCallBytes, OwnedSemaphorePermit)>, WorkerExecutorError> {
+        let suffix = self.directory.read().unwrap();
+        let mut charges = Vec::new();
+        let mut previous = None;
+        for &(start, end) in suffix.terminals.keys() {
+            if previous == Some(start) || state.skipped_regions.is_in_deleted_region(end) {
+                continue;
+            }
+            previous = Some(start);
+            let Some(bytes) = state.starts.call_bytes(start) else {
+                continue;
+            };
+            if prefix
+                .first_terminal(start, &state.skipped_regions)
+                .is_some()
+            {
+                continue;
+            }
+            let start_record = prefix
+                .find(start)
+                .or_else(|| suffix.records.get(&start).cloned())
+                .ok_or_else(|| failure(format!("missing buffered Start at {start}")))?;
+            let required = start_record.range.len() + suffix.records[&end].range.len();
+            let extra = required.saturating_sub(bytes.lock().unwrap().num_permits());
+            if extra != 0 {
+                charges.push((bytes, reserve(&ACTIVE, extra, "new replay terminal bytes")?));
+            }
+        }
+        Ok(charges)
     }
 
     pub fn first_terminal(
@@ -634,8 +769,9 @@ impl Head {
         matches!(self.0.block.storage, Storage::Disk(_))
     }
 
-    pub async fn load(&self) -> Result<OplogEntry, WorkerExecutorError> {
-        self.0.load().await
+    pub async fn load(&self) -> Result<(OplogEntry, OwnedSemaphorePermit), WorkerExecutorError> {
+        let bytes = reserve(&HEADS, self.0.range.len(), "positional replay bytes")?;
+        Ok((self.0.load().await?, bytes))
     }
 
     pub fn current(&self, cursor: &ReplayCursor, index: OplogIndex) -> bool {
@@ -666,13 +802,95 @@ mod tests {
 
     fn frame(size: usize) -> OplogEntry {
         OplogEntry::HostStreamFrame {
-            timestamp: Timestamp::now_utc(),
+            timestamp: Timestamp::from(123456789u64),
             parent_start_index: OplogIndex::INITIAL,
             kind: HostStreamKind::P3HttpRequestBody,
             payload: OplogPayload::SerializedInline {
                 bytes: vec![37; size],
                 cached: None,
             },
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn parked_head_and_scan_candidates_own_distinct_reservations() {
+        let (replay, _) = pending_spill_fixture(None).await;
+        let start = OplogIndex::from_u64(2);
+        let history = &replay.cursor.history;
+        let size = history.record(start).unwrap().range.len();
+        let (_, first) = history.candidate(start).await.unwrap();
+        let (_, second) = history.candidate(start).await.unwrap();
+        assert_eq!(first.num_permits(), size);
+        assert_eq!(second.num_permits(), size);
+        let state = replay.cursor.state.lock().await;
+        let ((index, _), bytes) = state.replay_buffer.head.as_deref().unwrap();
+        assert_eq!(*index, start);
+        assert_eq!(bytes.num_permits(), size);
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn terminal_growth_charges_the_same_reservation_before_or_after_retained_claim() {
+        for claim_first in [false, true] {
+            let (replay, _) = pending_spill_fixture(None).await;
+            let start = OplogIndex::from_u64(2);
+            let end = OplogIndex::from_u64(4);
+            let history = &replay.cursor.history;
+            let size = history.record(start).unwrap().range.len();
+            replay
+                .try_get_oplog_entry(|entry| matches!(entry, OplogEntry::RemoveRetryPolicy { .. }))
+                .await
+                .unwrap()
+                .unwrap();
+            let charge = replay
+                .cursor
+                .state
+                .lock()
+                .await
+                .starts
+                .call_bytes(start)
+                .unwrap();
+            assert_eq!(charge.lock().unwrap().num_permits(), size);
+            if !claim_first {
+                replay.set_replay_target(end).await.unwrap();
+            }
+            let handle = replay
+                .claim_concurrent_start(
+                    &HostFunctionName::MonotonicClockNow,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .await
+                .unwrap();
+            if claim_first {
+                replay.set_replay_target(end).await.unwrap();
+            }
+            let current = replay
+                .cursor
+                .state
+                .lock()
+                .await
+                .starts
+                .call_bytes(start)
+                .unwrap();
+            assert!(Arc::ptr_eq(&charge, &current));
+            assert_eq!(
+                charge.lock().unwrap().num_permits(),
+                size + history.record(end).unwrap().range.len()
+            );
+            replay
+                .set_replay_target(OplogIndex::from_u64(3))
+                .await
+                .unwrap();
+            assert_eq!(charge.lock().unwrap().num_permits(), size);
+            replay.set_replay_target(end).await.unwrap();
+            assert_eq!(
+                charge.lock().unwrap().num_permits(),
+                size + history.record(end).unwrap().range.len()
+            );
+            drop(current);
+            drop(handle);
+            assert_eq!(Arc::strong_count(&charge), 1);
         }
     }
 
@@ -757,7 +975,7 @@ mod tests {
                 None,
                 |_, _| (),
                 async |tx| {
-                    tx.claim_start(&claim).await?;
+                    tx.claim_start(&claim, &mut None).await?;
                     Ok(())
                 },
             ));
@@ -793,6 +1011,55 @@ mod tests {
             ));
             assert_eq!(replay.last_replayed_index(), OplogIndex::from_u64(2));
         }
+    }
+
+    #[test]
+    async fn skipped_evidence_shares_the_directory_budget_and_releases_it_on_failed_staging() {
+        use super::super::{
+            OplogRegion, ReplayState, ToolAttachmentReconstruction, append, open_primary_oplog,
+        };
+        use crate::durable_host::replay_state::tests::start_named;
+        use golem_common::model::oplog::attachment::{
+            ToolAttachmentControl, ToolAttachmentId, ToolAttachmentSlot,
+        };
+
+        let (owner, oplog) = open_primary_oplog("skipped-start-budget").await;
+        let start = start_named(HostFunctionName::Custom("skipped".into()));
+        let mut entries = vec![start; 4];
+        entries.push(OplogEntry::ToolAttachmentControl {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            attachment: ToolAttachmentId {
+                creation_start: OplogIndex::INITIAL,
+                slot: ToolAttachmentSlot::Stdout,
+            },
+            transition: ToolAttachmentControl::ReaderDiscarded,
+        });
+        append(&oplog, entries).await;
+        let end = OplogIndex::from_u64(5);
+        let skipped = DeletedRegions::from_regions([OplogRegion::from_index_range(
+            OplogIndex::INITIAL..=end,
+        )]);
+        let store = FrameStore::memory_only();
+        let _pressure = reserve(&store.directory, RECORDS - 4, "slots").unwrap();
+        let result = ReplayState::scan_completion_markers(
+            store.clone(),
+            None,
+            &oplog,
+            &owner.agent_id,
+            OplogIndex::INITIAL,
+            end,
+            end,
+            &skipped,
+            &mut ToolAttachmentReconstruction::default(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(WorkerExecutorError::RecoveryRequired { details, .. }) if details.contains("record slots"))
+        );
+        assert_eq!(store.directory.available_permits(), 4);
+        assert_eq!(store.evidence.available_permits(), MAX_RECORD);
     }
 
     #[test]

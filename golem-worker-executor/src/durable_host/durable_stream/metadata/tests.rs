@@ -20,6 +20,7 @@ use crate::read_only_lock;
 use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::oplog::retention::test_oplog::{at, dated_entry, expired, retained_handle};
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{
     CompressedOplogArchiveService, MultiLayerOplog, MultiLayerOplogService, OplogService,
@@ -760,6 +761,70 @@ async fn remote_result_replay_downloads_the_payload_without_retaining_a_decoded_
     assert_eq!(fixture.indexed.reads(), reads + 1);
     assert_eq!(fixture.blobs.reads(), downloads + 2);
     assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+}
+
+#[test]
+#[timeout("60s")]
+async fn cached_result_replay_checks_retention_before_downloading() {
+    let mut fixture = Fixture::new().await;
+    let session = fixture.identity.invocation.clone();
+    let register = async |producer: Arc<DurableStreamStore>| {
+        producer
+            .register_result_streams(None, session.clone(), vec![17; 256], vec![], None)
+            .await
+    };
+    let result = register(fixture.producer().await).await.unwrap();
+    let start = result.oplog_index.next().as_u64();
+    fixture.oplog.add(dated_entry(start)).await.unwrap();
+    fixture.persist().await;
+    let agent = fixture.identity.agent_id;
+    fixture.oplog = retained_handle(fixture.oplog.clone(), agent, at(start));
+
+    let replay = register(fixture.producer().await).await;
+
+    assert_eq!(
+        replay,
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &agent,
+            expired(start),
+        )))
+    );
+    assert_eq!(fixture.blobs.reads(), 0);
+    assert_eq!(
+        fixture.oplog.current_oplog_index().await,
+        result.oplog_index.next()
+    );
+}
+
+#[test]
+#[timeout("60s")]
+async fn deletion_refuses_an_incomplete_physical_dependency_history() {
+    let fixture = Fixture::new().await;
+    let agent = fixture.identity.agent_id;
+    let owner = OwnedAgentId::new(fixture.identity.environment_id, &agent);
+    let fingerprint = fixture.identity.fingerprint;
+    fixture.oplog.add(dated_entry(2)).await.unwrap();
+    fixture.oplog.add(dated_entry(3)).await.unwrap();
+    fixture.persist().await;
+    let oplog = retained_handle(fixture.oplog.clone(), agent, at(3));
+
+    let deletion = DurableStreamStore::load_for_deletion(
+        oplog.clone(),
+        owner,
+        fingerprint,
+        DEFAULT_LIVE_JOIN_BUFFER_SIZE,
+        DurableStreamStore::always_commit(oplog),
+    )
+    .await;
+
+    assert_eq!(
+        deletion.err(),
+        Some(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &agent,
+            expired(3),
+        )))
+    );
+    assert_eq!(fixture.indexed.reads(), 0);
 }
 
 #[test]

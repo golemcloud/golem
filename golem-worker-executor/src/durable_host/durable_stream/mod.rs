@@ -887,36 +887,63 @@ pub struct DurableStreamStore {
 #[derive(Default)]
 pub struct ConsumerDependencies {
     deleting: bool,
-    slots: HashMap<(EnvironmentId, AgentId, AttachmentId, StreamId), (StreamAttachmentKey, StreamSessionMappingRecord)>,
+    slots: HashMap<
+        (EnvironmentId, AgentId, AttachmentId, StreamId),
+        (StreamAttachmentKey, StreamSessionMappingRecord),
+    >,
 }
 
 impl ConsumerDependencies {
-    fn record(&mut self, owner: &OwnedAgentId, fingerprint: AgentFingerprint, record: &StreamSessionRecord) -> Result<(), StreamStoreError> {
+    fn record(
+        &mut self,
+        owner: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        record: &StreamSessionRecord,
+    ) -> Result<(), StreamStoreError> {
         if !record.has_supported_format() {
-            return Err(StreamStoreError::CorruptHistory("unsupported or malformed durable Stream Session record version".into()));
+            return Err(StreamStoreError::CorruptHistory(
+                "unsupported or malformed durable Stream Session record version".into(),
+            ));
         }
         let (key, mapping) = match record {
             StreamSessionRecord::ConsumerDeleting(record) => {
                 self.deleting |= record.consumer_environment_id == owner.environment_id
-                    && record.consumer == owner.agent_id && record.consumer_fingerprint == fingerprint;
+                    && record.consumer == owner.agent_id
+                    && record.consumer_fingerprint == fingerprint;
                 return Ok(());
             }
             StreamSessionRecord::TopologyPrepared(record) => (&record.attachment, &record.mapping),
             StreamSessionRecord::TopologyActivated(record) => (&record.attachment, &record.mapping),
             _ => return Ok(()),
         };
-        if key.consumer_environment_id == owner.environment_id && key.consumer == owner.agent_id && key.expected_consumer_fingerprint == fingerprint {
-            let slot = (key.producer_environment_id, key.producer, key.attachment_id, key.stream_id);
-            if self.slots.get(&slot).is_none_or(|(old, _)| old.epoch <= key.epoch) {
+        if key.consumer_environment_id == owner.environment_id
+            && key.consumer == owner.agent_id
+            && key.expected_consumer_fingerprint == fingerprint
+        {
+            let slot = (
+                key.producer_environment_id,
+                key.producer,
+                key.attachment_id,
+                key.stream_id,
+            );
+            if self
+                .slots
+                .get(&slot)
+                .is_none_or(|(old, _)| old.epoch <= key.epoch)
+            {
                 self.slots.insert(slot, (key.clone(), mapping.clone()));
             }
         }
         Ok(())
     }
 
-    pub fn deleting(&self) -> bool { self.deleting }
+    pub fn deleting(&self) -> bool {
+        self.deleting
+    }
 
-    pub fn into_dependencies(self) -> impl ExactSizeIterator<Item = (StreamAttachmentKey, StreamSessionMappingRecord)> {
+    pub fn into_dependencies(
+        self,
+    ) -> impl ExactSizeIterator<Item = (StreamAttachmentKey, StreamSessionMappingRecord)> {
         self.slots.into_values()
     }
 }
@@ -930,13 +957,31 @@ enum FoldPurpose<'a> {
 
 impl DurableStreamStore {
     pub async fn load_for_deletion(
-        oplog: Arc<dyn Oplog>, owner: OwnedAgentId, fingerprint: AgentFingerprint,
-        capacity: usize, commit: DurableStreamCommit,
+        oplog: Arc<dyn Oplog>,
+        owner: OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        capacity: usize,
+        commit: DurableStreamCommit,
     ) -> Result<(Arc<Self>, ConsumerDependencies), StreamStoreError> {
         let mut dependencies = ConsumerDependencies::default();
-        let index = Self::read_complete_index(oplog.as_ref(), owner.environment_id, &owner.agent_id, fingerprint,
-            oplog.current_oplog_index().await, FoldPurpose::Deletion(&mut dependencies)).await?;
-        let store = Self::from_index(oplog, owner.environment_id, owner.agent_id, fingerprint, capacity, commit, index)?;
+        let index = Self::read_complete_index(
+            oplog.as_ref(),
+            owner.environment_id,
+            &owner.agent_id,
+            fingerprint,
+            oplog.current_oplog_index().await,
+            FoldPurpose::Deletion(&mut dependencies),
+        )
+        .await?;
+        let store = Self::from_index(
+            oplog,
+            owner.environment_id,
+            owner.agent_id,
+            fingerprint,
+            capacity,
+            commit,
+            index,
+        )?;
         Ok((store, dependencies))
     }
 
@@ -1120,11 +1165,13 @@ impl DurableStreamStore {
         mut purpose: FoldPurpose<'_>,
     ) -> Result<ProducerStreamIndex, StreamStoreError> {
         let owner = OwnedAgentId::new(environment_id, producer);
-        let lineage =
-            StreamForkLineage::load_at_horizon(oplog, &owner, producer_fingerprint, current_index)
-                .await
-                .map_err(StreamStoreError::from)?;
         let retention = oplog.retention();
+        if matches!(purpose, FoldPurpose::Deletion(_)) {
+            // No baseline accounts for dependencies in an expired physical prefix.
+            retention.check_agent_from(producer, OplogIndex::INITIAL)?;
+        }
+        let (lineage, mut last_reobservations) =
+            StreamForkLineage::load_for_stream_fold(oplog, &owner, current_index).await?;
         let mut index = ProducerStreamIndex::retained_by(*producer, retention);
         let remaining_inline_result_bytes = match purpose {
             #[cfg(test)]
@@ -1136,18 +1183,23 @@ impl DurableStreamStore {
         let mut session_records = HashMap::new();
         let mut covered = OplogIndex::NONE;
         while let Some(chunk) = retention.chunk(covered.next(), current_index, 1024) {
-            let entries = oplog.read_exact(&StreamFoldRead(()).into(), chunk.start, chunk.count).await?;
+            let entries = oplog
+                .read_exact(&StreamFoldRead(()).into(), chunk.start, chunk.count)
+                .await?;
             for (oplog_index, entry) in entries {
                 covered = oplog_index;
-                if let OplogEntry::StreamSession { record, .. } = &entry {
-                    session_records.insert(oplog_index, record.reference());
+                if let Some(last) = last_reobservations.remove(&oplog_index)
+                    && let OplogEntry::StreamSession { record, .. } = &entry
+                {
+                    session_records.insert(oplog_index, (last, record.reference()));
                 }
                 if lineage.deleted_regions().is_in_deleted_region(oplog_index) {
                     // A reverted attempt can still own a dependency on a remote producer.
                     if let FoldPurpose::Deletion(dependencies) = &mut purpose
                         && let OplogEntry::StreamSession { record, .. } = entry
                     {
-                        let record = download_history_record(oplog, producer, oplog_index, record).await?;
+                        let record =
+                            download_history_record(oplog, producer, oplog_index, record).await?;
                         dependencies.record(&owner, producer_fingerprint, &record)?;
                     }
                     continue;
@@ -1294,14 +1346,21 @@ impl DurableStreamStore {
                         }
                         if let Some(original_index) = record.reobserves() {
                             retention.check_agent_from(producer, original_index)?;
-                            let original = session_records.get(&original_index).filter(|_| original_index < oplog_index).ok_or_else(|| StreamStoreError::CorruptHistory("consumer re-observation does not reference an earlier session record".into()))?;
-                            let original = download_history_record(
-                                oplog,
-                                producer,
-                                original_index,
-                                original.clone(),
-                            )
-                            .await?;
+                            let (last, original) = session_records
+                                .get(&original_index)
+                                .filter(|_| original_index < oplog_index)
+                                .ok_or_else(|| {
+                                    StreamStoreError::CorruptHistory(
+                                        "consumer re-observation does not reference an earlier session record".into(),
+                                    )
+                                })?;
+                            let original = original.clone();
+                            if *last == oplog_index {
+                                session_records.remove(&original_index);
+                            }
+                            let original =
+                                download_history_record(oplog, producer, original_index, original)
+                                    .await?;
                             if !record.has_supported_format()
                                 || !record.matches_reobserved(&original)
                             {

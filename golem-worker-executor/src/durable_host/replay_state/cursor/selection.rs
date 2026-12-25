@@ -724,16 +724,12 @@ impl CursorTx<'_> {
         // ahead (indexed lookup below) or missing, and both are classified against the unchanged
         // cursor. A claim that must not consume its `Start` at the head only drains, and claims
         // through the index below.
-        let head_match = if consume_at_head {
-            self.try_get_oplog_entry_leaving_unclaimed_starts(&matches_identity)
-                .await?
-        } else {
-            self.try_get_oplog_entry_leaving_unclaimed_starts(|_| false)
-                .await?
-        };
-        if let Some((start_idx, entry)) = head_match {
+        let head_match = self
+            .claim_matching_head(|entry| consume_at_head && matches_identity(entry))
+            .await?;
+        if let Some((start_idx, entry, bytes)) = head_match {
             let handle = self
-                .register_claimed_start(start_idx, start_parent(&entry))
+                .register_claimed_start(start_idx, start_parent(&entry), bytes)
                 .await?;
             return Ok(StartClaimAttempt::Claimed(handle, Box::new(entry)));
         }
@@ -770,11 +766,15 @@ impl CursorTx<'_> {
         else {
             return Ok(StartClaimAttempt::Load(index, revision));
         };
-        let entry = selected.entry?;
+        let (entry, candidate) = selected.entry?;
+        let bytes =
+            self.cursor
+                .history
+                .reserve_call(index, &self.st.skipped_regions, Some(candidate))?;
         self.st.starts.claim_ahead(index)?;
         self.st.facts.spend(index);
         let handle = self
-            .register_claimed_start(index, start_parent(&entry))
+            .register_claimed_start(index, start_parent(&entry), bytes)
             .await?;
         Ok(StartClaimAttempt::Claimed(handle, entry))
     }

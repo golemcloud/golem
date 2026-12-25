@@ -14529,7 +14529,7 @@ mod status_baseline {
 
     proptest! {
         /// An accepted status and suffix give the same result as a full fold. A refusal needs
-        /// a deletion of the split index or a change to which entries the prefix skips.
+        /// a deletion of the split index, changed prefix visibility, or a newly needed snapshot.
         #[test]
         fn a_fold_from_a_status_baseline_equals_a_fold_of_the_whole_oplog(
             create in any::<u8>(),
@@ -14550,14 +14550,16 @@ mod status_baseline {
                     whole_skipped.is_in_deleted_region(index)
                         != baseline_skipped.is_in_deleted_region(index)
                 });
-                let refusable =
-                    whole.deleted_regions.is_in_deleted_region(*at) || uncovers_a_prefix;
+                let needs_evicted_snapshot = whole.history.snapshots.keys().any(|index| {
+                    index <= at && !baseline.history.snapshots.contains_key(index)
+                });
+                let refusable = whole.deleted_regions.is_in_deleted_region(*at)
+                    || uncovers_a_prefix || needs_evicted_snapshot;
                 match fold(baseline, after) {
                     Some(status) => prop_assert_eq!(&status, &whole, "baseline at {}", at),
                     None => prop_assert!(
                         refusable,
-                        "the baseline at {} is refused, but no later revert deletes its index \
-                         and no later region uncovers a prefix that it does not cover",
+                        "the baseline at {} still covers the visible prefix and all selected snapshots",
                         at
                     ),
                 }

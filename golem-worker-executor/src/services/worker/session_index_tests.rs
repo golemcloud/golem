@@ -26,7 +26,7 @@ use crate::services::oplog::{
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::services::stream_session_index::{
-    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, METADATA_FIELD, Metadata,
+    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, ConsumerPosition, METADATA_FIELD, Metadata,
 };
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::keyvalue::fault_injecting::{
@@ -4194,7 +4194,11 @@ async fn consumer_page_refolds_when_coverage_is_absent_or_unreadable() {
                 .set_raw(
                     namespace.clone(),
                     page_field,
-                    &serialize(&vec![introduced]).unwrap(),
+                    &serialize(&vec![ConsumerPosition {
+                        index: introduced,
+                        guest_last_ordinal: None,
+                    }])
+                    .unwrap(),
                 )
                 .await
                 .unwrap();
@@ -4347,7 +4351,13 @@ async fn a_covered_consumer_page_over_its_bound_is_an_error_and_not_refolded() {
         hex::encode(serialize(&key).unwrap()),
         hex::encode(serialize(&reader).unwrap()),
     );
-    let oversized = vec![introduced; CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1];
+    let oversized = vec![
+        ConsumerPosition {
+            index: introduced,
+            guest_last_ordinal: None
+        };
+        CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1
+    ];
     kv.with_entity("test", "seed", "journal")
         .set_raw(namespace, &page_field, &serialize(&oversized).unwrap())
         .await

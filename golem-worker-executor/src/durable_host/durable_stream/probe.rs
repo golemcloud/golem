@@ -697,7 +697,13 @@ mod read_error_tests {
         oplog.commit(CommitLevel::Always).await.unwrap();
         let index = OplogIndex::from_u64(6);
         let Some(OplogEntry::StreamSession { record, .. }) = service
-            .read_exact(crate::services::oplog::TEST_READ, &consumer, AgentMode::Durable, index, 1)
+            .read_exact(
+                crate::services::oplog::TEST_READ,
+                &consumer,
+                AgentMode::Durable,
+                index,
+                1,
+            )
             .await
             .unwrap()
             .remove(&index)

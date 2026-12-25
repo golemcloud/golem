@@ -29,7 +29,7 @@ use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use golem_common::model::{AgentInvocationPayload, AgentInvocationResult, OwnedAgentId, Timestamp};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use metrohash::MetroHash128;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -142,7 +142,7 @@ pub struct ClaimedConcurrentStart {
 struct SelectedStart {
     index: OplogIndex,
     revision: u64,
-    entry: Result<Box<OplogEntry>, WorkerExecutorError>,
+    entry: Result<(Box<OplogEntry>, tokio::sync::OwnedSemaphorePermit), WorkerExecutorError>,
 }
 /// Internal claim result. `Missing` is a completed semantic search with no matching `Start`;
 /// payload loading and decoding failures remain errors and must not enter missing-claim recovery.
@@ -199,8 +199,8 @@ mod starts;
 
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
-pub use http::{HttpFrameIndex, HttpRequestFrames};
 pub use cursor::{FrameRef, FrameStore, ReplayRead};
+pub use http::{HttpFrameIndex, HttpRequestFrames};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 
@@ -1080,7 +1080,7 @@ struct CursorState {
     /// the recorded guest callback boundary.
     skip_hints_after_delivery: bool,
     /// The speculative head parked by a positional reader.
-    replay_buffer: VecDeque<(OplogIndex, OplogEntry)>,
+    replay_buffer: ReplayBuffer,
     /// Retained Starts and claimed replay obligations, keyed by their Start index. All lifecycle
     /// mutations share the cursor lock: retention, ahead consumption, registration and terminal
     /// routing cannot race. Explicit unregistration outside a transaction re-acquires this lock.
@@ -1140,11 +1140,39 @@ impl CursorState {
     }
 }
 
+#[derive(Debug, Default)]
+struct ReplayBuffer {
+    head: Option<Box<((OplogIndex, OplogEntry), tokio::sync::OwnedSemaphorePermit)>>,
+}
+
+impl ReplayBuffer {
+    fn front(&self) -> Option<&(OplogIndex, OplogEntry)> {
+        self.head.as_deref().map(|(entry, _)| entry)
+    }
+
+    fn clear(&mut self) {
+        self.head = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    fn park(
+        &mut self,
+        index: OplogIndex,
+        entry: OplogEntry,
+        bytes: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        self.head = Some(Box::new(((index, entry), bytes)));
+    }
+}
+
 /// One retained entry of [`CursorState::starts`].
 #[derive(Debug)]
 struct RetainedStart {
     entry: OplogEntry,
-    buffered_bytes: tokio::sync::OwnedSemaphorePermit,
+    buffered_bytes: Arc<std::sync::Mutex<tokio::sync::OwnedSemaphorePermit>>,
     /// Entity membership at this Start's position, independent of later route retirement.
     enclosing_entities: Vec<OplogIndex>,
     /// The committed `End`/`Cancelled` closing this `Start`, once the cursor has reached it.

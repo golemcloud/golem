@@ -345,7 +345,7 @@ fn start_resolution() -> OplogEntry {
 
 /// A `ReadLocal` `Start` of `name` with a no-input request; the recorded kind is what matters
 /// to the tests using it, not the durable function type the real host call would record.
-fn start_named(name: HostFunctionName) -> OplogEntry {
+pub fn start_named(name: HostFunctionName) -> OplogEntry {
     let mut entry = start_now();
     let OplogEntry::Start { function_name, .. } = &mut entry else {
         unreachable!();
@@ -1190,6 +1190,11 @@ fn anchored_error(entity_parent_start_index: u64, retry_from: u64) -> OplogEntry
     )
 }
 
+fn persisted_entry(entry: &OplogEntry) -> OplogEntry {
+    use golem_common::serialization::{deserialize, serialize};
+    deserialize(&serialize(entry).unwrap()).unwrap()
+}
+
 fn inline_response(payload: OplogPayload<HostResponse>) -> HostResponse {
     match payload {
         OplogPayload::Inline(response) => *response,
@@ -1282,7 +1287,7 @@ async fn entity_replay_routes_retire_only_the_completed_entity_members() {
     let rs = replay_state_over(entries).await;
     while rs.last_replayed_index() < target {
         let mut tx = rs.cursor.tx().await.unwrap();
-        let (index, entry) = tx.raw_read_next_oplog_entry().await.unwrap();
+        let (index, entry, _bytes) = tx.raw_read_next_oplog_entry().await.unwrap();
         if index == sibling.next() {
             assert_eq!(
                 tx.st.entity_route_members[&sibling],
@@ -2957,10 +2962,8 @@ async fn recorded_success_replays_without_live_expiry_or_authority_inputs() {
     {
         ResolutionOutcome::Resolved(Resolution::Completed { response, .. }) => {
             assert_eq!(
-                response,
-                Some(OplogPayload::Inline(Box::new(HostResponse::Custom(
-                    42.into_typed_schema_value().unwrap(),
-                ))))
+                inline_response(response.unwrap()),
+                HostResponse::Custom(42.into_typed_schema_value().unwrap())
             );
         }
         other => panic!("expected the recorded successful result, got {other:?}"),
@@ -3397,7 +3400,7 @@ async fn accepted_start_notification_survives_cancelled_claim_waiter() {
     drop(lock);
     let (index, recorded) = rx.recv().await.unwrap();
     assert_eq!(index, OplogIndex::from_u64(2));
-    assert_eq!(recorded, entry);
+    assert_eq!(recorded, persisted_entry(&entry));
     rs.fence_owned_cursor_ops().await.unwrap();
     assert!(rx.try_recv().is_err());
 }
@@ -11558,13 +11561,22 @@ async fn a_target_inside_a_skipped_region_defers_the_remaining_wallet_events() {
         oplog.add(entry).await.unwrap();
     }
     let skipped = DeletedRegions::from_regions([OplogRegion::from_range(3..=6)]);
-    let rs = test_replay_state(test_agent_id(), oplog, skipped, None).await.unwrap();
+    let rs = test_replay_state(test_agent_id(), oplog, skipped, None)
+        .await
+        .unwrap();
     rs.set_replay_target(OplogIndex::from_u64(4)).await.unwrap();
     rs.get_oplog_entry(None).await.unwrap();
-    let generations = || rs.take_new_replay_events().into_iter().filter_map(|event| match event {
-        ReplayEvent::CardInstalled { wallet_generation, .. } => Some(wallet_generation),
-        _ => None,
-    }).collect::<Vec<_>>();
+    let generations = || {
+        rs.take_new_replay_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ReplayEvent::CardInstalled {
+                    wallet_generation, ..
+                } => Some(wallet_generation),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     assert!(rs.at_replay_tail());
     assert_eq!(generations(), vec![1]);
     rs.set_replay_target(OplogIndex::from_u64(6)).await.unwrap();
@@ -15057,7 +15069,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                 index,
                 OplogIndex::from_u64(6 + positional_records[0].0 as u64)
             );
-            assert_eq!(&entry, positional_records[0].1);
+            assert_eq!(entry, persisted_entry(positional_records[0].1));
             for (ordinal, expected) in positional_records.iter().skip(1) {
                 let crate::durable_host::PositionalRead::Entry(index, entry) = rs
                     .get_oplog_entry_or_replay_end_with_admission(
@@ -15074,7 +15086,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                     panic!("repeated positional event must win");
                 };
                 assert_eq!(index, OplogIndex::from_u64(6 + *ordinal as u64));
-                assert_eq!(&entry, *expected);
+                assert_eq!(entry, persisted_entry(expected));
             }
             // Only a later, absent demand can reproduce the refusal.
             assert_eq!(operation.observed_admission_refusal(), None);
@@ -16593,7 +16605,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
         let reconstruction_hold = reconstruction.clone();
         while replay.last_replayed_index() < OplogIndex::from_u64(22) {
             let mut tx = replay.cursor.tx().await.unwrap();
-            let (index, entry) = tx.raw_read_next_oplog_entry().await.unwrap();
+            let (index, entry, _bytes) = tx.raw_read_next_oplog_entry().await.unwrap();
             let result = tx.commit_consumed_entry(index, &entry).await;
             replay.cursor.finish_tx(tx);
             if let Err(error) = result {
@@ -16651,7 +16663,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
         }
         assert_eq!(*oplog.reads.lock().unwrap(), reads);
         let mut tx = replay.cursor.tx().await.unwrap();
-        let (index, entry) = tx.raw_read_next_oplog_entry().await.unwrap();
+        let (index, entry, _bytes) = tx.raw_read_next_oplog_entry().await.unwrap();
         assert!(matches!(entry, OplogEntry::AgentInvocationFinished { .. }));
         tx.commit_consumed_entry(index, &entry).await.unwrap();
         replay.cursor.finish_tx(tx);
@@ -16947,10 +16959,15 @@ async fn strict_bootstrap_cursor_replays_its_block_after_history_that_the_main_c
     .await
     .unwrap();
     let main_position = main.last_replayed_index();
+    oplog.reads.lock().unwrap().clear();
     let bootstrap = bootstrap_cursor_over(&oplog, 3, 5, BootstrapTail::Strict).await;
 
     let claimed = claim_and_resolve(&bootstrap, HostFunctionName::MonotonicClockNow).await;
     bootstrap.ensure_bootstrap_consumed().await.unwrap();
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        [4, 5].map(OplogIndex::from_u64)
+    );
 
     assert_eq!(claimed, (4, 5));
     assert!(bootstrap.at_replay_tail());
@@ -20703,7 +20720,6 @@ async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
     assert_eq!(index, OplogIndex::from_u64(4));
     assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
 }
-
 
 #[test]
 #[test_r::timeout("30s")]

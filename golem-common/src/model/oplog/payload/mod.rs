@@ -1455,7 +1455,14 @@ impl<T: BinaryCodec + Debug + Clone + PartialEq> OplogPayload<T> {
     /// Keep the stored representation without pinning the writer's decoded value in a projection.
     pub fn reference(&self) -> Self {
         match self {
-            Self::Inline(_) => self.clone(),
+            Self::Inline(value) => match serialize(value) {
+                Ok(bytes) => Self::SerializedInline {
+                    bytes,
+                    cached: None,
+                },
+                // Preserve a serialization failure for the writer to report.
+                Err(_) => self.clone(),
+            },
             Self::SerializedInline { bytes, .. } => Self::SerializedInline {
                 bytes: bytes.clone(),
                 cached: None,

@@ -74,18 +74,30 @@ pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
     let mut positions = logs
         .iter()
         .rev()
+        .copied()
         .take(this.config().limits.event_history_size)
-        .take_while(|(start, _)| retention.retains(*start))
-        .map(|(_, index)| *index)
         .peekable();
-    while let Some(mut first) = positions.next() {
+    while let Some((start, mut first)) = positions.next() {
+        if !retention.retains(start) {
+            break;
+        }
         let mut count = 1;
-        while count < 128 && positions.next_if(|index| index.next() == first).is_some() {
+        while count < 128
+            && positions
+                .next_if(|(attempt, index)| *attempt == start && index.next() == first)
+                .is_some()
+        {
             first = first.previous();
             count += 1;
         }
         let Ok(entries) = service
-            .read_exact(&StderrRead(()).into(), owned_agent_id, agent_mode, first, count)
+            .read_exact(
+                &StderrRead(()).into(),
+                owned_agent_id,
+                agent_mode,
+                first,
+                count,
+            )
             .await
         else {
             break;

@@ -137,13 +137,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .check_agent_from(&self.agent_id(), index)?;
         let request = match active {
             Some(request) => request.clone(),
-            None => InvocationPayloadRef::from_entry(&self.oplog.read(&OutcomeRead(()).into(), index).await?)
-                .map(Arc::new)
-                .ok_or_else(|| {
-                    WorkerExecutorError::runtime(
-                        "indexed request entry does not hold the accepted invocation",
-                    )
-                })?,
+            None => InvocationPayloadRef::from_entry(
+                &self.oplog.read(&OutcomeRead(()).into(), index).await?,
+            )
+            .map(Arc::new)
+            .ok_or_else(|| {
+                WorkerExecutorError::runtime(
+                    "indexed request entry does not hold the accepted invocation",
+                )
+            })?,
         };
         if request.invocation_id != *key {
             return Err(WorkerExecutorError::runtime(
@@ -353,28 +355,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return;
         }
 
-        // The history gives the retry point only when the error has none.
         let retry_from = match recovery_retry_from(error) {
             Some(retry_from) => retry_from,
-            None => match self.previous_recovery_retry_from().await {
-                Ok(Some(retry_from)) => retry_from,
-                Ok(None) => self.oplog.current_oplog_index().await,
-                // The history fails for good: the recovery failure is recorded at the current
-                // index, as without a recorded failure.
-                Err(unreadable) if !unreadable.error.is_transient() => {
-                    self.oplog.current_oplog_index().await
+            None => {
+                let status = self.get_last_known_status().await;
+                match &status.history.stderr.last_error {
+                    Some(last)
+                        if status.last_error_kind == Some(OplogErrorKind::Recovery)
+                            && self.oplog.retention().retains(last.index) =>
+                    {
+                        last.retry_from
+                    }
+                    _ => self.oplog.current_oplog_index().await,
                 }
-                // The retry point of the recorded failure is unknown for a time. An entry without
-                // it would record a made-up retry point, so this failure adds no entry.
-                Err(unreadable) => {
-                    warn!(
-                        agent_id = %self.owned_agent_id,
-                        error = %unreadable,
-                        "The last recovery failure does not read; the recovery failure adds no entry"
-                    );
-                    return;
-                }
-            },
+            }
         };
         let infrastructure_failure = is_infrastructure_recovery_error(error);
         let error = recovery_agent_error(error);
@@ -394,23 +388,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ))
             .await;
     }
-    /// The retry point of the last recorded failure, when that failure is a recovery failure.
-    async fn previous_recovery_retry_from(
-        &self,
-    ) -> Result<Option<OplogIndex>, crate::services::oplog::UnreadableOplog> {
-        let latest_status = self.get_last_known_status().await;
-        if latest_status.last_error_kind != Some(OplogErrorKind::Recovery) {
-            return Ok(None);
-        }
-        Ctx::get_last_error_and_retry_count(
-            self.all(),
-            &self.owned_agent_id,
-            self.agent_mode(),
-            &latest_status,
-        )
-        .await
-        .map(|previous| previous.map(|error| error.retry_from))
-    }
+
     pub(crate) async fn await_invocation_result(
         self: Arc<Self>,
         idempotency_key: InvocationId,
@@ -1616,7 +1594,10 @@ impl InvocationResult {
         {
             let oplog_idx = *oplog_idx;
             let background_failure_idx = *background_failure;
-            let entry = services.oplog().read(&OutcomeRead(()).into(), oplog_idx).await?;
+            let entry = services
+                .oplog()
+                .read(&OutcomeRead(()).into(), oplog_idx)
+                .await?;
 
             if matches!(entry, OplogEntry::CancelPendingInvocation { .. }) {
                 *self = Self::Cancelled;
@@ -1749,7 +1730,11 @@ async fn read_background_failure<
     failure_idx: OplogIndex,
     stderr: &VecDeque<(OplogIndex, OplogIndex)>,
 ) -> Result<BackgroundFailure, UnreadableOplog> {
-    match services.oplog().read(&OutcomeRead(()).into(), failure_idx).await? {
+    match services
+        .oplog()
+        .read(&OutcomeRead(()).into(), failure_idx)
+        .await?
+    {
         OplogEntry::Error { error, .. } => {
             let stderr = recover_stderr_logs(services, owned_agent_id, agent_mode, stderr).await;
             Ok(BackgroundFailure::Trapped { error, stderr })

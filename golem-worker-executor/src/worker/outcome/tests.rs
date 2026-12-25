@@ -2131,10 +2131,12 @@ async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
 
 #[test]
 #[test_r::timeout("60s")]
-async fn a_recovery_failure_reuses_the_folded_retry_point_without_reading_history() {
+async fn a_recovery_failure_reuses_the_folded_retry_point_when_history_is_unavailable() {
     use crate::storage::indexed::IndexedStorageError;
 
-    let resident = ResidentWorker::start().await;
+    // Keep the append in the commit report. An auto-commit can require a separate
+    // read to fold the new entry, independent of how the retry point was found.
+    let resident = ResidentWorker::start_buffered().await;
     let original = resident.oplog.current_oplog_index().await;
     let worker = &resident.worker;
     worker
@@ -2152,17 +2154,17 @@ async fn a_recovery_failure_reuses_the_folded_retry_point_without_reading_histor
         .set_read_error(Some(IndexedStorageError::Transient(
             "error history unavailable".into(),
         )));
-    let reads = resident.indexed.reads();
 
+    // The cache flusher can still try to index the new entry. Check what was
+    // recorded under the outage, independently of those catch-up reads.
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required(
             "the component download did not answer again",
         ))
         .await;
-    assert_eq!(resident.indexed.reads(), reads);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
 
-    let retry_point = OplogIndex::from_u64(2);
+    let retry_point = original.previous();
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required_from(
             "the component download failed at a known point",
@@ -2177,7 +2179,11 @@ async fn a_recovery_failure_reuses_the_folded_retry_point_without_reading_histor
         resident.oplog.current_oplog_index().await,
         tail.next().next()
     );
-    let recorded = resident.oplog.read(TEST_READ, tail.next().next()).await.unwrap();
+    let recorded = resident
+        .oplog
+        .read(TEST_READ, tail.next().next())
+        .await
+        .unwrap();
     assert!(
         matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == retry_point),
         "{recorded:?}"

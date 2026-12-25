@@ -68,7 +68,6 @@ use golem_common::base_model::durable_stream::{
     StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
     ToolByteStreamRole,
 };
-use golem_common::base_model::oplog::OplogEntry;
 use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::entity::OwnerRuntime;

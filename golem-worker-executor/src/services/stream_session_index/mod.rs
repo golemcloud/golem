@@ -179,7 +179,11 @@ struct RefoldRows {
 }
 
 impl RefoldRows {
-    fn account(&mut self, fields: &[(String, Vec<u8>)], removals: &HashSet<String>) -> Result<(), SessionError> {
+    fn account(
+        &mut self,
+        fields: &[(String, Vec<u8>)],
+        removals: &HashSet<String>,
+    ) -> Result<(), SessionError> {
         for key in removals {
             self.bytes -= self.sizes.remove(key).unwrap_or_default();
         }
@@ -189,7 +193,11 @@ impl RefoldRows {
             let previous = self.sizes.insert(key.clone(), size).unwrap_or_default();
             self.bytes = self.bytes - previous + size;
             if self.bytes > REFOLD_BYTES {
-                return Err(format!("stream index refold needs {} bytes, limit {REFOLD_BYTES}", self.bytes).into());
+                return Err(format!(
+                    "stream index refold needs {} bytes, limit {REFOLD_BYTES}",
+                    self.bytes
+                )
+                .into());
             }
         }
         Ok(())
@@ -859,7 +867,9 @@ impl StreamSessionIndexService {
         if self.scratch.is_some() {
             return Err("a private stream index fold cannot refold itself".into());
         }
-        let permit = REFOLDS.try_acquire().map_err(|_| SessionError::RecoveryRequired)?;
+        let permit = REFOLDS
+            .try_acquire()
+            .map_err(|_| SessionError::RecoveryRequired)?;
         let mut service = Self::new(Arc::new(InMemoryKeyValueStorage::new()), self.oplog.clone());
         service.scratch = Some(Arc::new(permit));
         Ok(service)
@@ -1143,7 +1153,15 @@ impl StreamSessionIndexService {
             else {
                 return Ok(());
             };
-            let mut entries = oplog.read_exact(&SessionFoldRead(()).into(), id, mode, chunk.start, chunk.count).await?;
+            let mut entries = oplog
+                .read_exact(
+                    &SessionFoldRead(()).into(),
+                    id,
+                    mode,
+                    chunk.start,
+                    chunk.count,
+                )
+                .await?;
             if entries.is_empty() {
                 return Err(
                     format!("empty oplog range while indexing stream sessions for {id}").into(),
@@ -1154,7 +1172,13 @@ impl StreamSessionIndexService {
                 let create = match retention.create_read() {
                     Some(create) => {
                         oplog
-                            .read_exact(&SessionFoldRead(()).into(), id, mode, create.start, create.count)
+                            .read_exact(
+                                &SessionFoldRead(()).into(),
+                                id,
+                                mode,
+                                create.start,
+                                create.count,
+                            )
                             .await?
                     }
                     None => Default::default(),
@@ -1266,7 +1290,9 @@ impl StreamSessionIndexService {
                     break;
                 }
                 let next_index = physical_chunk_end.next();
-                let next = oplog.read_exact(&SessionFoldRead(()).into(), id, mode, next_index, 1).await?;
+                let next = oplog
+                    .read_exact(&SessionFoldRead(()).into(), id, mode, next_index, 1)
+                    .await?;
                 if next.is_empty() {
                     return Err(
                         "missing enclosing item while extending producer metadata chunk".into(),
@@ -1348,9 +1374,14 @@ impl StreamSessionIndexService {
                     }
                     if let OplogEntry::PendingAgentInvocation {
                         invocation_id: idempotency_key,
+                        operation,
                         ..
                     } = entry
                     {
+                        // Manual updates have only a storage key and never start a stream session.
+                        if operation.manual_update_target().is_some() {
+                            continue;
+                        }
                         if !updates.contains_key(idempotency_key) {
                             let old: Option<DurableStreamSessionStatus> = read_projection(
                                 self.kv.as_ref(),

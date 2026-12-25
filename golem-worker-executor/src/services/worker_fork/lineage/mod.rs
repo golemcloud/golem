@@ -194,9 +194,28 @@ impl StreamForkLineage {
         _fingerprint: AgentFingerprint,
         horizon: OplogIndex,
     ) -> Result<Self, UnreadableOplog> {
-        Self::load_from_source(LineageSource::Open(oplog), horizon, None)
+        Self::load_from_source(LineageSource::Open(oplog), horizon, None, None)
             .await
             .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))
+    }
+
+    /// The lineage pass already sees each visible session record. Tell the following fold
+    /// which physical originals it needs, and when it can release each one.
+    pub async fn load_for_stream_fold(
+        oplog: &dyn Oplog,
+        owner: &OwnedAgentId,
+        horizon: OplogIndex,
+    ) -> Result<(Self, HashMap<OplogIndex, OplogIndex>), UnreadableOplog> {
+        let mut last_reobservations = HashMap::new();
+        let lineage = Self::load_from_source(
+            LineageSource::Open(oplog),
+            horizon,
+            None,
+            Some(&mut last_reobservations),
+        )
+        .await
+        .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))?;
+        Ok((lineage, last_reobservations))
     }
 
     /// Validates `cut` against the lineage of the open oplog of `owner` up to its cut index. An
@@ -207,7 +226,7 @@ impl StreamForkLineage {
         owner: &OwnedAgentId,
         cut: StreamForkCutRecord,
     ) -> Result<Self, UnreadableOplog> {
-        Self::load_from_source(LineageSource::Open(oplog), cut.cut_index, Some(cut))
+        Self::load_from_source(LineageSource::Open(oplog), cut.cut_index, Some(cut), None)
             .await
             .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))
     }
@@ -227,6 +246,7 @@ impl StreamForkLineage {
             },
             horizon,
             None,
+            None,
         )
         .await
         .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))
@@ -236,6 +256,7 @@ impl StreamForkLineage {
         source: LineageSource<'_>,
         horizon: OplogIndex,
         pending_cut: Option<StreamForkCutRecord>,
+        mut last_reobservations: Option<&mut HashMap<OplogIndex, OplogIndex>>,
     ) -> Result<Self, OplogReadError> {
         // The first bounded pass reads no external payloads. It builds the complete deletion mask
         // used by the second pass, so payloads in deleted regions are never downloaded.
@@ -304,7 +325,13 @@ impl StreamForkLineage {
                             .push((index, source.download_registration(index, record).await?));
                     }
                     OplogEntry::StreamSession { record, .. } => {
-                        match source.download_session(index, record).await? {
+                        let record = source.download_session(index, record).await?;
+                        if let Some(last) = &mut last_reobservations
+                            && let Some(original) = record.reobserves()
+                        {
+                            last.insert(original, index);
+                        }
+                        match record {
                             StreamSessionRecord::ForkCut(cut) => {
                                 validate_revert_adjacency(index, &cut, &reverts)
                                     .map_err(lineage_corruption)?;

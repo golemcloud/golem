@@ -747,7 +747,7 @@ impl ReplayState {
                     // Repeat admission and selection before using even a failed load.
                     let entry = self
                         .run_owned_cursor_op(move |state| async move {
-                            state.cursor.history.start(index).await.map(Box::new)
+                            state.cursor.history.candidate(index).await
                         })
                         .await;
                     selected = Some(SelectedStart {

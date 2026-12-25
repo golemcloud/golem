@@ -184,12 +184,42 @@ impl CursorTx<'_> {
         }
     }
 
+    pub async fn claim_matching_head(
+        &mut self,
+        condition: impl FnMut(&OplogEntry) -> bool,
+    ) -> Result<
+        Option<(
+            OplogIndex,
+            OplogEntry,
+            crate::durable_host::concurrent::ReplayCallBytes,
+        )>,
+        WorkerExecutorError,
+    > {
+        let mut charge = None;
+        let matched = self
+            .try_get_oplog_entry_inner(
+                None,
+                None,
+                BoundaryRead::None,
+                UnclaimedStarts::Claim(&mut charge),
+                condition,
+            )
+            .await?;
+        Ok(matched.map(|(index, entry)| {
+            (
+                index,
+                entry,
+                charge.expect("a matching Start is charged before commit"),
+            )
+        }))
+    }
+
     async fn try_get_oplog_entry_inner(
         &mut self,
         expected_delivery: Option<(Option<OplogIndex>, OplogIndex)>,
         guest_order: Option<&GuestReadOrder>,
         boundary: BoundaryRead,
-        unclaimed_starts: UnclaimedStarts,
+        unclaimed_starts: UnclaimedStarts<'_>,
         mut condition: impl FnMut(&OplogEntry) -> bool,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
         self.blocked_on_completion_delivery = false;
@@ -221,7 +251,7 @@ impl CursorTx<'_> {
                 return Ok(None);
             }
 
-            let (read_idx, entry) = self.raw_read_next_oplog_entry().await?;
+            let (read_idx, entry, bytes) = self.raw_read_next_oplog_entry().await?;
 
             if self.is_stream_observation(read_idx) {
                 // A native read waits for every earlier retained Start of its invocation,
@@ -233,7 +263,7 @@ impl CursorTx<'_> {
                     self.commit_consumed_entry(read_idx, &entry).await?;
                     return Ok(Some((read_idx, entry)));
                 }
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
             }
@@ -282,7 +312,7 @@ impl CursorTx<'_> {
                     self.skip_forward().await?;
                     continue;
                 }
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
             }
@@ -336,7 +366,7 @@ impl CursorTx<'_> {
                 // A reserved boundary: leave it at the cursor head for the replay of its owner
                 // (the completion token of the call, or the filesystem operation of the anchor);
                 // even an unconditional positional reader may not steal it or advance beyond it.
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
             }
@@ -428,14 +458,21 @@ impl CursorTx<'_> {
                 // consumes its terminal. Any other reader waits for it, so background work
                 // recorded after the terminal is not handed the terminal while the primary Store
                 // has not read it yet.
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 return Ok(None);
             }
 
             if condition(&entry) {
+                if let UnclaimedStarts::Claim(charge) = unclaimed_starts {
+                    *charge = Some(self.cursor.history.reserve_call(
+                        read_idx,
+                        &self.st.skipped_regions,
+                        None,
+                    )?);
+                }
                 self.commit_consumed_entry(read_idx, &entry).await?;
                 return Ok(Some((read_idx, entry)));
-            } else if unclaimed_starts == UnclaimedStarts::Retain
+            } else if matches!(unclaimed_starts, UnclaimedStarts::Retain)
                 && Self::is_retainable_start(&entry)
             {
                 // A durable-call `Start` this reader is not entitled to: neither its own entry
@@ -450,7 +487,7 @@ impl CursorTx<'_> {
             } else {
                 // Predicate failed: the speculative read published nothing, so the cursor,
                 // skipped-region state, and side effects are already untouched.
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 return Ok(None);
             }
         }
