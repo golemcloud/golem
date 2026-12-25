@@ -528,6 +528,19 @@ to be terminal.
 A clean WebSocket close or a dropped connection only detaches the session. Neither records a
 stream terminal nor cancels the invocation; local input EOF requires an explicit `stream-end`.
 
+A start with `input_ends_with_connection` is the exception, because its client cannot come back: a
+`webSocket` route sets it, and the worker service clears it for other callers. Its `Prepared` and
+`Attached` records keep the flag. When the attachment of an epoch is lost, the executor schedules
+`EndDisconnectedSessionInput` for that epoch, due after `durable_stream.lease_ttl`
+(`worker/streaming/connection_loss.rs`). A detach schedules it. An executor that crashes writes no
+`Detached`, so loading an agent schedules it for each such session with an unfinished invocation,
+and `RunningWorkers` keeps the agent of such a session also when it is suspended. Delivery ends the
+open inputs as `Failed(Interrupted)` with cancellation intents, and wakes the agent. It does
+nothing when a later epoch replaced the attachment, or when a transport of this process still
+serves the session, as after a repeated start with the same attempt. It never cancels the
+invocation. While the invocation is queued, its inputs do not exist yet, so the delivery schedules
+the action again. Tests: `golem-worker-executor-tests/tests/rpc/connection_loss.rs`.
+
 Until per-slot outcomes replace the legacy edge flags, Durable Streams sets `Stream-Cancelled`
 only for `ConsumerCancelled`, `Failed(Cancelled)` and `Failed(Interrupted)`. Other terminals,
 including `Failed(Trapped)`, report plain closure. This projection does not change the stored

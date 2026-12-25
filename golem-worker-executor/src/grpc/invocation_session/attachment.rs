@@ -12,13 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Future, HashMap, SessionError, StreamSession, send_protocol_failure};
+use super::{
+    Future, HasAll, HashMap, SessionError, StreamSession, UsesAllDeps, WorkerCtx,
+    WorkerExecutorImpl, send_protocol_failure,
+};
+use crate::worker::streaming::connection_loss::schedule_connection_loss;
 
-pub(super) async fn detach_durable_attachment(streams: Option<StreamSession>) {
-    if let Some(streams) = streams
-        && let Err(error) = streams.detach_current().await
-    {
-        tracing::warn!(%error, "failed to persist durable invocation transport detach");
+impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
+    WorkerExecutorImpl<Ctx, Svcs>
+{
+    pub(super) async fn detach_durable_attachment(&self, streams: Option<StreamSession>) {
+        let Some(streams) = streams else {
+            return;
+        };
+        if let Err(error) = streams.detach_current().await {
+            tracing::warn!(%error, "failed to persist durable invocation transport detach");
+        }
+        match streams.lost_connection_epoch().await {
+            Ok(Some(epoch)) => {
+                schedule_connection_loss(
+                    self.services.scheduler_service().as_ref(),
+                    self.services.config().durable_stream.lease_ttl,
+                    streams.session_key(),
+                    epoch,
+                )
+                .await;
+            }
+            Ok(None) => {}
+            // The agent schedules the loss itself when it is loaded again.
+            Err(error) => {
+                tracing::warn!(%error, "failed to read the attachment of a closed transport");
+            }
+        }
     }
 }
 

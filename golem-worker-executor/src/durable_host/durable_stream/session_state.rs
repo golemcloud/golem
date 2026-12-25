@@ -402,9 +402,26 @@ impl SessionControlMetadata {
                 },
             ));
         }
+        records.extend(self.interruption_records(
+            epoch,
+            session_reference,
+            "session deleted",
+            |_| true,
+        ));
+        Ok(Some(records))
+    }
+    /// Builds the durable records that interrupt the selected streams without a cancellation yet.
+    pub fn interruption_records(
+        &self,
+        epoch: u64,
+        session_reference: &StreamRegistrationInvocation,
+        reason: &str,
+        selected: impl Fn(&StreamBindingRecord) -> bool,
+    ) -> Vec<StreamSessionRecord> {
+        let mut records = Vec::new();
         let mut cancelled = self.cancel_intents.keys().cloned().collect::<HashSet<_>>();
         for binding in &self.persisted_mappings {
-            if cancelled.insert(binding.source.clone()) {
+            if selected(binding) && cancelled.insert(binding.source.clone()) {
                 records.push(StreamSessionRecord::ConsumerCancelIntent(
                     StreamConsumerCancelIntentRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
@@ -421,14 +438,14 @@ impl SessionControlMetadata {
                             },
                             authored_by: StreamTerminalAuthor::Host,
                             terminal: StreamTerminal::Failed(StreamError::Interrupted(
-                                "session deleted".into(),
+                                reason.into(),
                             )),
                         },
                     },
                 ));
             }
         }
-        Ok(Some(records))
+        records
     }
     /// Returns the folded facts needed while materializing an invocation result.
     pub fn materialization_state(&self) -> ResultMaterializationState {

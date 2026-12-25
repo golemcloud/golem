@@ -171,6 +171,7 @@ pub(crate) fn prepared(key: &StreamSessionKey) -> StreamSessionPreparedRecord {
         route_scope: None,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: false,
         attempt: StartAttemptDescriptor {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             session_key: key.clone(),

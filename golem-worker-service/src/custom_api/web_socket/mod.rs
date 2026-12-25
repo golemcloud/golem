@@ -167,6 +167,7 @@ impl WebSocketHandler {
             method_name: Some(behaviour.method_name.clone()),
             input: Some(input),
             allow_streams: true,
+            input_ends_with_connection: true,
             request_key: Some(request_key.into()),
             context: Some(proto::InvocationContext {
                 parent: None,

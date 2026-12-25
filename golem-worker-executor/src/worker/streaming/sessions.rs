@@ -175,6 +175,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         prepared.public_session_id = attached.acceptance.public_session_id;
         prepared.expiry_policy = attached.acceptance.expiry_policy;
         prepared.expiry_deadline_millis = attached.acceptance.expiry_deadline_millis;
+        prepared.input_ends_with_connection = attached.acceptance.input_ends_with_connection;
         Ok(Some((prepared, attached.acceptance.route_scope)))
     }
 

@@ -283,5 +283,6 @@ impl DefaultWorkerService {
         ) || status.has_pending_work_to_recover(Timestamp::now_utc())
             || !status.pending_durable_stream_cancellations.is_empty()
             || status.has_pending_stream_session_completion()
+            || status.has_connection_bound_input()
     }
 }

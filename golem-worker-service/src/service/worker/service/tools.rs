@@ -240,6 +240,7 @@ impl WorkerService {
         let caller: golem_api_grpc::proto::golem::component::Caller =
             self.rest_caller(&auth).into();
         let mut start = InvocationStart {
+            input_ends_with_connection: false,
             awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,

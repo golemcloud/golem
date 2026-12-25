@@ -552,6 +552,14 @@ pub enum ScheduledAction {
         session_key: InvocationId,
         expected_deadline_millis: u64,
     },
+    /// Ends the open input streams of a session whose input ends with its connection, unless an
+    /// attachment replaced the one of `epoch`.
+    EndDisconnectedSessionInput {
+        owned_agent_id: OwnedAgentId,
+        target_agent_fingerprint: AgentFingerprint,
+        session_key: InvocationId,
+        epoch: u64,
+    },
     /// Deletes a finished standalone invocation after its retention lifetime.
     DeleteFinishedInvocation {
         owned_agent_id: OwnedAgentId,
@@ -578,7 +586,8 @@ impl ScheduledAction {
             ScheduledAction::ArchiveOplog { owned_agent_id, .. } => owned_agent_id.clone(),
             ScheduledAction::WakeInvocation { owned_agent_id, .. }
             | ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. }
-            | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. } => {
+            | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. }
+            | ScheduledAction::EndDisconnectedSessionInput { owned_agent_id, .. } => {
                 owned_agent_id.clone()
             }
             ScheduledAction::Resume { owned_agent_id, .. }
@@ -606,6 +615,15 @@ impl Display for ScheduledAction {
             } => write!(
                 f,
                 "expire-stream-session[{owned_agent_id}/{public_session_id}]"
+            ),
+            ScheduledAction::EndDisconnectedSessionInput {
+                owned_agent_id,
+                session_key,
+                epoch,
+                ..
+            } => write!(
+                f,
+                "end-disconnected-input[{owned_agent_id}/{session_key}/{epoch}]"
             ),
             ScheduledAction::Resume { owned_agent_id, .. } => write!(f, "resume[{owned_agent_id}]"),
             ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. } => {

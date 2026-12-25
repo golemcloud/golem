@@ -1579,6 +1579,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
             // TODO: there is probably a race here between assignment changing and a suspended worker getting woken up.
             let maintain_sessions = !latest_worker_status.never_live
                 && (latest_worker_status.has_pending_stream_session_completion()
+                    || latest_worker_status.has_connection_bound_input()
                     || !latest_worker_status
                         .pending_durable_stream_cancellations
                         .is_empty());

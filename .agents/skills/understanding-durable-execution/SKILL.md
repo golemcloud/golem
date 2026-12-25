@@ -2178,7 +2178,7 @@ owner leaves by:
   fully archived: a scheduled invocation is in the oplog, but its `WakeInvocation` row stays in
   the scheduler storage until its deadline, because nothing else loads an unloaded agent then.
   The same holds for the other timers of an agent (`Resume`, `StartPendingWork`,
-  `ExpireDurableStreamSession`, `DeleteFinishedInvocation`).
+  `ExpireDurableStreamSession`, `EndDisconnectedSessionInput`, `DeleteFinishedInvocation`).
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and

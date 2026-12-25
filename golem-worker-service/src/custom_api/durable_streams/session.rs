@@ -127,6 +127,7 @@ impl DurableStreamsHandler {
         let input = streaming_method_input(&self.call_agent, request, route, behaviour).await?;
         let caller = caller_from_request(request)?;
         let mut start = InvocationStart {
+            input_ends_with_connection: false,
             awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
