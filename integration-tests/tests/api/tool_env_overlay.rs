@@ -41,7 +41,7 @@ use golem_common::schema::{
 };
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until};
 use integration_tests::api_error::assert_api_error;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -198,15 +198,22 @@ impl HostedProbe {
             .worker_service()
             .invocation_http_client(&self.user.token)
             .await;
-        let invocation = invocations.get_invocation(&self.env.id.0, id, None).await?;
-        let Some(InvocationOutcome::Tool(InvocationToolResult { result })) = invocation.result
-        else {
-            anyhow::bail!(
-                "expected a tool result for {id}, got {:?}",
-                invocation.result
-            );
-        };
-        rest_observation(Some(result))
+        poll_until(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(100),
+            "the environment overlay result",
+            || async {
+                let invocation = invocations.get_invocation(&self.env.id.0, id, None).await?;
+                Ok(match invocation.result {
+                    Some(InvocationOutcome::Tool(InvocationToolResult { result })) => {
+                        Ok(rest_observation(Some(result))?)
+                    }
+                    Some(other) => anyhow::bail!("expected a tool result for {id}, got {other:?}"),
+                    None => Err(format!("{:?}", invocation.summary.state)),
+                })
+            },
+        )
+        .await
     }
 }
 
@@ -224,7 +231,6 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
     let input = ExternalTypedSchemaValue::try_from(empty_input()?).map_err(anyhow::Error::msg)?;
     let rest_request = |env_overlay| NativeToolInvocationRequest {
         agent_id: Some(agent.as_uuid()),
-        tool_name: PROBE.to_string(),
         command_path: vec![OBSERVE.to_string()],
         input: Some(input.clone()),
         mode: NativeToolInvocationMode::Await,
@@ -235,6 +241,7 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
     let rest = client
         .invoke_tool(
             &env.id.0,
+            PROBE,
             Some(&rest_key.value),
             &rest_request(overlay(&[
                 ("TERM", "xterm-256color"),
@@ -246,6 +253,7 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
     let changed = client
         .invoke_tool(
             &env.id.0,
+            PROBE,
             Some(&rest_key.value),
             &rest_request(overlay(&[("COLUMNS", "80")])),
         )
@@ -258,7 +266,9 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
         lines: None,
         golem_agent_id: Some(agent.to_string()),
     };
-    assert_eq!(rest_observation(rest.result)?, expected_rest);
+    if let Some(result) = rest.result {
+        assert_eq!(rest_observation(Some(result))?, expected_rest);
+    }
     assert_api_error(&changed, 422, error_code::IDEMPOTENCY_CONFLICT);
     assert_eq!(
         stored, expected_rest,

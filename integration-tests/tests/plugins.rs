@@ -904,10 +904,12 @@ async fn standalone_tool_oplog_processors_exclude_component_baseline(
         response.status,
         response.body
     );
+    let result = processors
+        .completed_result_json(deps, &user, &invocation_id)
+        .await?;
     assert!(
-        response.body.contains("no-stream:processor-recipients"),
-        "{}",
-        response.body
+        result.contains("no-stream:processor-recipients"),
+        "{result}"
     );
 
     processors

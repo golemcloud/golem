@@ -23,6 +23,7 @@ use crate::api::agents::{
 };
 use crate::service::auth::AuthServiceError;
 use crate::service::worker::RoutedTarget;
+use crate::service::worker::client::ToolInvocationOutput;
 use golem_api_grpc::proto::golem::worker::{ExternalToolInvocation, InvocationStart};
 use golem_common::model::agent::OwnerKind;
 use golem_common::model::authority::{CatalogOperation, Resource};
@@ -167,6 +168,7 @@ impl WorkerService {
     pub async fn invoke_tool_rest(
         &self,
         environment_id: EnvironmentId,
+        tool_name: String,
         request: NativeToolInvocationRequest,
         idempotency_key: Option<IdempotencyKey>,
         auth: AuthCtx,
@@ -219,7 +221,7 @@ impl WorkerService {
                 environment_id,
                 request.agent_id,
                 &request_key,
-                &request.tool_name,
+                &tool_name,
                 &request.command_path,
                 &typed_input,
                 agent_verb_for_invocation_mode(proto_mode),
@@ -273,7 +275,7 @@ impl WorkerService {
             origin_invocation: None,
             ancestors: None,
             external_tool: Some(ExternalToolInvocation {
-                tool_name: request.tool_name,
+                tool_name,
                 command_path,
                 input,
                 stdin: false,
@@ -287,9 +289,13 @@ impl WorkerService {
         };
         target.apply(&mut start);
         let public_tool = (fresh_owner && target.agent_id.type_id().is_some()).then_some(name);
-        let mut output = self
+        let output = self
             .worker_client
-            .invoke_agent_session_one_shot(&target.agent_id, start)
+            .invoke_tool_session_one_shot(
+                &target.agent_id,
+                start,
+                Some(std::time::Duration::from_secs(1)),
+            )
             .await
             .map_err(|error| match (error, public_tool.as_ref()) {
                 (
@@ -307,6 +313,29 @@ impl WorkerService {
                 }
                 (error, _) => error,
             })?;
+        let mut output = match output {
+            ToolInvocationOutput::Completed(output) => *output,
+            ToolInvocationOutput::Accepted(accepted) => {
+                let response_key = accepted.id.id();
+                return Ok(NativeToolInvocationResponse {
+                    agent_id: public_tool.is_none().then_some(target.agent_id),
+                    invocation_id: match public_tool {
+                        Some(tool) => OwnedInvocationId::new(
+                            golem_common::model::InvocationOwner::Tool(tool),
+                            response_key,
+                        )
+                        .to_string(),
+                        None => accepted.id.to_string(),
+                    },
+                    idempotency_key: response_key,
+                    result: None,
+                    status: None,
+                    component_revision: None,
+                    agent_fingerprint: None,
+                    oplog_index: None,
+                });
+            }
+        };
         let response_agent_id = output.agent_id.take().unwrap_or(target.agent_id);
         let response_key = output
             .idempotency_key

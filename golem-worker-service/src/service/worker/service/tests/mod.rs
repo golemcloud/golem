@@ -1913,6 +1913,18 @@ impl WorkerClient for RecordingWorkerClient {
         Ok(output)
     }
 
+    async fn invoke_tool_session_one_shot(
+        &self,
+        agent_id: &AgentId,
+        start: InvocationStart,
+        _result_window: Option<Duration>,
+    ) -> WorkerResult<crate::service::worker::client::ToolInvocationOutput> {
+        self.invoke_agent_session_one_shot(agent_id, start)
+            .await
+            .map(Box::new)
+            .map(crate::service::worker::client::ToolInvocationOutput::Completed)
+    }
+
     async fn deliver_card_transfer(
         &self,
         target_agent_id: &AgentId,
@@ -2325,7 +2337,6 @@ impl RestHarness {
     fn tool_request(&self) -> NativeToolInvocationRequest {
         NativeToolInvocationRequest {
             agent_id: None,
-            tool_name: "weather".to_string(),
             command_path: vec!["current".to_string()],
             input: Some(empty_constructor_parameters().try_into().unwrap()),
             mode: NativeToolInvocationMode::Await,
@@ -7963,7 +7974,6 @@ async fn standalone_admission_and_reconnect_check_the_consumer_command_and_actua
     ] {
         let mut request = harness.tool_request();
         request.mode = NativeToolInvocationMode::Schedule;
-        request.tool_name = tool.into();
         request.command_path = vec![path.into()];
         request.input = Some(
             TypedSchemaValue::new(
@@ -7979,6 +7989,7 @@ async fn standalone_admission_and_reconnect_check_the_consumer_command_and_actua
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                tool.into(),
                 request,
                 None,
                 auth.clone(),
@@ -8375,6 +8386,7 @@ async fn standalone_tool_retries_use_the_retained_consumer_pin_after_declaration
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request.clone(),
             Some(RestHarness::tool_key()),
             auth.clone(),
@@ -8404,6 +8416,7 @@ async fn standalone_tool_retries_use_the_retained_consumer_pin_after_declaration
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(RestHarness::tool_key()),
             auth,
@@ -8463,6 +8476,7 @@ async fn standalone_tools_route_in_the_consumer_without_loading_an_implementatio
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                "weather".into(),
                 request,
                 None,
                 AuthCtx::system(),
@@ -8959,6 +8973,7 @@ async fn standalone_tool_trusted_keys_are_stable_and_provenance_separated() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             None,
             AuthCtx::system(),
@@ -9115,6 +9130,7 @@ async fn authorized_hosted_tool_invocation_does_not_require_guest_reachability()
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(RestHarness::tool_key()),
             AuthCtx::system(),
@@ -9158,6 +9174,7 @@ async fn native_tool_fresh_owner_uses_tool_identity_and_native_wire_shape() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(key.clone()),
             AuthCtx::system(),
@@ -9226,6 +9243,7 @@ async fn native_tool_existing_owner_requires_metadata_and_pins_fingerprint() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(IdempotencyKey::fresh()),
             AuthCtx::system(),
@@ -9484,6 +9502,7 @@ async fn native_tool_rejects_an_untyped_existing_owner_before_dispatch() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(RestHarness::tool_key()),
             AuthCtx::system(),
@@ -9524,6 +9543,7 @@ async fn native_tool_denial_happens_before_metadata_or_dispatch() {
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                "weather".into(),
                 harness.tool_request(),
                 Some(RestHarness::tool_key()),
                 auth,
@@ -9613,6 +9633,7 @@ async fn standalone_tool_get_routes_without_an_index_and_keeps_the_public_id() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(RestHarness::tool_key()),
             scoped_invocation_auth(),
@@ -10107,6 +10128,7 @@ async fn scalar_receipts_roundtrip_to_the_same_invocation() {
                 .worker_service
                 .invoke_tool_rest(
                     harness.environment_id,
+                    "weather".into(),
                     request,
                     Some(RestHarness::tool_key()),
                     AuthCtx::system(),

@@ -252,7 +252,7 @@ async fn cancel_call(
     let accepted = key
         .accepted()
         .ok_or_else(|| anyhow!("the server had not accepted the command"))?;
-    let answer = ctx
+    let summary = ctx
         .golem_clients()
         .await?
         .invocation
@@ -260,8 +260,8 @@ async fn cancel_call(
             &owner.environment.environment_id.0,
             &format!("{agent}.{accepted}"),
         )
-        .await;
-    let summary = invocation::cancel_answer(answer).map_service_error()?;
+        .await
+        .map_service_error()?;
     Ok(match summary.state {
         golem_client::model::InvocationState::Cancelled => CancelOutcome::Cancelled,
         state if invocation::is_terminal(&state) => CancelOutcome::Finished,

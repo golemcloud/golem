@@ -848,6 +848,115 @@ async fn mcp_serve_drops_the_calls_that_the_client_cancels() {
 }
 
 #[test]
+#[timeout("15 minutes")]
+async fn mcp_tool_invoke_keeps_declared_streams_off_the_protocol_transport() {
+    let mut ctx = TestContext::new();
+    super::agents::deploy_raw_output_tool(&mut ctx).await;
+    let (transport, stderr) = TokioChildProcess::builder(server_command(&ctx, &["-E", "local"]))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = tokio::spawn(async move {
+        let mut stderr = stderr.unwrap();
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let client = ().serve(transport).await.unwrap();
+    for (command, expected) in [
+        ("repeat", Some("scalar-result")),
+        ("input", None),
+        ("emit", None),
+        ("diagnostic", None),
+        ("both", None),
+    ] {
+        let args = if command == "repeat" {
+            vec![command, "scalar-result", "1"]
+        } else {
+            vec![command]
+        };
+        let result = call(
+            &client,
+            "tool_invoke",
+            json!({
+                "tool_name": "raw-output", "tool_args": args,
+            }),
+        )
+        .await;
+        let Some(expected) = expected else {
+            let failure = error(&result);
+            assert_eq!(failure["error"], "command-failed", "{failure}");
+            let response: golem_client::model::NativeToolInvocationResponse =
+                serde_json::from_value(failure["payload"]["output"][0]["response"].clone())
+                    .unwrap();
+            assert!(
+                matches!(response.result, Some(golem_client::model::NativeToolResult::Failure(failure))
+                    if matches!(failure.error, golem_common::model::tool::SerializableToolRpcError::ProtocolError(_))),
+                "{failure}"
+            );
+            continue;
+        };
+        let document = structured(&result);
+        assert_eq!(document["$type"], "tool.invoke", "{document}");
+        assert_eq!(
+            document["response"]["result"]["type"], "Success",
+            "{document}"
+        );
+        let response: golem_client::model::NativeToolInvocationResponse =
+            serde_json::from_value(document["response"].clone()).unwrap();
+        let Some(golem_client::model::NativeToolResult::Success(success)) = response.result else {
+            panic!("expected a scalar result: {document}");
+        };
+        assert_eq!(
+            success.result.unwrap().into_inner().value(),
+            &golem_common::schema::SchemaValue::String(expected.to_string()),
+            "{document}"
+        );
+        assert!(
+            !document.to_string().contains("diagnostic-bytes"),
+            "{document}"
+        );
+        assert!(!document.to_string().contains("stdout-bytes"), "{document}");
+        assert!(!document.to_string().contains("stderr-bytes"), "{document}");
+    }
+    let failed = call(
+        &client,
+        "tool_invoke",
+        json!({
+            "tool_name": "raw-output", "tool_args": ["fail"],
+        }),
+    )
+    .await;
+    let failure = error(&failed);
+    assert_eq!(failure["error"], "command-failed", "{failure}");
+    assert!(
+        failure["payload"]["output"].to_string().contains("Failure"),
+        "{failure}"
+    );
+    // A process stdin reader would consume this JSON-RPC request instead of leaving it to MCP.
+    let help = call(
+        &client,
+        "tool_invoke",
+        json!({
+            "tool_name": "raw-output", "tool_args": ["--help"],
+        }),
+    )
+    .await;
+    assert_eq!(structured(&help)["$type"], "tool.invoke-help");
+    client.cancel().await.unwrap();
+    let stderr = tokio::time::timeout(Duration::from_secs(30), stderr)
+        .await
+        .unwrap()
+        .unwrap();
+    for raw in ["diagnostic-bytes", "stdout-bytes", "stderr-bytes"] {
+        assert!(
+            !stderr.contains(raw),
+            "tool bytes reached process stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
 #[timeout("10 minutes")]
 async fn mcp_serve_stdout_carries_only_json_rpc() {
     let ctx = counters_context(&["local"]).await;

@@ -17,8 +17,8 @@ use anyhow::anyhow;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
 use golem_client::api::{
-    AgentClient, AgentError, InvocationCancelInvocationError, InvocationClient,
-    InvocationClientLive, InvocationListInvocationsError, RegistryServiceClient,
+    AgentClient, AgentError, InvocationClient, InvocationClientLive, InvocationError,
+    RegistryServiceClient,
 };
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome, InvocationPage,
@@ -110,7 +110,7 @@ async fn list_invocations(
     environment_id: &Uuid,
     agent: &Uuid,
     query: ListQuery<'_>,
-) -> Result<InvocationPage, golem_client::Error<InvocationListInvocationsError>> {
+) -> Result<InvocationPage, golem_client::Error<InvocationError>> {
     client
         .list_invocations(
             environment_id,
@@ -204,15 +204,22 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     .into_typed_schema_value()?
     .try_into()
     .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        http.post(format!("{base}/invoke-tool"))
+            .bearer_auth(user.token.secret())
+            .json(&json!({ "toolName": "streaming", "commandPath": ["no-stream"], "input": input, "mode": "await" }))
+            .send().await?.status(),
+        reqwest::StatusCode::NOT_FOUND,
+    );
     let invoke =
         async |token: &TokenSecret, hosted: bool| -> anyhow::Result<ToolInvocationReceipt> {
             let response = http
-                .post(format!("{base}/invoke-tool"))
+                .post(format!("{base}/tools/streaming/invocations"))
                 .bearer_auth(token.secret())
                 .header("Idempotency-Key", "shared-key")
                 .json(&json!({
                     "agentId": hosted.then_some(agent.agent_id),
-                    "toolName": "streaming", "commandPath": ["no-stream"],
+                    "commandPath": ["no-stream"],
                     "input": input, "mode": "await",
                 }))
                 .send()
@@ -224,6 +231,14 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
                     response.text().await?
                 );
             }
+            assert_eq!(
+                response.headers()["Golem-Environment-Id"],
+                env.id.to_string()
+            );
+            assert!(matches!(
+                status,
+                reqwest::StatusCode::OK | reqwest::StatusCode::ACCEPTED
+            ));
             let id = response
                 .headers()
                 .get("Golem-Invocation-Id")
@@ -297,6 +312,20 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
         .await
         .map_err(|err| anyhow!("owner hosted invocation: {err}"))?;
     assert!(hosted_id.starts_with(&format!("{}.", agent.agent_id)));
+    poll_until(
+        ACCEPT_TIMEOUT,
+        LOOKUP_POLL,
+        "the hosted tool to complete",
+        || async {
+            let invocation = client.get_invocation(&env.id.0, &hosted_id, None).await?;
+            Ok(if invocation.summary.state == InvocationState::Completed {
+                Ok(())
+            } else {
+                Err(format!("{:?}", invocation.summary.state))
+            })
+        },
+    )
+    .await?;
     let hosted = list_invocations(
         &client,
         &env.id.0,
@@ -357,7 +386,20 @@ async fn verify_standalone_result_after_service_restart(
     environment_id: Uuid,
     id: &str,
 ) -> anyhow::Result<()> {
-    let before = client.get_invocation(&environment_id, id, None).await?;
+    let before = poll_until(
+        ACCEPT_TIMEOUT,
+        LOOKUP_POLL,
+        "the standalone tool to complete",
+        || async {
+            let invocation = client.get_invocation(&environment_id, id, None).await?;
+            Ok(if invocation.summary.state == InvocationState::Completed {
+                Ok(invocation)
+            } else {
+                Err(format!("{:?}", invocation.summary.state))
+            })
+        },
+    )
+    .await?;
     assert_eq!(before.summary.state, InvocationState::Completed);
     assert!(matches!(before.result, Some(InvocationOutcome::Tool(_))));
     service.restart().await;
@@ -970,24 +1012,17 @@ async fn check_cancel_states(seeded: &SeededInvocations) -> anyhow::Result<()> {
     // A started invocation records a cancel request and answers `202`. It keeps its state: a
     // request is a flag, and the waiting method, which ignores it, completes later.
     for _ in 0..2 {
-        match client
+        let requested = client
             .cancel_invocation(env_id, &seeded.waiting.invocation_id)
-            .await
-        {
-            Err(golem_client::Error::Item(InvocationCancelInvocationError::Error202(
-                requested,
-            ))) => {
-                assert!(
-                    matches!(
-                        requested.state,
-                        InvocationState::Running | InvocationState::Waiting
-                    ),
-                    "{requested:?}"
-                );
-                assert!(requested.cancel_requested);
-            }
-            other => anyhow::bail!("expected 202 with the requested invocation, got {other:?}"),
-        }
+            .await?;
+        assert!(
+            matches!(
+                requested.state,
+                InvocationState::Running | InvocationState::Waiting
+            ),
+            "{requested:?}"
+        );
+        assert!(requested.cancel_requested);
     }
     let requested = client
         .get_invocation(env_id, &seeded.waiting.invocation_id, None)

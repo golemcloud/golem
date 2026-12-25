@@ -63,6 +63,7 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
                         .worker_service
                         .invoke_tool_rest(
                             harness.environment_id,
+                            "weather".into(),
                             request,
                             Some(RestHarness::tool_key()),
                             auth,
@@ -292,6 +293,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                "weather".into(),
                 request.clone(),
                 Some(key.clone()),
                 auth.clone(),
@@ -416,6 +418,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                "weather".into(),
                 request.clone(),
                 Some(key.clone()),
                 narrow,
@@ -465,6 +468,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                 .worker_service
                 .invoke_tool_rest(
                     harness.environment_id,
+                    "weather".into(),
                     request.clone(),
                     Some(key.clone()),
                     view_only.clone(),
@@ -545,6 +549,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                "weather".into(),
                 request.clone(),
                 Some(key.clone()),
                 view_only,
@@ -573,6 +578,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
             .worker_service
             .invoke_tool_rest(
                 harness.environment_id,
+                "weather".into(),
                 request.clone(),
                 Some(key.clone()),
                 auth.clone(),
@@ -630,6 +636,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                 .worker_service
                 .invoke_tool_rest(
                     harness.environment_id,
+                    "weather".into(),
                     request.clone(),
                     Some(IdempotencyKey::fresh()),
                     auth.clone(),
@@ -667,6 +674,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                     .worker_service
                     .invoke_tool_rest(
                         harness.environment_id,
+                        "weather".into(),
                         request,
                         Some(key),
                         auth,
@@ -701,6 +709,7 @@ async fn a_previous_canonical_command_uses_its_current_alias_target() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request.clone(),
             Some(key.clone()),
             auth.clone(),
@@ -762,6 +771,7 @@ async fn a_previous_canonical_command_uses_its_current_alias_target() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request.clone(),
             Some(key.clone()),
             auth.clone(),
@@ -774,6 +784,7 @@ async fn a_previous_canonical_command_uses_its_current_alias_target() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(key),
             auth,
@@ -846,6 +857,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request.clone(),
             Some(key.clone()),
             auth.clone(),
@@ -903,6 +915,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(key),
             auth.clone(),

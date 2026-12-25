@@ -3334,7 +3334,7 @@ paths:
       security:
       - Cookie: []
       - Token: []
-  /v1/runtime/envs/{environment_id}/invoke-tool:
+  /v1/runtime/envs/{environment_id}/tools/{tool_name}/invocations:
     post:
       tags:
       - Agent
@@ -3351,6 +3351,14 @@ paths:
         schema:
           type: string
           format: uuid
+        explode: true
+        style: simple
+      - in: path
+        name: tool_name
+        required: true
+        deprecated: false
+        schema:
+          type: string
         explode: true
         style: simple
       - in: header
@@ -3371,16 +3379,37 @@ paths:
           description: |-
             An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
             paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-            resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
-            read through the invocation endpoints.
+            resolves. Both hosted and standalone tool invocations can be read through the invocation
+            endpoints. A result is returned inline when it completes within one second of acceptance.
           headers:
             GOLEM-INVOCATION-ID:
               style: simple
+              required: true
               deprecated: false
               schema:
                 type: string
             GOLEM-ENVIRONMENT-ID:
               style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/NativeToolInvocationResponse'
+        '202':
+          description: The invocation was accepted and continues independently of this response.
+          headers:
+            GOLEM-INVOCATION-ID:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+            GOLEM-ENVIRONMENT-ID:
+              style: simple
+              required: true
               deprecated: false
               schema:
                 type: string
@@ -23142,8 +23171,6 @@ components:
         agentId:
           type: string
           format: uuid
-        toolName:
-          type: string
         commandPath:
           type: array
           items:
@@ -23164,7 +23191,6 @@ components:
           additionalProperties:
             type: string
       required:
-      - toolName
       - commandPath
       - mode
     NativeToolInvocationResponse:
@@ -26383,6 +26409,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          nullable: true
+          type: string
+          format: uuid
       required:
       - environmentId
       - resourceName

@@ -4,7 +4,7 @@
 use crate::log::print_text;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::{TextOutput, logln};
-use golem_client::model::NativeToolInvocationResponse;
+use golem_client::model::{NativeToolInvocationResponse, NativeToolResult};
 use golem_common::model::InvocationId;
 use golem_common::model::invocation_session_public::{
     PublicInvocationResult, PublicNativeToolTarget,
@@ -24,7 +24,24 @@ impl StructuredOutput for ToolInvokeView {
 
 impl TextOutput for ToolInvokeView {
     fn log(&self) {
-        logln(serde_json::to_string_pretty(&self.response).expect("serializable tool response"));
+        match &self.response.result {
+            Some(NativeToolResult::Success(success)) => {
+                if let Some(value) = &success.result {
+                    let value = value.clone().into_inner();
+                    logln(
+                        golem_schema::render::json_value::to_json_value_redacted(
+                            value.graph(),
+                            value.root_type(),
+                            value.value(),
+                        )
+                        .expect("valid tool result")
+                        .to_string(),
+                    );
+                }
+            }
+            Some(NativeToolResult::Failure(failure)) => logln(format!("{:?}", failure.error)),
+            None => logln(&self.response.invocation_id),
+        }
     }
 }
 
@@ -43,12 +60,43 @@ impl StructuredOutput for ToolInvocationSessionView {
 
 impl TextOutput for ToolInvocationSessionView {
     fn log(&self) {
-        logln(serde_json::to_string_pretty(self).expect("serializable tool session result"));
+        let text = session_result_text(&self.result).expect("valid tool session result");
+        if !text.is_empty() {
+            logln(text);
+        }
+    }
+}
+
+pub(crate) fn session_result_value(
+    value: &golem_common::model::invocation_session_public::PublicTypedValue,
+) -> anyhow::Result<golem_common::schema::TypedSchemaValue> {
+    golem_common::schema::TypedSchemaValue::try_from(value.clone()).map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn session_result_text(result: &PublicInvocationResult) -> anyhow::Result<String> {
+    match result {
+        PublicInvocationResult::ToolSuccess {
+            result: Some(value),
+        } => {
+            let value = session_result_value(value)?;
+            let json = golem_schema::render::json_value::to_json_value_redacted(
+                value.graph(),
+                value.root_type(),
+                value.value(),
+            )
+            .map_err(|error| anyhow::anyhow!("invalid tool result: {error:?}"))?;
+            Ok(serde_json::to_string_pretty(&json)?)
+        }
+        PublicInvocationResult::ToolFailure { code, message, .. } => Ok(format!(
+            "{code}: {}",
+            message.as_deref().unwrap_or("tool failed")
+        )),
+        _ => Ok(String::new()),
     }
 }
 
 /// The help of a tool or of one of its subcommands, which `tool invoke` returns
-/// for `-- --help` instead of invoking the tool.
+/// for `--help` after the tool name instead of invoking the tool.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvokeHelpView {

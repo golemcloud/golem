@@ -501,10 +501,7 @@ async fn ssh_runs_commands_in_order_and_idles_without_holding_the_owner() {
             "invoke",
             "--agent",
             OWNER,
-            "--stdout",
-            "--stderr",
             "bash",
-            "--",
             "run",
             "--",
             "printf idle",
@@ -571,7 +568,7 @@ async fn ssh_is_plain_for_an_ai_agent() {
         let mut busy = runtime.spawn_blocking(move || {
             let script = format!("fixture checkpoint /ssh-plain-tools {address}");
             other.run(&[
-                "--yes", "tool", "invoke", "--agent", OWNER, "--stdout", "--stderr", "bash", "--",
+                "--yes", "tool", "invoke", "--agent", OWNER, "bash",
                 "run", "--", &script,
             ])
         });
@@ -1527,8 +1524,8 @@ mod interruption_tests {
             let mut busy = runtime.spawn_blocking(move || {
                 let script = format!("fixture checkpoint /ssh-stop-queued {address}");
                 cli.run(&[
-                    "--yes", "tool", "invoke", "--agent", QUEUED, "--stdout", "--stderr", "bash",
-                    "--", "run", "--", &script,
+                    "--yes", "tool", "invoke", "--agent", QUEUED, "bash",
+                    "run", "--", &script,
                 ])
             });
             let checkpoint = runtime.block_on(async {
@@ -1567,28 +1564,26 @@ mod interruption_tests {
         // The end of the input does not stop a command: only a cancelled input does.
         let output = tokio::time::timeout(
             Duration::from_secs(90),
-            ctx.cli([
-                "--yes",
-                "--format",
-                "json",
-                "tool",
-                "invoke",
-                "--stdin",
-                "/dev/null",
-                "--stdout",
-                "--stderr",
-                "--agent",
-                INPUT_END,
-                "bash",
-                "--",
-                "run",
-                "--",
-                "sleep 2; printf 'do%s\\n' ne",
-            ]),
+            ctx.cli_with_input(
+                [
+                    "--yes",
+                    "--format",
+                    "json",
+                    "tool",
+                    "invoke",
+                    "--agent",
+                    INPUT_END,
+                    "bash",
+                    "run",
+                    "--",
+                    "sleep 2; printf 'do%s\\n' ne",
+                ],
+                &[],
+            ),
         )
         .await
         .expect("the tool call did not finish");
-        assert!(output.success_or_dump());
-        assert_eq!(output.stdout_text(), "done");
+        assert!(output.success(), "{}", output.stderr_text());
+        assert_eq!(output.stdout(), b"done\n");
     }
 }

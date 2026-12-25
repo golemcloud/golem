@@ -671,13 +671,12 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
         .unwrap();
         let response = reqwest::Client::new()
             .post(format!(
-                "{}/v1/runtime/envs/{environment}/invoke-tool",
+                "{}/v1/runtime/envs/{environment}/tools/legacy-lookup/invocations",
                 ctx.worker_service_url()
             ))
             .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
             .header("Idempotency-Key", &refresh_key)
             .json(&json!({
-                "toolName": "legacy-lookup",
                 "commandPath": [],
                 "input": input,
                 "mode": "await"
@@ -688,7 +687,31 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
         let status = response.status();
         let body = response.text().await.unwrap();
         assert!(status.is_success(), "{body}");
-        let document: Value = serde_json::from_str(&body).unwrap();
+        let mut document: Value = serde_json::from_str(&body).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while document["result"].is_null() {
+            assert!(tokio::time::Instant::now() < deadline, "{document}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let invocation: Value = reqwest::Client::new()
+                .get(format!(
+                    "{}/v1/runtime/envs/{environment}/invocations/{}",
+                    ctx.worker_service_url(),
+                    document["invocationId"].as_str().unwrap()
+                ))
+                .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !invocation["result"].is_null() {
+                assert_eq!(invocation["result"]["type"], "Tool", "{invocation}");
+                document["result"] = invocation["result"]["result"].clone();
+            }
+        }
         let mut calls = calls.lock().unwrap();
         calls.expire_during_discovery = false;
         assert!(calls.discovery_exchanges.len() > discoveries);

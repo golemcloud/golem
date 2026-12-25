@@ -195,14 +195,14 @@ Use `golem invocation get` with the same arguments to see the state and the resu
 
 ## Invoking native functions
 
-Function arguments follow the function's declared CLI interface, regardless of its implementation language. Supply the declaration name to start a standalone invocation in the selected environment. Add `--actor` to host the invocation on an existing actor. Put the function's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
+Function arguments follow the function's declared CLI interface, regardless of its implementation language. Supply the declaration name to start a standalone invocation in the selected environment. Add `--actor` to host the invocation on an existing actor. Put Golem options **before the declaration name**. Everything after the name belongs to the function, including options such as `--help`.
 
 For example, if `search` declares a `query` command with a string positional argument and a `--limit` option:
 
 ```shell copy
-golem function invoke search -- \
+golem function invoke search \
   query "durable streams" --limit 10
-golem function invoke --actor 'Assistant("alice")' search -- \
+golem function invoke --actor 'Assistant("alice")' search \
   query "durable streams" --limit 10
 ```
 
@@ -212,32 +212,27 @@ The function must have a declaration in the selected environment, and the caller
 
 ```shell copy
 golem function invoke --help
-golem function invoke search -- --help
-golem function invoke search -- query --help
+golem function invoke search --help
+golem function invoke search query --help
 ```
 
 The first command shows Golem's invocation options; the others show the declaration's root or command help without invoking it. Help and parsing use the declaration's effective deployed definition, including middleware, and require view permission on the declaration. Hosted help also requires access to the selected actor. A function that declares its own `help` or `-h` option retains that option instead of generated help.
 
-Strings are ordinary shell arguments; quote spaces using your shell. Numbers, booleans, and enums are parsed against the declared schema. Composite values use JSON in one shell argument. You do not supply a `{schema, value}` document. Declared aliases, inherited global options, defaults, repeated options, and constraints apply. Function metadata never reads the caller's local environment variables; pass those values explicitly if needed. Optional-valued options use `--option=VALUE` for an explicit value and bare `--option` for their declared default. A second `--` belongs to the function's own argument grammar, for example to pass a positional value beginning with `-`.
+Strings are ordinary shell arguments; quote spaces using your shell. Numbers, booleans, and enums are parsed against the declared schema. Composite values use JSON in one shell argument. You do not supply a `{schema, value}` document. Declared aliases, inherited global options, defaults, repeated options, and constraints apply. Function metadata never reads the caller's local environment variables; pass those values explicitly if needed. Optional-valued options use `--option=VALUE` for an explicit value and bare `--option` for their declared default. A `--` after the declaration name belongs to the function's own argument grammar, for example to pass a positional value beginning with `-`.
 
 ### Byte streams and invocation controls
 
-Raw stream attachments are separate from structured function arguments:
+The CLI attaches each byte stream that the selected command declares:
 
 ```shell copy
-golem function invoke \
-  --stdin input.bin --stdout file-tools -- transform >output.bin
-golem function invoke \
-  --stdin - --stdout --output output.bin \
-  --stderr --stderr-output warnings.txt file-tools -- transform
-golem function invoke \
-  --stdout --stderr file-tools -- transform >output.bin 2>warnings.txt
+golem function invoke file-tools transform <input.bin >output.bin
+cat input.bin | golem function invoke file-tools transform >output.bin 2>warnings.txt
 ```
 
-These examples assume `file-tools transform` declares byte stdin, stdout, and stderr. `--stdin -` reads process stdin. `--stdout` writes function stdout to process stdout unless `--output PATH` selects a file; `--stderr` similarly writes function stderr to process stderr unless `--stderr-output PATH` selects a file. `-` is a literal output filename for both output options.
+These examples assume `file-tools transform` declares byte stdin, stdout, and stderr. Declared streams use process stdin, stdout, and stderr. Use shell redirection to select files. The CLI never reads process stdin when the command does not declare it. There are no Golem stream opt-in or output-file flags.
 
-The completion report uses stdout when neither process output fd carries raw function bytes. If only stdout is raw, the report and routine diagnostics use stderr; if only stderr is raw, they use stdout. When both are raw, the report is suppressed for structured success and function failure so neither byte channel is corrupted. Whenever an awaited invocation or lookup observes a structured function result, success exits with status 0 and failure exits with status 1, regardless of the selected raw streams or output files. Triggering, scheduling, and a lookup that is still pending exit successfully because they have not observed a function failure. Direct CLI failures still use stderr. Direct at least one function output to a file when you need both raw bytes and the structured report. Non-empty stderr does not make a successful function result fail.
+With no declared stdout, the CLI prints the typed result on stdout. With stdout but no stderr, it prints the typed result on stderr. With both outputs declared, it suppresses the typed result to keep both byte streams clean. Success exits with status 0, a function failure with status 1, and cancellation with status 130. A command exit result uses the command's exit code. Non-empty stderr does not make a successful result fail.
 
 Streams use the ordinary resumable invocation transport and are checkpointed independently.
 
-`--trigger`, `--schedule-at`, and `--idempotency-key` remain Golem options before `--`. Triggering and scheduling cannot attach live byte streams. To observe an existing standalone function invocation, use `golem invocation get --function TOOL --idempotency-key KEY [--command 'COMMAND PATH']`. Add `--actor AGENT` for a hosted function invocation. Without `--command`, lookup returns every matching command. You can also read an invocation by its full ID, including a host-function receipt: `golem invocation get OWNER.UUID`. Lookup does not start a new invocation. Live completion reports include this ID as `invocationId`.
+`--trigger`, `--schedule-at`, and `--idempotency-key` remain Golem options before the declaration name. `--schedule-at` does not require `--trigger`. Triggering and scheduling cannot attach live byte streams; they print the accepted invocation ID and return. To observe an existing standalone function invocation, use `golem invocation get --function TOOL --idempotency-key KEY [--command 'COMMAND PATH']`. Add `--actor AGENT` for a hosted function invocation. Without `--command`, lookup returns every matching command. You can also read an invocation by its full ID, including a host-function receipt: `golem invocation get OWNER.UUID`. Lookup does not start a new invocation. Structured completion reports include this ID as `invocationId`.

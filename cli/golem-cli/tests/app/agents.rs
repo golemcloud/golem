@@ -4246,7 +4246,7 @@ async fn test_mixed_agent_and_tool_component_deployment_e2e() {
 /// Starts the server and deploys a component with the tool `raw-output`. Its commands `emit`
 /// and `flood` write to the raw stdout of the tool, and `flood-diagnostics` writes to its raw
 /// stderr. The two flood commands write more than a pipe holds.
-async fn deploy_raw_output_tool(ctx: &mut TestContext) {
+pub(super) async fn deploy_raw_output_tool(ctx: &mut TestContext) {
     let app_name = "tool-raw-stdout";
     ctx.start_server().await;
     fs::create_dir_all(ctx.cwd_path_join(app_name)).unwrap();
@@ -4292,25 +4292,34 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
     fs::write_str(
         ctx.cwd_path_join("src/counter_agent.rs"),
         indoc! { r#"
-            use golem_rust::agentic::OutputStream;
+            use golem_rust::agentic::{InputStream, OutputStream};
+            use golem_rust::tool::ProcessExitStatus;
             use golem_rust::{tool_definition, tool_implementation};
 
             #[tool_definition(version = "1.0.0")]
             pub trait RawOutput {
-                async fn emit(&self, stdout: OutputStream);
+                async fn emit(&self, stdout: OutputStream) -> String;
                 fn repeat(&self, text: String, count: u32) -> String;
                 fn length(&self, text: String) -> u32;
                 async fn flood(&self, stdout: OutputStream);
                 #[arg(diagnostics, channel = "stderr")]
                 async fn flood_diagnostics(&self, diagnostics: OutputStream);
+                async fn input(&self, stdin: InputStream) -> String;
+                #[arg(diagnostics, channel = "stderr")]
+                async fn diagnostic(&self, diagnostics: OutputStream) -> String;
+                #[arg(diagnostics, channel = "stderr")]
+                async fn both(&self, stdout: OutputStream, diagnostics: OutputStream) -> String;
+                fn status(&self, code: u8) -> ProcessExitStatus;
+                fn fail(&self) -> String;
             }
 
             struct RawOutputImpl;
 
             #[tool_implementation]
             impl RawOutput for RawOutputImpl {
-                async fn emit(&self, mut stdout: OutputStream) {
+                async fn emit(&self, mut stdout: OutputStream) -> String {
                     stdout.write(vec![0, 0xff, b'R', b'A', b'W']).await.unwrap();
+                    "emit-result".to_string()
                 }
 
                 fn repeat(&self, text: String, count: u32) -> String {
@@ -4327,6 +4336,33 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
 
                 async fn flood_diagnostics(&self, mut diagnostics: OutputStream) {
                     write_more_than_a_pipe_holds(&mut diagnostics).await;
+                }
+
+                async fn input(&self, mut stdin: InputStream) -> String {
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = stdin.next().await {
+                        bytes.extend(chunk.expect("read stdin"));
+                    }
+                    String::from_utf8(bytes).expect("UTF-8 input")
+                }
+
+                async fn diagnostic(&self, mut diagnostics: OutputStream) -> String {
+                    diagnostics.write(b"diagnostic-bytes".to_vec()).await.unwrap();
+                    "diagnostic-result".to_string()
+                }
+
+                async fn both(&self, mut stdout: OutputStream, mut diagnostics: OutputStream) -> String {
+                    stdout.write(b"stdout-bytes".to_vec()).await.unwrap();
+                    diagnostics.write(b"stderr-bytes".to_vec()).await.unwrap();
+                    "suppressed-result".to_string()
+                }
+
+                fn status(&self, code: u8) -> ProcessExitStatus {
+                    ProcessExitStatus { exit_code: code }
+                }
+
+                fn fail(&self) -> String {
+                    panic!("tool-failure-marker")
                 }
             }
 
@@ -4353,17 +4389,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     let mut ctx = TestContext::new();
 
     let failed = ctx
-        .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--stdout",
-                "--",
-                "emit",
-            ],
-            &[],
-        )
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "emit"], &[])
         .await;
     assert!(!failed.success());
     assert!(failed.stdout().is_empty());
@@ -4376,14 +4402,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
 
     let help = ctx
         .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--",
-                "repeat",
-                "--help",
-            ],
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "repeat", "--help"],
             &[],
         )
         .await;
@@ -4399,7 +4418,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
                 "--idempotency-key",
                 "structured-cli-repeat",
                 "raw-output",
-                "--",
                 "repeat",
                 "a b",
                 "3",
@@ -4414,15 +4432,15 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     );
     assert!(String::from_utf8_lossy(repeated.stdout()).contains("a ba ba b"));
     let document: serde_json::Value = serde_json::from_slice(repeated.stdout()).unwrap();
-    let receipt = &document["response"];
-    assert!(receipt["agentId"].is_null());
+    let receipt = &document;
+    assert_eq!(receipt["target"]["kind"], "standalone");
     let invocation_id = receipt["idempotencyKey"].as_str().unwrap();
     Uuid::parse_str(invocation_id).expect("the receipt contains the final invocation UUID");
     assert_ne!(invocation_id, "structured-cli-repeat");
     let public_id = receipt["invocationId"]
         .as_str()
         .expect("scalar receipt invocation ID");
-    assert_eq!(public_id, format!("raw-output.{invocation_id}"));
+    assert_eq!(public_id, format!("tool:raw-output.{invocation_id}"));
     let direct = ctx.cli(["invocation", "get", public_id]).await;
     assert!(direct.success_or_dump());
 
@@ -4434,7 +4452,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             cmd::INVOKE,
             "--trigger",
             "raw-output",
-            "--",
             "repeat",
             "triggered",
             "2",
@@ -4448,7 +4465,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     assert_eq!(
         trigger_id,
         format!(
-            "raw-output.{}",
+            "tool:raw-output.{}",
             trigger_receipt["response"]["idempotencyKey"]
                 .as_str()
                 .unwrap()
@@ -4486,7 +4503,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     let found: serde_json::Value = serde_json::from_slice(lookup.stdout()).unwrap();
     assert_eq!(
         found["summary"]["invocationId"],
-        format!("raw-output.{invocation_id}")
+        format!("tool:raw-output.{invocation_id}")
     );
     let second = ctx
         .cli([
@@ -4496,7 +4513,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             "--idempotency-key",
             "structured-cli-repeat",
             "raw-output",
-            "--",
             "length",
             "abcdef",
         ])
@@ -4531,25 +4547,13 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         .await;
     assert!(!removed.success());
     assert!(
-        removed
-            .stderr_text()
-            .contains("unexpected argument '--lookup'"),
+        removed.stderr_text().contains("lookup"),
         "{}",
         removed.stderr_text()
     );
 
     let output = ctx
-        .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--stdout",
-                "--",
-                "emit",
-            ],
-            &[],
-        )
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "emit"], &[])
         .await;
     assert!(
         output.success(),
@@ -4558,35 +4562,43 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout(), &[0, 0xff, b'R', b'A', b'W']);
+    assert_eq!(output.stderr_text(), "\"emit-result\"\n");
 
-    let output = ctx
+    let diagnostic = ctx
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "diagnostic"], &[])
+        .await;
+    assert!(diagnostic.success(), "{}", diagnostic.stderr_text());
+    assert!(diagnostic.stdout_text().contains("diagnostic-result"));
+    assert_eq!(diagnostic.stderr, b"diagnostic-bytes");
+    let both = ctx
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "both"], &[])
+        .await;
+    assert!(both.success(), "{}", both.stderr_text());
+    assert_eq!(both.stdout(), b"stdout-bytes");
+    assert_eq!(both.stderr, b"stderr-bytes");
+    let input = ctx
         .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--stdout",
-                "--output",
-                "raw.bin",
-                "--",
-                "emit",
-            ],
-            &[],
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "input"],
+            b"piped input",
         )
         .await;
-    assert!(
-        output.success(),
-        "file-output invocation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        std::fs::read(ctx.cwd_path_join("raw.bin")).unwrap(),
-        [0, 0xff, b'R', b'A', b'W']
-    );
-    assert!(
-        !output.stdout().is_empty(),
-        "file mode retains its report on stdout"
-    );
+    assert!(input.success(), "{}", input.stderr_text());
+    assert_eq!(input.stdout_text(), "\"piped input\"\n");
+    for code in [0, 7, 130, 255] {
+        let output = ctx
+            .cli_with_input(
+                [
+                    cmd::TOOL,
+                    cmd::INVOKE,
+                    "raw-output",
+                    "status",
+                    &code.to_string(),
+                ],
+                &[],
+            )
+            .await;
+        assert_eq!(output.exit_code(), Some(code), "{}", output.stderr_text());
+    }
 }
 
 /// The reader of the raw stdout or the raw stderr of `tool invoke` takes the first bytes and
@@ -4600,20 +4612,13 @@ async fn a_reader_that_leaves_the_raw_output_of_tool_invoke_ends_the_command_wit
     deploy_raw_output_tool(&mut ctx).await;
 
     for (raw_stream, command, closed) in [
-        ("--stdout", "flood", ClosedStream::Stdout),
-        ("--stderr", "flood-diagnostics", ClosedStream::Stderr),
+        ("stdout", "flood", ClosedStream::Stdout),
+        ("stderr", "flood-diagnostics", ClosedStream::Stderr),
     ] {
         let output = tokio::time::timeout(
             Duration::from_secs(90),
             ctx.cli_closing_output(
-                [
-                    cmd::TOOL,
-                    cmd::INVOKE,
-                    "raw-output",
-                    raw_stream,
-                    "--",
-                    command,
-                ],
+                [cmd::TOOL, cmd::INVOKE, "raw-output", command],
                 closed,
                 CloseWhen::AfterBytes(16),
             ),

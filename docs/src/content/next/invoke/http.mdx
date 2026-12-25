@@ -85,16 +85,15 @@ DELETE /v1/runtime/envs/{environment_id}/agents/{agent_id}/invocations/{idempote
 ## Invoke a native function
 
 ```
-POST /v1/runtime/envs/{environment_id}/invoke-tool
+POST /v1/runtime/envs/{environment_id}/tools/{tool_name}/invocations
 ```
 
-Select the deployed declaration with `toolName`. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that actor. No consumer component or actor constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
+Select the deployed declaration in the URL path. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that actor. No consumer component or actor constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
 
 For example, suppose the declared `search` function has a `query` command with a required `query` string positional argument and a `limit` option of type `u32` with a default. It has no other inputs or inherited options:
 
 ```json
 {
-  "toolName": "search",
   "commandPath": ["query"],
   "input": {
     "graph": {
@@ -132,11 +131,12 @@ Supply all fields, including defaults and absent optional values. An optional sc
 
 ### Invocation modes and results
 
-- `await` waits for the function to complete.
+- `await` waits up to one second after acceptance for the function to complete. A completed result returns HTTP 200; an invocation that still runs returns HTTP 202.
 - `schedule` enqueues the invocation and returns without waiting. Set `scheduleAt` to an RFC 3339 date-time to delay it.
-- `lookup` observes an existing invocation without starting it. Supply its `idempotencyKey` and the same owner, function, and command path, but omit `input` and `scheduleAt`.
 
-Use the `Idempotency-Key` header to identify the invocation. The response carries `agentId` and `idempotencyKey`. A completed function result has `type: "Success"` with an optional typed `result`, or `type: "Failure"` with an `error`. Check this discriminator: a function failure is not necessarily an HTTP error. A scheduled or pending invocation can have no result yet.
+Use the `Idempotency-Key` header to identify the request. The body does not accept `toolName` or `idempotencyKey`. Both HTTP 200 and HTTP 202 carry the `Golem-Invocation-Id` and `Golem-Environment-Id` headers. The response body includes `invocationId` and `idempotencyKey`, plus `agentId` for a hosted invocation. Read a pending result with `GET /v1/runtime/envs/{environment_id}/invocations/{invocation_id}`; ending the start request does not stop the function.
+
+A completed function result has `type: "Success"` with an optional typed `result`, or `type: "Failure"` with an `error`. Check this discriminator: a function failure is not necessarily an HTTP error. A scheduled or pending invocation has no result yet. An error after acceptance remains an error rather than a pending success.
 
 This endpoint does not attach byte stdin, stdout, or stderr. Use the [streaming invocation protocol](/next/stream-session-public-protocol-v1) for those streams, or the [CLI](/next/invoke/cli#byte-streams-and-invocation-controls).
 

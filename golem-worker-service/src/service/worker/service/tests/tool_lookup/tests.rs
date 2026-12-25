@@ -601,6 +601,7 @@ async fn lookup_accepts_the_command_exposed_by_declaration_middleware() {
         .worker_service
         .invoke_tool_rest(
             harness.environment_id,
+            "weather".into(),
             request,
             Some(key.clone()),
             auth.clone(),

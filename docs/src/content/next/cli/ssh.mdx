@@ -2,7 +2,7 @@ import { Callout } from "nextra/components"
 
 # Actor Shell Access
 
-Use `golem ssh` to run shell commands on an actor through its built-in Bash function. Each submitted command invokes the function's `run` operation, just like `golem function invoke --actor <AGENT> --stdout --stderr bash -- run`. This is a function session, not an operating-system SSH login.
+Use `golem ssh` to run shell commands on an actor through its built-in Bash function. Each submitted command invokes the function's `run` operation, just like `golem function invoke --actor <AGENT> bash run`. This is a function session, not an operating-system SSH login.
 
 ## Open a session
 

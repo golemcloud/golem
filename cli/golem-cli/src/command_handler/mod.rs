@@ -205,9 +205,6 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 }
 
                 let raw_outputs = raw_tool_outputs(&command.subcommand);
-                let _raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
-                    RawOutputReservation::new(raw_stdout, raw_stderr)
-                });
                 let _tracing_suppression = raw_outputs
                     .is_some_and(|(_, raw_stderr)| raw_stderr)
                     .then(TracingSuppression::new);
@@ -251,7 +248,13 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     Ok(result) => Ok(result),
                     Err(error) => {
                         set_log_output(Output::Stderr);
-                        if let Some(ctx) = lazy_context.initialized_context()
+                        if let Some(hint_error) = error.downcast_ref::<ContextInitHintError>() {
+                            ErrorHandler::handle_context_init_hint_errors(
+                                &command.global_flags,
+                                hint_error,
+                            )
+                            .and_then(|()| Err(anyhow!(NonSuccessfulExit)))
+                        } else if let Some(ctx) = lazy_context.initialized_context()
                             && let Some(hint_error) = error.downcast_ref::<HintError>()
                         {
                             ctx.error_handler().handle_hint_errors(hint_error)
@@ -511,11 +514,12 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .await
                 }
                 GolemCliSubcommand::Tool { subcommand } => {
-                    ctx.get_or_init()
-                        .await?
-                        .tool_handler()
-                        .handle_command(subcommand)
-                        .await
+                    let guard = matches!(&subcommand, ToolSubcommand::Invoke(args)
+                        if !args.trigger && args.schedule_at.is_none())
+                    .then(|| RawOutputReservation::new(true, true));
+                    let context = ctx.get_or_init().await?;
+                    drop(guard);
+                    context.tool_handler().handle_command(subcommand).await
                 }
                 GolemCliSubcommand::Component { subcommand } => {
                     ctx.get_or_init()
@@ -691,10 +695,7 @@ fn raw_tool_outputs(subcommand: &GolemCliSubcommand) -> Option<(bool, bool)> {
     else {
         return None;
     };
-    Some((
-        args.stdout && args.output.is_none(),
-        args.stderr && args.stderr_output.is_none(),
-    ))
+    (!args.trigger && args.schedule_at.is_none()).then_some((true, true))
 }
 
 #[cfg(feature = "server-commands")]
@@ -752,7 +753,7 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
     async fn get_or_init(&mut self) -> anyhow::Result<Arc<Context>> {
         if self.ctx.is_none() {
             self.ctx = Some(
-                CommandHandler::<Hooks>::new_context_with_init_hint_error_handler(
+                CommandHandler::<Hooks>::new_context(
                     self.global_flags.clone(),
                     None,
                     application_source_from_global_flags(&self.global_flags),
@@ -959,23 +960,13 @@ mod raw_tool_output_tests {
 
     #[test]
     fn raw_tool_fds_are_reserved_before_context_and_tracing_initialization() {
-        let command = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--stdout",
-            "--output",
-            "stdout.bin",
-            "--stderr",
-            "native",
-        ])
-        .unwrap();
-        assert_eq!(raw_tool_outputs(&command.subcommand), Some((false, true)));
-
-        let command = GolemCliCommand::try_parse_from([
-            "golem", "tool", "invoke", "--stdout", "--stderr", "native",
-        ])
-        .unwrap();
+        let command =
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native"]).unwrap();
         assert_eq!(raw_tool_outputs(&command.subcommand), Some((true, true)));
+
+        let command =
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "--trigger", "native"])
+                .unwrap();
+        assert_eq!(raw_tool_outputs(&command.subcommand), None);
     }
 }

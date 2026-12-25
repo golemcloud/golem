@@ -3270,7 +3270,7 @@ paths:
       - Cookie: []
       - Token: []
       operationId: invoke_agent
-  /v1/runtime/envs/{environment_id}/invoke-tool:
+  /v1/runtime/envs/{environment_id}/tools/{tool_name}/invocations:
     post:
       tags:
       - Agent
@@ -3283,6 +3283,13 @@ paths:
         schema:
           type: string
           format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: tool_name
+        schema:
+          type: string
         in: path
         required: true
         deprecated: false
@@ -3305,18 +3312,37 @@ paths:
           description: |-
             An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
             paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-            resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
-            read through the invocation endpoints.
+            resolves. Both hosted and standalone tool invocations can be read through the invocation
+            endpoints. A result is returned inline when it completes within one second of acceptance.
           content:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/NativeToolInvocationResponse'
           headers:
             GOLEM-INVOCATION-ID:
+              required: true
               deprecated: false
               schema:
                 type: string
             GOLEM-ENVIRONMENT-ID:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+        '202':
+          description: The invocation was accepted and continues independently of this response.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/NativeToolInvocationResponse'
+          headers:
+            GOLEM-INVOCATION-ID:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+            GOLEM-ENVIRONMENT-ID:
+              required: true
               deprecated: false
               schema:
                 type: string
@@ -7989,15 +8015,12 @@ components:
         Select an existing host with `agentId`, or omit it for a standalone declaration owner.
         Standalone component and host tools use durable owners. Input is required.
       required:
-      - toolName
       - commandPath
       - mode
       properties:
         agentId:
           type: string
           format: uuid
-        toolName:
-          type: string
         commandPath:
           type: array
           items:
@@ -11239,6 +11262,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     RawSnapshotData:
       type: object
       title: RawSnapshotData

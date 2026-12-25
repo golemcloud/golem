@@ -201,6 +201,9 @@ fn management_tool(
         }
         let mut argument =
             tool_argument(arg).map_err(|error| anyhow!("`{path}` `{id}`: {error}"))?;
+        if row.path == ["tool", "invoke"] && id == "tool_name" {
+            argument.kind = ArgumentKind::Value;
+        }
         if let Some((_, maximum)) = row.capped_args.iter().find(|(capped, _)| *capped == id) {
             if argument.value_type != ValueType::Integer {
                 bail!("`{path}` caps `{id}`, which is not an integer");
@@ -212,6 +215,21 @@ fn management_tool(
             required.push(Value::String(id.to_string()));
         }
         arguments.push(argument);
+    }
+    if row.path == ["tool", "invoke"] {
+        properties.insert("tool_args".to_string(), json!({
+            "type": "array", "items": {"type": "string"},
+            "description": "Tool command, arguments and options, passed unchanged after the tool name."
+        }));
+        arguments.push(ToolArgument {
+            id: "tool_args".to_string(),
+            kind: ArgumentKind::Values,
+            value_type: ValueType::String,
+            long: None,
+            index: Some(2),
+            last: false,
+            maximum: None,
+        });
     }
     if row.destructive {
         properties.insert(
@@ -462,7 +480,8 @@ pub fn tool_call_argv(
         .collect::<Vec<_>>();
     positionals.sort_by_key(|argument| argument.index);
     let has_last = positionals.iter().any(|argument| argument.last);
-    if !has_last {
+    let tool_invoke = tool.row.path == ["tool", "invoke"];
+    if !has_last && !tool_invoke {
         argv.push("--".to_string());
     }
     let mut missing = None::<&str>;
@@ -474,6 +493,12 @@ pub fn tool_call_argv(
         }
         if let Some(missing) = missing {
             return Err(format!("`{}` needs `{missing}`", argument.id));
+        }
+        if tool_invoke
+            && argument.id == "tool_name"
+            && values.iter().any(|value| value.starts_with('-'))
+        {
+            return Err("`tool_name` must not start with `-`".to_string());
         }
         if argument.last {
             argv.push("--".to_string());
@@ -2273,7 +2298,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_invoke_takes_its_tool_arguments_after_the_separator() {
+    fn tool_invoke_takes_its_tool_arguments_after_the_tool_name() {
         let command = parse(
             argv(
                 "tool_invoke",
@@ -2297,5 +2322,48 @@ mod tests {
             )
             .is_err()
         );
+        let invoke = tool("tool_invoke");
+        assert_eq!(
+            invoke.tool.input_schema["properties"]["tool_name"]["type"],
+            "string"
+        );
+        assert_eq!(
+            invoke.tool.input_schema["properties"]["tool_args"]["type"],
+            "array"
+        );
+        for option in [
+            "--help",
+            "-h",
+            "--format",
+            "--actor",
+            "--trigger",
+            "--stdin",
+            "--stdout",
+            "--stderr",
+            "--",
+        ] {
+            let command = parse(
+                argv(
+                    "tool_invoke",
+                    json!({
+                        "tool_name": "bash", "tool_args": [option, "value"]
+                    }),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                command.global_flags.format,
+                Some(crate::model::format::Format::Json)
+            );
+            let crate::command::GolemCliSubcommand::Tool {
+                subcommand: crate::command::tool::ToolSubcommand::Invoke(args),
+            } = command.subcommand
+            else {
+                panic!("not tool invoke")
+            };
+            assert_eq!(args.tool_args, [option, "value"]);
+            assert!(!args.trigger);
+            assert!(args.agent.is_none());
+        }
     }
 }

@@ -129,7 +129,7 @@ struct Method {
     /// The success response is binary and declares response headers, so the method gives the
     /// headers with the bytes.
     result_headers: bool,
-    result_status_code: StatusCode,
+    result_status_codes: Vec<StatusCode>,
     errors: MethodErrors,
 }
 
@@ -578,12 +578,12 @@ fn method_result(
 
 fn method_errors(
     responses: &IndexMap<StatusCode, ReferenceOr<Response>>,
-    result_code: StatusCode,
+    result_codes: &[StatusCode],
     ref_cache: &mut RefCache,
 ) -> Result<MethodErrors> {
     let codes: Result<BTreeMap<StatusCode, DataType>> = responses
         .iter()
-        .filter(|(code, _)| *code != &result_code)
+        .filter(|(code, _)| !result_codes.contains(code))
         .map(|(code, resp)| response_type(resp, ref_cache).map(|t| (code.clone(), t)))
         .collect();
 
@@ -661,6 +661,17 @@ fn create_method(
     result_code: StatusCode,
     ref_cache: &mut RefCache,
 ) -> Result<Method> {
+    let mut result_codes = vec![result_code.clone()];
+    for (code, response) in &op.op.responses.responses {
+        if *code != result_code
+            && (is_success_code(code) || is_success_range(code))
+            && response_type(response, ref_cache)? == result_type
+            && self::result_headers(response, &result_type) == result_headers
+        {
+            result_codes.push(code.clone());
+        }
+    }
+    let errors = method_errors(&op.op.responses.responses, &result_codes, ref_cache)?;
     Ok(Method {
         name,
         path: op.path.clone(),
@@ -669,8 +680,8 @@ fn create_method(
         params: params.to_vec(),
         result: result_type,
         result_headers,
-        result_status_code: result_code.clone(),
-        errors: method_errors(&op.op.responses.responses, result_code, ref_cache)?,
+        result_status_codes: result_codes,
+        errors,
     })
 }
 
@@ -1764,12 +1775,22 @@ fn render_method_implementation(method: &Method, error_kind: &ErrorKind) -> Rust
         unit()
     };
 
-    let range_results = as_range(&method.result_status_code).is_some()
+    let range_results = method
+        .result_status_codes
+        .iter()
+        .any(|c| as_range(c).is_some())
         || method.errors.codes.keys().any(|c| as_range(c).is_some());
+
+    let success_pattern = method
+        .result_status_codes
+        .iter()
+        .map(|code| status_match(range_results, code))
+        .reduce(|pattern, next| pattern + " | " + next)
+        .expect("a method has a success response");
 
     #[rustfmt::skip]
     let success_result_case = unit() +
-        line(status_match(range_results, &method.result_status_code) +  " => {") +
+        line(success_pattern +  " => {") +
         indented(
             if method.result_headers {
                 line("let headers = response.headers().clone();") +
@@ -1974,6 +1995,60 @@ pub fn client_gen(
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn equivalent_success_responses_share_the_result_and_error_type() {
+        let api: OpenAPI = serde_yaml::from_str(
+            r#"
+openapi: 3.0.0
+info: {title: Invocations, version: '1'}
+paths:
+  /start:
+    post:
+      operationId: start
+      responses:
+        '200':
+          description: Completed
+          content:
+            application/json: {schema: {type: string}}
+        '202':
+          description: Accepted
+          content:
+            application/json: {schema: {type: string}}
+        '404':
+          description: Unknown
+          content:
+            application/json: {schema: {type: string}}
+  /read:
+    get:
+      operationId: read
+      responses:
+        '200':
+          description: Completed
+          content:
+            application/json: {schema: {type: string}}
+        '404':
+          description: Unknown
+          content:
+            application/json: {schema: {type: string}}
+"#,
+        )
+        .unwrap();
+        let generated = client_gen(&api, None, &mut RefCache::new(), &[]).unwrap();
+        assert!(
+            generated.code.contains("200 | 202 =>"),
+            "{}",
+            generated.code
+        );
+        assert!(!generated.code.contains("Error202"), "{}", generated.code);
+        assert!(generated.code.contains("Error404"), "{}", generated.code);
+        assert_eq!(
+            generated.code.matches("pub enum ").count(),
+            1,
+            "the additional success must not split the common error type: {}",
+            generated.code
+        );
+    }
 
     #[test]
     fn operations_follow_request_body_content_order() {

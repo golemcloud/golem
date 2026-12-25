@@ -7,8 +7,7 @@ use golem_cli::model::component::ComponentGetView;
 use golem_cli::model::invoke_result_view::InvokeResultView;
 use golem_cli::model::tool_deployment::DeployedToolView;
 use golem_cli::sdk_overrides::SdkOverrides;
-use golem_client::model::{NativeToolInvocationResponse, NativeToolResult};
-use golem_common::model::invocation_session_public::PublicInvocationResult;
+use golem_client::model::{InvocationOutcome, NativeToolResult};
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{InvocationOwner, OwnedInvocationId};
 use golem_common::schema::{
@@ -320,106 +319,82 @@ async fn checked_call(
                 body.stderr.is_some() || expected.stderr.is_empty(),
                 "descriptor expects stderr from a command without stderr"
             );
-            let directory =
-                ctx.cwd_path_join(format!("golem-temp/size-evidence/{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&directory)?;
-            let input = directory.join("stdin");
-            let output = directory.join("stdout");
-            let error_output = directory.join("stderr");
-            std::fs::write(&input, &arguments.stdin)?;
+            let key = uuid::Uuid::new_v4().to_string();
             let mut args = vec![
-                "tool".into(),
-                "invoke".into(),
-                tool.clone(),
                 flag::FORMAT.into(),
                 "json".into(),
+                "tool".into(),
+                "invoke".into(),
+                "--idempotency-key".into(),
+                key.clone(),
+                tool.clone(),
             ];
-            let streaming = body.stdin.is_some() || body.stdout.is_some() || body.stderr.is_some();
-            if body.stdin.is_some() {
-                args.extend(["--stdin".into(), input.display().to_string()]);
-            }
+            args.extend(arguments.argv);
+            let output = tokio::time::timeout(
+                Duration::from_secs(1200),
+                ctx.cli_with_input(args, &arguments.stdin),
+            )
+            .await
+            .context("tool invocation exceeded its deadline")?;
+            ensure!(
+                output.success(),
+                "tool invocation failed: {}",
+                output.stderr_text()
+            );
             if body.stdout.is_some() {
-                args.extend([
-                    "--stdout".into(),
-                    "--output".into(),
-                    output.display().to_string(),
-                ]);
+                ensure!(output.stdout() == expected.stdout, "tool stdout differs");
             }
             if body.stderr.is_some() {
-                args.extend([
-                    "--stderr".into(),
-                    "--stderr-output".into(),
-                    error_output.display().to_string(),
-                ]);
+                ensure!(output.stderr == expected.stderr, "tool stderr differs");
             }
-            args.push("--".into());
-            args.extend(arguments.argv);
-            let result = command(ctx, args).await?;
+            let result = command(
+                ctx,
+                vec![
+                    flag::FORMAT.into(),
+                    "json".into(),
+                    "invocation".into(),
+                    "get".into(),
+                    "--tool".into(),
+                    tool.clone(),
+                    "--idempotency-key".into(),
+                    key,
+                ],
+            )
+            .await?;
             let mut documents = result.stdout().map(serde_json::from_str::<Value>);
             let document = documents.next().context("missing tool result")??;
             ensure!(documents.next().is_none(), "multiple tool results");
-            let owner = if streaming {
-                document.get("invocationId")
-            } else {
-                document.pointer("/response/invocationId")
-            }
-            .and_then(Value::as_str)
-            .context("tool result did not identify its invocation")?
-            .parse::<OwnedInvocationId>()
-            .map_err(anyhow::Error::msg)?;
+            let owner = document
+                .pointer("/summary/invocationId")
+                .and_then(Value::as_str)
+                .context("tool result did not identify its invocation")?
+                .parse::<OwnedInvocationId>()
+                .map_err(anyhow::Error::msg)?;
             ensure!(
                 matches!(owner.owner(), InvocationOwner::Tool(name) if name.as_str() == tool.as_str()),
                 "tool invocation belongs to a different owner"
             );
-            let actual = if streaming {
-                match serde_json::from_value::<PublicInvocationResult>(
-                    document
-                        .get("result")
-                        .context("missing tool session result")?
-                        .clone(),
-                )? {
-                    PublicInvocationResult::ToolSuccess {
-                        result: Some(value),
-                    } => {
-                        let value =
-                            TypedSchemaValue::try_from(value).map_err(anyhow::Error::msg)?;
-                        canonical(&value)?
-                    }
-                    PublicInvocationResult::ToolSuccess { result: None } => Value::Null,
-                    result => bail!("tool session did not succeed: {result:?}"),
-                }
-            } else {
-                let response: NativeToolInvocationResponse = serde_json::from_value(
-                    document
-                        .get("response")
-                        .context("missing tool response")?
-                        .clone(),
-                )?;
-                match response.result.context("missing final tool result")? {
-                    NativeToolResult::Success(success) => match success.result {
-                        Some(value) => canonical(value.as_inner())?,
-                        None => Value::Null,
-                    },
-                    result => bail!("tool did not succeed: {result:?}"),
-                }
+            let outcome: InvocationOutcome = serde_json::from_value(
+                document
+                    .get("result")
+                    .context("missing tool result")?
+                    .clone(),
+            )?;
+            let InvocationOutcome::Tool(result) = outcome else {
+                bail!("invocation did not return a tool result: {outcome:?}");
+            };
+            let actual = match result.result {
+                NativeToolResult::Success(success) => match success.result {
+                    Some(value) => canonical(value.as_inner())?,
+                    None => Value::Null,
+                },
+                result => bail!("tool did not succeed: {result:?}"),
             };
             ensure!(
                 actual == expected.result,
                 "expected tool result {}, got {actual}",
                 expected.result
             );
-            if body.stdout.is_some() {
-                ensure!(
-                    std::fs::read(output)? == expected.stdout,
-                    "tool stdout differs"
-                );
-            }
-            if body.stderr.is_some() {
-                ensure!(
-                    std::fs::read(error_output)? == expected.stderr,
-                    "tool stderr differs"
-                );
-            }
             Ok((actual, Some(owner)))
         }
     }

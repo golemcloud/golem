@@ -76,7 +76,7 @@ Only `bash` is a default tool. Each sibling tool needs its own declaration, bind
 grant. After deploying and creating the owner, invoke:
 
 ```shell
-golem tool invoke --agent 'MyAgent("one")' --stdout --stderr bash -- run 'printf ready; exit 7'
+golem tool invoke --agent 'MyAgent("one")' bash run 'printf ready; exit 7'
 ```
 
 `ready` arrives on the call's stdout, and the successful RPC contains `exit_code: 7` and

@@ -822,8 +822,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // `--stdin` reads a host file, or the process's stdin when its value is
-    // `-`; the raw output flags write to stdout or to host files. The help
+    // Declared byte streams attach to process stdio only in the shell. The help
     // modes apply when the tool's argument parser answers
     // the tool's arguments with its help. A standalone tool invocation is
     // read and cancelled with `golem invocation`.
@@ -850,25 +849,25 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             // The tool's help is its description alone.
             mode(
                 "standalone-help",
-                &[Selector::ToolHelp("tool_args")],
+                &[Selector::ToolHelp("tool_name")],
                 ManagementRead,
                 C::ViewTool,
                 TOOL,
             ),
             mode(
                 "hosted-help",
-                &[arg("agent"), Selector::ToolHelp("tool_args")],
+                &[arg("agent"), Selector::ToolHelp("tool_name")],
                 ManagementRead,
                 C::ViewHostedTool,
                 AGENT_AND_TOOL,
             ),
         ],
         interactive: false,
-        cli_only_args: &["stdin", "stdout", "output", "stderr", "stderr_output"],
+        cli_only_args: &[],
         cli_only_output_types: &[],
         fixed_args: &[],
         capped_args: &[],
-        stdin_marker_args: &["stdin"],
+        stdin_marker_args: &[],
         destructive: false,
     },
 ];

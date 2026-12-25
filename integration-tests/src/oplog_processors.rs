@@ -19,7 +19,7 @@ use crate::registry::OplogProcessorPlugin;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetOplogRequest, get_oplog_response, worker_executor_client::WorkerExecutorClient,
 };
-use golem_client::api::RegistryServiceClient;
+use golem_client::api::{InvocationClient, RegistryServiceClient};
 use golem_common::model::component::{
     ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginGrantSource,
     PluginInstallation, PluginInstallationAction, PluginInstallationSource, PluginPriority,
@@ -39,6 +39,7 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{
     TestDsl, TestDslExtended, component_update, default_test_agent_initial_permissions_for_account,
+    poll_until,
 };
 use golem_test_framework::oplog_processor::OplogProcessorCallbacks;
 use reqwest::StatusCode;
@@ -83,7 +84,7 @@ pub struct StandaloneToolProcessors {
     pub middleware_component: ComponentDto,
 }
 
-/// The response of an `invoke-tool` request.
+/// The response of a tool invocation start request.
 pub struct ToolInvocationResponse {
     pub status: StatusCode,
     /// The `Golem-Invocation-Id` header, or `None` when it is missing or malformed.
@@ -302,15 +303,16 @@ impl StandaloneToolProcessors {
             .base_http_client()
             .await
             .post(format!(
-                "http://{}:{}/v1/runtime/envs/{}/invoke-tool",
+                "http://{}:{}/v1/runtime/envs/{}/tools/{}/invocations",
                 service.http_host(),
                 service.http_port(),
                 self.env,
+                TOOL_NAME,
             ))
             .bearer_auth(user.token.secret())
             .header("Idempotency-Key", "standalone-processors")
             .json(&serde_json::json!({
-                "toolName": TOOL_NAME, "commandPath": ["no-stream"],
+                "commandPath": ["no-stream"],
                 "input": input, "mode": mode,
             }))
             .send()
@@ -326,6 +328,34 @@ impl StandaloneToolProcessors {
             invocation_id,
             body,
         })
+    }
+
+    pub async fn completed_result_json(
+        &self,
+        deps: &EnvBasedTestDependencies,
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        invocation_id: &OwnedInvocationId,
+    ) -> anyhow::Result<String> {
+        let client = deps
+            .worker_service()
+            .invocation_http_client(&user.token)
+            .await;
+        let invocation_id = invocation_id.to_string();
+        poll_until(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(100),
+            "the standalone tool result",
+            || async {
+                let invocation = client
+                    .get_invocation(&self.env.0, &invocation_id, None)
+                    .await?;
+                Ok(match invocation.result {
+                    Some(result) => Ok(serde_json::to_string(&result)?),
+                    None => Err(format!("{:?}", invocation.summary.state)),
+                })
+            },
+        )
+        .await
     }
 
     /// Uninstalls the processors of the tool and of the middleware from the live components, and

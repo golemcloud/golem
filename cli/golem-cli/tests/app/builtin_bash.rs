@@ -9,9 +9,8 @@ use axum::{
     routing::get,
 };
 use golem_cli::{fs, versions};
-use golem_common::model::invocation_session_public::PublicInvocationResult;
 use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION;
-use golem_common::schema::{ExternalTypedSchemaValue, TypedSchemaValue};
+use golem_common::schema::ExternalTypedSchemaValue;
 use golem_schema::render::json_value::to_json_value;
 use indoc::{formatdoc, indoc};
 use serde::Deserialize;
@@ -246,8 +245,7 @@ pub(super) async fn invoke(ctx: &TestContext, owner: &str, cwd: &str, script: &s
     invoke_with_key(ctx, owner, cwd, script, &uuid::Uuid::new_v4().to_string()).await
 }
 
-// A call that waits for its result attaches both output streams, which `run` requires, and
-// writes them to the files of `streamed`.
+// A shell call attaches both declared outputs. The test retains their exact bytes in files.
 async fn invoke_raw(
     ctx: &TestContext,
     owner: &str,
@@ -270,14 +268,7 @@ async fn invoke_raw(
                 owner,
                 "--idempotency-key",
                 key,
-                "--stdout",
-                "--output",
-                streamed.stdout.to_str().unwrap(),
-                "--stderr",
-                "--stderr-output",
-                streamed.stderr.to_str().unwrap(),
                 "bash",
-                "--",
                 "run",
                 "--cwd",
                 cwd,
@@ -290,6 +281,8 @@ async fn invoke_raw(
     .await
     .expect("bound bash invocation did not complete");
     println!("bash invocation {key} on {owner}: {:?}", started.elapsed());
+    std::fs::write(&streamed.stdout, output.stdout()).unwrap();
+    std::fs::write(&streamed.stderr, &output.stderr).unwrap();
     output
 }
 
@@ -303,22 +296,8 @@ async fn invoke_with_key(
     let streamed = Streamed::new(ctx);
     let output = invoke_raw(ctx, owner, cwd, script, key, &streamed).await;
     assert!(output.success(), "{}", output.stderr_text());
-    let session: Value = serde_json::from_slice(output.stdout()).unwrap();
-    streamed.result(decode_session_result(&session))
-}
-
-// The result of a call that streamed its output, from the CLI's session report.
-fn decode_session_result(session: &Value) -> RunResult {
-    match serde_json::from_value(session["result"].clone()).unwrap() {
-        PublicInvocationResult::ToolSuccess {
-            result: Some(value),
-        } => {
-            let typed = TypedSchemaValue::try_from(value).unwrap();
-            let value = to_json_value(typed.graph(), &typed.graph().root, typed.value()).unwrap();
-            serde_json::from_value(value).unwrap()
-        }
-        result => panic!("bash did not succeed: {result:?} in {session:#}"),
-    }
+    let invocation = recorded_invocation(ctx, owner, key).await;
+    streamed.result(decode_result(&invocation["result"]))
 }
 
 // RPC success and the script exit code are separate; decode the shell result from its envelope.
@@ -372,7 +351,6 @@ async fn trigger_on(
                 "--idempotency-key",
                 key,
                 "bash",
-                "--",
                 "run",
                 "--cwd",
                 cwd,
@@ -423,26 +401,31 @@ async fn lookup_on(ctx: &TestContext, owner: &str, key: &str) -> Value {
 
 /// The recorded result of the owner's `bash run` call with `key`, read without starting a call.
 async fn recorded_run(ctx: &TestContext, key: &str) -> RunResult {
-    let lookup = ctx
-        .cli([
-            "--format",
-            "json",
-            "invocation",
-            "get",
-            "--agent",
-            OWNER,
-            "--tool",
-            "bash",
-            "--command",
-            "run",
-            "--idempotency-key",
-            key,
-        ])
-        .await;
+    let found = recorded_invocation(ctx, OWNER, key).await;
+    decode_result(&found["result"])
+}
+
+async fn recorded_invocation(ctx: &TestContext, owner: &str, key: &str) -> Value {
+    let mut args = vec![
+        "--format",
+        "json",
+        "invocation",
+        "get",
+        "--tool",
+        "bash",
+        "--command",
+        "run",
+        "--idempotency-key",
+        key,
+    ];
+    if !owner.is_empty() {
+        args.extend(["--actor", owner]);
+    }
+    let lookup = ctx.cli(args).await;
     assert!(lookup.success_or_dump());
     let found = lookup.stdout_json::<Value>().pop().unwrap();
     assert_eq!(found["summary"]["operation"], "tool:bash/run");
-    decode_result(&found["result"])
+    found
 }
 
 #[test]
@@ -493,7 +476,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     // A standalone call: the server picks the owner agent and the final invocation key.
     let call = async |seed: &str, stdin: Option<&std::path::Path>| {
         let streamed = Streamed::new(&ctx);
-        let mut args = vec![
+        let args = vec![
             flag::YES,
             "--format",
             "json",
@@ -501,21 +484,22 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
             cmd::INVOKE,
             "--idempotency-key",
             seed,
-            "--stdout",
-            "--output",
-            streamed.stdout.to_str().unwrap(),
-            "--stderr",
-            "--stderr-output",
-            streamed.stderr.to_str().unwrap(),
+            "bash",
+            "run",
+            "--timeout",
+            "10",
+            "--",
+            &script,
         ];
-        if let Some(stdin) = stdin {
-            args.extend(["--stdin", stdin.to_str().unwrap()]);
-        }
-        args.extend(["bash", "--", "run", "--timeout", "10", "--", &script]);
-        let output = ctx.cli_with_input(args, &[]).await;
+        let input = stdin
+            .map(|path| std::fs::read(path).unwrap())
+            .unwrap_or_default();
+        let output = ctx.cli_with_input(args, &input).await;
         assert!(output.success(), "{}", output.stderr_text());
-        let session: Value = serde_json::from_slice(output.stdout()).unwrap();
-        let result = streamed.result(decode_session_result(&session));
+        std::fs::write(&streamed.stdout, output.stdout()).unwrap();
+        std::fs::write(&streamed.stderr, &output.stderr).unwrap();
+        let session = recorded_invocation(&ctx, "", seed).await;
+        let result = streamed.result(decode_result(&session["result"]));
         (session, result)
     };
     let live_input = ctx.cwd_path_join("live-tool-stdin");
@@ -530,10 +514,10 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     ] {
         let (session, result) = call(seed, stdin).await;
         assert_result(&result, &format!("execution={count}\n"), "", 0);
-        let invocation_id = session["invocationId"]
+        let invocation_id = session["summary"]["invocationId"]
             .as_str()
             .expect("the receipt has its invocation ID");
-        let key = session["idempotencyKey"].as_str().unwrap();
+        let key = invocation_id.rsplit_once('.').unwrap().1;
         uuid::Uuid::parse_str(key).expect("the receipt contains the accepted invocation UUID");
         assert_eq!(invocation_id, format!("tool:bash.{key}"));
         assert_ne!(key, seed);
@@ -762,8 +746,7 @@ async fn closed_stdout_ends_tool_invoke_file_download_and_agent_list_with_the_ex
 {
     let ctx = context().await;
 
-    // A tool that fails prints its failure to stdout, so a closed stdout ends the command. The
-    // streams of `run` go to files, so stdout carries only the failure.
+    // Declared stdout goes directly to the process pipe, without a session report.
     let tool_args = [
         flag::YES,
         "--format",
@@ -772,27 +755,19 @@ async fn closed_stdout_ends_tool_invoke_file_download_and_agent_list_with_the_ex
         cmd::INVOKE,
         "--agent",
         OWNER,
-        "--stdout",
-        "--output",
-        "/dev/null",
-        "--stderr",
-        "--stderr-output",
-        "/dev/null",
         "bash",
-        "--",
         "run",
-        "--cwd",
-        "tmp",
         "--",
-        "true",
+        "printf 'tool bytes'",
     ];
     let failing = ctx.cli_with_input(tool_args, &[]).await;
-    assert_eq!(failing.exit_code(), Some(1), "{}", failing.stderr_text());
+    assert_eq!(failing.exit_code(), Some(0), "{}", failing.stderr_text());
+    assert_eq!(failing.stdout(), b"tool bytes");
     let failing_closed = ctx.cli_with_broken_stdout(tool_args).await;
     assert_eq!(
         failing_closed.exit_code(),
         Some(CLOSED_OUTPUT_EXIT),
-        "a failing tool that reports to a closed stdout did not end with the exit code of SIGPIPE: {}",
+        "a tool writing to a closed stdout did not end with the exit code of SIGPIPE: {}",
         failing_closed.stderr_text()
     );
     assert!(!failing_closed.stderr_text().contains("panicked"));
@@ -856,7 +831,6 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
                 "--agent",
                 OWNER,
                 "bash",
-                "--",
                 "run",
                 "--help",
             ],
@@ -879,14 +853,9 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
                 cmd::INVOKE,
                 "--agent",
                 OWNER,
-                "--stdout",
-                "--output",
-                streamed.stdout.to_str().unwrap(),
-                "--stderr",
-                "--stderr-output",
-                streamed.stderr.to_str().unwrap(),
+                "--idempotency-key",
+                "limited-run",
                 "bash",
-                "--",
                 "run",
                 "--timeout",
                 "1",
@@ -897,8 +866,9 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
         )
         .await;
     assert!(limited.success(), "{}", limited.stderr_text());
-    let session: Value = serde_json::from_slice(limited.stdout()).unwrap();
-    let result = streamed.result(decode_session_result(&session));
+    std::fs::write(&streamed.stdout, limited.stdout()).unwrap();
+    std::fs::write(&streamed.stderr, &limited.stderr).unwrap();
+    let result = streamed.result(recorded_run(&ctx, "limited-run").await);
     assert_result(
         &result,
         "start\n",
@@ -1082,23 +1052,22 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
             "cwd /tmp/builtin-bash/missing: No such file or directory",
         ),
     ] {
+        let key = uuid::Uuid::new_v4().to_string();
         let invalid = invoke_raw(
             &ctx,
             OWNER,
             cwd,
             "printf bad >/tmp/builtin-bash/invalid-cwd",
-            &uuid::Uuid::new_v4().to_string(),
+            &key,
             &Streamed::new(&ctx),
         )
         .await;
-        // The CLI prints a tool's failure as its result, then exits with status 1.
+        // Both declared outputs are reserved, including on a tool failure.
         assert_eq!(invalid.exit_code(), Some(1), "{}", invalid.stderr_text());
-        let invalid: Value = serde_json::from_slice(invalid.stdout()).unwrap();
-        assert!(
-            matches!(
-                serde_json::from_value(invalid["result"].clone()).unwrap(),
-                PublicInvocationResult::ToolFailure { .. }
-            ),
+        assert!(invalid.stdout().is_empty());
+        let invalid = recorded_invocation(&ctx, OWNER, &key).await;
+        assert_eq!(
+            invalid["result"]["result"]["type"], "Failure",
             "{invalid:#}"
         );
         assert!(invalid.to_string().contains("invalid-cwd"), "{invalid:#}");

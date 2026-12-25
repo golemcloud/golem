@@ -291,6 +291,13 @@ enum OneShotInvocationSessionResult {
     Rejected(InvocationRejected),
     Failure(WorkerExecutorError),
     ProtocolFailure(String),
+    TransportFailure(Status),
+}
+
+#[derive(Debug)]
+pub enum ToolInvocationOutput {
+    Completed(Box<AgentInvocationOutput>),
+    Accepted(AcceptedInvocation),
 }
 
 fn protocol_failure(details: impl Into<String>) -> OneShotInvocationSessionResult {
@@ -455,6 +462,7 @@ async fn run_one_shot_invocation_session(
     client: &mut WorkerExecutorClient<OtelGrpcService<Channel>>,
     start: InvocationStart,
     accepted: &OnceLock<AcceptedInvocation>,
+    accepted_at: Option<&tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
 ) -> Result<OneShotInvocationSessionResult, Status> {
     let (requests, receiver) = mpsc::channel(1);
     let environment_id = start.environment_id;
@@ -473,7 +481,8 @@ async fn run_one_shot_invocation_session(
         .invoke_agent_session(ReceiverStream::new(receiver))
         .await?
         .into_inner();
-    collect_one_shot_invocation_session(responses, state, accepted, environment_id).await
+    collect_one_shot_invocation_session(responses, state, accepted, environment_id, accepted_at)
+        .await
 }
 
 fn remember_acceptance(
@@ -521,6 +530,7 @@ async fn collect_one_shot_invocation_session<S>(
     mut state: InvocationSessionState,
     accepted: &OnceLock<AcceptedInvocation>,
     environment_id: Option<golem_api_grpc::proto::golem::common::EnvironmentId>,
+    accepted_at: Option<&tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
 ) -> Result<OneShotInvocationSessionResult, Status>
 where
     S: Stream<Item = Result<InvocationResponse, Status>> + Unpin,
@@ -540,6 +550,16 @@ where
             Some(invocation_response::Response::Accepted(identity)) => {
                 if let Err(details) = remember_acceptance(accepted, identity, environment_id) {
                     return Ok(protocol_failure(details));
+                }
+                if let Some(accepted_at) = accepted_at {
+                    accepted_at.send_if_modified(|time| {
+                        if time.is_none() {
+                            *time = Some(tokio::time::Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             }
             Some(invocation_response::Response::Ready(_)) => {}
@@ -570,6 +590,9 @@ where
                     }
                     None => Ok(protocol_failure("invocation completion has no outcome")),
                 });
+                if accepted_at.is_some() {
+                    return terminal_outcome.unwrap();
+                }
             }
             Some(
                 invocation_response::Response::OutputItem(_)
@@ -1077,9 +1100,26 @@ pub trait WorkerClient: Send + Sync {
 
     async fn invoke_agent_session_one_shot(
         &self,
+        agent_id: &AgentId,
+        start: InvocationStart,
+    ) -> WorkerResult<AgentInvocationOutput> {
+        match self
+            .invoke_tool_session_one_shot(agent_id, start, None)
+            .await?
+        {
+            ToolInvocationOutput::Completed(output) => Ok(*output),
+            ToolInvocationOutput::Accepted(_) => Err(WorkerServiceError::Internal(
+                "an unbounded invocation returned before completion".into(),
+            )),
+        }
+    }
+
+    async fn invoke_tool_session_one_shot(
+        &self,
         _agent_id: &AgentId,
         _start: InvocationStart,
-    ) -> WorkerResult<AgentInvocationOutput> {
+        _result_window: Option<std::time::Duration>,
+    ) -> WorkerResult<ToolInvocationOutput> {
         Err(WorkerServiceError::Internal(
             "one-shot invocation sessions are not supported by this worker client".to_string(),
         ))
@@ -3358,7 +3398,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     target.apply(&mut start);
                     let accepted = attempt_acceptance.clone();
                     Box::pin(async move {
-                        run_one_shot_invocation_session(worker_executor_client, start, &accepted).await
+                        run_one_shot_invocation_session(worker_executor_client, start, &accepted, None).await
                     })
                 },
                 |outcome| match outcome {
@@ -3381,6 +3421,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     OneShotInvocationSessionResult::ProtocolFailure(details) => {
                         Err(protocol_executor_error(details).into())
                     }
+                    OneShotInvocationSessionResult::TransportFailure(status) => Err(
+                        WorkerServiceError::InternalCallError(
+                            CallWorkerExecutorError::FailedToConnectToPod(status),
+                        ).into(),
+                    ),
                 },
                 WorkerServiceError::InternalCallError,
             )
@@ -3472,16 +3517,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         ))
     }
 
-    async fn invoke_agent_session_one_shot(
+    async fn invoke_tool_session_one_shot(
         &self,
         agent_id: &AgentId,
         start: InvocationStart,
-    ) -> WorkerResult<AgentInvocationOutput> {
+        result_window: Option<std::time::Duration>,
+    ) -> WorkerResult<ToolInvocationOutput> {
         let agent_id = *agent_id;
         let first_dispatch = Arc::new(AtomicBool::new(true));
         let accepted = Arc::new(OnceLock::new());
         let attempt_acceptance = accepted.clone();
-        self.call_worker_executor(
+        let (accepted_at, mut acceptance_time) = tokio::sync::watch::channel(None);
+        let invocation = self.call_worker_executor(
             agent_id,
             "invoke_agent_session",
             move |worker_executor_client| {
@@ -3502,8 +3549,20 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
                 };
                 let accepted = attempt_acceptance.clone();
+                let accepted_at = accepted_at.clone();
                 Box::pin(async move {
-                    run_one_shot_invocation_session(worker_executor_client, start, &accepted).await
+                    let outcome = run_one_shot_invocation_session(
+                        worker_executor_client,
+                        start,
+                        &accepted,
+                        result_window.map(|_| &accepted_at),
+                    ).await;
+                    match outcome {
+                        Err(status) if result_window.is_some() && accepted.get().is_some() => Ok(
+                            OneShotInvocationSessionResult::TransportFailure(status),
+                        ),
+                        outcome => outcome,
+                    }
                 })
             },
             |outcome| match outcome {
@@ -3519,11 +3578,35 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                 OneShotInvocationSessionResult::ProtocolFailure(details) => {
                     Err(WorkerExecutorError::invalid_request(details).into())
                 }
+                OneShotInvocationSessionResult::TransportFailure(status) => Err(
+                    WorkerServiceError::InternalCallError(
+                        CallWorkerExecutorError::FailedToConnectToPod(status),
+                    ).into(),
+                ),
             },
             WorkerServiceError::InternalCallError,
-        )
-        .await
-        .map_err(|error| accepted_invocation_error(error, &accepted))
+        );
+        let deadline = async {
+            match result_window {
+                Some(window) => {
+                    let first_acceptance = *acceptance_time
+                        .wait_for(Option::is_some)
+                        .await
+                        .expect("the invocation retains its acceptance sender");
+                    tokio::time::sleep_until(first_acceptance.unwrap() + window).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            result = invocation => result
+                .map(|output| ToolInvocationOutput::Completed(Box::new(output)))
+                .map_err(|error| accepted_invocation_error(error, &accepted)),
+            _ = deadline => Ok(ToolInvocationOutput::Accepted(
+                accepted.get().expect("a deadline requires validated acceptance").clone(),
+            )),
+        }
     }
 
     async fn control_export_stream(
@@ -4101,6 +4184,7 @@ mod one_shot_session_tests {
             state,
             &Default::default(),
             Some(golem_common::model::environment::EnvironmentId::new().into()),
+            None,
         )
         .await
     }
@@ -4193,6 +4277,7 @@ mod one_shot_session_tests {
                     state_after_start(),
                     &receipt,
                     Some(environment.into()),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -4262,6 +4347,7 @@ mod one_shot_session_tests {
             state_after_start(),
             &receipt,
             Some(environment.into()),
+            None,
         )
         .await
         .unwrap();
@@ -6737,7 +6823,7 @@ mod rejection_mapping_tests {
         };
 
         let error = client
-            .invoke_agent_session_one_shot(&agent_id, start)
+            .invoke_tool_session_one_shot(&agent_id, start, Some(Duration::ZERO))
             .await
             .expect_err("the fake executor never accepts");
 
@@ -6751,6 +6837,139 @@ mod rejection_mapping_tests {
             matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
             "the retried call's answer must be the one surfaced, got {public_error:?}"
         );
+    }
+
+    #[test]
+    async fn bounded_tool_start_releases_only_after_acceptance() {
+        let (tail_frames, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let executor = RejectingExecutor {
+            accept: true,
+            tail_frames: Some(tail_frames),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let Some(invocation_request::Request::Start(mut start)) = session_start(&agent_id).request
+        else {
+            unreachable!()
+        };
+        let environment = EnvironmentId::new();
+        start.environment_id = Some(environment.into());
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.invoke_tool_session_one_shot(&agent_id, start, Some(Duration::from_millis(20))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        let super::ToolInvocationOutput::Accepted(accepted) = outcome else {
+            panic!("an unfinished invocation must return its acceptance, got {outcome:?}");
+        };
+        assert_eq!(
+            accepted.id.id(),
+            golem_common::model::InvocationId(uuid::Uuid::from_u128(37))
+        );
+        assert_eq!(accepted.environment_id, environment);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), ended.recv())
+                .await
+                .unwrap(),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    async fn bounded_tool_start_requires_completion_and_preserves_accepted_errors() {
+        use golem_api_grpc::proto::golem::worker::{
+            InvocationSessionCompletion, InvocationSessionResult, invocation_session_completion,
+            invocation_session_result,
+        };
+
+        for case in [
+            "completed",
+            "result-only",
+            "transport-error",
+            "protocol-error",
+        ] {
+            let owner = AgentId::from_parts(7, 19);
+            let invocation = golem_common::model::InvocationId(uuid::Uuid::from_u128(91));
+            let mut frames = vec![Ok(InvocationResponse {
+                response: Some(invocation_response::Response::Accepted(
+                    InvocationAccepted {
+                        agent_id: Some(owner.into()),
+                        idempotency_key: Some(invocation.into()),
+                        component_revision: Some(3),
+                        ..Default::default()
+                    },
+                )),
+            })];
+            if case == "transport-error" {
+                frames.push(Err(Status::unavailable("accepted transport failed")));
+            } else if case == "protocol-error" {
+                frames.push(Ok(InvocationResponse { response: None }));
+            } else {
+                frames.push(Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Result(
+                        InvocationSessionResult {
+                            result: Some(invocation_session_result::Result::NoResult(
+                                Default::default(),
+                            )),
+                            agent_id: Some(owner.into()),
+                            idempotency_key: Some(invocation.into()),
+                            component_revision: Some(3),
+                            ..Default::default()
+                        },
+                    )),
+                }));
+                if case == "completed" {
+                    frames.push(Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Finished(
+                            InvocationSessionCompletion {
+                                outcome: Some(invocation_session_completion::Outcome::Success(
+                                    Default::default(),
+                                )),
+                            },
+                        )),
+                    }));
+                }
+            }
+            let executor = RejectingExecutor {
+                one_shot_responses: Some(Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::from([frames]),
+                ))),
+                ..Default::default()
+            };
+            let calls = executor.calls.clone();
+            let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+            let Some(invocation_request::Request::Start(mut start)) =
+                session_start(&agent_id).request
+            else {
+                unreachable!()
+            };
+            start.environment_id = Some(EnvironmentId::new().into());
+            let outcome = client
+                .invoke_tool_session_one_shot(&agent_id, start, Some(Duration::from_secs(1)))
+                .await;
+            if case == "completed" {
+                assert!(
+                    matches!(outcome, Ok(super::ToolInvocationOutput::Completed(_))),
+                    "{case}: {outcome:?}"
+                );
+            } else {
+                let Err(WorkerServiceError::AcceptedInvocation { accepted, source }) = outcome
+                else {
+                    panic!("{case} must preserve the accepted error, got {outcome:?}");
+                };
+                assert_eq!(accepted.id.id(), invocation);
+                if case == "transport-error" {
+                    assert!(source.to_string().contains("accepted transport failed"));
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+        }
     }
 
     #[test]

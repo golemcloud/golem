@@ -32,8 +32,8 @@ use crate::model::timeline::InvocationTimelineView;
 use crate::oplog_diff::{DiffAlignment, DiffCursor, DiffOperand};
 use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
-use golem_client::api::{InvocationCancelInvocationError, InvocationClient};
-use golem_client::model::{InvocationKind, InvocationState, InvocationSummary};
+use golem_client::api::InvocationClient;
+use golem_client::model::{InvocationKind, InvocationState};
 use golem_common::model::{AgentId, OwnedInvocationId};
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -198,13 +198,11 @@ impl InvocationCommandHandler {
     async fn cmd_cancel(&self, selector: InvocationSelector, wait: bool) -> anyhow::Result<()> {
         let (environment_id, invocation_id) = self.resolve(selector).await?;
         let clients = self.ctx.golem_clients().await?;
-        let mut summary = cancel_answer(
-            clients
-                .invocation
-                .cancel_invocation(&environment_id, &invocation_id)
-                .await,
-        )
-        .map_service_error()?;
+        let mut summary = clients
+            .invocation
+            .cancel_invocation(&environment_id, &invocation_id)
+            .await
+            .map_service_error()?;
         if wait {
             let mut delay = Duration::from_millis(100);
             // A recorded result can still turn into `background-failed` until the invocation's
@@ -420,19 +418,6 @@ fn kind(kind: InvocationKindArg) -> InvocationKind {
     }
 }
 
-/// The invocation after a cancel. The API answers `202` when it recorded a cancel request for a
-/// started invocation, which the generated client reports as an error case.
-pub fn cancel_answer(
-    answer: Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>>,
-) -> Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>> {
-    match answer {
-        Err(golem_client::Error::Item(InvocationCancelInvocationError::Error202(summary))) => {
-            Ok(summary)
-        }
-        answer => answer,
-    }
-}
-
 /// Whether the invocation has ended: no later state follows.
 pub fn is_terminal(state: &InvocationState) -> bool {
     matches!(
@@ -442,53 +427,4 @@ pub fn is_terminal(state: &InvocationState) -> bool {
             | InvocationState::Failed
             | InvocationState::Cancelled
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::cancel_answer;
-    use golem_client::api::InvocationCancelInvocationError;
-    use golem_client::model::{InvocationState, InvocationSummary};
-    use test_r::test;
-
-    fn summary(state: InvocationState, cancel_requested: bool) -> InvocationSummary {
-        InvocationSummary {
-            invocation_id: "agent.id".to_string(),
-            agent_id: uuid::Uuid::nil(),
-            environment_id: uuid::Uuid::nil(),
-            state,
-            kind: None,
-            operation: None,
-            accepted_at: None,
-            changed_at: jiff::Timestamp::UNIX_EPOCH,
-            cancel_requested,
-        }
-    }
-
-    #[test]
-    fn a_recorded_request_is_an_answer_and_an_error_stays_an_error() {
-        let requested = summary(InvocationState::Waiting, true);
-        assert_eq!(
-            cancel_answer(Err(golem_client::Error::Item(
-                InvocationCancelInvocationError::Error202(requested.clone())
-            )))
-            .ok(),
-            Some(requested)
-        );
-        let terminal = summary(InvocationState::Cancelled, false);
-        assert_eq!(cancel_answer(Ok(terminal.clone())).ok(), Some(terminal));
-        let not_found = golem_client::model::ErrorBody {
-            code: "INVOCATION_NOT_FOUND".to_string(),
-            error: "not found".to_string(),
-            cause: None,
-        };
-        assert!(matches!(
-            cancel_answer(Err(golem_client::Error::Item(
-                InvocationCancelInvocationError::Error404(not_found)
-            ))),
-            Err(golem_client::Error::Item(
-                InvocationCancelInvocationError::Error404(_)
-            ))
-        ));
-    }
 }

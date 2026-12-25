@@ -27,7 +27,9 @@ use golem_common::model::oplog::{
     PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::ToolFilesystemAccess;
-use golem_common::model::{AgentFingerprint, AgentStatus, IdempotencyKey, OplogIndex, PromiseId};
+use golem_common::model::{
+    AgentFingerprint, AgentStatus, IdempotencyKey, OplogIndex, OwnedInvocationId, PromiseId,
+};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_support::config::ConfigLoader;
@@ -1417,50 +1419,46 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     )
     .await?;
 
-    let (source, promise) =
-        schedule_and_capture_source(deps, &user, &processors, &mut checkpoints).await?;
+    let pending = start_and_capture_source(deps, &user, &processors, &mut checkpoints).await?;
 
     // Remove both live installations before reconstructing the accepted owner.
     // Its remaining batches must still use the descriptors pinned at acceptance.
     processors.uninstall_live_installations(&user).await?;
-    restart_executors_and_complete_tool_promise(&cluster, &source, &promise).await?;
-
-    let response = processors
-        .invoke_no_stream(deps, &user, "standalone-promise", "await")
+    restart_executors_and_complete_tool_promise(&cluster, &pending.source, &pending.promise)
         .await?;
-    ensure!(
-        response.status.is_success(),
-        "reconstructed invocation returned {}: {}",
-        response.status,
-        response.body
-    );
-    assert!(
-        response.body.contains("no-stream:standalone-promise"),
-        "{}",
-        response.body
-    );
+
+    let result = processors
+        .completed_result_json(deps, &user, &pending.invocation_id)
+        .await?;
+    assert!(result.contains("no-stream:standalone-promise"), "{result}");
     assert_eq!(checkpoints.effects(), 1);
 
-    await_and_check_deliveries(deps, &processors, &source).await
+    await_and_check_deliveries(deps, &processors, &pending.source).await
 }
 
-/// Schedules the tool invocation, waits for the provider's promise checkpoint and the first
+struct PendingToolInvocation {
+    source: OwnedAgentId,
+    promise: PromiseId,
+    invocation_id: OwnedInvocationId,
+}
+
+/// Starts the tool invocation, waits for the provider's promise checkpoint and the first
 /// tool batch, and checks the standalone source agent that the batch names. Nothing is delivered
 /// and no effect is performed yet. Returns the source and its pending promise.
-async fn schedule_and_capture_source(
+async fn start_and_capture_source(
     deps: &EnvBasedTestDependencies,
     user: &TestUserContext<EnvBasedTestDependencies>,
     processors: &StandaloneToolProcessors,
     checkpoints: &mut ProviderCheckpoints,
-) -> anyhow::Result<(OwnedAgentId, PromiseId)> {
+) -> anyhow::Result<PendingToolInvocation> {
     let response = processors
-        .invoke_no_stream(deps, user, "standalone-promise", "schedule")
+        .invoke_no_stream(deps, user, "standalone-promise", "await")
         .await?;
     let invocation_id = response
         .invocation_id
         .context("standalone invocation receipt")?;
     ensure!(
-        response.status.is_success(),
+        response.status == StatusCode::ACCEPTED,
         "standalone invocation returned {}: {}",
         response.status,
         response.body
@@ -1521,7 +1519,11 @@ async fn schedule_and_capture_source(
         fingerprint,
         oplog_idx: promise_index,
     };
-    Ok((source, promise))
+    Ok(PendingToolInvocation {
+        source,
+        promise,
+        invocation_id,
+    })
 }
 
 /// The tool and middleware processors each receive the one finished invocation of `source`,

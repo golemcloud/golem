@@ -24,7 +24,10 @@ use crate::command_handler::log::render_command_output_document_masked;
 use crate::context::Context;
 use crate::error::PipedExitCode;
 use crate::error::service::MapServiceError;
-use crate::log::{LogColorize, end_for_closed_output, eprint_line, is_closed_pipe, log_action};
+use crate::log::{
+    LogOutput, Output, RawOutputReservation, TracingSuppression, discard_held_log,
+    end_for_closed_output, eprint_line, is_closed_pipe, set_log_output,
+};
 use crate::model::agent::RawAgentId;
 use crate::model::environment::{
     EnvironmentResolveMode, EnvironmentToolGrantCreateView, EnvironmentToolGrantDeleteView,
@@ -39,7 +42,8 @@ use crate::model::tool_release::{ToolReleaseListView, ToolReleaseView};
 use anyhow::{anyhow, bail};
 use golem_client::api::{
     AgentClient, EnvironmentClient, EnvironmentToolGrantsClient,
-    EnvironmentToolMiddlewareGrantsClient, ToolMiddlewareReleasesClient, ToolReleasesClient,
+    EnvironmentToolMiddlewareGrantsClient, InvocationClient, ToolMiddlewareReleasesClient,
+    ToolReleasesClient,
 };
 use golem_client::invocation_session::{
     InvocationSession, InvocationSessionStateSnapshot, ReconnectPolicy,
@@ -69,10 +73,9 @@ use golem_common::model::tool_middleware_release::{
 };
 use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::{ExternalTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue};
-use golem_schema::tool::argv as arguments;
+use golem_schema::tool::process::{self, ParsedProcessCommand};
 use jiff::Timestamp;
 use std::io::Read;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -333,50 +336,68 @@ impl ToolCommandHandler {
     }
 
     async fn cmd_invoke(&self, args: ToolInvokeArgs) -> anyhow::Result<()> {
-        let raw_stdout = args.stdout && args.output.is_none();
-        let raw_stderr = args.stderr && args.stderr_output.is_none();
-        let report_destination = live_report_destination(raw_stdout, raw_stderr);
-        self.ctx.silence_app_context_init().await;
-
-        if (args.stdin.is_some() || args.stdout || args.stderr)
-            && (args.trigger || args.schedule_at.is_some())
-        {
-            bail!("--trigger and --schedule-at cannot be used with live streams");
-        }
-        let environment = self
-            .ctx
-            .environment_handler()
-            .resolve_environment(EnvironmentResolveMode::Any)
-            .await?;
-        let owner = if let Some(raw) = args.agent {
-            self.resolve_tool_owner(raw).await?
-        } else {
-            ToolOwner {
-                application_name: environment.application_name.clone(),
-                environment_name: environment.environment_name.clone(),
-                agent_id: None,
-                environment,
-            }
-        };
-        let (command_path, input) = {
+        let initialization_output = LogOutput::new(Output::BufferedUntilErr);
+        let prepared = async {
+            self.ctx.silence_app_context_init().await;
+            let environment = self
+                .ctx
+                .environment_handler()
+                .resolve_environment(EnvironmentResolveMode::Any)
+                .await?;
+            let owner = if let Some(raw) = args.agent {
+                self.resolve_tool_owner(raw).await?
+            } else {
+                ToolOwner {
+                    application_name: environment.application_name.clone(),
+                    environment_name: environment.environment_name.clone(),
+                    agent_id: None,
+                    environment,
+                }
+            };
             let definition = self
                 .describe_bound_tool(&owner, args.tool_name.as_str())
                 .await?;
-            match arguments::parse(&definition.definition, &args.tool_args)
-                .map_err(anyhow::Error::msg)?
-            {
-                arguments::ParsedToolArguments::Help(help) => {
+            let command = process::parse_command(
+                &definition.definition,
+                &args.tool_args,
+                &Default::default(),
+            )
+            .map_err(anyhow::Error::msg)?;
+            Ok::<_, anyhow::Error>((owner, command))
+        }
+        .await;
+        let (owner, command) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                set_log_output(Output::Stderr);
+                return Err(error);
+            }
+        };
+        discard_held_log();
+        drop(initialization_output);
+        let (command_path, input, stdin, stdout, stderr, result_is_status) = {
+            match command {
+                ParsedProcessCommand::Help(help) => {
                     return self
                         .ctx
                         .log_handler()
                         .log_output(ToolInvokeHelpView { help });
                 }
-                arguments::ParsedToolArguments::Invoke {
+                ParsedProcessCommand::Invoke {
                     command_path,
                     input,
+                    stdin,
+                    stdout,
+                    stderr,
+                    result_is_status,
+                    ..
                 } => (
                     command_path,
                     Some(ExternalTypedSchemaValue::try_from(*input).map_err(anyhow::Error::msg)?),
+                    stdin,
+                    stdout,
+                    stderr,
+                    result_is_status,
                 ),
             }
         };
@@ -384,12 +405,15 @@ impl ToolCommandHandler {
             Some(key) if key.value != "-" => key,
             _ => IdempotencyKey::fresh(),
         };
-        log_action(
-            "Using",
-            format!("idempotency key: {}", key.value.log_color_highlight()),
+        let live = uses_shell_session(
+            crate::command_handler::interactive::prompts_refused(),
+            args.trigger,
+            args.schedule_at.is_some(),
         );
-        let live = args.stdin.is_some() || args.stdout || args.stderr;
         if live {
+            let _raw_output_guard = RawOutputReservation::new(stdout, stderr);
+            let _tracing_suppression = TracingSuppression::new();
+            let report_destination = live_report_destination(stdout, stderr);
             let public_target = public_target(&owner);
             let input = public_typed_value(input)?;
             let initial = InvocationSessionStateSnapshot {
@@ -405,35 +429,17 @@ impl ToolCommandHandler {
                     command_path: command_path.clone(),
                     target: public_target.clone(),
                     input: Box::new(input),
-                    stdin: args.stdin.is_some(),
-                    stdout: args.stdout,
-                    stderr: args.stderr,
+                    stdin,
+                    stdout,
+                    stderr,
                     env_overlay: Default::default(),
                     version: INVOCATION_SESSION_VERSION,
                 }),
                 session_token: None,
             };
-            let mut reader = match args.stdin {
-                Some(path) if path == Path::new("-") => Some(process_stdin_reader()?),
-                Some(path) => Some(Box::pin(tokio::fs::File::open(&path).await.map_err(
-                    |error| anyhow!("Failed to open tool stdin '{}': {error}", path.display()),
-                )?) as Pin<Box<dyn AsyncRead + Send>>),
-                None => None,
-            };
-            let mut writer: Pin<Box<dyn AsyncWrite + Send>> = match args.output {
-                Some(path) => Box::pin(tokio::fs::File::create(&path).await.map_err(|error| {
-                    anyhow!("Failed to create tool stdout '{}': {error}", path.display())
-                })?),
-                None if args.stdout => Box::pin(EndsOnClosedPipe(tokio::io::stdout())),
-                None => Box::pin(tokio::io::sink()),
-            };
-            let mut stderr_writer: Pin<Box<dyn AsyncWrite + Send>> = match args.stderr_output {
-                Some(path) => Box::pin(tokio::fs::File::create(&path).await.map_err(|error| {
-                    anyhow!("Failed to create tool stderr '{}': {error}", path.display())
-                })?),
-                None if args.stderr => Box::pin(EndsOnClosedPipe(tokio::io::stderr())),
-                None => Box::pin(tokio::io::sink()),
-            };
+            let mut reader = stdin.then(process_stdin_reader).transpose()?;
+            let mut writer = EndsOnClosedPipe(tokio::io::stdout());
+            let mut stderr_writer = EndsOnClosedPipe(tokio::io::stderr());
             let connector = if self.ctx.allow_insecure() {
                 Some(insecure_connector()?)
             } else {
@@ -465,15 +471,36 @@ impl ToolCommandHandler {
                 std::future::pending::<()>(),
                 |_| {},
             )
-            .await
-            .map_err(|error| match &error {
-                golem_client::invocation_session::SessionTransportError::Io(io_error)
-                    if io_error.kind() == std::io::ErrorKind::Interrupted =>
-                {
-                    anyhow!(PipedExitCode(130))
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    if matches!(&error,
+                        golem_client::invocation_session::SessionTransportError::Io(io_error)
+                        if io_error.kind() == std::io::ErrorKind::Interrupted)
+                    {
+                        bail!(PipedExitCode(130));
+                    }
+                    if let Some(accepted) = bindings.snapshot().accepted_invocation
+                        && let Ok(invocation) = self
+                            .ctx
+                            .golem_clients()
+                            .await?
+                            .invocation
+                            .get_invocation(
+                                &owner.environment.environment_id.0,
+                                &accepted.to_string(),
+                                None,
+                            )
+                            .await
+                        && invocation.summary.state
+                            == golem_client::model::InvocationState::Cancelled
+                    {
+                        bail!(PipedExitCode(130));
+                    }
+                    return Err(anyhow!(error));
                 }
-                _ => anyhow!(error),
-            })?;
+            };
             let accepted = bindings
                 .snapshot()
                 .accepted_invocation
@@ -488,28 +515,30 @@ impl ToolCommandHandler {
                 invocation_id: accepted.to_string(),
                 result,
             };
-            let failed = public_tool_failed(&view.result);
+            let exit_code = public_result_exit_code(&view.result, result_is_status)?;
             if report_destination == LiveReportDestination::Stderr {
-                let format = if self.ctx.format() == Format::Text {
-                    Format::PrettyJson
+                let rendered = if self.ctx.format() == Format::Text {
+                    crate::model::tool_invoke::session_result_text(&view.result)?
                 } else {
-                    self.ctx.format()
+                    render_command_output_document_masked(
+                        self.ctx.format(),
+                        self.ctx.should_colorize(),
+                        self.ctx.masking_config(),
+                        view,
+                    )?
                 };
-                eprint_line(render_command_output_document_masked(
-                    format,
-                    self.ctx.should_colorize(),
-                    self.ctx.masking_config(),
-                    view,
-                )?);
-                return finish_tool_report(failed);
+                if !rendered.is_empty() {
+                    eprint_line(rendered);
+                }
+                return finish_tool_status(exit_code);
             }
             if report_destination == LiveReportDestination::Suppress {
-                return finish_tool_report(failed);
+                return finish_tool_status(exit_code);
             }
             self.ctx.log_handler().log_output(view)?;
-            return finish_tool_report(failed);
+            return finish_tool_status(exit_code);
         }
-        let mode = if args.trigger {
+        let mode = if args.trigger || args.schedule_at.is_some() {
             NativeToolInvocationMode::Schedule
         } else {
             NativeToolInvocationMode::Await
@@ -530,11 +559,18 @@ impl ToolCommandHandler {
                 args.schedule_at,
             )
             .await?;
+        let cancelled = response.status == Some(golem_client::model::InvocationStatus::Cancelled)
+            || matches!(response.result.as_ref(), Some(NativeToolResult::Failure(failure))
+                if matches!(failure.error, golem_common::model::tool::SerializableToolRpcError::Cancelled));
         let failed = native_tool_result_failed(response.result.as_ref());
         self.ctx
             .log_handler()
             .log_output(ToolInvokeView { response })?;
-        finish_tool_report(failed)
+        if cancelled {
+            finish_tool_status(130)
+        } else {
+            finish_tool_report(failed)
+        }
     }
 
     /// Resolves an existing agent as a tool owner, the same way for every native tool client.
@@ -616,17 +652,16 @@ impl ToolCommandHandler {
         mode: NativeToolInvocationMode,
         schedule_at: Option<Timestamp>,
     ) -> anyhow::Result<NativeToolInvocationResponse> {
-        Ok(self
-            .ctx
-            .golem_clients()
-            .await?
+        let awaited = matches!(mode, NativeToolInvocationMode::Await);
+        let clients = self.ctx.golem_clients().await?;
+        let mut response = clients
             .agent
             .invoke_tool(
                 &owner.environment.environment_id.0,
+                tool_name,
                 Some(&key.value),
                 &NativeToolInvocationRequest {
                     agent_id: owner.agent_id.map(|id| id.0),
-                    tool_name: tool_name.to_string(),
                     command_path,
                     input,
                     mode,
@@ -635,7 +670,42 @@ impl ToolCommandHandler {
                 },
             )
             .await
-            .map_service_error()?)
+            .map_service_error()?;
+        while awaited && response.result.is_none() {
+            if response.status == Some(golem_client::model::InvocationStatus::Cancelled) {
+                response.result = Some(NativeToolResult::Failure(
+                    golem_client::model::NativeToolFailure {
+                        error: golem_common::model::tool::SerializableToolRpcError::Cancelled,
+                    },
+                ));
+                break;
+            }
+            let invocation = clients
+                .invocation
+                .get_invocation(
+                    &owner.environment.environment_id.0,
+                    &response.invocation_id,
+                    None,
+                )
+                .await
+                .map_service_error()?;
+            match polled_tool_result(&invocation.summary.state, invocation.result)? {
+                Some(result) => {
+                    response.status = Some(
+                        if invocation.summary.state
+                            == golem_client::model::InvocationState::Cancelled
+                        {
+                            golem_client::model::InvocationStatus::Cancelled
+                        } else {
+                            golem_client::model::InvocationStatus::Complete
+                        },
+                    );
+                    response.result = Some(result);
+                }
+                None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        Ok(response)
     }
 
     async fn cmd_list(&self) -> anyhow::Result<()> {
@@ -896,7 +966,7 @@ pub(crate) fn public_typed_value(
         |_, _| {
             Err(golem_common::schema::public_json::PublicSchemaValueError::new(
             golem_common::model::invocation_session_public::PublicErrorCode::UnsupportedValue,
-            "typed tool input cannot contain streams; use --stdin",
+            "typed tool input cannot contain streams; declared stdin attaches automatically",
         ))
         },
     )?;
@@ -990,6 +1060,68 @@ fn public_tool_failed(result: &PublicInvocationResult) -> bool {
     matches!(result, PublicInvocationResult::ToolFailure { .. })
 }
 
+fn uses_shell_session(protocol_stdio: bool, trigger: bool, scheduled: bool) -> bool {
+    !protocol_stdio && !trigger && !scheduled
+}
+
+fn public_result_exit_code(
+    result: &PublicInvocationResult,
+    result_is_status: bool,
+) -> anyhow::Result<u8> {
+    if matches!(result, PublicInvocationResult::ToolFailure { code, .. } if code == "cancelled") {
+        return Ok(130);
+    }
+    if public_tool_failed(result) {
+        return Ok(1);
+    }
+    let value = match result {
+        PublicInvocationResult::ToolSuccess {
+            result: Some(value),
+        } => Some(crate::model::tool_invoke::session_result_value(value)?),
+        _ => None,
+    };
+    Ok(
+        process::render_result(true, result_is_status, value.as_ref())
+            .map_err(anyhow::Error::msg)?
+            .exit_code,
+    )
+}
+
+fn finish_tool_status(exit_code: u8) -> anyhow::Result<()> {
+    if exit_code == 0 {
+        Ok(())
+    } else {
+        Err(anyhow!(PipedExitCode(exit_code)))
+    }
+}
+
+fn polled_tool_result(
+    state: &golem_client::model::InvocationState,
+    outcome: Option<golem_client::model::InvocationOutcome>,
+) -> anyhow::Result<Option<NativeToolResult>> {
+    use golem_client::model::{InvocationOutcome, InvocationState, NativeToolFailure};
+    if *state == InvocationState::Cancelled {
+        return Ok(Some(NativeToolResult::Failure(NativeToolFailure {
+            error: golem_common::model::tool::SerializableToolRpcError::Cancelled,
+        })));
+    }
+    match outcome {
+        Some(InvocationOutcome::Tool(_))
+            if !crate::command_handler::invocation::is_terminal(state) =>
+        {
+            Ok(None)
+        }
+        Some(InvocationOutcome::Tool(result)) => Ok(Some(result.result)),
+        Some(InvocationOutcome::Failure(failure)) => bail!(failure.error),
+        Some(InvocationOutcome::BackgroundFailure(failure)) => bail!(failure.error),
+        Some(_) => bail!("invocation returned a non-tool outcome"),
+        None if crate::command_handler::invocation::is_terminal(state) => {
+            bail!("tool invocation ended in state {state} without a result")
+        }
+        None => Ok(None),
+    }
+}
+
 fn native_tool_result_failed(result: Option<&NativeToolResult>) -> bool {
     matches!(result, Some(NativeToolResult::Failure(_)))
 }
@@ -1005,8 +1137,9 @@ fn finish_tool_report(failed: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LiveReportDestination, finish_tool_report, live_report_destination,
-        native_tool_result_failed, public_tool_failed, public_typed_value,
+        LiveReportDestination, finish_tool_report, finish_tool_status, live_report_destination,
+        native_tool_result_failed, polled_tool_result, public_result_exit_code, public_tool_failed,
+        public_typed_value, uses_shell_session,
     };
     use crate::error::PipedExitCode;
     use crate::log::{
@@ -1020,6 +1153,93 @@ mod tests {
         NamedFieldType, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
     };
     use test_r::test;
+
+    #[test]
+    fn scalar_polling_stops_on_cancellation_and_terminal_failures() {
+        use golem_client::model::{
+            InvocationBackgroundFailure, InvocationFailure, InvocationOutcome, InvocationState,
+            InvocationToolResult,
+        };
+        assert!(
+            polled_tool_result(&InvocationState::Running, None)
+                .unwrap()
+                .is_none()
+        );
+        let success = NativeToolResult::Success(NativeToolSuccess { result: None });
+        let outcome = InvocationOutcome::Tool(InvocationToolResult {
+            result: success.clone(),
+        });
+        assert!(
+            polled_tool_result(&InvocationState::Running, Some(outcome.clone()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            polled_tool_result(&InvocationState::Completed, Some(outcome)).unwrap(),
+            Some(success)
+        );
+        assert!(matches!(
+            polled_tool_result(&InvocationState::Cancelled, None).unwrap(),
+            Some(NativeToolResult::Failure(NativeToolFailure {
+                error: SerializableToolRpcError::Cancelled,
+            }))
+        ));
+        for state in [
+            InvocationState::Completed,
+            InvocationState::Failed,
+            InvocationState::BackgroundFailed,
+        ] {
+            assert!(polled_tool_result(&state, None).is_err());
+        }
+        for outcome in [
+            InvocationOutcome::Failure(InvocationFailure {
+                error: "failed".to_string(),
+            }),
+            InvocationOutcome::BackgroundFailure(InvocationBackgroundFailure {
+                error: "failed".to_string(),
+                value: None,
+            }),
+        ] {
+            assert_eq!(
+                polled_tool_result(&InvocationState::Failed, Some(outcome))
+                    .unwrap_err()
+                    .to_string(),
+                "failed"
+            );
+        }
+    }
+
+    #[test]
+    fn management_tool_invocations_never_select_process_stdio() {
+        for trigger in [false, true] {
+            for scheduled in [false, true] {
+                assert!(!uses_shell_session(true, trigger, scheduled));
+            }
+        }
+        assert!(uses_shell_session(false, false, false));
+        assert!(!uses_shell_session(false, true, false));
+        assert!(!uses_shell_session(false, false, true));
+    }
+
+    #[test]
+    fn command_exit_status_is_not_reduced_to_a_boolean() {
+        use golem_schema::IntoTypedSchemaValue;
+        for exit_code in [0, 1, 7, 130, 255] {
+            let value = golem_schema::tool::ProcessExitStatus { exit_code }
+                .into_typed_schema_value()
+                .unwrap();
+            let result = PublicInvocationResult::ToolSuccess {
+                result: Some(value.try_into().unwrap()),
+            };
+            assert_eq!(public_result_exit_code(&result, true).unwrap(), exit_code);
+            assert_eq!(
+                finish_tool_status(exit_code)
+                    .err()
+                    .and_then(|error| error.downcast_ref::<PipedExitCode>().map(|exit| exit.0)),
+                (exit_code != 0).then_some(exit_code)
+            );
+        }
+    }
 
     #[test]
     fn native_session_input_uses_public_schema_json_not_internal_value_encoding() {
@@ -1076,6 +1296,10 @@ mod tests {
             live_report_destination(true, true),
             LiveReportDestination::Suppress
         );
+        assert_eq!(
+            live_report_destination(false, false),
+            LiveReportDestination::Stdout
+        );
         {
             let _reservation = RawOutputReservation::new(false, true);
             assert_eq!(reservation_aware_output(Output::Stderr), Output::Stdout);
@@ -1109,6 +1333,12 @@ mod tests {
         assert!(!native_tool_result_failed(Some(&native_success)));
         assert!(native_tool_result_failed(Some(&native_failure)));
         assert!(!native_tool_result_failed(None));
+        let cancelled = PublicInvocationResult::ToolFailure {
+            code: "cancelled".to_string(),
+            message: None,
+            custom_error: None,
+        };
+        assert_eq!(public_result_exit_code(&cancelled, false).unwrap(), 130);
         assert!(finish_tool_report(false).is_ok());
         let error = finish_tool_report(true).unwrap_err();
         assert_eq!(
