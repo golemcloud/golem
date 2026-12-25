@@ -23,6 +23,24 @@
         ],
         "type": "object"
       },
+      "GolemDSIdempotencyKeyExpired": {
+        "properties": {
+          "error": {
+            "const": "idempotency-key-expired",
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
       "GolemDSInvocationOutcome": {
         "oneOf": [
           {
@@ -2069,7 +2087,7 @@
                 }
               }
             },
-            "description": "Invalid body or producer headers. Error responses may be bodyless."
+            "description": "Invalid body or producer headers, or an expiry header on an existing session. Error responses may be bodyless."
           },
           "403": {
             "description": "Producer epoch fenced",
@@ -2095,7 +2113,14 @@
             "description": "Session or slot not found. Error responses may be bodyless."
           },
           "409": {
-            "description": "Closed stream, content type mismatch or producer sequence gap",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body.",
             "headers": {
               "Producer-Expected-Seq": {
                 "description": "Producer outcome; present when applicable",
@@ -2733,6 +2758,32 @@
           },
           "404": {
             "description": "Session or slot not found",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "The session expired; its session ID is never used again",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
@@ -3486,7 +3537,14 @@
             }
           },
           "409": {
-            "description": "Content type mismatch or tombstoned slot",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
@@ -4227,7 +4285,7 @@
                 }
               }
             },
-            "description": "Invalid body or producer headers. Error responses may be bodyless.",
+            "description": "Invalid body or producer headers, or an expiry header on an existing session. Error responses may be bodyless.",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
@@ -4299,7 +4357,14 @@
             }
           },
           "409": {
-            "description": "Closed stream, content type mismatch or producer sequence gap",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body.",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
@@ -4687,7 +4752,14 @@
             }
           },
           "409": {
-            "description": "Content type mismatch or tombstoned slot",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",

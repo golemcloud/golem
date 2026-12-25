@@ -164,9 +164,9 @@ The invocation-session URL and cooperative cancellation are Golem extensions. Th
 
 Send `DELETE {base}/invocations/{session}/streams/{slot}` to atomically cancel that slot and write a durable tombstone. The successful deletion returns `204`.
 
-For an input, cancellation closes the external producer side; the actor's input reader observes EOF after already-buffered items. For an output or `$result`, it records that the consumer has gone away. A write already accepted by the guest transport can still report success without entering durable history; subsequent writes fail when the producer observes the closed consumer. Transport acceptance is not acknowledgment of durable publication.
+For an input, deletion ends the stream as interrupted: after the already-buffered items, the actor's input reader gets an error, not a clean end. To close an input cleanly, append with `Stream-Closed: true` instead; that slot is not tombstoned and stays readable. For an output or `$result`, it records that the consumer has gone away. A write already accepted by the guest transport can still report success without entering durable history; subsequent writes fail when the producer observes the closed consumer. Transport acceptance is not acknowledgment of durable publication.
 
-Deletion is a soft delete. After deletion, authenticated requests admitted by load limits return `410 Gone` for `GET`, `HEAD`, `POST`, and repeated `DELETE`; `PUT` returns `409 Conflict`. The tombstone and oplog history survive recovery, and the URL remains reserved for that session's lifetime. Deletion never removes durable history. See [Expiry](#expiry) for reuse of a public session ID for a new invocation, and [retained history and capacity](/next/operate/durable_streams#retained-history-and-capacity) for storage planning.
+Deletion is a soft delete. After deletion, authenticated requests admitted by load limits return `410 Gone` for `GET`, `HEAD`, `POST`, and repeated `DELETE`; `PUT` returns `409 Conflict`. The tombstone and oplog history survive recovery, and the URL remains reserved for that session's lifetime. Deletion never removes durable history. See [retained history and capacity](/next/operate/durable_streams#retained-history-and-capacity) for storage planning.
 
 ## Expiry
 
@@ -175,9 +175,15 @@ Creation `PUT`, lazy slot `PUT`, lazy input `POST`, and fork creation support on
 - `Stream-TTL: <seconds>` is a sliding idle timeout in whole seconds.
 - `Stream-Expires-At: <RFC3339 timestamp>` is an absolute future deadline.
 
-The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and actor output do not refresh it.
+The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. An input `POST` on an existing session with either header returns `400`, so omit the header when you retry a creating `POST`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and actor output do not refresh it.
 
-Expiry cooperatively cancels open streams and retires the whole URL family to `404`. The session ID stays bound to its expired invocation, so every later request for it, a creating `PUT` included, returns `404`. To start again, use a new session ID. Expired fork targets also cannot be recreated.
+Expiry cooperatively cancels open streams and retires the whole URL family: every later request returns `404`, as for an unknown session. A live read that is open at that moment ends with `Stream-Cancelled: true`. The invocation keeps running, and its outcome stays readable by invocation ID.
+
+The session ID stays bound to its expired invocation, also after the actor recovers. A creating request with that ID returns `409` with an `application/problem+json` body whose `error` is `idempotency-key-expired`. To start again, use a new session ID. Expired fork targets also cannot be recreated.
+
+## Open sessions and retained history
+
+An open session with unconsumed input blocks an oplog cut of its actor: the actor must still read that input from the oplog, so the oplog keeps it.
 
 ## Authentication and browsers
 
@@ -192,13 +198,13 @@ The deployment-specific OpenAPI document is authoritative for the concrete slots
 | Resource and method | Success | Important failures | Main request / response headers |
 | --- | --- | --- | --- |
 | Base `PUT` | `201` | `400` arguments/expiry | Request expiry; response `Location` |
-| Session `PUT` | `201` / `200` | `400`; `404`; `422` `idempotency-key-conflict` when the session ID was already used for a different request; `503` | Request expiry; response `Location` when supplied by the concrete contract |
+| Session `PUT` | `201` / `200` | `400`; `404`; `409` `idempotency-key-expired` when the session expired; `422` `idempotency-key-conflict` when the session ID was already used for a different request; `503` | Request expiry; response `Location` when supplied by the concrete contract |
 | Session `GET` / `HEAD` | `200` manifest / bodyless metadata | `404`; `503` | `Stream-Closed`, `Cache-Control`; `HEAD` also expiry policy |
 | Session `DELETE` | First and repeated cancellation `204` | Unknown `404`; disabled `405`; `503` | `Allow`, `Retry-After` when applicable |
-| Slot `PUT` | Created `201`; existing `200` | Invalid lazy create/body `400`; unknown `404`; tombstone/type/policy conflict `409`; lazy create that conflicts with the session `422`; `503` | Request expiry and optional matching `Content-Type`; response metadata |
+| Slot `PUT` | Created `201`; existing `200` | Invalid lazy create/body `400`; unknown `404`; tombstone/type/policy conflict or expired session `409`; lazy create that conflicts with the session `422`; `503` | Request expiry and optional matching `Content-Type`; response metadata |
 | Slot `HEAD` | `200` | Unknown `404`; tombstone `410`; `503` | Offset, closed/cancelled/up-to-date, expiry, cache, ETag |
 | Slot `GET` | Data/SSE `200`; empty long-poll `204`; conditional closed page `304` | Invalid query/offset `400`; unknown `404`; tombstone `410`; admission `429` or `503` | `If-None-Match`; response offset, closed, cancelled, up-to-date, cursor, ETag, SSE encoding, cache, `Retry-After` |
-| Input `POST` | Ordinary append/close `204`; new producer append `200`; duplicate producer request `204` | `400`; fenced `403`; output slot/disabled `405`; conflict/gap/closed `409`; tombstone `410`; body/batch `413`; lazy create that conflicts with the session `422`; rate `429`; `503` | Content type, closure, producer tuple, expiry on lazy create; response offset/closed and producer outcome |
+| Input `POST` | Ordinary append/close `204`; new producer append `200`; duplicate producer request `204` | `400`, also for an expiry header on an existing session; fenced `403`; output slot/disabled `405`; conflict/gap/closed or lazy create of an expired session `409`; tombstone `410`; body/batch `413`; lazy create that conflicts with the session `422`; rate `429`; `503` | Content type, closure, producer tuple, expiry on lazy create; response offset/closed and producer outcome |
 | Slot `DELETE` | Tombstone `204` | Unknown `404`; disabled `405`; already deleted `410`; `503` | `Allow`, `Retry-After` when applicable |
 | Fork slot `PUT` | Created `201`; identical retry `200` | Invalid source/cut `400`; read-only initial data `403`; unknown `404`; conflict/deleted source/session limit `409`; copy/body limit `413`; rate `429`; `503` | Fork source/offset/sub-offset, optional initial body/close and expiry; response `Location` and metadata |
 

@@ -948,6 +948,9 @@ message ExportStreamControl {
   // The caller of the route request. A delete that withdraws the session's queued
   // invocation records it as the requester of the cancel.
   golem.component.Caller caller = 5;
+  // The invocation that the caller's access decision named. When the session names another
+  // invocation, the control changes nothing and answers NOT_FOUND.
+  golem.common.UUID invocation_key = 6;
 }
 
 enum ExportStreamControlResult {

@@ -72,6 +72,10 @@ impl DurableStreamsHandler {
         if metadata.as_ref().is_some_and(|m| m.tombstoned) {
             return Ok(response(StatusCode::GONE));
         }
+        // Only a creating request sets the session's expiry policy.
+        if metadata.is_some() && expiry_policy.is_some() {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        }
         // A missing session must not be created by an invalid append. Existing sessions keep
         // their readiness and read-only response precedence.
         let prepared = if metadata.is_none() {
@@ -141,8 +145,12 @@ impl DurableStreamsHandler {
                         ),
                     ));
                 }
-                self.create(request, route, behaviour, target, session, expiry_policy)
-                    .await?;
+                if let Err(denied) = self
+                    .create(request, route, behaviour, target, session, expiry_policy)
+                    .await?
+                {
+                    return Ok(denied);
+                }
             }
             metadata = self.read_slot_admitted(route, agent_id, session, slot, Vec::new(), 0, 0,
                 golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission::WaitReady, None).await?;

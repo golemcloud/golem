@@ -550,6 +550,7 @@ fn invocations_and_host_calls_are_recorded_only_when_denied() {
         CatalogOperation::ReadInvocation,
         CatalogOperation::ReadToolFiles,
         CatalogOperation::ReadAgentOutput,
+        CatalogOperation::CreateExpiringSession,
         CatalogOperation::FilesystemRead,
         CatalogOperation::NetworkConnect,
         CatalogOperation::RdbmsUnanalyzed,
@@ -576,13 +577,13 @@ fn invocations_and_host_calls_are_recorded_only_when_denied() {
     ] {
         assert!(audited_when_allowed(operation), "{operation}");
     }
-    // 23 invocation operations and 23 host-function operations; every other operation is a
+    // 24 invocation operations and 23 host-function operations; every other operation is a
     // management read or control.
     let not_audited = CatalogOperation::ALL
         .iter()
         .filter(|operation| !audited_when_allowed(**operation))
         .count();
-    assert!(not_audited == 46);
+    assert!(not_audited == 47);
 }
 
 #[test]

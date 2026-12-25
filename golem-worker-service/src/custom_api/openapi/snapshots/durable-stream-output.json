@@ -23,6 +23,24 @@
         ],
         "type": "object"
       },
+      "GolemDSIdempotencyKeyExpired": {
+        "properties": {
+          "error": {
+            "const": "idempotency-key-expired",
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
       "GolemDSInvocationOutcome": {
         "oneOf": [
           {
@@ -1682,6 +1700,32 @@
               }
             }
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "The session expired; its session ID is never used again",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "422": {
             "content": {
               "application/problem+json": {
@@ -2418,7 +2462,14 @@
             }
           },
           "409": {
-            "description": "Content type mismatch or tombstoned slot",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",

@@ -50,7 +50,8 @@ use uuid::Uuid;
 impl DurableStreamsHandler {
     /// Starts (or idempotently re-attaches to) the invocation session identified
     /// by `session`. Stream-typed input fields are bound to host endpoints in
-    /// declaration order; the remaining arguments come from the request.
+    /// declaration order; the remaining arguments come from the request. The start is decided
+    /// first; the inner error is the answer of a denial.
     pub(super) async fn create(
         &self,
         request: &mut RichRequest,
@@ -59,12 +60,26 @@ impl DurableStreamsHandler {
         target: &RoutedTarget,
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
-    ) -> Result<CreateStreamSessionSuccess, RequestHandlerError> {
-        let start = self
+    ) -> Result<Result<CreateStreamSessionSuccess, RouteExecutionResult>, RequestHandlerError> {
+        let mut start = self
             .invocation_start(request, route, behaviour, target, session)
             .await?;
+        if let Some(denied) = self
+            .decide_start(
+                request,
+                route,
+                behaviour,
+                &target.agent_id,
+                expiry_policy.is_some(),
+                &mut start,
+            )
+            .await?
+        {
+            return Ok(Err(denied));
+        }
         self.create_started(request, route, target, session, expiry_policy, start)
             .await
+            .map(Ok)
     }
 
     /// The invocation that a creating request starts, from its URL and body.
@@ -205,18 +220,13 @@ impl DurableStreamsHandler {
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        let mut start = self
-            .invocation_start(request, route, behaviour, target, session)
-            .await?;
-        if let Some(denied) = self
-            .decide_start(request, route, behaviour, &target.agent_id, &mut start)
+        let created = match self
+            .create(request, route, behaviour, target, session, expiry_policy)
             .await?
         {
-            return Ok(denied);
-        }
-        let created = self
-            .create_started(request, route, target, session, expiry_policy, start)
-            .await?;
+            Ok(created) => created,
+            Err(denied) => return Ok(denied),
+        };
         let mut result = response(created_status(created.replayed));
         result.headers.insert(
             http::header::LOCATION,
@@ -338,21 +348,12 @@ impl DurableStreamsHandler {
                 return Ok(response(StatusCode::BAD_REQUEST));
             }
         }
-        let created = if slot.is_some() {
-            self.create(request, route, behaviour, target, session, expiry_policy)
-                .await?
-        } else {
-            let mut start = self
-                .invocation_start(request, route, behaviour, target, session)
-                .await?;
-            if let Some(denied) = self
-                .decide_start(request, route, behaviour, agent_id, &mut start)
-                .await?
-            {
-                return Ok(denied);
-            }
-            self.create_started(request, route, target, session, expiry_policy, start)
-                .await?
+        let created = match self
+            .create(request, route, behaviour, target, session, expiry_policy)
+            .await?
+        {
+            Ok(created) => created,
+            Err(denied) => return Ok(denied),
         };
         match slot {
             Some(slot) => match self
@@ -386,15 +387,43 @@ impl DurableStreamsHandler {
     }
 
     /// `DELETE` on a session or one of its slots, forwarded to the executor as
-    /// an export stream control request with the request's caller.
+    /// an export stream control request with the request's caller. A slot delete is decided
+    /// first, on the invocation that a read which changes nothing resolves.
     pub(super) async fn delete(
         &self,
         request: &RichRequest,
         route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
         agent_id: &AgentId,
         session: String,
         slot: Option<String>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
+        let mut invocation_key = None;
+        if let Some(slot) = slot.as_deref() {
+            let Some(declared_slot) = declared_slot(behaviour, slot)? else {
+                return Ok(response(StatusCode::NOT_FOUND));
+            };
+            let Some(resolved) = self
+                .read_slot(route, agent_id, &session, slot, Vec::new(), 0, 0)
+                .await?
+            else {
+                return Ok(response(StatusCode::NOT_FOUND));
+            };
+            if let Some(denied) = self
+                .decide_slot_delete(
+                    request,
+                    route,
+                    behaviour,
+                    agent_id,
+                    &resolved,
+                    declared_slot.direction,
+                )
+                .await?
+            {
+                return Ok(denied);
+            }
+            invocation_key = resolved.invocation_key;
+        }
         let result = self
             .worker_service
             .control_export_stream(
@@ -409,6 +438,7 @@ impl DurableStreamsHandler {
                         route_scope: super::route_scope(route),
                         expected_method: route_method(route).to_owned(),
                         caller: Some(caller_from_request(request)?.into()),
+                        invocation_key,
                     }),
                     ..Default::default()
                 },

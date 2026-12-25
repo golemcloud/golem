@@ -8,7 +8,9 @@ use super::stream_requests::{fork_request, header};
 use super::{assert_invocation_receipt, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
 use base64::Engine;
+use golem_client::api::InvocationClient;
 use golem_client::api::RegistryServiceDeployEnvironmentError;
+use golem_client::model::{Invocation, InvocationOutcome};
 use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::OwnedAgentId;
@@ -17,6 +19,7 @@ use golem_common::model::durable_stream::{
     LocalStreamId, SessionStreamRole, StreamError, StreamRegisteredRecord, StreamSessionRecord,
     StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
 };
+use golem_common::model::invocation_id::OwnedInvocationId;
 use golem_common::model::invocation_session_public::{
     DecimalU64, INVOCATION_SESSION_VERSION, InvocationSelector, PublicAgentTarget,
     PublicClientMessage, PublicInvocationOutcome, PublicServerMessage, PublicStreamDirection,
@@ -27,7 +30,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentId, OplogIndex, PromiseId};
 use golem_common::schema::FromSchema;
-use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, poll_until, within};
 use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::derive_keyed_agent_id;
@@ -89,6 +92,8 @@ const LONG_POLL_WAKE_BOUND: Duration = Duration::from_secs(2);
 const CANCELLED_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the server may take to release a disconnected live reader.
 const READER_RELEASE_DEADLINE: Duration = Duration::from_secs(3);
+/// The TTL of a session that expires during a test, long enough for its invocation to start.
+const EXPIRING_SESSION_TTL: Duration = Duration::from_secs(5);
 
 /// The routes of one invocation session of a `DurableStreamAgent` method.
 struct StreamSession {
@@ -1955,6 +1960,230 @@ async fn expiry_headers_are_validated_and_reported(
     Ok(())
 }
 
+/// Everything of a response that a client can compare, without the time and the request's own
+/// trace.
+async fn observable(response: Response) -> anyhow::Result<(StatusCode, HeaderMap, Vec<u8>)> {
+    let status = response.status();
+    let mut headers = response.headers().clone();
+    headers.remove("date");
+    headers.remove("traceparent");
+    headers.remove("tracestate");
+    Ok((status, headers, response.bytes().await?.to_vec()))
+}
+
+/// After its expiry, a session answers like a session that never existed. Only a request that
+/// would create it learns that the ID was used, also after the agent is reconstructed.
+#[test]
+#[timeout("120s")]
+async fn an_expired_session_looks_unknown_and_its_id_is_not_reused(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let expired = StreamSession::new("echo");
+    let created = agent
+        .put(&expired.stream("input"))
+        .header("stream-ttl", "0")
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let unknown = StreamSession {
+        session: Uuid::new_v4().to_string(),
+        ..expired.with_agent(expired.agent_id(), "echo")
+    };
+
+    let resources = |stream: &StreamSession| {
+        [
+            stream.manifest(),
+            stream.stream("input"),
+            stream.stream("output"),
+        ]
+    };
+    for (expired_path, unknown_path) in resources(&expired).iter().zip(&resources(&unknown)) {
+        for method in [Method::GET, Method::HEAD, Method::DELETE] {
+            let actual = agent.request(method.clone(), expired_path).send().await?;
+            let actual = observable(actual).await?;
+            let reference = agent.request(method.clone(), unknown_path).send().await?;
+            assert_eq!(actual.0, StatusCode::NOT_FOUND, "{method} {expired_path}");
+            assert_eq!(
+                actual,
+                observable(reference).await?,
+                "{method} {expired_path}"
+            );
+        }
+    }
+    // Neither the session itself nor an output accepts an append, so these create nothing.
+    for (expired_path, unknown_path) in [
+        (expired.manifest(), unknown.manifest()),
+        (expired.stream("output"), unknown.stream("output")),
+    ] {
+        let actual = append_json(agent, &expired_path, serde_json::json!("x"), false).await?;
+        let reference = append_json(agent, &unknown_path, serde_json::json!("x"), false).await?;
+        assert_eq!(
+            observable(actual).await?,
+            observable(reference).await?,
+            "POST {expired_path}"
+        );
+    }
+
+    assert_creating_requests_find_expired_id(agent, &expired).await?;
+    let worker = stream_agent_worker(agent, expired.agent_id()).await?;
+    agent.user.simulated_crash(&worker).await?;
+    assert_creating_requests_find_expired_id(agent, &expired).await?;
+    assert_eq!(
+        agent.head(&expired.manifest()).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+/// Asserts that each request that creates the session `stream` answers
+/// `409 idempotency-key-expired`.
+async fn assert_creating_requests_find_expired_id(
+    agent: &HttpTestContext,
+    stream: &StreamSession,
+) -> anyhow::Result<()> {
+    let input = stream.stream("input");
+    let responses = [
+        ("session PUT", create(agent, &stream.manifest()).await?),
+        ("input PUT", create(agent, &input).await?),
+        ("output PUT", create(agent, &stream.stream("output")).await?),
+        (
+            "input POST",
+            append_json(agent, &input, serde_json::json!("again"), false).await?,
+        ),
+    ];
+    for (request, response) in responses {
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{request}");
+        assert_no_invocation_receipt(&response);
+        assert_eq!(
+            header(response.headers(), "content-type"),
+            "application/problem+json",
+            "{request}"
+        );
+        assert_eq!(
+            response.json::<Value>().await?["error"],
+            "idempotency-key-expired",
+            "{request}"
+        );
+    }
+    Ok(())
+}
+
+/// Expiry interrupts an open stream: a live read that waits for data ends as cancelled, not as a
+/// clean end.
+#[test]
+#[timeout("120s")]
+async fn expiry_ends_an_open_live_read_as_cancelled(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    // The second item comes long after the expiry.
+    let stream = StreamSession::new("cancellation-output/5").delayed(20_000);
+    let output = stream.stream("$result");
+    let created = agent
+        .put(&output)
+        .header("stream-ttl", EXPIRING_SESSION_TTL.as_secs())
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let output_path = output.as_str();
+    let first = within(CLOSE_DEADLINE, "the first item", async {
+        loop {
+            let read = read_json(agent, output_path).await?;
+            if read.value != serde_json::json!([]) {
+                return Ok::<_, anyhow::Error>(read);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await??;
+    assert_eq!(first.value, serde_json::json!(["cancel-0"]));
+
+    let live = agent
+        .get(&format!(
+            "{output}&offset={}&live=long-poll",
+            first.next_offset()
+        ))
+        .send()
+        .await?;
+    assert_eq!(live.status(), StatusCode::NO_CONTENT);
+    assert_eq!(header(live.headers(), "stream-closed"), "true");
+    assert_eq!(header(live.headers(), "stream-cancelled"), "true");
+    assert_eq!(
+        agent.head(&output).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let worker = stream_agent_worker(agent, stream.agent_id()).await?;
+    let terminals = agent
+        .user
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?
+        .stream_terminal_records()?;
+    assert!(
+        matches!(
+            terminals.as_slice(),
+            [(_, terminal)] if matches!(
+                terminal.terminal,
+                StreamTerminal::Failed(StreamError::Interrupted(_))
+            )
+        ),
+        "{terminals:?}"
+    );
+    Ok(())
+}
+
+/// Expiry does not end the invocation: it runs to its end, and its outcome stays readable by its
+/// ID.
+#[test]
+#[timeout("120s")]
+async fn an_expired_session_keeps_its_invocation_running(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let session = Uuid::new_v4().to_string();
+    let gated = start_gated_output(agent, &session, Some(EXPIRING_SESSION_TTL)).await?;
+    let path = gated.path.as_str();
+    within(
+        CLOSE_DEADLINE,
+        "the session to expire",
+        poll_until(
+            CLOSE_DEADLINE,
+            POLL_INTERVAL,
+            "the session to expire",
+            || async move {
+                let status = agent.head(path).send().await?.status();
+                Ok(if status == StatusCode::NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(format!("HEAD returned {status}"))
+                })
+            },
+        ),
+    )
+    .await??;
+
+    let invocation = gated.invocation.to_string();
+    let running = invocation_by_id(agent, &invocation).await?;
+    assert!(
+        running.result.is_none(),
+        "the expiry ended the invocation: {running:?}"
+    );
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    // This method runs after the gated invocation settles. Its marker proves that the guest passed
+    // the gate.
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    let ended = invocation_by_id(agent, &invocation).await?;
+    assert!(
+        matches!(ended.result, Some(InvocationOutcome::Method(_))),
+        "{ended:?}"
+    );
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn scalar_argument_does_not_hide_named_output(
@@ -2507,6 +2736,78 @@ async fn input_slot_delete_is_guest_observable_and_tombstoned(
         ),
     )
     .await??;
+
+    // Reconstruction keeps the tombstone, and the manifest shows it. The next request loads the
+    // agent again: its invocation failed on the interrupted input, so it cannot be resumed.
+    agent.user.simulated_crash(worker).await?;
+    assert_slot_deleted(agent, &stream, "input").await
+}
+
+/// Asserts that `slot` answers as a tombstone, and that the manifest of `stream` marks it as
+/// deleted with an interrupted stream.
+async fn assert_slot_deleted(
+    agent: &HttpTestContext,
+    stream: &StreamSession,
+    slot: &str,
+) -> anyhow::Result<()> {
+    let path = stream.stream(slot);
+    for (method, expected) in [
+        (Method::GET, StatusCode::GONE),
+        (Method::HEAD, StatusCode::GONE),
+        (Method::POST, StatusCode::GONE),
+        (Method::DELETE, StatusCode::GONE),
+        (Method::PUT, StatusCode::CONFLICT),
+    ] {
+        let response = agent.request(method.clone(), &path).send().await?;
+        assert_eq!(response.status(), expected, "{method} {path}");
+        // The tombstone has no error name, so it cannot be read as an expired oplog.
+        assert_eq!(response.text().await?, "", "{method} {path}");
+    }
+    let manifest = read_json(agent, &stream.manifest()).await?.value;
+    let entry = manifest_slot(&manifest, slot);
+    assert_eq!(entry["deleted"], true, "{manifest}");
+    assert_eq!(entry["terminal"]["kind"], "failed", "{manifest}");
+    assert_eq!(
+        entry["terminal"]["error"]["kind"], "interrupted",
+        "{manifest}"
+    );
+    Ok(())
+}
+
+/// The entry of the slot `name` in a session manifest.
+fn manifest_slot<'a>(manifest: &'a Value, name: &str) -> &'a Value {
+    manifest["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|slot| slot["name"] == name)
+        .unwrap_or_else(|| panic!("no slot {name} in {manifest}"))
+}
+
+/// A clean close is not a delete: the input ends `finished`, and the slot stays readable.
+#[test]
+#[timeout("120s")]
+async fn a_closed_input_is_finished_and_not_tombstoned(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let stream = StreamSession::new("echo");
+    let input = stream.stream("input");
+    assert_eq!(create(agent, &input).await?.status(), StatusCode::CREATED);
+    let closed = append_json(agent, &input, serde_json::json!("kept"), true).await?;
+    assert_eq!(closed.status(), StatusCode::NO_CONTENT);
+
+    let read = read_json(agent, &input).await?;
+    assert_eq!(read.value, serde_json::json!(["kept"]));
+    assert_eq!(header(&read.headers, "stream-closed"), "true");
+    assert!(!read.headers.contains_key("stream-cancelled"));
+    let manifest = read_json(agent, &stream.manifest()).await?.value;
+    let entry = manifest_slot(&manifest, "input");
+    assert_eq!(entry["deleted"], false, "{manifest}");
+    assert_eq!(
+        entry["terminal"],
+        serde_json::json!({"kind": "finished"}),
+        "{manifest}"
+    );
     Ok(())
 }
 
@@ -2559,12 +2860,7 @@ async fn output_slot_delete_is_guest_observable_and_tombstoned(
     let worker = stream_agent_worker(agent, id).await?;
     agent.user.simulated_crash(&worker).await?;
     agent.user.resume(&worker, false).await?;
-    for method in [Method::GET, Method::HEAD, Method::POST, Method::DELETE] {
-        assert_eq!(
-            agent.request(method, &output).send().await?.status(),
-            StatusCode::GONE
-        );
-    }
+    assert_slot_deleted(agent, &stream, "$result").await?;
     assert_eq!(observations(agent, id).await?, vec![0, 0, 1, 1, 1, 0, 0]);
     Ok(())
 }
@@ -2916,19 +3212,9 @@ async fn wait_for_outcome(agent: &HttpTestContext, manifest: &str) -> anyhow::Re
 /// The recorded failure of an invocation, as the invocation API reports it once the invocation
 /// ended.
 async fn invocation_failure(agent: &HttpTestContext, id: &str) -> anyhow::Result<String> {
-    use golem_client::api::InvocationClient;
-    use golem_client::model::InvocationOutcome;
-    use golem_test_framework::config::TestDependencies;
-    let client = agent
-        .user
-        .deps
-        .worker_service()
-        .invocation_http_client(&agent.user.token)
-        .await;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            let invocation = client.get_invocation(&agent.env_id.0, id, None).await?;
-            match invocation.result {
+            match invocation_by_id(agent, id).await?.result {
                 Some(InvocationOutcome::Failure(failure)) => return Ok(failure.error),
                 None => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
                 Some(other) => anyhow::bail!("invocation did not fail: {other:?}"),
@@ -2936,6 +3222,17 @@ async fn invocation_failure(agent: &HttpTestContext, id: &str) -> anyhow::Result
         }
     })
     .await?
+}
+
+/// The invocation `id`, as the invocation API reports it.
+async fn invocation_by_id(agent: &HttpTestContext, id: &str) -> anyhow::Result<Invocation> {
+    let client = agent
+        .user
+        .deps
+        .worker_service()
+        .invocation_http_client(&agent.user.token)
+        .await;
+    Ok(client.get_invocation(&agent.env_id.0, id, None).await?)
 }
 
 #[test]
@@ -2955,7 +3252,7 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NOT_FOUND
     );
-    let gated = start_gated_output(agent, &session).await?;
+    let gated = start_gated_output(agent, &session, None).await?;
     let head = agent
         .client
         .head(agent.base_url.join(&gated.path)?)
@@ -3006,7 +3303,7 @@ async fn cancellation_closes_queued_output_without_starting_the_guest(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let gated = start_gated_output(agent, &session).await?;
+    let gated = start_gated_output(agent, &session, None).await?;
     let queued_session = Uuid::new_v4().to_string();
     let session_path =
         format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{queued_session}");
@@ -3090,9 +3387,14 @@ struct GatedOutput {
     worker: OwnedAgentId,
     release: PromiseId,
     path: String,
+    invocation: OwnedInvocationId,
 }
 
-async fn start_gated_output(agent: &HttpTestContext, session: &str) -> anyhow::Result<GatedOutput> {
+async fn start_gated_output(
+    agent: &HttpTestContext,
+    session: &str,
+    ttl: Option<Duration>,
+) -> anyhow::Result<GatedOutput> {
     let id = format!("ds3-{session}");
     let gate = agent
         .client
@@ -3118,7 +3420,13 @@ async fn start_gated_output(agent: &HttpTestContext, session: &str) -> anyhow::R
     let path = format!(
         "/durable-stream-agents/ds3-{session}/gated-output/invocations/{session}/streams/$result"
     );
-    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    let mut create = agent.put(&path);
+    if let Some(ttl) = ttl {
+        create = create.header("stream-ttl", ttl.as_secs());
+    }
+    let created = create.send().await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let invocation = assert_invocation_receipt(agent, &created).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let history = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
@@ -3141,6 +3449,7 @@ async fn start_gated_output(agent: &HttpTestContext, session: &str) -> anyhow::R
         worker,
         release,
         path,
+        invocation,
     })
 }
 

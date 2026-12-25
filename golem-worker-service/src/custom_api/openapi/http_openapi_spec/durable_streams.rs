@@ -19,6 +19,7 @@ const OUTCOME: &str = "GolemDSInvocationOutcome";
 const MANIFEST: &str = "GolemDSManifest";
 const PROBLEM: &str = "GolemDSProblem";
 const CONFLICT: &str = "GolemDSIdempotencyKeyConflict";
+const EXPIRED: &str = "GolemDSIdempotencyKeyExpired";
 
 pub(super) fn emit(
     route: &RichCompiledRoute,
@@ -173,6 +174,10 @@ pub(super) fn emit(
         false,
     );
     add_idempotency_key_conflict(&mut ensure_responses);
+    ensure_responses["409"] = json!({
+        "description": "The session expired; its session ID is never used again",
+        "content": {"application/problem+json": {"schema": reference(EXPIRED)}},
+    });
     add_invocation_response_headers(&mut ensure_responses);
     operation(
         &session_path,
@@ -299,10 +304,14 @@ pub(super) fn emit(
                     "400",
                     "Body must be empty; optional Content-Type must match the slot. Lazy creation requires all method arguments in the URL",
                 ),
-                ("409", "Content type mismatch or tombstoned slot"),
+                (
+                    "409",
+                    "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
+                ),
             ],
             false,
         );
+        r["409"]["content"] = json!({"application/problem+json": {"schema": reference(EXPIRED)}});
         for code in ["201", "200"] {
             r[code]["headers"] = metadata_headers(false, true);
         }
@@ -444,11 +453,14 @@ pub(super) fn emit(
                         "204",
                         "Ordinary append, duplicate producer append, or close accepted",
                     ),
-                    ("400", "Invalid body or producer headers"),
+                    (
+                        "400",
+                        "Invalid body or producer headers, or an expiry header on an existing session",
+                    ),
                     ("403", "Producer epoch fenced"),
                     (
                         "409",
-                        "Closed stream, content type mismatch or producer sequence gap",
+                        "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body.",
                     ),
                     ("410", "Slot deleted"),
                     ("413", "Append body or message count exceeds limit"),
@@ -456,6 +468,8 @@ pub(super) fn emit(
                 ],
                 true,
             );
+            r["409"]["content"] =
+                json!({"application/problem+json": {"schema": reference(EXPIRED)}});
             for code in ["200", "204", "403", "409"] {
                 let mut headers = json!({});
                 if code != "403" {
@@ -686,6 +700,13 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
             json!({"type":"object","required":["error"],"properties":{
                 "type":{"type":"string"},"status":{"type":"integer"},
                 "error":{"type":"string","const":"idempotency-key-conflict"}
+            }}),
+        ),
+        (
+            EXPIRED,
+            json!({"type":"object","required":["error"],"properties":{
+                "type":{"type":"string"},"status":{"type":"integer"},
+                "error":{"type":"string","const":"idempotency-key-expired"}
             }}),
         ),
         (
