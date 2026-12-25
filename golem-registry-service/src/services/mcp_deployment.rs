@@ -103,8 +103,9 @@ pub(super) fn mcp_deployment_check(
 }
 
 /// The target of a part with `resource` on the MCP deployment of `record`. A part on one
-/// revision names the deployment, so that the same revision of two deployments gives two
-/// targets. Every other part names the deployment's domain as its resource, in the environment.
+/// revision names the deployment by its ID, so that the same revision of two deployments gives
+/// two targets. Every other part names the deployment's domain as its resource, in the
+/// environment.
 fn target_of_record(record: &McpDeploymentAuthExtRevisionRecord, resource: &Resource) -> Target {
     let environment = EnvironmentTarget {
         account_id: AccountId(record.owner_account_id),
@@ -114,6 +115,7 @@ fn target_of_record(record: &McpDeploymentAuthExtRevisionRecord, resource: &Reso
     match resource {
         Resource::Revision(_) => Target::McpDeployment(McpDeploymentTarget {
             environment,
+            mcp_deployment_id: McpDeploymentId(record.deployment.revision.mcp_deployment_id),
             domain: Domain(record.deployment.domain.clone()),
         }),
         _ => Target::Environment(environment),

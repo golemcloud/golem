@@ -478,9 +478,32 @@ async fn component_revision_is_readable_after_deletion_and_recreation(
     Ok(())
 }
 
-/// A read of one revision names the resource that it reads in its audit record. Two HTTP API
-/// deployments, two MCP deployments and two resource definitions of one environment are each at
-/// the same revision. The record of each read keeps that revision and names its own resource.
+/// One revision read, as its audit record names it: the kind and the ID of the resource, the
+/// domain or name of the resource as the label, and the revision.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RevisionRead {
+    kind: String,
+    id: String,
+    label: Option<String>,
+    revision: u64,
+}
+
+impl RevisionRead {
+    fn new(kind: &str, id: impl ToString, label: &str, revision: u64) -> Self {
+        Self {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            label: Some(label.to_string()),
+            revision,
+        }
+    }
+}
+
+/// A read of one revision names the resource that it reads in its audit record: the ID of the
+/// resource, with its domain or name as the label. For each kind, two resources of one
+/// environment are at the same revision. Then the first one is deleted and created again under
+/// its label, and a resource definition created again has a new ID at the first revision. The
+/// record of each read keeps its revision and names the ID of its own resource.
 #[test]
 #[tracing::instrument]
 async fn a_revision_read_names_its_resource_in_its_audit_record(
@@ -490,97 +513,149 @@ async fn a_revision_read_names_its_resource_in_its_audit_record(
     let (_, env) = user.app_and_env().await?;
     let client = user.registry_service_client().await;
 
-    let mut http_api_deployments = Vec::new();
-    for _ in 0..2 {
-        let domain = user.register_domain(&env.id).await?;
-        let created = client
-            .create_http_api_deployment(
-                &env.id.0,
-                &http_api_deployment_creation(domain, &["test-api"]),
-            )
-            .await?;
+    let first_creation =
+        http_api_deployment_creation(user.register_domain(&env.id).await?, &["test-api"]);
+    let first = client
+        .create_http_api_deployment(&env.id.0, &first_creation)
+        .await?;
+    let second = client
+        .create_http_api_deployment(
+            &env.id.0,
+            &http_api_deployment_creation(user.register_domain(&env.id).await?, &["test-api"]),
+        )
+        .await?;
+    assert_eq!(
+        first.revision, second.revision,
+        "two HTTP API deployments at one revision"
+    );
+    client
+        .delete_http_api_deployment(&first.id.0, first.revision.into())
+        .await?;
+    let recreated = client
+        .create_http_api_deployment(&env.id.0, &first_creation)
+        .await?;
+    let mut http_api_deployment_reads = Vec::new();
+    for deployment in [&first, &second, &recreated] {
         client
-            .get_http_api_deployment_revision(&created.id.0, created.revision.into())
+            .get_http_api_deployment_revision(&deployment.id.0, deployment.revision.into())
             .await?;
-        http_api_deployments.push((created.domain.0, created.revision.get()));
+        http_api_deployment_reads.push(RevisionRead::new(
+            "http-api-deployment",
+            deployment.id.0,
+            &deployment.domain.0,
+            deployment.revision.get(),
+        ));
     }
-    let mut mcp_deployments = Vec::new();
-    for _ in 0..2 {
-        let domain = user.register_domain(&env.id).await?;
-        let created = client
-            .create_mcp_deployment(
-                &env.id.0,
-                &McpDeploymentCreation {
-                    domain,
-                    agents: agents::<McpDeploymentAgentOptions>(&["test-mcp"]),
-                    tools: BTreeMap::new(),
-                },
-            )
-            .await?;
+
+    let mcp_deployment = |domain| McpDeploymentCreation {
+        domain,
+        agents: agents::<McpDeploymentAgentOptions>(&["test-mcp"]),
+        tools: BTreeMap::new(),
+    };
+    let first_creation = mcp_deployment(user.register_domain(&env.id).await?);
+    let first = client
+        .create_mcp_deployment(&env.id.0, &first_creation)
+        .await?;
+    let second = client
+        .create_mcp_deployment(
+            &env.id.0,
+            &mcp_deployment(user.register_domain(&env.id).await?),
+        )
+        .await?;
+    assert_eq!(
+        first.revision, second.revision,
+        "two MCP deployments at one revision"
+    );
+    client
+        .delete_mcp_deployment(&first.id.0, first.revision.into())
+        .await?;
+    let recreated = client
+        .create_mcp_deployment(&env.id.0, &first_creation)
+        .await?;
+    let mut mcp_deployment_reads = Vec::new();
+    for deployment in [&first, &second, &recreated] {
         client
-            .get_mcp_deployment_revision(&created.id.0, created.revision.into())
+            .get_mcp_deployment_revision(&deployment.id.0, deployment.revision.into())
             .await?;
-        mcp_deployments.push((created.domain.0, created.revision.get()));
+        mcp_deployment_reads.push(RevisionRead::new(
+            "mcp-deployment",
+            deployment.id.0,
+            &deployment.domain.0,
+            deployment.revision.get(),
+        ));
     }
-    let mut resource_definitions = Vec::new();
-    for name in ["first_resource", "second_resource"] {
-        let created = client
-            .create_resource(
-                &env.id.0,
-                &ResourceDefinitionCreation {
-                    name: ResourceName(name.to_string()),
-                    limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-                    enforcement_action: EnforcementAction::Throttle,
-                    unit: "u".to_string(),
-                    units: "us".to_string(),
-                },
-            )
-            .await?;
+
+    let resource_definition = |name: &str| ResourceDefinitionCreation {
+        name: ResourceName(name.to_string()),
+        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
+        enforcement_action: EnforcementAction::Throttle,
+        unit: "u".to_string(),
+        units: "us".to_string(),
+    };
+    let first = client
+        .create_resource(&env.id.0, &resource_definition("first_resource"))
+        .await?;
+    let second = client
+        .create_resource(&env.id.0, &resource_definition("second_resource"))
+        .await?;
+    assert_eq!(
+        first.revision, second.revision,
+        "two resource definitions at one revision"
+    );
+    client
+        .delete_resource(&first.id.0, first.revision.into())
+        .await?;
+    let recreated = client
+        .create_resource(&env.id.0, &resource_definition("first_resource"))
+        .await?;
+    let mut resource_definition_reads = Vec::new();
+    for definition in [&first, &second, &recreated] {
         client
-            .get_resource_revision(&created.id.0, created.revision.into())
+            .get_resource_revision(&definition.id.0, definition.revision.into())
             .await?;
-        resource_definitions.push((created.name.0, created.revision.get()));
+        resource_definition_reads.push(RevisionRead::new(
+            "resource-definition",
+            definition.id.0,
+            &definition.name.0,
+            definition.revision.get(),
+        ));
     }
 
     let staging = AuditStaging::connect(deps).await?;
-    for (operation, kind, resources) in [
+    for (operation, mut expected) in [
         (
             CatalogOperation::ViewHttpApiDeploymentRevision,
-            "http-api-deployment",
-            http_api_deployments,
+            http_api_deployment_reads,
         ),
         (
             CatalogOperation::ViewMcpDeploymentRevision,
-            "mcp-deployment",
-            mcp_deployments,
+            mcp_deployment_reads,
         ),
         (
             CatalogOperation::ViewResourceDefinitionRevision,
-            "resource-definition",
-            resource_definitions,
+            resource_definition_reads,
         ),
     ] {
-        assert_eq!(resources[0].1, resources[1].1, "{kind}: one revision");
-        let mut expected: Vec<_> = resources
-            .into_iter()
-            .map(|(name, revision)| (kind.to_string(), name, AuditResource::Revision { revision }))
-            .collect();
-        expected.sort_by(|a, b| a.1.cmp(&b.1));
         let mut recorded: Vec<_> = staging
             .rows_of(env.id, operation)
             .await?
             .into_iter()
             .map(|row| {
                 let part = &row.record.parts[0];
-                (
-                    part.target.kind.clone(),
-                    part.target.id.clone(),
-                    part.resource.clone(),
-                )
+                let AuditResource::Revision { revision } = &part.resource else {
+                    panic!("{}: resource {:?}", operation.name(), part.resource);
+                };
+                RevisionRead {
+                    kind: part.target.kind.clone(),
+                    id: part.target.id.clone(),
+                    label: part.target.name.clone(),
+                    revision: *revision,
+                }
             })
             .collect();
-        recorded.sort_by(|a, b| a.1.cmp(&b.1));
-        assert_eq!(recorded, expected);
+        recorded.sort();
+        expected.sort();
+        assert_eq!(recorded, expected, "{}", operation.name());
     }
 
     Ok(())

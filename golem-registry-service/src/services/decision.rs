@@ -348,6 +348,9 @@ mod tests {
     use golem_common::model::environment::{
         Environment, EnvironmentId, EnvironmentName, EnvironmentRevision,
     };
+    use golem_common::model::http_api_deployment::HttpApiDeploymentId;
+    use golem_common::model::mcp_deployment::McpDeploymentId;
+    use golem_common::model::quota::ResourceDefinitionId;
     use test_r::test;
 
     fn test_environment() -> Environment {
@@ -622,16 +625,19 @@ mod tests {
                     TargetKind::HttpApiDeployment => {
                         Target::HttpApiDeployment(HttpApiDeploymentTarget {
                             environment: environment_of(environment),
+                            http_api_deployment_id: HttpApiDeploymentId::new(),
                             domain: Domain("api.shop.test".to_string()),
                         })
                     }
                     TargetKind::McpDeployment => Target::McpDeployment(McpDeploymentTarget {
                         environment: environment_of(environment),
+                        mcp_deployment_id: McpDeploymentId::new(),
                         domain: Domain("mcp.shop.test".to_string()),
                     }),
                     TargetKind::ResourceDefinition => {
                         Target::ResourceDefinition(ResourceDefinitionTarget {
                             environment: environment_of(environment),
+                            resource_definition_id: ResourceDefinitionId::new(),
                             resource_name: golem_common::model::quota::ResourceName(
                                 "requests".to_string(),
                             ),

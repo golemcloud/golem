@@ -20,7 +20,9 @@ use crate::base_model::component::ComponentName;
 use crate::base_model::domain_registration::Domain;
 use crate::base_model::durable_stream::StreamId;
 use crate::base_model::environment::EnvironmentId;
-use crate::base_model::quota::ResourceName;
+use crate::base_model::http_api_deployment::HttpApiDeploymentId;
+use crate::base_model::mcp_deployment::McpDeploymentId;
+use crate::base_model::quota::{ResourceDefinitionId, ResourceName};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId};
 use serde::{Deserialize, Serialize};
@@ -345,35 +347,40 @@ pub struct ComponentTarget {
     pub component_name: ComponentName,
 }
 
-/// An HTTP API deployment of an environment, by its domain. A part on one revision of the
-/// deployment names the revision as its resource.
+/// An HTTP API deployment of an environment, by its ID, with its domain as its label. A part on
+/// one revision of the deployment names the revision as its resource.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[serde(rename_all = "camelCase")]
 pub struct HttpApiDeploymentTarget {
     pub environment: EnvironmentTarget,
+    pub http_api_deployment_id: HttpApiDeploymentId,
     pub domain: Domain,
 }
 
-/// An MCP deployment of an environment, by its domain. A part on one revision of the deployment
-/// names the revision as its resource.
+/// An MCP deployment of an environment, by its ID, with its domain as its label. A part on one
+/// revision of the deployment names the revision as its resource.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[serde(rename_all = "camelCase")]
 pub struct McpDeploymentTarget {
     pub environment: EnvironmentTarget,
+    pub mcp_deployment_id: McpDeploymentId,
     pub domain: Domain,
 }
 
-/// A resource definition of an environment, by name. A part on one revision of the definition
-/// names the revision as its resource.
+/// A resource definition of an environment, by its ID, with its name as its label. A part on one
+/// revision of the definition names the revision as its resource. A definition that is created
+/// again under the name of a deleted definition has a new ID and starts at the first revision
+/// again, so only the ID tells the two definitions apart.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceDefinitionTarget {
     pub environment: EnvironmentTarget,
+    pub resource_definition_id: ResourceDefinitionId,
     pub resource_name: ResourceName,
 }

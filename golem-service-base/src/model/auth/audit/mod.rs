@@ -860,7 +860,8 @@ impl From<&Resource> for AuditResource {
 pub struct AuditTarget {
     pub kind: String,
     pub id: String,
-    /// The agent type of an agent or an agent-type target.
+    /// The agent type of an agent or an agent-type target. The domain of an HTTP API
+    /// deployment or an MCP deployment target, and the name of a resource-definition target.
     pub name: Option<String>,
     /// `None` for an agent that the request creates.
     pub fingerprint: Option<AgentFingerprint>,
@@ -986,18 +987,33 @@ impl From<&Target> for AuditTarget {
             ),
             Target::HttpApiDeployment(deployment) => Self::in_environment(
                 &deployment.environment,
-                AuditTarget::new(TargetKind::HttpApiDeployment, deployment.domain.to_string()),
+                AuditTarget {
+                    name: Some(deployment.domain.to_string()),
+                    ..AuditTarget::new(
+                        TargetKind::HttpApiDeployment,
+                        deployment.http_api_deployment_id.to_string(),
+                    )
+                },
             ),
             Target::McpDeployment(deployment) => Self::in_environment(
                 &deployment.environment,
-                AuditTarget::new(TargetKind::McpDeployment, deployment.domain.to_string()),
+                AuditTarget {
+                    name: Some(deployment.domain.to_string()),
+                    ..AuditTarget::new(
+                        TargetKind::McpDeployment,
+                        deployment.mcp_deployment_id.to_string(),
+                    )
+                },
             ),
             Target::ResourceDefinition(definition) => Self::in_environment(
                 &definition.environment,
-                AuditTarget::new(
-                    TargetKind::ResourceDefinition,
-                    definition.resource_name.to_string(),
-                ),
+                AuditTarget {
+                    name: Some(definition.resource_name.to_string()),
+                    ..AuditTarget::new(
+                        TargetKind::ResourceDefinition,
+                        definition.resource_definition_id.to_string(),
+                    )
+                },
             ),
         }
     }

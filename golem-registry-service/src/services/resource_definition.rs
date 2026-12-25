@@ -511,11 +511,13 @@ impl ResourceDefinitionService {
             application_id: ApplicationId(record.application_id),
             environment_id: EnvironmentId(record.resource_definition.environment_id),
         };
-        // A part on one revision names the definition, so that the same revision of two
-        // definitions gives two targets. Every other part names the definition as its resource.
+        // A part on one revision names the definition by its ID, so that the same revision of two
+        // definitions gives two targets, also when the second has the name of the deleted first.
+        // Every other part names the definition as its resource.
         let target = match resource {
             Resource::Revision(_) => Target::ResourceDefinition(ResourceDefinitionTarget {
                 environment,
+                resource_definition_id,
                 resource_name: name.clone(),
             }),
             _ => Target::Environment(environment),
