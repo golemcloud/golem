@@ -10,6 +10,7 @@ pub mod golem_wasi_http;
 pub mod held_resources;
 pub mod hook_effects;
 pub mod http_gc;
+pub mod in_flight_images;
 pub mod invocation_context;
 pub mod io;
 pub mod key_value;

@@ -366,10 +366,10 @@ x509-parser = "0.18.1"
 zstd = "0.13"
 
 [patch.crates-io]
-wasmtime = { git = "https://github.com/golemcloud/wasmtime.git", rev = "66f09c0ff7d52342823d03111c326ce6c3277773" }
-wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", rev = "66f09c0ff7d52342823d03111c326ce6c3277773" }
-wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", rev = "66f09c0ff7d52342823d03111c326ce6c3277773" }
-wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", rev = "66f09c0ff7d52342823d03111c326ce6c3277773" }
+wasmtime = { git = "https://github.com/golemcloud/wasmtime.git", rev = "4a2a279869d33ad50a5eee944bfc3b12bd651b69" }
+wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", rev = "4a2a279869d33ad50a5eee944bfc3b12bd651b69" }
+wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", rev = "4a2a279869d33ad50a5eee944bfc3b12bd651b69" }
+wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", rev = "4a2a279869d33ad50a5eee944bfc3b12bd651b69" }
 # Windows read-only metadata support on the fork's `fix-windows-permissions` branch.
 rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "1b451593a0aa152438703d381fd718f47d4d2542" }
 

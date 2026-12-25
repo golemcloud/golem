@@ -38,6 +38,11 @@ pub(crate) fn snapshot_hook_error_text(
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// See [`PrivateDurableWorkerState::image_boundary_blocker`].
+    pub(crate) fn image_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
+        self.state.image_boundary_blocker(self.holds_file_lock())
+    }
+
     /// Best-effort mid-invocation clean status checkpoint. Called from `end_durable_function` after
     /// it commits, so the worker's `last_known_status` reflects the committed tip. Writes a
     /// checkpoint only when we are at a structurally clean boundary. The actual write is further
@@ -952,6 +957,21 @@ impl PrivateDurableWorkerState {
         &self,
         held_file_lock: bool,
     ) -> Option<SnapshotBoundaryBlocker> {
+        self.snapshot_boundary_conditions(held_file_lock).blocker()
+    }
+
+    /// As [`Self::snapshot_boundary_blocker`], for a runtime image of an agent whose invocations
+    /// run. A host call in flight does not block it: the record names the entries of the calls that
+    /// the image holds, and the capture declines for any other call.
+    pub fn image_boundary_blocker(&self, held_file_lock: bool) -> Option<SnapshotBoundaryBlocker> {
+        SnapshotBoundaryConditions {
+            in_flight_host_call: false,
+            ..self.snapshot_boundary_conditions(held_file_lock)
+        }
+        .blocker()
+    }
+
+    fn snapshot_boundary_conditions(&self, held_file_lock: bool) -> SnapshotBoundaryConditions {
         SnapshotBoundaryConditions {
             replaying: !self.is_live(),
             snapshotting: self.snapshotting_mode,
@@ -959,7 +979,6 @@ impl PrivateDurableWorkerState {
             open_tool_attachment: self.replay_state.has_open_tool_attachments(),
             held_file_lock,
         }
-        .blocker()
     }
 }
 

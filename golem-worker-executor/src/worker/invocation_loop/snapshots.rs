@@ -125,17 +125,23 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             return PeriodicSnapshotAction::NotNeeded;
         }
 
-        let created_at = self.parent.get_initial_worker_metadata().created_at;
-        let last_snapshot_timestamp = snapshot_baseline_timestamp(
+        snapshot_action_at(
+            self.snapshot_baseline(status),
+            *period,
+            Timestamp::now_utc(),
+        )
+    }
+
+    /// The time that the period of the next periodic snapshot starts at.
+    pub(super) fn snapshot_baseline(&self, status: &AgentStatusRecord) -> Timestamp {
+        snapshot_baseline_timestamp(
             status
                 .last_automatic_snapshot
                 .as_ref()
                 .map(|last| last.timestamp),
             *self.last_periodic_attempt,
-            created_at,
-        );
-
-        snapshot_action_at(last_snapshot_timestamp, *period, Timestamp::now_utc())
+            self.parent.get_initial_worker_metadata().created_at,
+        )
     }
 
     pub(super) fn schedule_idle_snapshot(&mut self, delay: Duration) {
@@ -526,6 +532,30 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             )
             .metadata,
         );
+        self.take_periodic_snapshot(kind == SnapshotKind::RuntimeImage)
+            .await
+            .0
+    }
+
+    /// Takes a runtime image while invocations of the agent run; the guest must be blocked. Gives
+    /// the index of the record, or none when the image is postponed.
+    pub(super) async fn take_image_in_flight(&mut self) -> (CommandOutcome, Option<OplogIndex>) {
+        let blocker = match self.store.wasm_data() {
+            Ok(ctx) => ctx.durable_ctx().image_boundary_blocker(),
+            Err(error) => return (self.invocation_failure_recovery(&error), None),
+        };
+        if let Some(blocker) = blocker {
+            debug!("Postponing the runtime image: {blocker}");
+            return (CommandOutcome::Continue, None);
+        }
+        self.take_periodic_snapshot(true).await
+    }
+
+    /// Takes the periodic snapshot and gives the index of its record, if it was written.
+    async fn take_periodic_snapshot(
+        &mut self,
+        runtime_image: bool,
+    ) -> (CommandOutcome, Option<OplogIndex>) {
         let snapshots = self.parent.agent_filesystem_snapshots();
         let agent_snapshots = AgentSnapshots::agent(
             &self.owned_agent_id,
@@ -533,7 +563,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         );
         let mut host = PeriodicHost {
             invocation: self,
-            runtime_image: kind == SnapshotKind::RuntimeImage,
+            runtime_image,
             written_image: std::sync::Mutex::new(WrittenImage::default()),
         };
         let result = periodic_snapshot(&mut host, &snapshots, &agent_snapshots).await;
@@ -544,11 +574,12 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         if let (Some(pending), Some(index)) = (written.pending, written.index) {
             self.adopt_runtime_image(pending, index);
         }
-        match result {
+        let outcome = match result {
             PeriodicResult::Continue => CommandOutcome::Continue,
             PeriodicResult::Guest(outcome) => outcome,
             PeriodicResult::NotWritten(failure) => periodic_failure_outcome(&failure),
-        }
+        };
+        (outcome, written.index)
     }
 
     /// Captures a runtime image of the idle agent. A capture that is declined takes no snapshot
@@ -1076,7 +1107,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
         snapshot: PeriodicSnapshot,
         name: Option<FilesystemSnapshotName>,
     ) -> Result<OplogEntry, String> {
-        use crate::durable_host::runtime_image::{codec::RuntimeImage, recovery};
+        use crate::durable_host::runtime_image::{codec::RuntimeImage, open_entries, recovery};
         let (bytes, image) = match snapshot {
             PeriodicSnapshot::Application(snapshot) => (snapshot.data, Err(snapshot.mime_type)),
             PeriodicSnapshot::RuntimeImage(pending) => (
@@ -1103,6 +1134,25 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
             .map_err(|err| format!("Failed to upload periodic snapshot payload: {err}"))?
             .into_payload::<Vec<u8>>()
             .map_err(|err| format!("Failed to convert snapshot payload: {err}"))?;
+        // Work outside the Store can end a call while the image is encoded and uploaded. A start
+        // would refuse a record after such an entry.
+        if let Ok(pending) = &image
+            && !pending.image.open_entries.invocations.is_empty()
+        {
+            let oplog = &self.invocation.parent.oplog;
+            let next = oplog.current_oplog_index().await.next();
+            let late =
+                open_entries::late_call(oplog.as_ref(), pending.image.open_entries_through, next)
+                    .await
+                    .map_err(|error| {
+                        format!("the entries after the capture cannot be read: {error}")
+                    })?;
+            if let Some(late) = late {
+                return Err(format!(
+                    "the call entry at {late} came while the image was written"
+                ));
+            }
+        }
         // Only a Wasm primary takes periodic snapshots.
         let ctx = self
             .invocation
@@ -1175,8 +1225,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .index = Some(index);
-        // A snapshot is committed between invocations, so no jumpable region is open: a clean
-        // boundary to checkpoint the status, aligning the checkpoint with the snapshot index.
+        // Aligns the status checkpoint with the snapshot index. No jumpable region is open here.
         self.invocation
             .parent
             .checkpoint_status(status_checkpointer::CheckpointReason::Snapshot)

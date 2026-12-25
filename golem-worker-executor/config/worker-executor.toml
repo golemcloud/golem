@@ -200,6 +200,7 @@ oplog_rate_limit_enabled = false
 plugin_max_commit_count = 3
 plugin_max_elapsed_time = "5s"
 runtime_image_links_per_full = 16
+runtime_images_in_flight = false
 
 [advanced.worker_executor.oplog.default_snapshotting]
 type = "Disabled"
@@ -693,6 +694,7 @@ username = "golem"
 # plugin_max_commit_count = 3
 # plugin_max_elapsed_time = "5s"
 # runtime_image_links_per_full = 16
+# runtime_images_in_flight = false
 #
 # [advanced.worker_executor.oplog.default_snapshotting]
 # type = "Disabled"
@@ -1168,6 +1170,7 @@ username = "golem"
 # plugin_max_commit_count = 3
 # plugin_max_elapsed_time = "5s"
 # runtime_image_links_per_full = 16
+# runtime_images_in_flight = false
 #
 # [advanced.worker_executor.oplog.default_snapshotting]
 # type = "Disabled"
@@ -1613,6 +1616,7 @@ username = "golem"
 # plugin_max_commit_count = 3
 # plugin_max_elapsed_time = "5s"
 # runtime_image_links_per_full = 16
+# runtime_images_in_flight = false
 #
 # [advanced.worker_executor.oplog.default_snapshotting]
 # type = "Disabled"

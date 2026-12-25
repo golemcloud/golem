@@ -94,6 +94,7 @@ pub mod revert_replay_tail;
 pub mod rpc;
 pub mod runtime_image_recipes;
 pub mod runtime_images;
+pub mod runtime_images_in_flight;
 pub mod scalability;
 pub mod scan_budget;
 pub mod scheduled_durable;

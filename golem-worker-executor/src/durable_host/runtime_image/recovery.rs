@@ -343,6 +343,7 @@ async fn restore_with<Ctx: WorkerCtx>(
         &last.store().guest_tasks,
         &last.store().invocations,
         recorded_calls,
+        &host_reps,
     )
     .map_err(RestoreFailure::Broken)?;
     let ctx = context.data_mut().durable_ctx_mut();
