@@ -16,7 +16,9 @@ use super::*;
 use crate::filesystem::host_directories::HostDirectory;
 use crate::filesystem::sandbox::host_adapter::sandbox_provisioning::SandboxFilesystemProvisioning;
 use crate::filesystem::sandbox::{
-    SandboxFilesystemAdapter, SandboxPath, SeedAccess, SeedEntry, SeedPlacement,
+    SandboxAccessMode, SandboxFileDisposition, SandboxFilesystemAdapter, SandboxFlushLevel,
+    SandboxFollow, SandboxHandle, SandboxOpenOptions, SandboxPath, SandboxWritePlacement,
+    SeedAccess, SeedEntry, SeedPlacement, ToolView,
 };
 use crate::filesystem::volume::AgentAccounting;
 use crate::filesystem::volume::platform::file_project_id;
@@ -393,4 +395,109 @@ async fn managed_xfs_sandbox_filesystem_owns_allocation_limits_and_cleanup() {
         }
     );
     sources.discard().await.unwrap();
+}
+
+/// Writes 6 MiB to a new file in the scratch directory of `view`.
+async fn write_to_scratch(
+    filesystem: &SandboxFilesystem,
+    view: &Arc<ToolView>,
+    name: &str,
+) -> Result<(), FilesystemStorageError> {
+    let root = filesystem.tool_view_root(Arc::clone(view))?;
+    let opened = filesystem
+        .open(
+            SandboxPath::at(root, format!("tmp/shell/{name}")),
+            SandboxOpenOptions::File {
+                access: SandboxAccessMode::Write,
+                disposition: SandboxFileDisposition::CreateOrTruncate,
+                follow: SandboxFollow::Yes,
+            },
+        )
+        .await?;
+    let SandboxHandle::File(file) = opened else {
+        panic!("a file open gave a directory")
+    };
+    let chunk = bytes::Bytes::from(vec![0x5a; 1024 * 1024]);
+    for index in 0..6 {
+        let placement = SandboxWritePlacement::At(index * 1024 * 1024);
+        filesystem
+            .write(&file, placement, chunk.clone())
+            .await?
+            .result?;
+    }
+    filesystem
+        .flush(
+            &SandboxHandle::File(file),
+            SandboxFlushLevel::DataAndMetadata,
+        )
+        .await
+}
+
+#[test]
+#[ignore = "requires the privileged managed XFS test runner"]
+#[timeout("60s")]
+async fn managed_xfs_scratch_of_a_tool_counts_against_the_limits_of_the_agent_until_its_removal() {
+    let root = std::env::var_os("GOLEM_MANAGED_XFS_TEST_ROOT")
+        .map(PathBuf::from)
+        .expect("GOLEM_MANAGED_XFS_TEST_ROOT must name the mounted XFS test root");
+    let (provisioning, _directories) =
+        crate::services::agent_filesystem::provision_executor_directories(
+            &FilesystemStorageMode::ManagedXfs {
+                xfs_quotad_socket: crate::filesystem::volume::platform::in_process_xfs_quotad(
+                    &root,
+                ),
+                root: root.clone().into(),
+            },
+            RetryConfig::default(),
+        )
+        .await
+        .unwrap();
+    let filesystem = provisioning
+        .create_fresh(
+            SandboxFilesystemName::new(
+                "native-test-environment".to_string(),
+                "native-test-component".to_string(),
+                format!("native-test-scratch-{}", std::process::id()),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let empty = filesystem.observe_allocation().await.unwrap();
+    filesystem
+        .install_limits(FilesystemLimits {
+            allocated_bytes: empty.allocated_bytes + 10 * 1024 * 1024,
+            filesystem_objects: empty.filesystem_objects + 64,
+        })
+        .await
+        .unwrap();
+
+    // Each call uses more than half of the limit, so the next one needs the space of the last.
+    for call in 0..5 {
+        let view = filesystem.tool_view("shell", true);
+        write_to_scratch(&filesystem, &view, "first")
+            .await
+            .unwrap_or_else(|error| panic!("call {call}: {error}"));
+        let used = filesystem.observe_allocation().await.unwrap();
+        assert!(used.allocated_bytes >= empty.allocated_bytes + 6 * 1024 * 1024);
+        let error = write_to_scratch(&filesystem, &view, "second")
+            .await
+            .expect_err("the limit of the agent stops the second file");
+        assert!(error.is_storage_exhaustion(), "{error}");
+        assert!(!error.is_terminal_failure(), "{error}");
+        filesystem.remove_private_directories(view).await.unwrap();
+    }
+    let after = settled_allocation(&filesystem).await;
+    assert!(after.allocated_bytes < empty.allocated_bytes + 1024 * 1024);
+
+    // An owner that fails removes no private directories. The view can live longer than the
+    // sandbox then, and must not keep its space in use.
+    let left_over = filesystem.tool_view("shell", true);
+    write_to_scratch(&filesystem, &left_over, "first")
+        .await
+        .unwrap();
+    SandboxFilesystem::delete_and_verify(filesystem)
+        .await
+        .unwrap();
+    drop(left_over);
 }

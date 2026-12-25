@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::ViewRefusal;
 use crate::filesystem::blocking::BlockingTaskError;
 use crate::filesystem::errors::CleanupFailure;
 use crate::filesystem::errors::OperationContext;
@@ -25,6 +26,7 @@ enum FilesystemStorageErrorKind {
     General,
     AllocationUnsupported,
     SandboxEscape,
+    ViewRefusal(ViewRefusal),
 }
 
 pub struct FilesystemStorageError {
@@ -54,6 +56,9 @@ impl FilesystemStorageError {
             && source.to_string() == "a path led outside of the filesystem"
         {
             kind = FilesystemStorageErrorKind::SandboxEscape;
+        }
+        if let Some(refusal) = source.get_ref().and_then(|source| source.downcast_ref()) {
+            kind = FilesystemStorageErrorKind::ViewRefusal(*refusal);
         }
         let mut error = Self::from(OperationContext::io(operation, path, source));
         error.inner.kind = kind;
@@ -113,6 +118,7 @@ impl FilesystemStorageError {
     pub(crate) fn is_terminal_failure(&self) -> bool {
         self.task_error().is_some()
             || (!self.is_sandbox_escape()
+                && self.view_refusal().is_none()
                 && self.io_error().is_some_and(|source| {
                     matches!(
                         source.kind(),
@@ -126,6 +132,15 @@ impl FilesystemStorageError {
     pub(crate) fn is_sandbox_escape(&self) -> bool {
         self.inner.kind == FilesystemStorageErrorKind::SandboxEscape
     }
+
+    /// Why the view of a tool refused the operation. The operation then changed nothing.
+    pub(crate) fn view_refusal(&self) -> Option<ViewRefusal> {
+        match self.inner.kind {
+            FilesystemStorageErrorKind::ViewRefusal(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
+
     pub(crate) fn io_kind(&self) -> Option<std::io::ErrorKind> {
         self.inner.failure.context().io_kind()
     }

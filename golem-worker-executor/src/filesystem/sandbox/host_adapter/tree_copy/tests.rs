@@ -201,6 +201,7 @@ mod unsupported_batch {
         let root = NativeRoot::new(
             directory.path().to_path_buf(),
             File::open(directory.path()).unwrap(),
+            cap_std::fs::Dir::from_std_file(File::open(directory.path()).unwrap()),
             SeedSyncPlatform::MacOs,
         )
         .unwrap();

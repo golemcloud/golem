@@ -17,9 +17,7 @@ use super::sandbox_cleanup::{
     rollback_created_filesystem, rollback_creation, verify_fresh_directory,
 };
 use super::sandbox_provisioning::SandboxFilesystemName;
-use super::{
-    AGENT_DIRECTORY, NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem,
-};
+use super::{AGENT_DIRECTORY, NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem};
 use crate::filesystem::sandbox::FilesystemStorageError;
 use crate::filesystem::volume::FilesystemVolume;
 use golem_common::model::RetryConfig;
@@ -145,9 +143,10 @@ impl DirectoryProvisioning {
             )
             .await);
         }
-        let directory =
-            match cap_std::fs::Dir::open_ambient_dir(&agent_root, cap_std::ambient_authority()) {
-                Ok(directory) => directory.into_std_file(),
+        let open = |path| cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority());
+        let (container, directory) =
+            match open(&root).and_then(|container| Ok((container, open(&agent_root)?))) {
+                Ok((container, directory)) => (container, directory.into_std_file()),
                 Err(error) => {
                     return Err(rollback_creation(
                         &root,
@@ -161,7 +160,7 @@ impl DirectoryProvisioning {
                     .await);
                 }
             };
-        let native_root = match NativeRoot::initialize(agent_root, directory).await {
+        let native_root = match NativeRoot::initialize(agent_root, directory, container).await {
             Ok(native_root) => native_root,
             Err(error) => {
                 return Err(rollback_creation(&root, error, &self.cleanup_retry).await);

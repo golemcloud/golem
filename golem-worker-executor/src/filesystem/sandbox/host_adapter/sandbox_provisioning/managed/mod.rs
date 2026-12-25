@@ -275,8 +275,11 @@ impl ManagedSandboxProvisioning {
             }
         };
         let root = PathBuf::from(format!("/proc/self/fd/{}", agent_fd.as_raw_fd()));
-        let native_root =
-            NativeRoot::from_directory(root, Arc::new(cap_std::fs::Dir::from_std_file(agent_fd)));
+        let native_root = NativeRoot::from_directory(
+            root,
+            Arc::new(cap_std::fs::Dir::from_std_file(agent_fd)),
+            Arc::new(cap_std::fs::Dir::from_std_file(root_fd)),
+        );
         let created = SandboxFilesystem::new(
             native_root,
             lease,

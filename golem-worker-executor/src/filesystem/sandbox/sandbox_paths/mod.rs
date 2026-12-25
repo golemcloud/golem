@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use super::SandboxFollow;
+use super::host_adapter::{Place, ViewDirectory, ViewRefusal};
 use super::name_comparison::SandboxNameComparisonKey;
-use super::object_identity::SandboxDirectoryId;
+use super::object_identity::{NativeFileIdentity, SandboxDirectoryId};
 use super::open_handles::{SandboxDirectory, SandboxFilePermissions};
 use crate::filesystem::sandbox::FilesystemStorageError;
 use std::ffi::OsString;
-use std::fmt::Debug;
+use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,6 +30,8 @@ pub(crate) struct SandboxResolvedPathTarget {
     pub(in crate::filesystem::sandbox) name_comparison_key: SandboxNameComparisonKey,
     pub(in crate::filesystem::sandbox) parent_byte_exact_lookup_proven: bool,
     pub(in crate::filesystem::sandbox) entry: ResolvedPathEntry,
+    /// Whether the path must stay in the scratch directory of a tool.
+    pub(in crate::filesystem::sandbox) confined: bool,
 }
 
 #[derive(Clone)]
@@ -50,10 +53,12 @@ pub(in crate::filesystem::sandbox) enum ResolvedPathEntry {
 /// Use [`SandboxPath::at_root`] for root-relative operations. Use [`SandboxPath::at`] when the
 /// operation must remain relative to an exact open directory even if its namespace entry moves or
 /// is replaced.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct SandboxPath {
     pub(in crate::filesystem::sandbox) base: SandboxPathBase,
     pub(in crate::filesystem::sandbox) path: PathBuf,
+    /// Whether the path must stay in the scratch directory of a tool.
+    pub(in crate::filesystem::sandbox) confined: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -62,12 +67,24 @@ pub(in crate::filesystem::sandbox) enum SandboxPathBase {
     Directory(SandboxDirectory),
 }
 
+impl Debug for SandboxPath {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut path = formatter.debug_struct("SandboxPath");
+        path.field("base", &self.base).field("path", &self.path);
+        if self.confined {
+            path.field("confined", &self.confined);
+        }
+        path.finish()
+    }
+}
+
 impl SandboxPath {
     /// Creates a path relative to the runtime filesystem root.
     pub(crate) fn at_root(path: impl Into<PathBuf>) -> Self {
         Self {
             base: SandboxPathBase::Root,
             path: path.into(),
+            confined: false,
         }
     }
 
@@ -78,6 +95,30 @@ impl SandboxPath {
         Self {
             base: SandboxPathBase::Directory(directory),
             path: path.into(),
+            confined: false,
+        }
+    }
+
+    /// Makes the path fail when it does not end in the scratch directory of the tool that uses it.
+    ///
+    /// Use this for a path that needs no permission because it names scratch. A symlink, or a
+    /// directory that the agent moved, can make such a path lead somewhere else.
+    pub(crate) fn confined_to_scratch(self) -> Self {
+        Self {
+            confined: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn is_confined_to_scratch(&self) -> bool {
+        self.confined
+    }
+
+    /// The base directory of a path of a tool, in the view of the tool.
+    pub(in crate::filesystem::sandbox) fn view(&self) -> Option<&ViewDirectory> {
+        match &self.base {
+            SandboxPathBase::Root => None,
+            SandboxPathBase::Directory(directory) => directory.view(),
         }
     }
 
@@ -109,11 +150,27 @@ impl SandboxResolvedPathTarget {
         }
     }
 
+    /// Tells whether the entry is or lies in a part of the view of a tool that the tool cannot
+    /// change.
+    pub(crate) fn lies_in_read_only_view(&self) -> bool {
+        self.parent.view().is_some_and(ViewDirectory::is_read_only)
+            || matches!(
+                &self.entry,
+                ResolvedPathEntry::Directory(SandboxDirectoryId(NativeFileIdentity::View {
+                    place: Place::Private(private),
+                    ..
+                })) if private.is_read_only()
+            )
+    }
+
     /// Rebuilds a path relative to the parent capability pinned during resolution.
     ///
     /// Namespace operations should use this instead of resolving the original ambient path again.
     pub(crate) fn target(&self) -> SandboxPath {
-        SandboxPath::at(self.parent.clone(), PathBuf::from(self.name.as_ref()))
+        SandboxPath {
+            confined: self.confined,
+            ..SandboxPath::at(self.parent.clone(), PathBuf::from(self.name.as_ref()))
+        }
     }
 
     /// Tells whether the resolved object is a regular file without write permission.
@@ -140,10 +197,14 @@ impl SandboxResolvedPathTarget {
                 },
                 SandboxFollow::Yes,
             ) => {
-                let source = error.raw_os_error().map_or_else(
-                    || std::io::Error::new(error.kind(), Arc::clone(error)),
-                    std::io::Error::from_raw_os_error,
-                );
+                let refusal = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<ViewRefusal>());
+                let source = match (error.raw_os_error(), refusal) {
+                    (Some(code), _) => std::io::Error::from_raw_os_error(code),
+                    (None, Some(refusal)) => (*refusal).into(),
+                    (None, None) => std::io::Error::new(error.kind(), Arc::clone(error)),
+                };
                 Err(FilesystemStorageError::io(
                     "resolve sandbox filesystem target permissions",
                     Some(&self.parent.path.join(self.name.as_ref())),
