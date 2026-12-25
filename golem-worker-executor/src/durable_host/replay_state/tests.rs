@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use test_r::test;
 
+mod marked_completions;
+
 type StoredExternalPayload = (PayloadId, Vec<u8>, Vec<u8>);
 
 /// Minimal in-memory `Oplog` used to drive a [`ReplayState`] over hand-built entries.
@@ -39,6 +41,7 @@ struct InMemoryOplog {
     entries: std::sync::Mutex<Vec<OplogEntry>>,
     /// Every index served by `read_exact`, in order.
     reads: std::sync::Mutex<Vec<OplogIndex>>,
+    payload_downloads: AtomicUsize,
     fail_next_read_at: std::sync::Mutex<Option<OplogIndex>>,
     external_payloads: tokio::sync::Mutex<Vec<StoredExternalPayload>>,
     tasks: crate::worker::tasks::WorkerTasks,
@@ -49,6 +52,7 @@ impl InMemoryOplog {
         Self {
             entries: std::sync::Mutex::new(Vec::new()),
             reads: std::sync::Mutex::new(Vec::new()),
+            payload_downloads: AtomicUsize::new(0),
             fail_next_read_at: std::sync::Mutex::new(None),
             external_payloads: tokio::sync::Mutex::new(Vec::new()),
             tasks: Default::default(),
@@ -216,6 +220,7 @@ impl Oplog for InMemoryOplog {
         payload_id: PayloadId,
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
+        self.payload_downloads.fetch_add(1, Ordering::Relaxed);
         self.external_payloads
             .lock()
             .await
