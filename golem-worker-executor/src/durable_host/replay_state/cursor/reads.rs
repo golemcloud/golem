@@ -444,7 +444,7 @@ impl CursorTx<'_> {
                 // owner's claim; the terminal that closes it is attached above when reached. The
                 // non-hint position stays where the owner will observe it at its `begin_function`.
                 self.validate_start_owner(read_idx, &entry)?;
-                self.retain_start(read_idx, entry.clone());
+                self.retain_start(read_idx, &entry)?;
                 self.commit_retained_entry(read_idx, &entry).await?;
                 continue;
             } else {

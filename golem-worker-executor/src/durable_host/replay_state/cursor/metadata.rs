@@ -366,7 +366,7 @@ impl ReplayState {
                     entries.retain(|index, _| *index <= to);
                 }
             }
-            history.ingest(&entries, from).await?;
+            history.ingest(&entries, from, skipped_regions).await?;
             for (marker_idx, entry) in entries {
                 if marker_idx < from {
                     if skipped_regions.is_in_deleted_region(marker_idx) {

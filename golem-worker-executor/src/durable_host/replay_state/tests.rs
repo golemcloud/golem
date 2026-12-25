@@ -1652,6 +1652,70 @@ async fn replay_state_with_overlap_over(
     .expect("failed to build replay state")
 }
 
+pub async fn pending_spill_fixture(observational_child: Option<bool>) -> (ReplayState, StartClaim) {
+    let oplog = Arc::new(InMemoryOplog::new());
+    let mut entries = vec![OplogEntry::RecoverySucceeded {
+        timestamp: Timestamp::now_utc(),
+    }];
+    let (target, claim) = if let Some(observational) = observational_child {
+        entries.extend([
+            unpinned_invocation_started(),
+            custom_start("outer", 1, None, 1),
+            start_resolution(),
+            if observational {
+                observational_start_now(3, None)
+            } else {
+                start_with_parent(3)
+            },
+            end_for(5, 41),
+            log_entry(),
+            remove_retry_policy(),
+        ]);
+        (
+            6,
+            StartClaim::custom_invocation(
+                &HostFunctionName::Custom("outer".into()),
+                &DurableFunctionType::ReadRemote,
+                None,
+                test_invocation_id(1),
+            ),
+        )
+    } else {
+        entries.extend([
+            start_now(),
+            remove_retry_policy(),
+            end_for(2, 41),
+            delivered_for(2),
+        ]);
+        (
+            3,
+            StartClaim::unowned(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            ),
+        )
+    };
+    *oplog.entries.lock().unwrap() = entries;
+    let replay = ReplayState::new_for_owner(
+        Some(crate::services::agent_filesystem::ReplayScratch::temporary().await),
+        test_agent_id(),
+        oplog,
+        DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        OplogIndex::from_u64(target),
+        None,
+        false,
+        ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    if observational_child.is_some() {
+        enter_invocation(&replay).await;
+    }
+    (replay, claim)
+}
+
 async fn replay_state_and_oplog_over(
     entries: Vec<OplogEntry>,
 ) -> (ReplayState, Arc<InMemoryOplog>) {
@@ -3042,14 +3106,14 @@ async fn snapshot_start_captures_retained_evidence_but_excludes_replaced_metadat
     let history = &from_snapshot.cursor.history;
     assert!(
         history
-            .session(OplogIndex::from_u64(5))
+            .session(OplogIndex::from_u64(10))
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         history
-            .returned(OplogIndex::from_u64(5))
+            .returned(OplogIndex::from_u64(10))
             .await
             .unwrap()
             .is_none()
@@ -5279,6 +5343,7 @@ async fn unregister_after_scan_ahead_prefetch_keeps_exact_terminal_drainage() {
         crate::durable_host::concurrent::ReplayCallResolution::Cursor {
             mut receiver,
             historical_reconstruction: reconstruction,
+            ..
         },
     ) = b.into_parts()
     else {
@@ -5396,6 +5461,7 @@ async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
         crate::durable_host::concurrent::ReplayCallResolution::Cursor {
             mut receiver,
             historical_reconstruction: reconstruction,
+            ..
         },
     ) = b.into_parts()
     else {

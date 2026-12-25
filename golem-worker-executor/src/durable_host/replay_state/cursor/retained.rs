@@ -111,9 +111,17 @@ impl CursorTx<'_> {
         self.retained_claims().publish_retained_count();
     }
 
-    pub(super) fn retain_start(&mut self, idx: OplogIndex, entry: OplogEntry) {
+    pub fn retain_start(
+        &mut self,
+        idx: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<(), WorkerExecutorError> {
+        let buffered_bytes = self
+            .cursor
+            .history
+            .reserve_call(idx, &self.st.skipped_regions)?;
         if matches!(
-            &entry,
+            entry,
             OplogEntry::Start {
                 function_name: HostFunctionName::GolemEntityInvoke
                     | HostFunctionName::GolemToolInvocationRejected,
@@ -123,20 +131,22 @@ impl CursorTx<'_> {
         {
             wallet.register_replayed_entity(idx);
         }
-        let enclosing_entities = start_parent(&entry)
+        let enclosing_entities = start_parent(entry)
             .and_then(|parent| self.st.entity_start_routes.get(&parent))
             .cloned()
             .unwrap_or_default();
         self.st.starts.insert_retained(
             idx,
             RetainedStart {
-                entry,
+                entry: entry.clone(),
+                buffered_bytes,
                 enclosing_entities,
                 terminal: None,
                 deferred_events: Vec::new(),
             },
         );
         self.publish_retained_count();
+        Ok(())
     }
 
     /// Publishes the replay events a retained `Start` withheld, once that `Start` is consumed on
@@ -329,7 +339,11 @@ impl RetainedClaims<'_> {
             .retained_candidates
             .first(claim, OplogIndex::INITIAL)
         {
-            if self.st.suspended_retention == Some(idx) {
+            // An inert ancestor adopts descendants through either ownership edge. It
+            // cannot publish their events while the cursor is still appending hints.
+            if let Some(suspended) = self.st.suspended_retention
+                && (idx == suspended || self.st.starts.retained_descendants(idx).contains(&suspended))
+            {
                 return Ok(None);
             }
             let retained = self
@@ -357,8 +371,10 @@ impl RetainedClaims<'_> {
                     *self.resolved_retained_claim = Some(idx);
                     *self.notify_progress = true;
                     ReplayCallHandle::new(idx, receiver)
+                        .with_buffered_bytes(retained.buffered_bytes)
                 }
                 None => {
+                    drop(retained.buffered_bytes);
                     self.register_claimed_start(idx, start_parent(&retained.entry))
                         .await?
                 }
@@ -511,6 +527,10 @@ impl RetainedClaims<'_> {
             None
         };
 
+        let buffered_bytes = self
+            .cursor
+            .history
+            .reserve_call(start_idx, &self.st.skipped_regions)?;
         let receiver = self.st.starts.register(start_idx, parent_start_index)?;
         if let Some((terminal, marker)) = prefetched {
             *self.prefetch = Some(Prefetch {
@@ -520,7 +540,7 @@ impl RetainedClaims<'_> {
             });
         }
         *self.notify_progress = true;
-        Ok(ReplayCallHandle::new(start_idx, receiver))
+        Ok(ReplayCallHandle::new(start_idx, receiver).with_buffered_bytes(buffered_bytes))
     }
 }
 

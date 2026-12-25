@@ -418,7 +418,7 @@ impl CursorTx<'_> {
             match self.sibling_record_at_head() {
                 SiblingRecord::Retain(index, entry) => {
                     self.validate_start_owner(index, &entry)?;
-                    self.retain_start(index, entry.clone());
+                    self.retain_start(index, &entry)?;
                     self.commit_retained_entry(index, &entry).await?;
                 }
                 SiblingRecord::BodyOfRetainedInvocation => {

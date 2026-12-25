@@ -1,6 +1,6 @@
 use super::{DeletedRegions, OplogEntry, OplogIndex, ReplayCursor, WorkerExecutorError};
 use crate::services::agent_filesystem::ReplayScratch;
-use golem_common::serialization::{deserialize, serialize};
+use golem_common::serialization::{SERIALIZATION_VERSION_V3, deserialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
@@ -23,6 +23,7 @@ static DIRECTORY: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore
 static FILES: Semaphore = Semaphore::const_new(768);
 static IO: Semaphore = Semaphore::const_new(16);
 static WORK: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
+static ACTIVE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(256 * MIB)));
 
 fn failure(reason: impl std::fmt::Display) -> WorkerExecutorError {
     WorkerExecutorError::recovery_required(format!("replay history: {reason}"))
@@ -95,6 +96,18 @@ struct Spill {
     len: usize,
     checksum: blake3::Hash,
     cache: PageCache,
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.try_lock()
+            && cache
+                .as_ref()
+                .is_some_and(|(key, _)| std::ptr::eq(key.as_ptr(), self))
+        {
+            *cache = None;
+        }
+    }
 }
 
 impl Spill {
@@ -171,6 +184,7 @@ impl Record {
                 &page.bytes
             }
         };
+        let _decode = reserve(&WORK, self.range.len(), "decode bytes")?;
         deserialize(
             bytes
                 .get(self.range.clone())
@@ -224,7 +238,7 @@ impl FrameStore {
         if !matches!(entry, OplogEntry::HostStreamFrame { .. }) {
             return Err(failure("expected HostStreamFrame"));
         }
-        let bytes = encode(entry)?;
+        let (bytes, _work) = encode(entry)?;
         let range = 0..bytes.len();
         Ok(FrameRef(Record {
             block: self.seal(bytes, 1).await?,
@@ -307,16 +321,22 @@ impl FrameStore {
     }
 }
 
-fn encode(entry: &OplogEntry) -> Result<Vec<u8>, WorkerExecutorError> {
-    // The oplog codec never serializes a cached external payload.
-    let bytes = serialize(entry).map_err(failure)?;
-    if bytes.len() > MAX_RECORD {
+fn encode(entry: &OplogEntry) -> Result<(Vec<u8>, OwnedSemaphorePermit), WorkerExecutorError> {
+    // Count the version byte as well. Desert measures serialized inline payloads without
+    // copying them. External payload caches are omitted by the oplog codec.
+    let size = desert_rust::serialized_size(entry)
+        .map_err(failure)?
+        .saturating_add(1);
+    if size > MAX_RECORD {
         return Err(failure(format!(
-            "record requires {} bytes, maximum {MAX_RECORD}",
-            bytes.len()
+            "record requires {size} bytes, maximum {MAX_RECORD}"
         )));
     }
-    Ok(bytes)
+    let work = reserve(&WORK, size, "encode bytes")?;
+    let mut bytes = Vec::with_capacity(size);
+    bytes.push(SERIALIZATION_VERSION_V3);
+    let bytes = desert_rust::serialize(entry, bytes).map_err(failure)?;
+    Ok((bytes, work))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,22 +383,29 @@ impl ReplayHistory {
         &mut self,
         entries: &BTreeMap<OplogIndex, OplogEntry>,
         floor: OplogIndex,
+        skipped: &DeletedRegions,
     ) -> Result<(), WorkerExecutorError> {
         let directory = self.directory.get_mut().unwrap();
+        let _builder = reserve(&WORK, BLOCK, "partial block bytes")?;
         let mut bytes = Vec::new();
         let mut ranges = Vec::new();
         for (&index, entry) in entries {
-            if index < floor
-                && !matches!(
-                    entry,
+            let hidden = index < floor || skipped.is_in_deleted_region(index);
+            if hidden {
+                match entry {
                     OplogEntry::StreamSession { .. }
-                        | OplogEntry::Start { .. }
-                        | OplogEntry::AgentInvocationReturned { .. }
-                )
-            {
-                continue;
+                    | OplogEntry::AgentInvocationReturned { .. } => {}
+                    OplogEntry::Start {
+                        function_name: super::HostFunctionName::GolemEntityInvoke,
+                        request: Some(_),
+                        ..
+                    } => {}
+                    OplogEntry::ToolAttachmentRead { .. } | OplogEntry::HostStreamFrame { .. }
+                        if index >= floor => {}
+                    _ => continue,
+                }
             }
-            let encoded = encode(entry)?;
+            let (encoded, _work) = encode(entry)?;
             if !bytes.is_empty() && bytes.len() + encoded.len() > BLOCK {
                 let block = self
                     .store
@@ -400,7 +427,15 @@ impl ReplayHistory {
                 }
             }
             let start = bytes.len();
-            bytes.extend_from_slice(&encoded);
+            if start == 0 {
+                bytes = encoded;
+            } else {
+                if bytes.capacity() < start + encoded.len() {
+                    let capacity = (start + encoded.len()).next_power_of_two();
+                    bytes.reserve_exact(capacity - start);
+                }
+                bytes.extend_from_slice(&encoded);
+            }
             let positional = !matches!(
                 entry,
                 OplogEntry::Start { .. }
@@ -411,7 +446,7 @@ impl ReplayHistory {
                     | OplogEntry::ToolAttachmentRead { .. }
             );
             ranges.push((index, start..bytes.len(), positional));
-            if index >= floor
+            if !hidden
                 && let Some(owner) = super::terminal_start_index(entry)
                 && owner < index
             {
@@ -523,6 +558,20 @@ impl ReplayHistory {
         Ok(matches!(entry, OplogEntry::StreamSession { .. }).then_some(entry))
     }
 
+    /// Retained Starts and registered receivers can outlive both the positional read
+    /// and its decode reservation. Account for their inline data until consumption.
+    pub fn reserve_call(
+        &self,
+        start: OplogIndex,
+        skipped: &DeletedRegions,
+    ) -> Result<OwnedSemaphorePermit, WorkerExecutorError> {
+        let mut size = self.record(start)?.range.len();
+        if let Some((terminal, _)) = self.first_terminal(start, skipped) {
+            size += self.record(terminal)?.range.len();
+        }
+        reserve(&ACTIVE, size, "outstanding replay call bytes")
+    }
+
     pub fn first_terminal(
         &self,
         start: OplogIndex,
@@ -609,8 +658,10 @@ impl ReplayCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable_host::replay_state::tests::pending_spill_fixture;
     use golem_common::model::Timestamp;
-    use golem_common::model::oplog::{HostStreamKind, OplogPayload};
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+    use golem_common::model::oplog::{DurableFunctionType, HostStreamKind, OplogPayload};
     use test_r::test;
 
     fn frame(size: usize) -> OplogEntry {
@@ -622,6 +673,125 @@ mod tests {
                 bytes: vec![37; size],
                 cached: None,
             },
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn suspended_child_hint_blocks_ancestor_adoption_but_not_a_sibling() {
+        for observational in [false, true] {
+            let (replay, ancestor) = pending_spill_fixture(Some(observational)).await;
+            let store = replay.cursor.history.frame_store();
+            let _resident = reserve(
+                &store.resident,
+                store.resident.available_permits(),
+                "memory",
+            )
+            .unwrap();
+            replay
+                .set_replay_target(OplogIndex::from_u64(8))
+                .await
+                .unwrap();
+            let stalled = store.cache.lock().await;
+            let mut positional = Box::pin(replay.try_get_oplog_entry(|entry| {
+                matches!(entry, OplogEntry::RemoveRetryPolicy { .. })
+            }));
+            assert!(futures::poll!(&mut positional).is_pending());
+            assert_eq!(replay.last_replayed_index(), OplogIndex::from_u64(6));
+            assert!(replay.cursor.advance_gate.try_lock().is_ok());
+            let mut adoption = Box::pin(replay.with_claim_tx_admission(
+                &ancestor,
+                None,
+                |handle, _| handle,
+                async |_| unreachable!(),
+            ));
+            assert!(futures::poll!(&mut adoption).is_pending());
+            drop(adoption);
+            assert_eq!(
+                replay
+                    .cursor
+                    .state
+                    .try_lock()
+                    .unwrap()
+                    .starts
+                    .retained_len(),
+                3
+            );
+            let sibling = replay
+                .claim_concurrent_start(
+                    &HostFunctionName::MonotonicClockResolution,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sibling.start_idx(), OplogIndex::from_u64(4));
+            drop(stalled);
+            assert_eq!(
+                positional.await.unwrap().unwrap().0,
+                OplogIndex::from_u64(8)
+            );
+            replay.claim_start_or_replay_end(ancestor).await.unwrap();
+            assert!(!replay.has_unclaimed_retained_starts());
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn failed_or_cancelled_prefetch_fences_concurrent_drain() {
+        for cancel in [true, false] {
+            let (replay, claim) = pending_spill_fixture(None).await;
+            let store = replay.cursor.history.frame_store();
+            let _resident = reserve(
+                &store.resident,
+                store.resident.available_permits(),
+                "memory",
+            )
+            .unwrap();
+            replay
+                .set_replay_target(OplogIndex::from_u64(5))
+                .await
+                .unwrap();
+            let stalled = store.cache.lock().await;
+            let mut registration = Box::pin(replay.with_claim_tx_admission(
+                &claim,
+                None,
+                |_, _| (),
+                async |tx| {
+                    tx.claim_start(&claim).await?;
+                    Ok(())
+                },
+            ));
+            assert!(futures::poll!(&mut registration).is_pending());
+            assert_eq!(replay.last_replayed_index(), OplogIndex::from_u64(2));
+            let mut drain = Box::pin(replay.get_oplog_entry(None));
+            assert!(futures::poll!(&mut drain).is_pending());
+            if cancel {
+                drop(registration);
+                drop(stalled);
+            } else {
+                let record = replay
+                    .cursor
+                    .history
+                    .record(OplogIndex::from_u64(4))
+                    .unwrap();
+                let Storage::Disk(spill) = &record.block.storage else {
+                    panic!("expected spill")
+                };
+                let file = spill.file.clone();
+                tokio::task::spawn_blocking(move || file.lock().unwrap().file.set_len(0).unwrap())
+                    .await
+                    .unwrap();
+                drop(stalled);
+                assert!(matches!(
+                    registration.await,
+                    Err(WorkerExecutorError::RecoveryRequired { .. })
+                ));
+            }
+            assert!(matches!(
+                drain.await,
+                Err(WorkerExecutorError::RecoveryRequired { .. })
+            ));
+            assert_eq!(replay.last_replayed_index(), OplogIndex::from_u64(2));
         }
     }
 
@@ -666,13 +836,21 @@ mod tests {
         let index = OplogIndex::INITIAL;
         let entry = frame(128);
         history
-            .ingest(&BTreeMap::from([(index, entry.clone())]), index)
+            .ingest(
+                &BTreeMap::from([(index, entry.clone())]),
+                index,
+                &DeletedRegions::default(),
+            )
             .await
             .unwrap();
         let pin = history.frame(index).unwrap();
         let mut staged = ReplayHistory::new(history.frame_store());
         staged
-            .ingest(&BTreeMap::from([(index.next(), frame(200))]), index)
+            .ingest(
+                &BTreeMap::from([(index.next(), frame(200))]),
+                index,
+                &DeletedRegions::default(),
+            )
             .await
             .unwrap();
         assert_eq!(store.disk.available_permits(), SCRATCH / 4096 - 2);

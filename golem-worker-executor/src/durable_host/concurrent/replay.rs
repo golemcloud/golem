@@ -313,6 +313,7 @@ pub enum ReplayCallResolution {
     Cursor {
         receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
         historical_reconstruction: Option<HistoricalReconstruction>,
+        buffered_bytes: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     Retained(RetainedReplayResolution),
 }
@@ -327,8 +328,17 @@ impl ReplayCallHandle {
             resolution: ReplayCallResolution::Cursor {
                 receiver,
                 historical_reconstruction: None,
+                buffered_bytes: None,
             },
         }
+    }
+
+    pub fn with_buffered_bytes(mut self, charge: tokio::sync::OwnedSemaphorePermit) -> Self {
+        let ReplayCallResolution::Cursor { buffered_bytes, .. } = &mut self.resolution else {
+            unreachable!("only a newly registered cursor claim reserves bytes")
+        };
+        *buffered_bytes = Some(charge);
+        self
     }
 
     pub fn start_idx(&self) -> OplogIndex {

@@ -1144,6 +1144,7 @@ impl CursorState {
 #[derive(Debug)]
 struct RetainedStart {
     entry: OplogEntry,
+    buffered_bytes: tokio::sync::OwnedSemaphorePermit,
     /// Entity membership at this Start's position, independent of later route retirement.
     enclosing_entities: Vec<OplogIndex>,
     /// The committed `End`/`Cancelled` closing this `Start`, once the cursor has reached it.
