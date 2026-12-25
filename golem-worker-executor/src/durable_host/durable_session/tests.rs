@@ -641,6 +641,7 @@ async fn recorded_input_observation() -> (
             None,
             OplogPayload::Inline(Box::new(record.clone())),
             summary,
+            None,
         ))
         .await
         .unwrap();
@@ -1280,6 +1281,7 @@ async fn assert_fork_consumer_payloads(overlay_before_fork: bool) {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1467,6 +1469,7 @@ async fn session_payload_reader_rejects_malformed_records_and_wrong_locators() {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(StreamSessionRecord::Prepared(prepared))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -14245,6 +14248,7 @@ async fn session_control_metadata_pages_history_and_reads_only_raw_suffix_after_
                 },
             ))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -14341,6 +14345,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
                     },
                 ))),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -14505,6 +14510,7 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
                     },
                 ))),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -14601,6 +14607,7 @@ async fn finished_in_raw_suffix_is_visible_and_cached() {
                 },
             ))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();

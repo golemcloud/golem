@@ -1939,6 +1939,12 @@ impl Walker<'_, '_> {
                     creation_card_id.as_ref().map(|id| self.tok(id)),
                 )
                 .build(),
+            PublicOplogEntry::ToolResultContract(ToolResultContractParams {
+                timestamp: _,
+                result,
+            }) => Fields::new()
+                .opt("result", result.as_ref().map(|schema| self.tok(schema)))
+                .build(),
             PublicOplogEntry::WebhookClosed(WebhookClosedParams {
                 timestamp: _,
                 number: webhook_number,

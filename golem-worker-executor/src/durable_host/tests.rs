@@ -747,6 +747,7 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
                     consumed_fuel: 0,
                     component_revision: golem_common::model::component::ComponentRevision::INITIAL,
                     awaits_settlement: true,
+                    tool_contract: None,
                 },
             ),
         ]),

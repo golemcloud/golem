@@ -536,6 +536,10 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         number: number,
         open: open,
     } }
+    ToolResultContract { record ToolResultContractParams => ToolResultContractParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        result: result.map(|schema| encode_graph(&schema)).transpose().map_err(|error| error.to_string())?,
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,

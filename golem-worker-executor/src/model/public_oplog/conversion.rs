@@ -423,6 +423,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 durable_function_type,
                 span_started,
                 denial,
+                tool_contract: _,
             } => {
                 let request_value = match request {
                     Some(request_payload) => Some(
@@ -457,6 +458,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 forced_commit,
                 span_finished,
                 span_attributes,
+                tool_contract: _,
             } => {
                 let response_value = if let Some(response_payload) = response {
                     let host_response: HostResponse = oplog_service
@@ -642,6 +644,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 consumed_fuel,
                 component_revision: entry_component_revision,
                 awaits_settlement,
+                tool_contract: _,
             } => {
                 let invocation_result: AgentInvocationResult = match result {
                     golem_common::model::oplog::FinishedResult::Payload(payload) => oplog_service
@@ -1538,6 +1541,24 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     creating_invocation_id,
                     creation_card_id: creation_card.map(|card| card.card_id()),
                 }))
+            }
+            OplogEntry::ToolResultContract {
+                timestamp,
+                contract,
+                ..
+            } => {
+                let contract = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, contract)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::ToolResultContract(
+                    ToolResultContractParams {
+                        timestamp,
+                        result: contract.result,
+                    },
+                ))
             }
             OplogEntry::WebhookClosed { timestamp, number } => {
                 Ok(PublicOplogEntry::WebhookClosed(WebhookClosedParams {

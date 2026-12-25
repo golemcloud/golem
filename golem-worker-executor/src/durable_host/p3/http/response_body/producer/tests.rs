@@ -41,6 +41,7 @@ async fn seed_persisted_data_child(oplog: &FrameTestOplog, bytes: &[u8]) -> Oplo
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -57,6 +58,7 @@ async fn seed_persisted_data_child(oplog: &FrameTestOplog, bytes: &[u8]) -> Oplo
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -74,6 +76,7 @@ async fn seed_persisted_data_child(oplog: &FrameTestOplog, bytes: &[u8]) -> Oplo
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await
         .unwrap();

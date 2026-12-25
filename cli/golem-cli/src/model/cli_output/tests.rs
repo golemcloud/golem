@@ -4580,6 +4580,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             creating_invocation_id: InvocationId(Uuid::from_u128(32)),
             creation_card_id: None,
         }),
+        PublicOplogEntry::ToolResultContract(ToolResultContractParams {
+            timestamp: timestamp(),
+            result: Some(golem_common::schema::SchemaGraph::anonymous(
+                golem_common::schema::SchemaType::string(),
+            )),
+        }),
         PublicOplogEntry::WebhookClosed(WebhookClosedParams {
             timestamp: timestamp(),
             number: 3,

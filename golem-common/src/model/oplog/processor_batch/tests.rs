@@ -311,6 +311,7 @@ fn tool_call_start(request: OplogPayload<HostRequest>) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        tool_contract: None,
     }
 }
 

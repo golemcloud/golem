@@ -318,6 +318,7 @@ pub trait OplogOps: Oplog {
             durable_function_type: function_type,
             span_started: None,
             denial: None,
+            tool_contract: None,
         };
         let (start_idx, end_idx) = self
             .add_pair(
@@ -329,6 +330,7 @@ pub trait OplogOps: Oplog {
                     forced_commit: false,
                     span_finished: None,
                     span_attributes: None,
+                    tool_contract: None,
                 }),
             )
             .await?;
@@ -430,6 +432,7 @@ pub trait OplogOps: Oplog {
         consumed_fuel: u64,
         component_revision: ComponentRevision,
         awaits_settlement: bool,
+        tool_contract: Option<OplogIndex>,
     ) -> Result<OplogIndex, OplogError> {
         let consumed_fuel = if consumed_fuel > i64::MAX as u64 {
             i64::MAX
@@ -451,6 +454,7 @@ pub trait OplogOps: Oplog {
             consumed_fuel,
             component_revision,
             awaits_settlement,
+            tool_contract,
         };
         self.add(entry).await
     }

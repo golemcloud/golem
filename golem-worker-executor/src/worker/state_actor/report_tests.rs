@@ -402,6 +402,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                             entity_parent_start_index: None,
                             record: OplogPayload::Inline(Box::new(record)),
                             summary: None,
+                            tool_contract: None,
                         })
                         .await
                         .unwrap();
@@ -534,6 +535,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                         durable_function_type: golem_common::model::oplog::DurableFunctionType::ReadRemote,
                         span_started: None,
                         denial: None,
+                        tool_contract: None,
                     })
                     .await
                     .unwrap();
@@ -744,6 +746,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         consumed_fuel: 17,
                         component_revision: ComponentRevision::INITIAL,
                         awaits_settlement: false,
+                        tool_contract: None,
                     })
                     .await
                     .unwrap();

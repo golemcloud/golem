@@ -331,6 +331,7 @@ where
             | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }

@@ -4480,6 +4480,18 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             creating_invocation_id: InvocationId(secret_uuid(31)),
             creation_card_id: Some(card(16)),
         }),
+        PublicOplogEntry::ToolResultContract(ToolResultContractParams {
+            timestamp: ts(),
+            result: Some(golem_common::schema::SchemaGraph::anonymous(
+                golem_common::schema::SchemaType::record(vec![
+                    golem_common::schema::schema_type::NamedFieldType {
+                        name: "MARKER".into(),
+                        body: golem_common::schema::SchemaType::string(),
+                        metadata: Default::default(),
+                    },
+                ]),
+            )),
+        }),
         PublicOplogEntry::WebhookClosed(WebhookClosedParams {
             timestamp: ts(),
             number: 3,
@@ -4834,7 +4846,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 69, "{kinds:?}");
+    assert_eq!(kinds.len(), 70, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

@@ -505,6 +505,7 @@ impl StreamSession {
                             result_bytes,
                             outputs,
                             attribution,
+                            None,
                         )
                         .await?
                 } else {

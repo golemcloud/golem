@@ -239,7 +239,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(WorkerExecutorError::runtime)?;
         self.state_actor
             .append_and_commit_attached(
-                OplogEntry::stream_session(None, payload, summary),
+                OplogEntry::stream_session(None, payload, summary, None),
                 self.clone(),
                 instance_guard,
                 None,

@@ -179,6 +179,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: Some(Box::new(started.clone())),
             denial: None,
+            tool_contract: None,
         },
         OplogEntry::End {
             timestamp: finished_at,
@@ -187,6 +188,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             forced_commit: false,
             span_finished: Some(finished.clone()),
             span_attributes: Some(terminal_attributes.clone()),
+            tool_contract: None,
         },
         OplogEntry::Cancelled {
             timestamp: cancelled_at,

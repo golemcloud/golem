@@ -258,6 +258,7 @@ impl Fixture {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -283,6 +284,7 @@ impl Fixture {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -464,6 +466,7 @@ impl Fixture {
                 consumed_fuel: 17,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement,
+                tool_contract: None,
             })
             .await
             .unwrap();

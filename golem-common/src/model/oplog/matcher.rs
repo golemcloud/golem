@@ -729,6 +729,10 @@ impl PublicOplogEntry {
                         query,
                     )
             }
+            PublicOplogEntry::ToolResultContract(_) => {
+                Self::string_match("toolresultcontract", &[], query_path, query)
+                    || Self::string_match("tool-result-contract", &[], query_path, query)
+            }
             PublicOplogEntry::WebhookClosed(params) => {
                 Self::string_match("webhookclosed", &[], query_path, query)
                     || Self::string_match("webhook-closed", &[], query_path, query)

@@ -79,7 +79,7 @@ pub use agent::{
     PendingInvocationRef, PendingUpdateKind, PendingUpdateRef, RedactedAgentInvocationResult,
     RunningInvocation, RunningInvocations, RunningPhase, ScheduleId, ScheduledAction,
     SnapshotFiles, StoredAgentInvocationPayload, SuccessfulUpdateRecord,
-    TimestampedAgentInvocation, UsableAutomaticSnapshot,
+    TimestampedAgentInvocation, ToolResultContractRef, UsableAutomaticSnapshot,
 };
 pub use card::{
     ReceivedCardTransferIndex, ReceivedCardTransferState, SourceCardTransferIndex,

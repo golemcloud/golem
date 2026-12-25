@@ -137,6 +137,8 @@ oplog_entry! {
             durable_function_type: DurableFunctionType,
             span_started: Option<Box<SpanStarted>>,
             denial: Option<String>,
+            /// The `ToolResultContract` entry with the schema of the tool result in `request`.
+            tool_contract: Option<OplogIndex>,
         }
         public {
             parent_start_index: Option<OplogIndex>,
@@ -166,6 +168,8 @@ oplog_entry! {
             forced_commit: bool,
             span_finished: Option<SpanFinished>,
             span_attributes: Option<SpanAttributes>,
+            /// The `ToolResultContract` entry with the schema of the tool result in `response`.
+            tool_contract: Option<OplogIndex>,
         }
         public {
             start_index: OplogIndex,
@@ -253,6 +257,8 @@ oplog_entry! {
             consumed_fuel: i64,
             component_revision: ComponentRevision,
             awaits_settlement: bool,
+            /// The `ToolResultContract` entry with the schema of the tool result in `result`.
+            tool_contract: Option<OplogIndex>,
         }
         public {
             invocation_id: InvocationId,
@@ -1089,12 +1095,14 @@ oplog_entry! {
     /// and completion facts.
     StreamSession {
         hint: true
-        wit_raw_type: "raw-durable-stream-record-parameters"
+        wit_raw_type: "raw-stream-session-parameters"
         wit_public_type: "durable-stream-record-parameters"
         raw {
             entity_parent_start_index: Option<OplogIndex>,
             record: payload::OplogPayload<StreamSessionRecord>,
             summary: Option<DurableStreamEventSummary>,
+            /// The `ToolResultContract` entry with the schema of the tool result in `record`.
+            tool_contract: Option<OplogIndex>,
         }
         public {
             record: TypedSchemaValue,
@@ -1414,6 +1422,26 @@ oplog_entry! {
         public {
             number: u64,
             open: bool,
+        }
+    },
+    /// The declared result schema of a tool. The entries whose `tool_contract` names this entry
+    /// hold results of this schema and store only their values.
+    ///
+    /// The entry always lies before the first entry that names it, so a crash can leave a contract
+    /// that no entry names, but never a name without its contract. An owner can hold the same
+    /// contract more than once.
+    ToolResultContract {
+        hint: true
+        wit_raw_type: "raw-tool-result-contract-parameters"
+        wit_public_type: "tool-result-contract-parameters"
+        raw {
+            /// `ToolResultContract::digest` of `contract`.
+            digest: [u8; 32],
+            contract: payload::OplogPayload<ToolResultContract>,
+        }
+        public {
+            /// `None` when the tool declares no result.
+            result: Option<SchemaGraph>,
         }
     }
 }

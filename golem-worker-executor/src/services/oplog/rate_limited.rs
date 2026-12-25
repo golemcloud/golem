@@ -1072,6 +1072,7 @@ mod tests {
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             }
         };
 

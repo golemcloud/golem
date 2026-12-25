@@ -55,19 +55,20 @@ use crate::model::oplog::public_oplog_entry::{
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
     AgentMethodInvocationParameters, AgentResourceId, DurableFunctionType, DurableInvocationId,
-    FilesystemSnapshotName, JsonSnapshotData, LogLevel, MultipartPartData, MultipartSnapshotData,
-    MultipartSnapshotPart, OmittedOplogEntry, OplogEntry, OplogErrorKind, OplogPayload,
-    PluginInstallationDescription, PublicAgentEntity, PublicAgentEntityKind, PublicAgentInvocation,
-    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
-    PublicEntityCallMode, PublicEntityInvocation, PublicEntityInvocationContext,
-    PublicEntityInvocationOperation, PublicFailedSnapshotAssistedUpdateDetails,
-    PublicLocalSpanData, PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry, PublicQueuedCardEvent, PublicSnapshotAssistedUpdateDetails,
-    PublicSnapshotData, PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind,
-    PublicSpanLink, PublicSpanOutcome, PublicSpanStarted, PublicToolInvocationOperation,
+    FilesystemSnapshotName, FinishedResult, JsonSnapshotData, LogLevel, MultipartPartData,
+    MultipartSnapshotData, MultipartSnapshotPart, OmittedOplogEntry, OplogEntry, OplogErrorKind,
+    OplogPayload, PayloadId, PluginInstallationDescription, PublicAgentEntity,
+    PublicAgentEntityKind, PublicAgentInvocation, PublicAgentInvocationResult, PublicAttribute,
+    PublicAttributeValue, PublicDurableFunctionType, PublicEntityCallMode, PublicEntityInvocation,
+    PublicEntityInvocationContext, PublicEntityInvocationOperation,
+    PublicFailedSnapshotAssistedUpdateDetails, PublicLocalSpanData, PublicOplogEntry,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    PublicQueuedCardEvent, PublicSnapshotAssistedUpdateDetails, PublicSnapshotData,
+    PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanLink,
+    PublicSpanOutcome, PublicSpanStarted, PublicToolInvocationOperation,
     PublicTypedAgentConfigEntry, PublicUpdateDescription, QueuedCardEvent, RawSnapshotData,
-    SaveSnapshotParameters, SnapshotBasedUpdateParameters, StringAttributeValue, UpdateDescription,
-    UpdateFailureClass,
+    SaveSnapshotParameters, SnapshotBasedUpdateParameters, StringAttributeValue,
+    ToolResultContract, UpdateDescription, UpdateFailureClass,
 };
 use crate::model::regions::OplogRegion;
 use crate::model::{
@@ -139,6 +140,7 @@ fn durable_function_type_contract() {
             durable_function_type: function_type,
             span_started: None,
             denial: None,
+            tool_contract: None,
         };
         let bytes = crate::serialization::serialize(&entry).unwrap();
         assert_eq!(
@@ -202,6 +204,7 @@ fn start_desert_roundtrip() {
             kind: SpanKind::Client,
         })),
         denial: None,
+        tool_contract: None,
     };
 
     let bytes = crate::serialization::serialize(&entry).unwrap();
@@ -233,6 +236,7 @@ fn end_and_cancelled_desert_roundtrip_with_spans() {
                     AttributeValue::String("ok".into()),
                 )])),
             }),
+            tool_contract: None,
         },
         OplogEntry::Cancelled {
             timestamp: Timestamp::now_utc().rounded(),
@@ -469,6 +473,7 @@ fn durable_stream_summaries_binary_and_raw_protobuf_roundtrip_without_cached_pay
                 entity_parent_start_index: None,
                 summary: summary.clone(),
                 record,
+                tool_contract: None,
             };
             let bytes = crate::serialization::serialize(&entry).unwrap();
             let decoded: OplogEntry = crate::serialization::deserialize(&bytes).unwrap();
@@ -2646,6 +2651,106 @@ fn webhook_and_promise_entries_raw_and_public_roundtrips() {
 }
 
 #[test]
+fn tool_result_contract_entries_and_references_roundtrip() {
+    let timestamp = Timestamp::from(1_000);
+    let contract_index = OplogIndex::from_u64(41);
+    let no_result = ToolResultContract { result: None };
+    let unit = ToolResultContract {
+        result: Some(SchemaGraph::anonymous(SchemaType::tuple(vec![]))),
+    };
+    assert_ne!(no_result.digest().unwrap(), unit.digest().unwrap());
+
+    let mut entries = [&no_result, &unit]
+        .map(|contract| OplogEntry::ToolResultContract {
+            timestamp,
+            digest: contract.digest().unwrap(),
+            contract: OplogPayload::SerializedInline {
+                bytes: crate::serialization::serialize(contract).unwrap(),
+                cached: None,
+            },
+        })
+        .to_vec();
+    entries.extend([
+        OplogEntry::Start {
+            timestamp,
+            parent_start_index: None,
+            function_name: HostFunctionName::Custom("admission".into()),
+            invocation_id: None,
+            observational_owner: None,
+            request: None,
+            durable_function_type: DurableFunctionType::ReadLocal,
+            span_started: None,
+            denial: None,
+            tool_contract: Some(contract_index),
+        },
+        OplogEntry::End {
+            timestamp,
+            start_index: OplogIndex::from_u64(42),
+            response: None,
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+            tool_contract: Some(contract_index),
+        },
+        OplogEntry::AgentInvocationFinished {
+            timestamp,
+            invocation_id: Uuid::from_u128(0x79).into(),
+            result: FinishedResult::Returned(OplogIndex::from_u64(43)),
+            method_name: None,
+            consumed_fuel: 0,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
+            tool_contract: Some(contract_index),
+        },
+        OplogEntry::StreamSession {
+            timestamp,
+            entity_parent_start_index: None,
+            record: OplogPayload::External {
+                payload_id: PayloadId::new(),
+                md5_hash: vec![7; 16],
+                cached: None,
+            },
+            summary: None,
+            tool_contract: Some(contract_index),
+        },
+    ]);
+    assert_eq!(
+        entries
+            .iter()
+            .map(OplogEntry::tool_contract)
+            .collect::<Vec<_>>(),
+        [None, None]
+            .into_iter()
+            .chain([Some(contract_index); 4])
+            .collect::<Vec<_>>()
+    );
+    for entry in entries {
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), entry);
+        let bytes = crate::serialization::serialize(&entry).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap(),
+            entry
+        );
+    }
+
+    for contract in [no_result, unit] {
+        let entry = PublicOplogEntry::ToolResultContract(
+            crate::model::oplog::public_oplog_entry::ToolResultContractParams {
+                timestamp,
+                result: contract.result,
+            },
+        );
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), entry);
+        let decoded: PublicOplogEntry = serde_json::from_str(&entry.to_json_string()).unwrap();
+        assert_eq!(decoded, entry);
+    }
+}
+
+#[test]
 fn request_entries_keep_their_operation_outside_the_payload() {
     use crate::model::InvocationRequestOperation as Op;
     use crate::model::oplog::RawSnapshotData;
@@ -2763,6 +2868,7 @@ fn invocation_terminals_carry_their_invocation_id_through_raw_roundtrips() {
         consumed_fuel: 7,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement: true,
+        tool_contract: None,
     };
     let mut referring = finished.clone();
     if let OplogEntry::AgentInvocationFinished { result, .. } = &mut referring {
@@ -4264,6 +4370,7 @@ mod scope_projection {
             durable_function_type,
             span_started: None,
             denial: None,
+            tool_contract: None,
         }
     }
 
@@ -4275,6 +4382,7 @@ mod scope_projection {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         }
     }
 
@@ -4359,6 +4467,7 @@ mod scope_projection {
                         md5_hash: vec![0; 16],
                         cached: None,
                     },
+                    tool_contract: None,
                 },
             ),
         ];
@@ -4429,6 +4538,7 @@ mod scope_projection {
                         finished_at: Timestamp::now_utc(),
                         outcome: SpanOutcome::Completed,
                     }),
+                    None,
                     None,
                 ),
             ),
@@ -4575,6 +4685,7 @@ mod scope_projection {
                 entity_parent_start_index: None,
                 summary: None,
                 record: external_payload!(),
+                tool_contract: None,
             },
         ];
         let root = idx(10);

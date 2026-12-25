@@ -2076,6 +2076,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                     consumed_fuel,
                     component_revision,
                     at_return,
+                    None,
                 )
                 .await
                 .map_err(|err| match err.into_refusal() {

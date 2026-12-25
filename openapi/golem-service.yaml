@@ -24500,6 +24500,7 @@ components:
           WebhookClosed: '#/components/schemas/PublicOplogEntry_r#WebhookClosedParams'
           PromiseCompleted: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
           WebhookGate: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
+          ToolResultContract: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -24576,6 +24577,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -25508,6 +25510,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#ToolAttachmentReadParams'
+    PublicOplogEntry_r#ToolResultContractParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: ToolResultContract
+            type: string
+            enum:
+            - ToolResultContract
+        required:
+        - type
+      - $ref: '#/components/schemas/r#ToolResultContractParams'
     PublicOplogEntry_r#WebhookClosedParams:
       allOf:
       - type: object
@@ -26383,6 +26397,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          nullable: true
+          type: string
+          format: uuid
       required:
       - environmentId
       - resourceName
@@ -30289,6 +30307,20 @@ components:
       required:
       - timestamp
       - observation
+    r#ToolResultContractParams:
+      title: r#ToolResultContractParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        result:
+          description: '`None` when the tool declares no result.'
+          allOf:
+          - $ref: '#/components/schemas/SchemaGraph'
+          - description: '`None` when the tool declares no result.'
+      required:
+      - timestamp
     r#WebhookClosedParams:
       title: r#WebhookClosedParams
       type: object

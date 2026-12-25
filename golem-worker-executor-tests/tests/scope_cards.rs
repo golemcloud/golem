@@ -7492,6 +7492,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
@@ -7655,6 +7656,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
@@ -7816,6 +7818,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             },
             150 => OplogEntry::StreamSession {
                 timestamp,
@@ -7829,6 +7832,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
                     },
                 ))),
                 summary: None,
+                tool_contract: None,
             },
             170 => OplogEntry::AgentInvocationReturned {
                 timestamp,
@@ -7853,6 +7857,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
                 false,
                 None,
                 None,
+                None,
             ),
             260 => OplogEntry::AgentInvocationFinished {
                 timestamp,
@@ -7862,6 +7867,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
                 consumed_fuel: 0,
                 component_revision: target_component.revision,
                 awaits_settlement: false,
+                tool_contract: None,
             },
             _ => OplogEntry::Log {
                 timestamp,
@@ -8623,6 +8629,7 @@ impl ForgedRpcEnd {
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    tool_contract: None,
                 }
             } else if index == Self::SESSION.as_u64() {
                 let value = golem_common::schema::streaming::encode_recursive_stream_value(
@@ -8643,12 +8650,14 @@ impl ForgedRpcEnd {
                         },
                     ))),
                     summary: None,
+                    tool_contract: None,
                 }
             } else if index == Self::END.as_u64() {
                 OplogEntry::end(
                     Self::RPC_START,
                     Some(OplogPayload::Inline(Box::new(response.clone()))),
                     false,
+                    None,
                     None,
                     None,
                 )

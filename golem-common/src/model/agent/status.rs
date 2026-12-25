@@ -1132,6 +1132,15 @@ impl Default for FinishedTargets {
     }
 }
 
+/// A `ToolResultContract` entry and the last entry that names it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ToolResultContractRef {
+    pub digest: [u8; 32],
+    /// `None` while no entry names the contract.
+    pub last_use: Option<OplogIndex>,
+}
+
 /// Contains status information about a worker according to a given oplog index.
 ///
 /// This status is just cached information, all fields must be computable by the oplog alone.
@@ -1169,6 +1178,9 @@ pub struct AgentStatusRecord {
     pub received_card_transfers: ReceivedCardTransferIndex,
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
+    /// The `ToolResultContract` entries by index. Like `component_revision_switches`, it keeps the
+    /// contracts and the uses in deleted regions, because a read returns these entries too.
+    pub tool_result_contracts: BTreeMap<OplogIndex, ToolResultContractRef>,
     pub entity_replay_progress: EntityReplayProgress,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
@@ -1296,6 +1308,7 @@ impl Default for AgentStatusRecord {
             received_card_transfers: ReceivedCardTransferIndex::default(),
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
+            tool_result_contracts: BTreeMap::new(),
             entity_replay_progress: EntityReplayProgress::default(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),

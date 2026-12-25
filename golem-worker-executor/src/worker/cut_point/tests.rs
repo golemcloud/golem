@@ -56,6 +56,7 @@ fn fork_requires_a_terminal_of_each_copied_awaited_call() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        tool_contract: None,
     };
     let mut entries = BTreeMap::from([
         (
@@ -71,8 +72,14 @@ fn fork_requires_a_terminal_of_each_copied_awaited_call() {
             idx(4),
             start(HostFunctionName::GolemRpcWasmRpcTrigger, Some(idx(3))),
         ),
-        (idx(5), OplogEntry::end(idx(4), None, false, None, None)),
-        (idx(7), OplogEntry::end(idx(3), None, false, None, None)),
+        (
+            idx(5),
+            OplogEntry::end(idx(4), None, false, None, None, None),
+        ),
+        (
+            idx(7),
+            OplogEntry::end(idx(3), None, false, None, None, None),
+        ),
         (
             idx(8),
             start(HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult, None),
@@ -172,6 +179,7 @@ fn stream_entry() -> OplogEntry {
                 deleting_at_millis: 100,
             },
         ))),
+        None,
         None,
     )
 }
@@ -627,8 +635,8 @@ async fn stream_history_is_found_in_the_raw_requested_range() {
 #[test]
 async fn clean_cut_is_accepted() {
     let entries = HashMap::from([
-        (2, OplogEntry::end(idx(1), None, false, None, None)),
-        (4, OplogEntry::end(idx(3), None, false, None, None)),
+        (2, OplogEntry::end(idx(1), None, false, None, None, None)),
+        (4, OplogEntry::end(idx(3), None, false, None, None, None)),
     ]);
     // Completed calls on either side do not constrain the cut.
     assert_eq!(scan(&entries, 2, 5, &deleted(vec![])).await, None);
@@ -638,13 +646,13 @@ async fn clean_cut_is_accepted() {
 async fn durable_call_cuts_use_the_retained_prefix_not_future_completion() {
     for entries in [
         HashMap::from([(5, OplogEntry::cancelled(idx(2), None, None, None))]),
-        HashMap::from([(5, OplogEntry::end(idx(2), None, false, None, None))]),
+        HashMap::from([(5, OplogEntry::end(idx(2), None, false, None, None, None))]),
         HashMap::from([
-            (5, OplogEntry::end(idx(2), None, false, None, None)),
+            (5, OplogEntry::end(idx(2), None, false, None, None, None)),
             (8, OplogEntry::completion_delivered(idx(2))),
         ]),
         HashMap::from([
-            (5, OplogEntry::end(idx(2), None, false, None, None)),
+            (5, OplogEntry::end(idx(2), None, false, None, None, None)),
             (8, OplogEntry::completion_discarded(idx(2))),
         ]),
     ] {
@@ -667,7 +675,7 @@ async fn span_closed_on_either_side_of_the_cut_is_accepted() {
         },
     };
     let entries = HashMap::from([
-        (3, OplogEntry::end(idx(2), None, false, None, None)),
+        (3, OplogEntry::end(idx(2), None, false, None, None, None)),
         (5, span_closed),
     ]);
     // The hint closes the span of the call at 2; it pairs with nothing, so a cut just before
@@ -680,7 +688,7 @@ async fn span_closed_on_either_side_of_the_cut_is_accepted() {
 #[test]
 async fn recoverable_call_does_not_hide_a_later_transaction_boundary() {
     let entries = HashMap::from([
-        (5, OplogEntry::end(idx(2), None, false, None, None)),
+        (5, OplogEntry::end(idx(2), None, false, None, None, None)),
         (7, OplogEntry::committed_remote_transaction(idx(3))),
     ]);
     assert_eq!(
@@ -787,21 +795,21 @@ async fn card_transfer_confirmation_after_cut_is_accepted() {
 
 #[test]
 async fn terminal_inside_deleted_region_is_ignored() {
-    let entries = HashMap::from([(5, OplogEntry::end(idx(3), None, false, None, None))]);
+    let entries = HashMap::from([(5, OplogEntry::end(idx(3), None, false, None, None, None))]);
     assert_eq!(scan(&entries, 4, 6, &deleted(vec![(5, 6)])).await, None);
 }
 
 #[test]
 async fn orphan_terminal_with_deleted_start_is_ignored() {
     // The Start at 3 lies in a deleted region: its terminal is an orphan that replay drains
-    let entries = HashMap::from([(5, OplogEntry::end(idx(3), None, false, None, None))]);
+    let entries = HashMap::from([(5, OplogEntry::end(idx(3), None, false, None, None, None))]);
     assert_eq!(scan(&entries, 4, 6, &deleted(vec![(2, 3)])).await, None);
 }
 
 #[test]
 async fn terminal_referencing_start_after_cut_is_accepted() {
     // Both halves after the cut: nothing spans it
-    let entries = HashMap::from([(6, OplogEntry::end(idx(5), None, false, None, None))]);
+    let entries = HashMap::from([(6, OplogEntry::end(idx(5), None, false, None, None, None))]);
     assert_eq!(scan(&entries, 4, 6, &deleted(vec![])).await, None);
 }
 

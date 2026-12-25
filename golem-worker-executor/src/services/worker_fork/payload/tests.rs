@@ -184,7 +184,7 @@ async fn inline_and_absent_payloads_do_not_touch_blob_storage() {
     .await
     .unwrap();
     assert_eq!(payload, OplogPayload::Inline(Box::new(vec![1u8, 9])));
-    let mut entry = OplogEntry::end(OplogIndex::INITIAL, None, false, None, None);
+    let mut entry = OplogEntry::end(OplogIndex::INITIAL, None, false, None, None, None);
     copy_entry_payloads(
         &mut entry,
         OplogIndex::INITIAL,
@@ -239,6 +239,7 @@ async fn a_fork_downloads_an_external_finished_payload_only_to_copy_it() {
         29,
         golem_common::model::component::ComponentRevision::INITIAL,
         false,
+        None,
     );
     let mut downloads = 0;
     copy_entry_payloads(
@@ -261,6 +262,34 @@ async fn a_fork_downloads_an_external_finished_payload_only_to_copy_it() {
 }
 
 #[test]
+async fn a_fork_copies_an_external_tool_result_contract() {
+    let source_id = PayloadId::new();
+    let digest = [5; 32];
+    let mut entry = OplogEntry::tool_result_contract(
+        digest,
+        OplogPayload::External {
+            payload_id: source_id.clone(),
+            md5_hash: vec![3; 16],
+            cached: None,
+        },
+    );
+    copy_entry_payloads(
+        &mut entry,
+        OplogIndex::from_u64(18),
+        &Reader(None),
+        |id, _| {
+            assert_eq!(id, source_id);
+            std::future::ready(Ok(RawOplogPayload::SerializedInline(vec![3, 19, 41])))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(entry, OplogEntry::ToolResultContract {
+        digest: copied, contract: OplogPayload::SerializedInline { bytes, .. }, ..
+    } if copied == digest && bytes == vec![3, 19, 41]));
+}
+
+#[test]
 async fn a_fork_preserves_a_finished_return_reference_without_copying_another_payload() {
     let reference = OplogIndex::from_u64(17);
     let returned = OplogEntry::agent_invocation_returned(
@@ -280,6 +309,7 @@ async fn a_fork_preserves_a_finished_return_reference_without_copying_another_pa
         29,
         golem_common::model::component::ComponentRevision::INITIAL,
         false,
+        None,
     );
     let expected = terminal.clone();
     copy_entry_payloads(
@@ -343,7 +373,7 @@ async fn visits_every_stream_payload_and_snapshot_update() {
         OplogEntry::stream_registered(None, external(), None),
         OplogEntry::stream_items(None, external(), None),
         OplogEntry::stream_terminal(None, external(), None),
-        OplogEntry::stream_session(None, external(), None),
+        OplogEntry::stream_session(None, external(), None, None),
         OplogEntry::agent_invocation_returned(
             test_invocation_id("returned".into()),
             external(),
@@ -357,6 +387,7 @@ async fn visits_every_stream_payload_and_snapshot_update() {
             0,
             golem_common::model::component::ComponentRevision::INITIAL,
             true,
+            None,
         ),
         OplogEntry::pending_update(
             UpdateDescription::SnapshotBased {

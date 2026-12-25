@@ -1073,6 +1073,7 @@ pub(super) mod tests {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             }).await.unwrap();
             let close = finished();
             let terminal = if terminal_kind == "cancelled" {
@@ -1094,6 +1095,7 @@ pub(super) mod tests {
                     forced_commit: false,
                     span_finished: (terminal_kind == "closing-end").then(|| close.clone()),
                     span_attributes: None,
+                    tool_contract: None,
                 }
             };
             oplog.add(terminal).await.unwrap();
@@ -1153,6 +1155,7 @@ pub(super) mod tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             });
             reached_rx.recv().await.unwrap();
             recorder.parent = Some(OplogIndex::from_u64(8));
@@ -1210,6 +1213,7 @@ pub(super) mod tests {
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -1228,6 +1232,7 @@ pub(super) mod tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

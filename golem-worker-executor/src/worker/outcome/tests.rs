@@ -56,6 +56,7 @@ async fn lazy_result(
             consumed_fuel: 17,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2404,6 +2405,7 @@ async fn evicted_withdrawal(
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement: false,
+                tool_contract: None,
             }
         } else {
             OplogEntry::CancelPendingInvocation {
@@ -2688,6 +2690,7 @@ async fn an_initialization_wait_without_a_recorded_result_ends_with_its_notifica
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2740,6 +2743,7 @@ async fn an_initialization_wait_with_a_recorded_result_ends_at_once() {
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3251,6 +3255,7 @@ async fn stopping_a_retrying_invocation_notifies_waiters_and_allows_a_later_succ
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement: false,
+                tool_contract: None,
             })
             .await
             .unwrap();

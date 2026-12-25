@@ -1933,6 +1933,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
             None,
             payload,
             golem_common::model::oplog::DurableStreamEventSummary::session(&mismatch),
+            None,
         ))
         .await
         .unwrap();
@@ -10905,6 +10906,7 @@ async fn an_undecodable_session_result_payload_names_the_producer_and_its_entry(
                 bytes: vec![255, 0xA5, 0x5A],
                 cached: None,
             },
+            tool_contract: None,
         })
         .await
         .unwrap();

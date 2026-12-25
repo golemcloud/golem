@@ -562,6 +562,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let function_name = prepared.claim_options.function_name::<Pair>();
                 let custom = prepared.claim_options.custom_function_name.is_some();
                 let request_denied = denial.is_some();
+                let tool_contract = prepared.claim_options.tool_contract.clone();
                 let span_activity = if span_observer.is_some() {
                     Some(
                         access
@@ -633,6 +634,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let close_start_span = span_observer.is_none();
                 let initiation = tasks.spawn_metadata(async move {
                     let result = async {
+                        let tool_contract = match tool_contract {
+                            Some(contract) => Some(contract.record(&oplog).await?),
+                            None => None,
+                        };
                         let (mut generation, mut wallet) = match first_attempt {
                             Ok(adopted) => adopted,
                             Err(work) => work.await?,
@@ -665,6 +670,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 observational_owner,
                                 durable_function_type: function_type,
                                 denial,
+                                tool_contract,
                             },
                             move |start_index| match request {
                                 StartRequest::Ready(request) => {
@@ -808,6 +814,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             tool_trap_disposal: ctx.tool_trap_disposal.clone(),
             entity_admission: Pair::HOST_FUNCTION_NAME
                 == golem_common::model::oplog::host_functions::GolemEntityInvoke::HOST_FUNCTION_NAME,
+            tool_contract: None,
             requires_agent_authority: executed.requires_agent_authority,
             agent_auth_ctx: executed.agent_auth_ctx,
             drop_sink: executed.drop_sink,
@@ -1070,6 +1077,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     observational_owner: self.execution_scope.observational_owner,
                     durable_function_type: self.retry.function_type().clone(),
                     denial,
+                    tool_contract: None,
                 },
                 build_request,
                 |_, _| {},
@@ -1173,6 +1181,7 @@ pub(super) struct StartHeader {
     pub(super) observational_owner: Option<OplogIndex>,
     pub(super) durable_function_type: DurableFunctionType,
     pub(super) denial: Option<String>,
+    pub(super) tool_contract: Option<OplogIndex>,
 }
 
 /// Appends a call's host-call `Start` in one serialized writer step. `build` runs after the
@@ -1217,6 +1226,7 @@ pub(super) async fn append_start(
                     durable_function_type: header.durable_function_type,
                     span_started,
                     denial: header.denial,
+                    tool_contract: header.tool_contract,
                 };
                 on_appended(start_index, &entry);
                 entry

@@ -14,6 +14,7 @@
 
 use super::index::registration_coordinate_depth;
 use super::*;
+use crate::worker::tool_result_contracts::ToolContractUse;
 use golem_common::model::InvocationId;
 use golem_common::model::durable_stream::StreamSessionRemoteResultRecord;
 use golem_common::model::oplog::ReturnedValue;
@@ -215,6 +216,7 @@ impl DurableStreamStore {
         result: Vec<u8>,
         outputs: Vec<ProducerOutputRegistration>,
         entity_parent_start_index: Option<OplogIndex>,
+        tool_contract: Option<ToolContractUse>,
     ) -> Result<ResultStreamRegistration, StreamStoreError> {
         self.run_owned(
             context,
@@ -228,6 +230,7 @@ impl DurableStreamStore {
                         outputs,
                         entity_parent_start_index,
                         None,
+                        tool_contract,
                     )
                     .await
             },
@@ -262,6 +265,7 @@ impl DurableStreamStore {
                         outputs,
                         entity_parent_start_index,
                         Some((method_name, component_revision)),
+                        None,
                     )
                     .await
             },
@@ -280,6 +284,7 @@ impl DurableStreamStore {
             Option<String>,
             golem_common::model::component::ComponentRevision,
         )>,
+        tool_contract: Option<ToolContractUse>,
     ) -> Result<ResultStreamRegistration, StreamStoreError> {
         let mut keys = vec![ProducerMetadataKey::Session(session_key.clone())];
         for output in &outputs {
@@ -571,6 +576,10 @@ impl DurableStreamStore {
             .collect::<HashMap<_, _>>();
         let existing_handles = registered_handles.clone();
         context.begin_durable_effect();
+        let tool_contract = match tool_contract {
+            Some(contract) => Some(contract.record(&self.oplog).await?),
+            None => None,
+        };
         let entries = self
             .oplog
             .add_durable_stream_batch(Box::new(move |first_index| {
@@ -687,15 +696,22 @@ impl DurableStreamStore {
                         method_name,
                         component_revision,
                     },
-                    None => DurableStreamOplogRecord::Session(
-                        entity_parent_start_index,
-                        Box::new(StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                    None => {
+                        let record = Box::new(StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
                             format_version: DURABLE_STREAM_FORMAT_VERSION,
                             session_key: result_session_reference,
                             result: returned_value.value,
                             stream_mappings: returned_value.stream_bindings,
-                        })),
-                    ),
+                        }));
+                        match tool_contract {
+                            Some(tool_contract) => DurableStreamOplogRecord::ToolResult {
+                                entity_parent_start_index,
+                                record,
+                                tool_contract,
+                            },
+                            None => DurableStreamOplogRecord::Session(entity_parent_start_index, record),
+                        }
+                    }
                 });
                 result
             }))

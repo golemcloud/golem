@@ -1200,6 +1200,7 @@ pub(super) mod read_error_tests {
                         cached: None,
                     },
                     summary: None,
+                    tool_contract: None,
                 },
                 OplogEntry::grow_memory(6),
             ],

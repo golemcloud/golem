@@ -53,6 +53,7 @@ const KINDS = {
   ToolAttachmentRead: ['TOOL ATTACHMENT READ', 'plugin', 1],
   ToolAttachmentControl: ['TOOL ATTACHMENT CONTROL', 'plugin', 1],
   SecretStandInCreated: ['SECRET STAND-IN CREATED', 'resource', 1],
+  ToolResultContract: ['TOOL RESULT CONTRACT', 'resource', 1],
   RpcWaiterRegistered: ['RPC WAITER REGISTERED', 'invocation', 1],
   RpcWaitersWoken: ['RPC WAITERS WOKEN', 'invocation', 1],
   SetRetryPolicy: ['SET RETRY POLICY', 'retry'],

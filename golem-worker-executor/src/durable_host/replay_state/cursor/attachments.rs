@@ -590,6 +590,7 @@ mod read_error_tests {
                     durable_function_type: DurableFunctionType::ReadLocal,
                     span_started: None,
                     denial: None,
+                    tool_contract: None,
                 },
                 OplogEntry::End {
                     timestamp: Timestamp::now_utc(),
@@ -603,6 +604,7 @@ mod read_error_tests {
                     forced_commit: false,
                     span_finished: None,
                     span_attributes: None,
+                    tool_contract: None,
                 },
                 OplogEntry::ToolAttachmentRead {
                     timestamp: Timestamp::now_utc(),

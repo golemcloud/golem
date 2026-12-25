@@ -433,6 +433,7 @@ fn invocation_pair(
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         },
     );
 }

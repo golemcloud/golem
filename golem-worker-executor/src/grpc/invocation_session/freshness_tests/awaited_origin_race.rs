@@ -350,6 +350,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

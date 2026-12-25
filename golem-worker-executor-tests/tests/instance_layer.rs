@@ -823,6 +823,7 @@ async fn record_entity_call(
             durable_function_type,
             span_started: None,
             denial,
+            tool_contract: None,
         })
         .await?;
     oplog
@@ -833,6 +834,7 @@ async fn record_entity_call(
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await?;
     Ok(())
@@ -2274,6 +2276,7 @@ async fn settle_staged_invocation(
             consumed_fuel: 0,
             component_revision,
             awaits_settlement: true,
+            tool_contract: None,
         })
         .await?;
     oplog
@@ -2374,6 +2377,7 @@ async fn stage_entity_boundary(
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await?;
     assert_eq!(index, scope.invocation_id().start_index());
@@ -2451,6 +2455,7 @@ async fn finish_entity_boundary(
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await?;
     Ok(())

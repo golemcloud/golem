@@ -301,6 +301,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -312,6 +313,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -711,6 +713,7 @@ async fn completion_delivery_cancelled_terminal_wait_preserves_append_ownership(
                     forced_commit: false,
                     span_finished: None,
                     span_attributes: None,
+                    tool_contract: None,
                 })
                 .await?;
             Ok(())
@@ -1181,6 +1184,7 @@ async fn tail_gated_token_over_crash_tail(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1196,6 +1200,7 @@ async fn tail_gated_token_over_crash_tail(
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1763,6 +1768,7 @@ async fn dropped_cancellable_call_records_cancelled_at_next_drain_point() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1890,6 +1896,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1957,6 +1964,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
                 finished_at: Timestamp::now_utc(),
                 outcome: golem_common::model::oplog::SpanOutcome::Failed,
             }),
+            None,
         )
         .await;
         (result, guard)
@@ -2808,6 +2816,7 @@ async fn access_terminal_effect_acceptance_rechecks_before_enqueue() {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             },
             |response, enqueue| {
                 assert_eq!(*response, 42);
@@ -2904,6 +2913,7 @@ async fn access_terminal_effect_survives_waiter_drop_and_requires_commit() {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             },
             |_, enqueue| {
                 assert!(matches!(
@@ -3103,4 +3113,63 @@ async fn an_effect_whose_terminal_cannot_be_resolved_is_forfeited() {
         "an unresolved terminal does not publish the effect"
     );
     recordings.seal_and_wait().await;
+}
+
+#[test]
+async fn a_tool_result_contract_is_appended_once_and_found_by_its_schema() {
+    use crate::worker::tool_result_contracts::{ToolContractUse, ToolResultContracts};
+    use golem_common::model::agent::ToolResultContractRef;
+    use golem_common::model::oplog::ToolResultContract;
+    use golem_common::schema::{SchemaGraph, SchemaType};
+
+    let no_result = ToolResultContract { result: None };
+    let unit = ToolResultContract {
+        result: Some(SchemaGraph::anonymous(SchemaType::tuple(vec![]))),
+    };
+    let memory = InMemoryOplog::new();
+    let entries = memory.entries.clone();
+    let oplog: Arc<dyn Oplog> = Arc::new(memory);
+    let record = async |contracts: &Arc<ToolResultContracts>, contract: &ToolResultContract| {
+        ToolContractUse::new(contracts.clone(), contract.clone())
+            .await
+            .unwrap()
+            .record(&oplog)
+            .await
+            .unwrap()
+    };
+
+    let contracts = Arc::new(ToolResultContracts::seeded(&BTreeMap::new()));
+    let unit_index = record(&contracts, &unit).await;
+    let no_result_index = record(&contracts, &no_result).await;
+    assert_eq!(unit_index, OplogIndex::from_u64(1));
+    assert_eq!(no_result_index, OplogIndex::from_u64(2));
+    assert_eq!(record(&contracts, &unit).await, unit_index);
+
+    let recorded = entries
+        .lock()
+        .await
+        .iter()
+        .map(|entry| match entry {
+            OplogEntry::ToolResultContract {
+                digest,
+                contract: OplogPayload::SerializedInline { bytes, .. },
+                ..
+            } => (bytes.clone(), *digest),
+            other => panic!("expected a tool result contract, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        recorded,
+        [unit.encode().unwrap(), no_result.encode().unwrap()]
+    );
+
+    let reloaded = Arc::new(ToolResultContracts::seeded(&BTreeMap::from([(
+        no_result_index,
+        ToolResultContractRef {
+            digest: no_result.digest().unwrap(),
+            last_use: None,
+        },
+    )])));
+    assert_eq!(record(&reloaded, &no_result).await, no_result_index);
+    assert_eq!(entries.lock().await.len(), 2);
 }

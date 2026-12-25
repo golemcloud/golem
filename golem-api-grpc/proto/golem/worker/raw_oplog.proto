@@ -76,7 +76,7 @@ message RawOplogEntry {
     RawDurableStreamRecordParameters stream_registered = 59;
     RawDurableStreamRecordParameters stream_items = 60;
     RawDurableStreamRecordParameters stream_terminal = 61;
-    RawDurableStreamRecordParameters stream_session = 63;
+    RawStreamSessionParameters stream_session = 63;
     RawResumedParameters resumed = 64;
     RawTimestampOnly recovery_succeeded = 65;
     RawSnapshotConfirmedParameters snapshot_confirmed = 66;
@@ -99,11 +99,18 @@ message RawOplogEntry {
     RawInvocationCancelRequestedParameters invocation_cancel_requested = 86;
     RawInvocationCancelDeliveredParameters invocation_cancel_delivered = 87;
     RawAwaitedRpcParameters awaited_rpc = 88;
+    RawToolResultContractParameters tool_result_contract = 89;
   }
 }
 
 message RawAwaitedRpcParameters {
   RawOplogPayload record = 1;
+}
+
+message RawToolResultContractParameters {
+  // The SHA-256 of the serialized contract.
+  bytes digest = 1;
+  RawOplogPayload contract = 2;
 }
 
 message RawSecretStandInCreatedParameters {
@@ -272,6 +279,7 @@ message RawStartParameters {
   optional uint64 observational_owner = 7;
   optional RawSpanStarted span_started = 8;
   optional string denial = 9;
+  optional uint64 tool_contract = 10;
 }
 
 message RawEndParameters {
@@ -280,6 +288,7 @@ message RawEndParameters {
   bool forced_commit = 3;
   optional RawSpanFinished span_finished = 4;
   optional RawSpanAttributes span_attributes = 5;
+  optional uint64 tool_contract = 6;
 }
 
 message RawCancelledParameters {
@@ -411,6 +420,7 @@ message RawAgentInvocationFinishedParameters {
   optional string method_name = 4;
   golem.common.UUID invocation_id = 5;
   bool awaits_settlement = 6;
+  optional uint64 tool_contract = 7;
 }
 
 message RawAgentInvocationFailedParameters {
@@ -786,6 +796,12 @@ message RawToolAttachmentControlParameters {
 message RawDurableStreamRecordParameters {
   RawOplogPayload record = 1;
   optional RawDurableStreamEventSummary summary = 2;
+}
+
+message RawStreamSessionParameters {
+  RawOplogPayload record = 1;
+  optional RawDurableStreamEventSummary summary = 2;
+  optional uint64 tool_contract = 3;
 }
 
 message RawDurableStreamEventSummary {

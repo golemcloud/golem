@@ -408,6 +408,7 @@ mod tests {
             runtime_teardown: Arc::new(|| false),
             tool_trap_disposal: Arc::new(AtomicBool::new(false)),
             entity_admission: false,
+            tool_contract: None,
             requires_agent_authority: false,
             agent_auth_ctx: None,
             drop_sink: Some(sink),

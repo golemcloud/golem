@@ -120,6 +120,7 @@ fn oracle_fixture() -> OplogSnapshot {
             denial: None,
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: Some(Box::new(span.clone())),
+            tool_contract: None,
         },
         OplogEntry::End {
             timestamp,
@@ -128,6 +129,7 @@ fn oracle_fixture() -> OplogSnapshot {
             forced_commit: false,
             span_finished: None,
             span_attributes: Some(update.clone()),
+            tool_contract: None,
         },
         OplogEntry::CompletionDelivered {
             timestamp,

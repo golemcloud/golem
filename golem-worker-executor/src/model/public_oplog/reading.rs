@@ -1712,6 +1712,7 @@ mod read_error_tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

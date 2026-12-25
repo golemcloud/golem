@@ -1317,7 +1317,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         attachment.pending_invocation_oplog_index = index;
                                         let record = golem_common::model::durable_stream::StreamSessionRecord::Attached(*attachment);
                                         let summary = DurableStreamEventSummary::session(&record);
-                                        OplogEntry::stream_session(None, golem_common::model::oplog::OplogPayload::Inline(Box::new(record)), summary)
+                                        OplogEntry::stream_session(None, golem_common::model::oplog::OplogPayload::Inline(Box::new(record)), summary, None)
                                     })).await.map(|(pending_index, _)| pending_index)
                                 } else {
                                     state.oplog.add(*entry).await

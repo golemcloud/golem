@@ -3018,6 +3018,7 @@ async fn prepare_foreign_topology(
                     mapping: mapping.clone(),
                 },
             ))),
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3095,6 +3096,7 @@ async fn active_consumer_read_repairs_lost_producer_activation_without_a_timer(
                     },
                 ))),
                 None,
+                None,
             ))
             .await?;
         let request =
@@ -3131,6 +3133,7 @@ async fn active_consumer_read_repairs_lost_producer_activation_without_a_timer(
                         mapping,
                     },
                 ))),
+                None,
                 None,
             ))
             .await?;
@@ -3249,6 +3252,7 @@ async fn prepare_session(
                 entity_parent_start_index: None,
                 summary: None,
                 record: OplogPayload::Inline(Box::new(record)),
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3288,6 +3292,7 @@ async fn prepare_session(
                 consumed_fuel: 0,
                 component_revision: metadata.last_known_status.component_revision,
                 awaits_settlement: false,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3372,6 +3377,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
             consumed_fuel: 0,
             component_revision: metadata.last_known_status.component_revision,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3538,6 +3544,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 .last_known_status
                 .component_revision,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await?;
     // Actor-owned reconstruction must reach the checkpoint before publishing the repaired status.

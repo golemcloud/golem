@@ -1245,6 +1245,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let cancel_requests = Arc::new(cancel_requests::CancelRequests::seeded(
             current_status.load().cancel_requests.keys().copied(),
         ));
+        let tool_result_contracts = Arc::new(tool_result_contracts::ToolResultContracts::seeded(
+            &current_status.load().tool_result_contracts,
+        ));
 
         let worker = ResolvedWorkerData {
             parsed_agent_id: owner_context.agent().cloned(),
@@ -1275,6 +1278,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             linear_memory_grant: StdMutex::new(None),
             interrupt_signal: Arc::default(),
             cancel_requests,
+            tool_result_contracts,
             interrupt_establishment_tail: StdMutex::new(InterruptEstablishment::ready()),
             release_scope: StdMutex::default(),
             monthly_window: StdMutex::new(None),

@@ -1568,6 +1568,7 @@ impl GolemHostApi for GolemHostApiImpl {
                 consumed_fuel: 0,
                 component_revision: metadata.component_revision,
                 awaits_settlement: false,
+                tool_contract: None,
             },
         );
         oplog::enrich_oplog_entries(
@@ -1599,6 +1600,7 @@ impl GolemHostApi for GolemHostApiImpl {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         });
         oplog::enrich_oplog_entries(
             metadata.environment_id,

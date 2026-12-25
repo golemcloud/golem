@@ -470,6 +470,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
@@ -717,6 +718,7 @@ mod tests {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

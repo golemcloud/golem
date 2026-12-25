@@ -393,6 +393,7 @@ fn invocation_return_and_both_finished_results_survive_wit_roundtrips() {
             consumed_fuel: 19,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         },
         OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::from(1_000),
@@ -408,6 +409,7 @@ fn invocation_return_and_both_finished_results_survive_wit_roundtrips() {
             consumed_fuel: 23,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         },
     ];
     for entry in entries {
@@ -457,6 +459,7 @@ fn invocation_terminals_keep_awaits_settlement_through_raw_wit_roundtrips() {
                 consumed_fuel: 19,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement,
+                tool_contract: None,
             },
             OplogEntry::AgentInvocationFailed {
                 timestamp: Timestamp::from(1_000),
@@ -494,7 +497,7 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
             .map(|origin| (external, origin))
     }) {
         macro_rules! entry {
-            ($variant:ident, $summary:expr) => {
+            ($variant:ident, $summary:expr $(, $field:ident: $value:expr)?) => {
                 OplogEntry::$variant {
                     timestamp: Timestamp::now_utc().rounded(),
                     entity_parent_start_index: None,
@@ -511,6 +514,7 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
                             cached: None,
                         }
                     },
+                    $($field: $value,)?
                 }
             };
         }
@@ -542,17 +546,27 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
                 StreamSession,
                 Some(Summary::SessionFinished {
                     outcome: Outcome::Error
-                })
+                }),
+                tool_contract: Some(OplogIndex::from_u64(41))
             ),
             entry!(
                 StreamSession,
                 Some(Summary::SessionFinished {
                     outcome: Outcome::Success
-                })
+                }),
+                tool_contract: None
             ),
-            entry!(StreamSession, Some(Summary::SessionCancellation)),
-            entry!(StreamSession, Some(Summary::SessionExpired)),
-            entry!(StreamSession, None),
+            entry!(
+                StreamSession,
+                Some(Summary::SessionCancellation),
+                tool_contract: None
+            ),
+            entry!(
+                StreamSession,
+                Some(Summary::SessionExpired),
+                tool_contract: None
+            ),
+            entry!(StreamSession, None, tool_contract: None),
         ];
         for entry in entries {
             let bytes = golem_common::serialization::serialize(&entry).unwrap();
@@ -565,6 +579,63 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
                 golem_common::model::oplog::OplogEnrichmentEntry::try_from(wire).unwrap();
             assert_eq!(restored, entry.into());
         }
+    }
+}
+
+#[test]
+fn tool_result_contracts_and_references_survive_wit_roundtrip() {
+    use crate::preview2::golem_api_1_x::oplog;
+    use golem_common::model::oplog::{FinishedResult, ToolResultContract};
+
+    let timestamp = Timestamp::now_utc().rounded();
+    let tool_contract = Some(OplogIndex::from_u64(41));
+    let contract = ToolResultContract { result: None };
+    for entry in [
+        OplogEntry::ToolResultContract {
+            timestamp,
+            digest: contract.digest().unwrap(),
+            contract: OplogPayload::SerializedInline {
+                bytes: golem_common::serialization::serialize(&contract).unwrap(),
+                cached: None,
+            },
+        },
+        OplogEntry::Start {
+            timestamp,
+            parent_start_index: None,
+            function_name: HostFunctionName::Custom("admission".into()),
+            invocation_id: None,
+            observational_owner: None,
+            request: None,
+            durable_function_type: DurableFunctionType::ReadLocal,
+            span_started: None,
+            denial: None,
+            tool_contract,
+        },
+        OplogEntry::End {
+            timestamp,
+            start_index: OplogIndex::from_u64(42),
+            response: None,
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+            tool_contract,
+        },
+        OplogEntry::AgentInvocationFinished {
+            timestamp,
+            invocation_id: golem_common::model::InvocationId::new(),
+            result: FinishedResult::Returned(OplogIndex::from_u64(43)),
+            method_name: None,
+            consumed_fuel: 0,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
+            tool_contract,
+        },
+    ] {
+        let wire: oplog::OplogEntry = entry.clone().try_into().unwrap();
+        assert_eq!(
+            golem_common::model::oplog::OplogEnrichmentEntry::try_from(wire).unwrap(),
+            entry.into()
+        );
     }
 }
 
@@ -1453,6 +1524,7 @@ async fn public_invocation_terminals_tell_whether_they_await_a_settlement() {
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement,
+        tool_contract: None,
     };
     let failed = |awaits_settlement| {
         OplogEntry::agent_invocation_failed(
@@ -1570,6 +1642,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1598,6 +1671,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1625,6 +1699,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1689,6 +1764,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
                 kind: SpanKind::Internal,
             })),
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1789,6 +1865,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1811,6 +1888,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             false,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -1826,6 +1904,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1845,11 +1924,18 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         .await
         .unwrap();
     let transaction_end = oplog
-        .add(OplogEntry::end(transaction_start, None, false, None, None))
+        .add(OplogEntry::end(
+            transaction_start,
+            None,
+            false,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let child_end = oplog
-        .add(OplogEntry::end(child_start, None, false, None, None))
+        .add(OplogEntry::end(child_start, None, false, None, None, None))
         .await
         .unwrap();
     let tool_terminal = SerializableToolOperationTerminal {
@@ -1868,6 +1954,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             tool_start,
             Some(OplogPayload::Inline(Box::new(tool_response))),
             false,
+            None,
             None,
             None,
         ))
@@ -1902,15 +1989,30 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
     let rejected_end = oplog
-        .add(OplogEntry::end(rejected_start, None, false, None, None))
+        .add(OplogEntry::end(
+            rejected_start,
+            None,
+            false,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let middleware_end = oplog
-        .add(OplogEntry::end(middleware_start, None, false, None, None))
+        .add(OplogEntry::end(
+            middleware_start,
+            None,
+            false,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let final_log = oplog
@@ -2423,6 +2525,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
         denial: None,
+        tool_contract: None,
     };
     let middleware_start = oplog
         .add(entity_start(
@@ -2542,6 +2645,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2564,6 +2668,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3112,6 +3217,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3633,6 +3739,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3674,6 +3781,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 entity_parent_start_index: entity.then_some(start),
                 record: oplog.upload_payload(&record).await.unwrap(),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3701,6 +3809,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                     .await
                     .unwrap(),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3765,6 +3874,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             };
             oplog.commit(CommitLevel::Always).await.unwrap();
             let terminal = malformed_journal.next();
@@ -3882,6 +3992,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -3925,6 +4036,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                         .await
                         .unwrap(),
                     summary: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -3987,7 +4099,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
             oplog.commit(CommitLevel::Always).await.unwrap();
             let public = PublicOplogEntry::from_oplog_entry(
                 journal.next(),
-                OplogEntry::end(start, Some(response), false, None, None),
+                OplogEntry::end(start, Some(response), false, None, None, None),
                 service,
                 Arc::new(PanicComponentService),
                 &owner,
@@ -6139,6 +6251,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -7292,6 +7405,7 @@ impl RetainedAttribution {
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
+                tool_contract: None,
             })
             .await
             .unwrap()
@@ -8106,6 +8220,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -8792,6 +8907,7 @@ async fn add_referred_result(
                     consumed_fuel: 0,
                     component_revision: ComponentRevision::INITIAL,
                     awaits_settlement: false,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -8823,6 +8939,7 @@ async fn add_referred_result(
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -8843,6 +8960,7 @@ async fn add_referred_result(
                         .await
                         .unwrap(),
                     summary: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -8876,6 +8994,7 @@ async fn add_referred_result(
                     start,
                     Some(oplog.upload_payload(&response).await.unwrap()),
                     false,
+                    None,
                     None,
                     None,
                 ))
@@ -9041,6 +9160,7 @@ async fn a_guest_batch_checks_and_reads_no_referred_result_below_the_retained_st
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();

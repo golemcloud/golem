@@ -19,6 +19,7 @@ use crate::durable_host::LiveAuthorizationPermit;
 use crate::durable_host::durability::GuestImportIdentity;
 use crate::durable_host::replay_state::{ReplayStartClaimOutcome, StartClaim};
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
+use crate::worker::tool_result_contracts::ToolContractUse;
 use crate::workerctx::ReplayAdmissionStage;
 use futures::future::BoxFuture;
 use golem_common::SafeDisplay;
@@ -133,6 +134,8 @@ pub struct DurableCallSession<Pair: HostPayloadPair, P: DropPolicy> {
     pub(super) tool_trap_disposal: Arc<AtomicBool>,
     /// An accepted entity Start whose body has not transferred to an independent supervisor.
     pub(super) entity_admission: bool,
+    /// The contract of the tool result that this call's `End` records.
+    pub(super) tool_contract: Option<ToolContractUse>,
     /// Whether switching this call to live execution requires a recovered, synchronized agent
     /// permission-card authority boundary.
     pub(super) requires_agent_authority: bool,
@@ -415,6 +418,8 @@ pub struct AccessClaimOptions {
     /// The denial a live call records in its `Start` (see [`OplogEntry::Start`]). A call that
     /// claims a recorded `Start` ignores it and uses the recorded denial.
     pub(crate) denial: Option<String>,
+    /// The contract of the tool result in the request of a live call.
+    pub(crate) tool_contract: Option<ToolContractUse>,
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
 

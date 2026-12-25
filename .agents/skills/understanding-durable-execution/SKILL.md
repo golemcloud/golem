@@ -2229,6 +2229,14 @@ order and skips hints. Key kinds:
   are `hint: true`, not call terminals. The raw begin entry requires `original_begin_index`:
   the owning transaction scope's `Start`. The scope's durable `End` response is
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
+- `ToolResultContract { digest, contract }` (hint): the declared result schema of a tool, or that the
+  tool declares no result. `Start`, `End`, `AgentInvocationFinished` and `StreamSession` can name it by
+  index in `tool_contract`, outside their payloads. The writer appends the contract before the entry
+  that names it, so a crash can leave an unused contract but never a missing one; the status fold
+  refuses an entry that names no earlier contract. `AgentStatusRecord.tool_result_contracts` keeps each
+  contract with its last use, also in reverted regions. `worker/tool_result_contracts.rs` finds or
+  appends a contract by digest. Its index starts from the status and follows uncommitted appends;
+  concurrent first uses can append the same contract twice.
 - `PendingUpdate`, `SuccessfulUpdate`, `FailedUpdate`, `Snapshot` (hint).
 - Lifecycle hints: `Suspend`, `Error`, `RecoverySucceeded`, `Interrupted`, `Resumed`, `Exited`,
   `Restart`, `SimulatedCrash`, `ResumeRequested`.

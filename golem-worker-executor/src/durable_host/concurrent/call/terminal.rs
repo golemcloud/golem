@@ -240,6 +240,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 response,
                 span_finished,
                 span_attributes,
+                self.tool_contract.as_ref(),
             )
             .await?;
             if matches!(Pair::HOST_FUNCTION_NAME, HostFunctionName::Custom(_)) {
@@ -634,6 +635,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             response,
             None,
             None,
+            self.tool_contract.as_ref(),
         )
         .await;
         let (response, end) = match prepared {
@@ -792,6 +794,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.start_idx,
                 response,
                 span,
+                self.tool_contract.as_ref(),
             )
             .await
         } else {
@@ -852,6 +855,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         start_idx: OplogIndex,
         response: Pair::Resp,
         span_finished: Option<golem_common::model::oplog::SpanFinished>,
+        tool_contract: Option<&ToolContractUse>,
     ) -> Result<Pair::Resp, WorkerExecutorError> {
         let (response, end) = prepare_end_entry::<Pair>(
             &oplog,
@@ -863,6 +867,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             response,
             span_finished,
             None,
+            tool_contract,
         )
         .await?;
         // Reserve the terminal synchronously in oplog order before arming the terminal guard. A
@@ -900,9 +905,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 /// Store-free persistence preparation shared by the direct ([`DurableCallSession::complete`]) and
 /// accessor ([`DurableCallSession::persist_access_terminal`]) completion paths: waits for the
 /// (possibly deferred) request upload, encodes and uploads the response payload, and constructs
-/// the terminal `End` entry — without appending it or closing
-/// scopes, which the two paths deliberately order differently (direct appends inline; accessor
-/// hands the append to an owned task via its terminal guard).
+/// the terminal `End` entry, after recording the tool result contract that it names — without
+/// appending the `End` or closing scopes, which the two paths deliberately order differently
+/// (direct appends inline; accessor hands the append to an owned task via its terminal guard).
 async fn prepare_end_entry<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
     request_upload: &PendingUpload,
@@ -910,6 +915,7 @@ async fn prepare_end_entry<Pair: HostPayloadPair>(
     response: Pair::Resp,
     span_finished: Option<golem_common::model::oplog::SpanFinished>,
     span_attributes: Option<golem_common::model::oplog::SpanAttributes>,
+    tool_contract: Option<&ToolContractUse>,
 ) -> Result<(Pair::Resp, OplogEntry), WorkerExecutorError> {
     // Surface a deferred request-upload failure here, at the call site, before recording the
     // `End` that references the request. The leaf oplog's commit barrier is the backstop, but
@@ -950,6 +956,10 @@ async fn prepare_end_entry<Pair: HostPayloadPair>(
             "failed to prepare durable call response payload: {err}"
         ))
     })?;
+    let tool_contract = match tool_contract {
+        Some(contract) => Some(contract.record(oplog).await?),
+        None => None,
+    };
     Ok((
         *response,
         OplogEntry::End {
@@ -959,6 +969,7 @@ async fn prepare_end_entry<Pair: HostPayloadPair>(
             forced_commit: false,
             span_finished,
             span_attributes,
+            tool_contract,
         },
     ))
 }

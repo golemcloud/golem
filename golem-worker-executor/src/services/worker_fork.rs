@@ -1053,6 +1053,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 entity_parent_start_index: None,
                 record,
                 summary,
+                tool_contract: None,
             })
             .await?;
 

@@ -709,6 +709,10 @@ object OplogApi {
     final case class PromiseCreated(params: PromiseCreatedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
+    /** The declared result schema of a tool, or `None` when the tool declares no result. */
+    final case class ToolResultContract(ts: ContextApi.DateTime, result: Option[SchemaGraph]) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class WebhookClosed(params: WebhookClosedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -934,6 +938,12 @@ object OplogApi {
               creatingInvocationId = JsUuid.toUuid(p.creatingInvocationId),
               creationCardId = p.creationCardId.toOption.map(cardId => JsUuid.toUuid(cardId.uuid))
             )
+          )
+        case "tool-result-contract" =>
+          val p = v.asInstanceOf[JsToolResultContractParameters]
+          ToolResultContract(
+            ts = parseDateTime(p.timestamp),
+            result = p.result.toOption.map(graph => SchemaWire.schemaGraphFromWit(SchemaWireInterop.graphFromJs(graph)))
           )
         case "webhook-closed" =>
           val p = v.asInstanceOf[JsWebhookClosedParameters]

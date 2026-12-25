@@ -229,6 +229,7 @@ async fn record_completed_write(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            tool_contract: None,
         })
         .await?;
     oplog
@@ -241,6 +242,7 @@ async fn record_completed_write(
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await?;
     Ok(start_index)

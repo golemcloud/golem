@@ -22233,6 +22233,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     ReadOnlyConfig:
       type: object
       title: ReadOnlyConfig

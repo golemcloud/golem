@@ -672,6 +672,7 @@ fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement: false,
+        tool_contract: None,
     };
     let cases = [
         ("success", success, true, true),
@@ -2617,6 +2618,7 @@ fn durable_stream_session_index_rejects_unloaded_external_payload() {
             md5_hash: vec![0; 16],
             cached: None,
         },
+        tool_contract: None,
     };
 
     let error = DurableStreamSessionIndex::default()
@@ -2637,6 +2639,7 @@ fn durable_stream_session_index_rejects_unknown_inline_payload_version() {
             bytes: b"\xffprivate payload".to_vec(),
             cached: None,
         },
+        tool_contract: None,
     };
 
     let error = DurableStreamSessionIndex::default()
@@ -2660,6 +2663,7 @@ fn durable_stream_session_index_rejects_malformed_inline_payload() {
             bytes: vec![crate::serialization::SERIALIZATION_VERSION_V3, 0xff],
             cached: None,
         },
+        tool_contract: None,
     };
 
     let error = DurableStreamSessionIndex::default()

@@ -414,6 +414,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
                 entity_parent_start_index: None,
                 record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -570,6 +571,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1934,6 +1936,7 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
                         .await
                         .unwrap(),
                     summary: None,
+                    tool_contract: None,
                 },
                 2 => OplogEntry::StreamRegistered {
                     timestamp,
@@ -1979,6 +1982,7 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
                         .await
                         .unwrap(),
                     summary: None,
+                    tool_contract: None,
                 },
                 _ => OplogEntry::Log {
                     timestamp,
@@ -2069,6 +2073,7 @@ async fn fork_cut_keeps_the_index_and_class_of_an_unreadable_lineage_record() {
                 bytes: vec![255, 7, 7],
                 cached: None,
             },
+            tool_contract: None,
         })
         .await
         .unwrap();

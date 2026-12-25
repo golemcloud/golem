@@ -125,6 +125,12 @@ pub enum DurableStreamOplogRecord {
     Items(Option<OplogIndex>, StreamItemsRecord),
     Terminal(Option<OplogIndex>, StreamTerminalRecord),
     Session(Option<OplogIndex>, Box<StreamSessionRecord>),
+    /// A session record that holds a tool result of the named `ToolResultContract` entry.
+    ToolResult {
+        entity_parent_start_index: Option<OplogIndex>,
+        record: Box<StreamSessionRecord>,
+        tool_contract: OplogIndex,
+    },
     InlineEntry(OplogEntry),
 }
 
@@ -135,7 +141,7 @@ impl DurableStreamOplogRecord {
             Self::Registered(_, record) => serialize(record),
             Self::Items(_, record) => serialize(record),
             Self::Terminal(_, record) => serialize(record),
-            Self::Session(_, record) => serialize(record),
+            Self::Session(_, record) | Self::ToolResult { record, .. } => serialize(record),
             Self::InlineEntry(_) => Ok(Vec::new()),
         }
     }
@@ -182,6 +188,20 @@ impl DurableStreamOplogRecord {
                     entity_parent_start_index,
                     raw.into_payload_with_cache(Arc::from(record))?,
                     summary,
+                    None,
+                ))
+            }
+            Self::ToolResult {
+                entity_parent_start_index,
+                record,
+                tool_contract,
+            } => {
+                let summary = DurableStreamEventSummary::session(&record);
+                Ok(OplogEntry::stream_session(
+                    entity_parent_start_index,
+                    raw.into_payload_with_cache(Arc::from(record))?,
+                    summary,
+                    Some(tool_contract),
                 ))
             }
             Self::InlineEntry(entry) => Ok(entry),
@@ -228,6 +248,20 @@ impl DurableStreamOplogRecord {
                     entity_parent_start_index,
                     OplogPayload::Inline(record),
                     summary,
+                    None,
+                )
+            }
+            Self::ToolResult {
+                entity_parent_start_index,
+                record,
+                tool_contract,
+            } => {
+                let summary = DurableStreamEventSummary::session(&record);
+                OplogEntry::stream_session(
+                    entity_parent_start_index,
+                    OplogPayload::Inline(record),
+                    summary,
+                    Some(tool_contract),
                 )
             }
             Self::InlineEntry(entry) => entry,

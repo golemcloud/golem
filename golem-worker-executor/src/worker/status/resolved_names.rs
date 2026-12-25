@@ -259,6 +259,7 @@ mod tests {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            tool_contract: None,
         }
     }
 
@@ -270,6 +271,7 @@ mod tests {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         }
     }
 
@@ -597,6 +599,7 @@ mod tests {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         };
         let query = |record_type| {
             start(

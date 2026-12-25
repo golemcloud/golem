@@ -2749,6 +2749,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
         consumed_fuel: 11,
         component_revision: revision(2),
         awaits_settlement: false,
+        tool_contract: None,
     };
     let replay_error = async |entries: Vec<OplogEntry>| -> (OplogIndex, WorkerExecutorError) {
         let oplog = Arc::new(TestOplog::default());

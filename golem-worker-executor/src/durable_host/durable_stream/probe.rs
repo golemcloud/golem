@@ -747,6 +747,7 @@ mod read_error_tests {
                     cached: None,
                 },
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
