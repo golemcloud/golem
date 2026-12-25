@@ -6051,7 +6051,7 @@ async fn attachment_index_crossed_acceptance_does_not_wait_for_cursor() {
         .await
         .unwrap();
     let _gate = replay.cursor.advance_gate.clone().lock_owned().await;
-    let mut acceptance = Box::pin(replay.await_tool_attachment_acceptance(start));
+    let mut acceptance = std::pin::pin!(replay.await_tool_attachment_acceptance(start));
     assert!(matches!(
         futures::poll!(acceptance.as_mut()),
         std::task::Poll::Ready(Ok(actual)) if actual == end
@@ -20665,7 +20665,7 @@ async fn a_claim_with_an_invocation_id_does_not_pass_a_cancel_delivery_marker() 
     ])
     .await;
     start_open_invocation(&rs).await;
-    let mut claim = Box::pin(rs.claim_start_or_replay_end(anchored_claim(2, 1)));
+    let mut claim = std::pin::pin!(rs.claim_start_or_replay_end(anchored_claim(2, 1)));
     assert!(
         tokio::time::timeout(Duration::from_millis(200), claim.as_mut())
             .await

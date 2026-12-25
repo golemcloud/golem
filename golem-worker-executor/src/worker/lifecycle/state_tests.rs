@@ -166,8 +166,8 @@ async fn overlapping_stops_retain_failure_disposition_and_shared_notification() 
         WorkerInstance::CleanupFailed(_)
     ));
     assert_eq!(pending, PendingLiveInvocationDisposition::Fail);
-    let mut joined_wait = Box::pin(joined.wait());
-    let mut original_wait = Box::pin(notify.wait());
+    let mut joined_wait = std::pin::pin!(joined.wait());
+    let mut original_wait = std::pin::pin!(notify.wait());
     assert!(futures::poll!(joined_wait.as_mut()).is_pending());
     assert!(futures::poll!(original_wait.as_mut()).is_pending());
     completed.set();

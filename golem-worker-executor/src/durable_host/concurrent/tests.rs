@@ -1297,7 +1297,7 @@ async fn a_never_live_owner_withholds_a_markerless_completion_for_good() {
     let recorded = oplog.entries.lock().await.len();
 
     {
-        let mut preparation = Box::pin(token.prepare_delivery(None));
+        let mut preparation = std::pin::pin!(token.prepare_delivery(None));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), preparation.as_mut())
                 .await

@@ -630,6 +630,222 @@ impl ClientConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct HttpClientConfig {
+    pub allow_insecure: bool,
+    pub timeout: Option<Duration>,
+    pub connect_timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
+}
+
+impl HttpClientConfig {
+    pub fn new_for_service_calls(allow_insecure: bool) -> Self {
+        Self {
+            allow_insecure,
+            timeout: Some(Duration::from_secs(120)),
+            connect_timeout: Some(Duration::from_secs(10)),
+            read_timeout: Some(Duration::from_secs(60)),
+        }
+        .with_env_overrides("GOLEM_HTTP")
+    }
+
+    pub fn new_for_invoke(allow_insecure: bool) -> Self {
+        Self {
+            allow_insecure,
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+        }
+        .with_env_overrides("GOLEM_HTTP_INVOKE")
+    }
+
+    pub fn new_for_component_upload(allow_insecure: bool) -> Self {
+        Self {
+            allow_insecure,
+            timeout: Some(Duration::from_secs(15 * 60)),
+            connect_timeout: Some(Duration::from_secs(10)),
+            read_timeout: None,
+        }
+        .with_env_overrides("GOLEM_HTTP_COMPONENT_UPLOAD")
+    }
+
+    pub fn new_for_file_download(allow_insecure: bool) -> Self {
+        Self {
+            allow_insecure,
+            timeout: Some(Duration::from_secs(120)),
+            connect_timeout: Some(Duration::from_secs(10)),
+            read_timeout: Some(Duration::from_secs(60)),
+        }
+        .with_env_overrides("GOLEM_HTTP_FILE_DOWNLOAD")
+    }
+
+    fn with_env_overrides(mut self, prefix: &str) -> Self {
+        fn env_duration(name: &str) -> Option<Duration> {
+            let duration_str = std::env::var(name).ok()?;
+            Some(iso8601::duration(&duration_str).ok()?.into())
+        }
+
+        let duration_fields: Vec<(&str, &mut Option<Duration>)> = vec![
+            ("TIMEOUT", &mut self.timeout),
+            ("CONNECT_TIMEOUT", &mut self.connect_timeout),
+            ("READ_TIMEOUT", &mut self.read_timeout),
+        ];
+
+        for (env_var_name, field) in duration_fields {
+            if let Some(duration) = env_duration(&format!("{prefix}_{env_var_name}")) {
+                *field = Some(duration);
+            }
+        }
+
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AuthenticationConfig {
+    OAuth2(OAuth2AuthenticationConfig),
+    Static(StaticAuthenticationConfig),
+}
+
+impl AuthenticationConfig {
+    pub fn empty_oauth2() -> Self {
+        Self::OAuth2(OAuth2AuthenticationConfig { data: None })
+    }
+
+    pub fn static_token(token: String) -> Self {
+        Self::Static(StaticAuthenticationConfig {
+            secret: AuthSecret(token),
+        })
+    }
+
+    pub fn static_builtin_local() -> Self {
+        AuthenticationConfig::Static(StaticAuthenticationConfig {
+            secret: AuthSecret(LOCAL_WELL_KNOWN_TOKEN.to_string()),
+        })
+    }
+
+    pub fn from_token_with_secret(token_with_secret: TokenWithSecret) -> Self {
+        Self::OAuth2(OAuth2AuthenticationConfig {
+            data: Some(OAuth2AuthenticationData::from_token_with_secret(
+                token_with_secret,
+            )),
+        })
+    }
+}
+
+impl Default for AuthenticationConfig {
+    fn default() -> Self {
+        Self::empty_oauth2()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuth2AuthenticationConfig {
+    pub data: Option<OAuth2AuthenticationData>,
+}
+
+impl OAuth2AuthenticationConfig {
+    pub fn from_token_with_secret(token_with_secret: TokenWithSecret) -> Self {
+        Self {
+            data: Some(OAuth2AuthenticationData::from_token_with_secret(
+                token_with_secret,
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuth2AuthenticationData {
+    pub id: Uuid,
+    pub account_id: Uuid,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub secret: AuthSecret,
+}
+
+impl OAuth2AuthenticationData {
+    pub fn from_token_with_secret(token_with_secret: TokenWithSecret) -> Self {
+        Self {
+            id: token_with_secret.id.0,
+            account_id: token_with_secret.account_id.0,
+            created_at: token_with_secret.created_at,
+            expires_at: token_with_secret.expires_at,
+            secret: token_with_secret.secret.secret().to_string().into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticAuthenticationConfig {
+    pub secret: AuthSecret,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplicationEnvironmentConfig {
+    pub auth: OAuth2AuthenticationConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplicationEnvironmentConfigId {
+    pub application_name: ApplicationName,
+    pub environment_name: EnvironmentName,
+    pub server_url: Url,
+}
+
+impl ApplicationEnvironmentConfigId {
+    pub fn to_hashed_key(&self) -> String {
+        blake3::hash(serde_json::to_string(self).unwrap().as_bytes())
+            .to_hex()
+            .to_string()
+    }
+}
+
+impl Display for ApplicationEnvironmentConfigId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} - {} - {}",
+            self.application_name.0, self.environment_name.0, self.server_url
+        )
+    }
+}
+
+pub enum AuthenticationSource {
+    Profile(ProfileName),
+    ApplicationEnvironment(ApplicationEnvironmentConfigId),
+}
+
+pub struct AuthenticationConfigWithSource {
+    pub authentication: AuthenticationConfig,
+    pub source: AuthenticationSource,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthSecret(pub String);
+
+impl From<String> for AuthSecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl Display for AuthSecret {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("*******")
+    }
+}
+
+impl Debug for AuthSecret {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AuthSecret").field(&"*******").finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,221 +1093,5 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct HttpClientConfig {
-    pub allow_insecure: bool,
-    pub timeout: Option<Duration>,
-    pub connect_timeout: Option<Duration>,
-    pub read_timeout: Option<Duration>,
-}
-
-impl HttpClientConfig {
-    pub fn new_for_service_calls(allow_insecure: bool) -> Self {
-        Self {
-            allow_insecure,
-            timeout: Some(Duration::from_secs(120)),
-            connect_timeout: Some(Duration::from_secs(10)),
-            read_timeout: Some(Duration::from_secs(60)),
-        }
-        .with_env_overrides("GOLEM_HTTP")
-    }
-
-    pub fn new_for_invoke(allow_insecure: bool) -> Self {
-        Self {
-            allow_insecure,
-            timeout: None,
-            connect_timeout: None,
-            read_timeout: None,
-        }
-        .with_env_overrides("GOLEM_HTTP_INVOKE")
-    }
-
-    pub fn new_for_component_upload(allow_insecure: bool) -> Self {
-        Self {
-            allow_insecure,
-            timeout: Some(Duration::from_secs(15 * 60)),
-            connect_timeout: Some(Duration::from_secs(10)),
-            read_timeout: None,
-        }
-        .with_env_overrides("GOLEM_HTTP_COMPONENT_UPLOAD")
-    }
-
-    pub fn new_for_file_download(allow_insecure: bool) -> Self {
-        Self {
-            allow_insecure,
-            timeout: Some(Duration::from_secs(120)),
-            connect_timeout: Some(Duration::from_secs(10)),
-            read_timeout: Some(Duration::from_secs(60)),
-        }
-        .with_env_overrides("GOLEM_HTTP_FILE_DOWNLOAD")
-    }
-
-    fn with_env_overrides(mut self, prefix: &str) -> Self {
-        fn env_duration(name: &str) -> Option<Duration> {
-            let duration_str = std::env::var(name).ok()?;
-            Some(iso8601::duration(&duration_str).ok()?.into())
-        }
-
-        let duration_fields: Vec<(&str, &mut Option<Duration>)> = vec![
-            ("TIMEOUT", &mut self.timeout),
-            ("CONNECT_TIMEOUT", &mut self.connect_timeout),
-            ("READ_TIMEOUT", &mut self.read_timeout),
-        ];
-
-        for (env_var_name, field) in duration_fields {
-            if let Some(duration) = env_duration(&format!("{prefix}_{env_var_name}")) {
-                *field = Some(duration);
-            }
-        }
-
-        self
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum AuthenticationConfig {
-    OAuth2(OAuth2AuthenticationConfig),
-    Static(StaticAuthenticationConfig),
-}
-
-impl AuthenticationConfig {
-    pub fn empty_oauth2() -> Self {
-        Self::OAuth2(OAuth2AuthenticationConfig { data: None })
-    }
-
-    pub fn static_token(token: String) -> Self {
-        Self::Static(StaticAuthenticationConfig {
-            secret: AuthSecret(token),
-        })
-    }
-
-    pub fn static_builtin_local() -> Self {
-        AuthenticationConfig::Static(StaticAuthenticationConfig {
-            secret: AuthSecret(LOCAL_WELL_KNOWN_TOKEN.to_string()),
-        })
-    }
-
-    pub fn from_token_with_secret(token_with_secret: TokenWithSecret) -> Self {
-        Self::OAuth2(OAuth2AuthenticationConfig {
-            data: Some(OAuth2AuthenticationData::from_token_with_secret(
-                token_with_secret,
-            )),
-        })
-    }
-}
-
-impl Default for AuthenticationConfig {
-    fn default() -> Self {
-        Self::empty_oauth2()
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OAuth2AuthenticationConfig {
-    pub data: Option<OAuth2AuthenticationData>,
-}
-
-impl OAuth2AuthenticationConfig {
-    pub fn from_token_with_secret(token_with_secret: TokenWithSecret) -> Self {
-        Self {
-            data: Some(OAuth2AuthenticationData::from_token_with_secret(
-                token_with_secret,
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OAuth2AuthenticationData {
-    pub id: Uuid,
-    pub account_id: Uuid,
-    pub created_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub secret: AuthSecret,
-}
-
-impl OAuth2AuthenticationData {
-    pub fn from_token_with_secret(token_with_secret: TokenWithSecret) -> Self {
-        Self {
-            id: token_with_secret.id.0,
-            account_id: token_with_secret.account_id.0,
-            created_at: token_with_secret.created_at,
-            expires_at: token_with_secret.expires_at,
-            secret: token_with_secret.secret.secret().to_string().into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StaticAuthenticationConfig {
-    pub secret: AuthSecret,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplicationEnvironmentConfig {
-    pub auth: OAuth2AuthenticationConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplicationEnvironmentConfigId {
-    pub application_name: ApplicationName,
-    pub environment_name: EnvironmentName,
-    pub server_url: Url,
-}
-
-impl ApplicationEnvironmentConfigId {
-    pub fn to_hashed_key(&self) -> String {
-        blake3::hash(serde_json::to_string(self).unwrap().as_bytes())
-            .to_hex()
-            .to_string()
-    }
-}
-
-impl Display for ApplicationEnvironmentConfigId {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} - {} - {}",
-            self.application_name.0, self.environment_name.0, self.server_url
-        )
-    }
-}
-
-pub enum AuthenticationSource {
-    Profile(ProfileName),
-    ApplicationEnvironment(ApplicationEnvironmentConfigId),
-}
-
-pub struct AuthenticationConfigWithSource {
-    pub authentication: AuthenticationConfig,
-    pub source: AuthenticationSource,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AuthSecret(pub String);
-
-impl From<String> for AuthSecret {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl Display for AuthSecret {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("*******")
-    }
-}
-
-impl Debug for AuthSecret {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("AuthSecret").field(&"*******").finish()
     }
 }

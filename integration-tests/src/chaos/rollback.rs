@@ -100,7 +100,7 @@ impl VersionCensus {
     /// answer would let a flaky read block a rollback that was fine.
     pub fn share_of_answered_percent(&self) -> Option<f64> {
         let answered = self.agents - self.unreadable;
-        (answered > 0).then(|| self.on_expected as f64 * 100.0 / answered as f64)
+        (answered > 0).then_some(self.on_expected as f64 * 100.0 / answered as f64)
     }
 }
 

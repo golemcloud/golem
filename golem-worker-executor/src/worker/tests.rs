@@ -1161,7 +1161,7 @@ fn active_filesystem_effects_exclude_an_otherwise_idle_worker() {
 async fn cache_retirement_guard_rolls_back_and_wakes_parked_recovery() {
     let in_progress = AtomicBool::new(true);
     let changed = tokio::sync::Notify::new();
-    let mut notification = Box::pin(changed.notified());
+    let mut notification = std::pin::pin!(changed.notified());
     notification.as_mut().enable();
     {
         let _retirement = WorkerCacheRetirement {
@@ -1174,7 +1174,7 @@ async fn cache_retirement_guard_rolls_back_and_wakes_parked_recovery() {
     assert!(futures::poll!(notification.as_mut()).is_ready());
 
     in_progress.store(true, Ordering::Release);
-    let mut notification = Box::pin(changed.notified());
+    let mut notification = std::pin::pin!(changed.notified());
     notification.as_mut().enable();
     WorkerCacheRetirement {
         in_progress: &in_progress,
