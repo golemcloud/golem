@@ -943,6 +943,46 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Arc::ptr_eq(&self.last_known_status, cell)
     }
 
+    /// Active requests are folded. Completed requests are historical data addressed by the
+    /// exact result index, including the handed-off tail of an ephemeral agent.
+    async fn request_payload(
+        &self,
+        active: Option<&Arc<golem_common::model::agent::InvocationPayloadRef>>,
+        key: &InvocationId,
+        index: OplogIndex,
+    ) -> Result<AgentInvocationPayload, WorkerExecutorError> {
+        use golem_common::model::agent::InvocationPayloadRef;
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        let request = match active {
+            Some(request) => request.clone(),
+            None => InvocationPayloadRef::from_entry(&self.oplog.read(index).await?)
+                .map(Arc::new)
+                .ok_or_else(|| {
+                    WorkerExecutorError::runtime(
+                        "indexed request entry does not hold the accepted invocation",
+                    )
+                })?,
+        };
+        if request.invocation_id != *key {
+            return Err(WorkerExecutorError::runtime(
+                "indexed request entry does not hold the accepted invocation",
+            ));
+        }
+        self.oplog
+            .download_request_classified(request.operation.clone(), request.payload.clone())
+            .await
+            .map_err(|error| {
+                self.invocation_payload_read_error(
+                    "accepted invocation request payload",
+                    index,
+                    error,
+                )
+                .into()
+            })
+    }
+
     pub fn agent_id(&self) -> AgentId {
         self.owned_agent_id.agent_id()
     }
@@ -1479,6 +1519,7 @@ enum InvocationResult {
     Cancelled,
     Lazy {
         oplog_idx: OplogIndex,
+        stderr: VecDeque<(OplogIndex, OplogIndex)>,
         /// The give-up entry of a background failure after the result at `oplog_idx`.
         background_failure: Option<OplogIndex>,
     },

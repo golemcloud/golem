@@ -75,45 +75,6 @@ pub(super) fn monthly_interrupt_error(
     })
 }
 
-/// The key of the initialization that the retained entries of `oplog` hold: the first
-/// `PendingAgentInvocation` or `AgentInvocationStarted` entry of the agent initialization, up to
-/// the last index of `status`. The walk reads from the retained start and skips the deleted
-/// regions of `status`. `None` when the retained entries hold no initialization.
-pub(crate) async fn find_initialization_key(
-    oplog: &dyn crate::services::oplog::Oplog,
-    status: &golem_common::model::AgentStatusRecord,
-) -> Result<Option<InvocationId>, crate::services::oplog::UnreadableOplog> {
-    use golem_common::model::InvocationRequestOperation;
-    use golem_common::model::oplog::OplogEntry;
-
-    let retention = oplog.retention();
-    let mut first = OplogIndex::INITIAL;
-    while let Some(chunk) = retention.chunk(first, status.oplog_idx, 256) {
-        let entries = oplog.read_exact(chunk.start, chunk.count).await?;
-        for (index, entry) in entries {
-            if status.deleted_regions.is_in_deleted_region(index) {
-                continue;
-            }
-            if let OplogEntry::PendingAgentInvocation {
-                invocation_id,
-                operation,
-                ..
-            }
-            | OplogEntry::AgentInvocationStarted {
-                invocation_id,
-                operation,
-                ..
-            } = entry
-                && *operation == InvocationRequestOperation::AgentInitialization
-            {
-                return Ok(Some(invocation_id));
-            }
-        }
-        first = chunk.end();
-    }
-    Ok(None)
-}
-
 /// The key of the initialization below the retained start of `retention`, from the invocation
 /// results of `status`. The oplog no longer keeps the entries of that initialization, but the
 /// status keeps its result. `None` when the start is at index 1, or when the status has no
@@ -200,7 +161,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // Forks retain invocation keys from their source. Find the initialization by its
         // operation, not by interpreting a caller-controlled idempotency-key prefix.
         let status = self.try_get_last_known_status().await?;
-        if let Some(key) = find_initialization_key(self.oplog.as_ref(), &status).await? {
+        if let Some((_, key)) = status.history.initialization {
             return Ok(key);
         }
         // The initialization of a fork is in its retained entries, or it is below the retained
@@ -302,7 +263,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             self,
                             &self.owned_agent_id,
                             self.agent_mode(),
-                            index,
+                            &position
+                                .as_ref()
+                                .filter(|p| p.terminal == index)
+                                .map(|p| p.stderr.clone())
+                                .unwrap_or_default(),
                         )
                         .await;
                         Err(WorkerExecutorError::worker_creation_failed(
@@ -780,8 +745,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
         key: &InvocationId,
     ) -> bool {
-        let terminal = if let Some(position) = status.invocation_results.position(key) {
-            Some(position.terminal)
+        let position = if let Some(position) = status.invocation_results.position(key) {
+            Some(position.clone())
         } else if status.invocation_results.is_exact_complete()
             || !status.invocation_results.might_contain(key)
         {
@@ -791,15 +756,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await
                 .ok()
                 .flatten()
-                .map(|position| position.terminal)
         };
-        match terminal {
-            Some(terminal) => matches!(
-                self.oplog.read(terminal).await,
-                Ok(OplogEntry::CancelPendingInvocation { .. })
-            ),
-            None => false,
-        }
+        position.is_some_and(|position| {
+            position.end == InvocationEnd::Withdrawn
+                && self.oplog.retention().retains(position.terminal)
+        })
     }
     pub(crate) async fn store_invocation_resuming(&self, key: &InvocationId) {
         let mut map = self.hydrated_invocation_results.write().await;
@@ -922,7 +883,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .find(|p| p.has_idempotency_key(key))
         {
             return Ok(Some(
-                self.hydrate_pending_invocation(pending)
+                self.hydrate_pending_invocation(pending, &status)
                     .await?
                     .invocation
                     .into_parts()
@@ -951,39 +912,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let request = request.ok_or_else(|| {
             WorkerExecutorError::runtime("accepted invocation has no indexed request entry")
         })?;
-        // The handle also sees an ephemeral writer's handed-off but not yet stored tail.
-        let entries = self.oplog.read_exact(request, 1).await?;
-        match entries.get(&request) {
-            Some(
-                OplogEntry::PendingAgentInvocation {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                }
-                | OplogEntry::AgentInvocationStarted {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                },
-            ) if invocation_id == key => self
-                .oplog
-                .download_request_classified(operation.as_ref().clone(), payload.clone())
-                .await
-                .map(Some)
-                .map_err(|error| {
-                    self.invocation_payload_read_error(
-                        "accepted invocation request payload",
-                        request,
-                        error,
-                    )
-                    .into()
-                }),
-            _ => Err(WorkerExecutorError::runtime(
-                "indexed request entry does not hold the accepted invocation",
-            )),
-        }
+        self.request_payload(status.history.requests.get(&request), key, request)
+            .await
+            .map(Some)
     }
 
     pub(in crate::worker) fn invocation_payload_read_error(
@@ -1623,6 +1554,7 @@ impl InvocationResult {
         (
             Arc::new(Self::Lazy {
                 oplog_idx: position.terminal,
+                stderr: position.stderr.clone(),
                 background_failure,
             }),
             position.last_change(),
@@ -1638,6 +1570,7 @@ impl InvocationResult {
     ) -> Result<(), UnreadableOplog> {
         if let Self::Lazy {
             oplog_idx,
+            stderr,
             background_failure,
         } = self
         {
@@ -1696,6 +1629,7 @@ impl InvocationResult {
                                 owned_agent_id,
                                 agent_mode,
                                 failure_idx,
+                                stderr,
                             )
                             .await?,
                         ),
@@ -1721,14 +1655,14 @@ impl InvocationResult {
                 }
                 OplogEntry::AgentInvocationFailed { error, .. } => {
                     let stderr =
-                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await;
+                        recover_stderr_logs(services, owned_agent_id, agent_mode, stderr).await;
                     Err(FailedInvocationResult::Method { error, stderr })
                 }
                 OplogEntry::Error {
                     error, retry_from, ..
                 } => {
                     let stderr =
-                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await;
+                        recover_stderr_logs(services, owned_agent_id, agent_mode, stderr).await;
                     Err(FailedInvocationResult::Trap {
                         trap_type: TrapType::Error {
                             error,
@@ -1771,11 +1705,11 @@ async fn read_background_failure<
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     failure_idx: OplogIndex,
+    stderr: &VecDeque<(OplogIndex, OplogIndex)>,
 ) -> Result<BackgroundFailure, UnreadableOplog> {
     match services.oplog().read(failure_idx).await? {
         OplogEntry::Error { error, .. } => {
-            let stderr =
-                recover_stderr_logs(services, owned_agent_id, agent_mode, failure_idx).await;
+            let stderr = recover_stderr_logs(services, owned_agent_id, agent_mode, stderr).await;
             Ok(BackgroundFailure::Trapped { error, stderr })
         }
         OplogEntry::Exited { .. } => Ok(BackgroundFailure::Exited),

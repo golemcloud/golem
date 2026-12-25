@@ -339,7 +339,13 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
         ),
         OplogEntry::promise_created(
             4,
-            OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::empty())),
+            OplogPayload::SerializedInline {
+                bytes: golem_common::serialization::serialize(
+                    &golem_common::schema::SchemaGraph::empty(),
+                )
+                .unwrap(),
+                cached: None,
+            },
             creator,
             Some(card),
         ),
@@ -2455,7 +2461,14 @@ async fn last_error_gives_the_error_and_the_stderr_of_the_failed_invocation() {
             },
         )
         .build();
-    let status = test_case.entries.last().unwrap().expected_status.clone();
+    let status = calculate_last_known_status_for_existing_worker(
+        &test_case,
+        &test_case.owned_agent_id,
+        AgentMode::Durable,
+        None,
+    )
+    .await
+    .unwrap();
 
     let last_error = crate::durable_host::last_error(
         &test_case,
@@ -4514,6 +4527,28 @@ async fn single_manual_update() {
     assert_eq!(
         successful.pending_update.as_ref().unwrap().admission_index,
         OplogIndex::from_u64(6)
+    );
+
+    let reader = StatusOplogReader::new(
+        &test_case,
+        &test_case.owned_agent_id,
+        AgentMode::Durable,
+        None,
+        test_case.entries.last().unwrap().expected_status.oplog_idx,
+    );
+    let rebuilt = super::reconstruction::fold_status_with_precomputed_regions(
+        &test_case,
+        &reader,
+        AgentStatusRecord::default(),
+        1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let promoted = rebuilt.authoritative_snapshot.as_ref().unwrap().index;
+    assert_eq!(
+        rebuilt.history.snapshot_payload(promoted).unwrap().1,
+        "application/octet-stream"
     );
 
     run_test_case(test_case).await;
@@ -7345,6 +7380,37 @@ impl TestCaseBuilder {
             self.previous_status_record.state_oplog_idx = self.previous_status_record.oplog_idx;
         }
         self.previous_status_record = update(self.previous_status_record);
+        // Supply the same history a real checkpoint carries. The fixture specifies the
+        // other fields independently, and compares every split with the cold reconstruction.
+        let index = self.previous_status_record.oplog_idx;
+        if matches!(entry, OplogEntry::Revert { .. }) {
+            self.previous_status_record.history = Default::default();
+            let prefix: BTreeMap<_, _> = self
+                .entries
+                .iter()
+                .map(|e| (e.expected_status.oplog_idx, e.oplog_entry.clone()))
+                .collect();
+            for (&at, item) in &prefix {
+                if !self
+                    .previous_status_record
+                    .deleted_regions
+                    .is_in_deleted_region(at)
+                {
+                    super::record_stderr(&mut self.previous_status_record.history.stderr, at, item);
+                }
+            }
+            super::fold_history(&mut self.previous_status_record, &prefix, None);
+        }
+        super::record_stderr(
+            &mut self.previous_status_record.history.stderr,
+            index,
+            &entry,
+        );
+        super::fold_history(
+            &mut self.previous_status_record,
+            &[(index, entry.clone())].into(),
+            None,
+        );
         self.entries.push(TestEntry {
             oplog_entry: entry,
             expected_status: self.previous_status_record.clone(),
@@ -7715,6 +7781,7 @@ impl TestCaseBuilder {
                 status.invocation_results.insert(
                     idempotency_key,
                     InvocationResultPosition {
+                        stderr: Default::default(),
                         terminal: status.oplog_idx,
                         request: request.as_ref().map(|pending| pending.oplog_index),
                         end: InvocationEnd::Withdrawn,
@@ -11144,6 +11211,7 @@ fn regions_without_updates(deleted: DeletedRegions) -> super::FoldedRegions<'sta
         deleted,
         skipped: DeletedRegions::new(),
         steps: &NO_STEPS,
+        promoted: None,
     }
 }
 
@@ -12244,6 +12312,9 @@ mod invocation_payloads {
         );
 
         assert_eq!(full.pending_invocations, incremental.pending_invocations);
+        assert_eq!(full.history, incremental.history);
+        assert_eq!(incremental.history.requests.len(), 2);
+        assert_eq!(incremental.history.pending_contexts.len(), 2);
         assert_eq!(full.pending_invocations.len(), 2);
         assert_eq!(full.pending_invocations[0].not_before, Some(deadline));
         assert_eq!(full.pending_invocations[1].not_before, None);
@@ -12846,6 +12917,7 @@ fn expect_ended(
     status.invocation_results.insert(
         key,
         InvocationResultPosition {
+            stderr: Default::default(),
             terminal: status.oplog_idx,
             request: request.as_ref().map(|request| request.index),
             end,
@@ -12909,6 +12981,7 @@ fn a_finished_invocation_keeps_its_acceptance_operation_and_change_time() {
         vec![(
             key,
             InvocationResultPosition {
+                stderr: Default::default(),
                 terminal: OplogIndex::from_u64(3),
                 request: Some(OplogIndex::from_u64(2)),
                 end: InvocationEnd::Completed,
@@ -14329,6 +14402,7 @@ mod status_baseline {
                             skipped: skipped.clone(),
                             unreplayed: skipped.clone(),
                             steps: &BTreeMap::new(),
+                            promoted: None,
                         },
                         VecDeque::new(),
                     )

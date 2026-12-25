@@ -612,6 +612,7 @@ mod tests {
         running.end(
             &InvocationId(Uuid::from_u128(index as u128)),
             Some(InvocationResultPosition {
+                stderr: Default::default(),
                 terminal: OplogIndex::from_u64(index + 10),
                 request: Some(OplogIndex::from_u64(index)),
                 end: InvocationEnd::Completed,

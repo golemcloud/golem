@@ -647,6 +647,7 @@ impl WorkerService for DefaultWorkerService {
 
                     let mut mappings = HashMap::new();
                     let mut advanced = metadata.clone();
+                    advanced.requests.stderr.limit = self.config.limits.event_history_size as u64;
                     fold_invocation_result_entries(
                         &mut advanced.requests,
                         &status.deleted_regions,

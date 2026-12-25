@@ -590,12 +590,12 @@ impl WalletBaseline {
         &self.owner_context
     }
 
-    pub(crate) async fn new<'a>(
+    pub fn new<'a>(
         owner_id: OwnedAgentId,
         owner_context: ResolvedOwnerContext,
         component_service: Arc<dyn ComponentService>,
         metadata: impl Into<Option<&'a Component>>,
-        oplog: &dyn Oplog,
+        status: &golem_common::model::AgentStatusRecord,
         snapshot_index: Option<OplogIndex>,
         initial_agent_config: Vec<TypedAgentConfigEntry>,
     ) -> Result<Self, WorkerExecutorError> {
@@ -605,18 +605,15 @@ impl WalletBaseline {
             metadata.into()
         };
         let (snapshot, through) = match snapshot_index {
-            Some(index) => match oplog.read(index).await? {
-                OplogEntry::Snapshot {
-                    active_cards,
-                    wallet_generation,
-                    ..
-                } => (
+            Some(index) => match status.history.snapshots.get(&index) {
+                Some(snapshot) => (
                     WalletSnapshot {
-                        cards: active_cards
-                            .into_iter()
-                            .map(|card| (card.card_id(), Arc::new(card)))
+                        cards: snapshot
+                            .active_cards
+                            .iter()
+                            .map(|card| (card.card_id(), Arc::new(card.clone())))
                             .collect(),
-                        generation: wallet_generation,
+                        generation: snapshot.wallet_generation,
                         metadata: metadata.cloned().map(Arc::new),
                         wallet_id_hash: CardHolder::Agent(AgentCardHolder {
                             environment_id: owner_id.environment_id,
@@ -626,10 +623,16 @@ impl WalletBaseline {
                     },
                     index,
                 ),
-                _ => (
+                None if status.history.updates.contains_key(&index) => (
                     WalletSnapshot::initial(&owner_id, &owner_context, metadata)?,
                     OplogIndex::NONE,
                 ),
+                None => {
+                    return Err(WorkerExecutorError::oplog_failed(
+                        owner_id.agent_id,
+                        format!("Missing wallet baseline at index {index}"),
+                    ));
+                }
             },
             None => (
                 WalletSnapshot::initial(&owner_id, &owner_context, metadata)?,
@@ -647,21 +650,26 @@ impl WalletBaseline {
         })
     }
 
-    pub(crate) async fn reselect(
+    pub fn reselect(
         &self,
         oplog: &dyn Oplog,
+        status: &golem_common::model::AgentStatusRecord,
         snapshot_index: Option<OplogIndex>,
     ) -> Result<Self, WorkerExecutorError> {
+        if let Some(index) = snapshot_index {
+            oplog
+                .retention()
+                .check_agent_from(&self.owner_id.agent_id, index)?;
+        }
         Self::new(
             self.owner_id.clone(),
             self.owner_context.clone(),
             self.component_service.clone(),
             self.metadata.as_deref(),
-            oplog,
+            status,
             snapshot_index,
             self.initial_agent_config.clone(),
         )
-        .await
     }
 }
 

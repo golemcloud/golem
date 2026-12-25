@@ -1422,12 +1422,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             SelectedBaseline::AssistedPromoted { index, .. } => (*index, None),
             SelectedBaseline::ManualPending { head, .. } => (
                 head.oplog_index,
-                self.manual_update_filesystem_snapshot(head.oplog_index)
-                    .await?,
+                self.manual_update_filesystem_snapshot(status, head.oplog_index)?,
             ),
             SelectedBaseline::ManualPromoted { index, .. } => (
                 *index,
-                self.manual_update_filesystem_snapshot(*index).await?,
+                self.manual_update_filesystem_snapshot(status, *index)?,
             ),
             SelectedBaseline::InitialFiles => return Ok(None),
         };
@@ -1452,19 +1451,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// The filesystem snapshot name of the snapshot-based manual update whose `PendingUpdate`
     /// entry is at `index`.
-    async fn manual_update_filesystem_snapshot(
+    fn manual_update_filesystem_snapshot(
         &self,
+        status: &AgentStatusRecord,
         index: OplogIndex,
     ) -> Result<Option<FilesystemSnapshotName>, WorkerExecutorError> {
-        match self.oplog.read(index).await? {
-            OplogEntry::PendingUpdate {
-                description:
-                    UpdateDescription::SnapshotBased {
-                        filesystem_snapshot,
-                        ..
-                    },
+        match &self.update_record(status, index)?.0 {
+            UpdateDescription::SnapshotBased {
+                filesystem_snapshot,
                 ..
-            } => Ok(filesystem_snapshot),
+            } => Ok(filesystem_snapshot.clone()),
             other => Err(WorkerExecutorError::unknown(format!(
                 "Expected a snapshot-based PendingUpdate oplog entry at index {index}, but found {other:?}"
             ))),
@@ -1511,8 +1507,7 @@ impl StartFilesystem {
                 }
             }
             snapshot_selection::SelectedBaseline::ManualPromoted { index, .. } => parent
-                .manual_update_filesystem_snapshot(*index)
-                .await
+                .manual_update_filesystem_snapshot(status, *index)
                 .map_err(StartFilesystemError::Other)?,
             _ => None,
         };
@@ -1540,7 +1535,7 @@ impl StartFilesystem {
                 let source_revision = match source {
                     filesystem_snapshots::SourceRevision::Current => status.component_revision,
                     filesystem_snapshots::SourceRevision::Before(index) => {
-                        RunningWorker::revision_before(parent, status, *index).await?
+                        RunningWorker::revision_before(status, *index)
                     }
                 };
                 let source_files = RunningWorker::initial_files_of(parent, source_revision)

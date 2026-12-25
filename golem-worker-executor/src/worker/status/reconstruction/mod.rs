@@ -311,6 +311,7 @@ where
     T: HasOplogService + HasConfig + HasComponentService + Sync,
 {
     // Direct commits may return receipts already covered by an earlier catch-up.
+    baseline.history.stderr.limit = this.config().limits.event_history_size as u64;
     entries.retain(|index, _| *index > baseline.oplog_idx);
     let flushes_buffer = match commit_level {
         CommitLevel::ReportOnly => false,
@@ -429,6 +430,7 @@ where
         return Ok(None);
     }
     let full_rebuild = baseline.oplog_idx == OplogIndex::NONE;
+    baseline.history.stderr.limit = this.config().limits.event_history_size as u64;
     if full_rebuild && baseline.invocation_results.is_empty() {
         baseline.invocation_results = this.config().invocation_results.membership();
     }
@@ -556,9 +558,21 @@ where
     }
     baseline.deleted_regions = regions.deleted.clone();
     baseline.skipped_regions = regions.skipped.clone();
-    // The queue after the whole range belongs to the status after the last chunk. A status
-    // between two chunks has no pending updates; nothing reads them.
-    let mut final_pending_updates = Some(std::mem::take(&mut regions.queue).into_open().0);
+    // The queue and the final promotion determine which payloads must survive even when
+    // admission, selection and promotion occur in different chunks.
+    baseline.pending_updates = std::mem::take(&mut regions.queue).into_open().0;
+    let promoted = regions.steps.values().rev().find_map(|step| {
+        let UpdateStep::Succeeded(Some(update)) = step else {
+            return None;
+        };
+        match &update.kind {
+            PendingUpdateKind::SnapshotBased { .. } => Some(update.oplog_index),
+            PendingUpdateKind::SnapshotAssistedAutomatic(selection) => {
+                Some(selection.snapshot.index)
+            }
+            PendingUpdateKind::Automatic => None,
+        }
+    });
 
     let mut batches = StatusBatches::new(reader, start, chunk_size);
     while let Some(mut entries) = batches.next().await? {
@@ -583,12 +597,7 @@ where
         )
         .await?;
         hydrate_initial_pending_evidence(reader, &mut baseline, &entries).await?;
-        let last_chunk = entries.keys().next_back() == Some(&last_oplog_index);
-        let pending_updates = if last_chunk {
-            final_pending_updates.take().unwrap_or_default()
-        } else {
-            std::mem::take(&mut baseline.pending_updates)
-        };
+        let pending_updates = std::mem::take(&mut baseline.pending_updates);
         baseline = update_status_with_precomputed_regions(
             agent_mode,
             baseline,
@@ -599,6 +608,7 @@ where
                 skipped: regions.skipped.clone(),
                 unreplayed: regions.unreplayed.clone(),
                 steps: &regions.steps,
+                promoted,
             },
             pending_updates,
         )?;

@@ -166,6 +166,7 @@ pub struct DurableStreamRecoveryMetadata {
 /// taken out of the record (`mem::take`) before serializing `core`, so this never clones the large
 /// fields.
 struct SplitStatusParts {
+    history: golem_common::model::agent::WorkerHistory,
     invocation_results: InvocationResultMembership,
     received_card_transfers: ReceivedCardTransferIndex,
     source_card_transfers: SourceCardTransferIndex,

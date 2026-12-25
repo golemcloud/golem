@@ -512,9 +512,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         env_overlay: golem_common::model::entity::EnvOverlay,
         ancestors: InvocationAncestors,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
-        let accepted_index = self
-            .durable_stream_session_status(&idempotency_key)
-            .await?
+        let accepted_session = self.durable_stream_session_status(&idempotency_key).await?;
+        let accepted_index = accepted_session
+            .as_ref()
             .and_then(|status| status.initial_pending_invocation_oplog_index);
         let accepted_payload = self.accepted_invocation_payload(&idempotency_key).await?;
         let already_accepted = accepted_payload.is_some() || accepted_index.is_some();
@@ -529,25 +529,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             };
             activation
         } else if let Some(index) = accepted_index {
-            let OplogEntry::PendingAgentInvocation {
-                invocation_id: accepted_key,
-                operation,
-                payload,
-                ..
-            } = self.oplog.read(index).await?
+            self.oplog
+                .retention()
+                .check_agent_from(&self.agent_id(), index)?;
+            let Some(request) = accepted_session
+                .as_ref()
+                .filter(|session| session.validated_initial_pending_invocation == Some(index))
+                .and_then(|session| session.initial_request.as_ref())
             else {
                 return Err(WorkerExecutorError::runtime(
                     "native session does not reference a pending invocation",
                 ));
             };
-            if accepted_key != idempotency_key {
+            if request.invocation_id != idempotency_key {
                 return Err(WorkerExecutorError::runtime(
                     "native session references a different invocation key",
                 ));
             }
             let payload = self
                 .oplog
-                .download_request_classified(*operation, payload)
+                .download_request_classified(request.operation.clone(), request.payload.clone())
                 .await
                 .map_err(|error| {
                     self.invocation_payload_read_error(
@@ -1593,66 +1594,61 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .any(|pending| pending.is_due(now))
     }
 
-    /// Reads the `PendingAgentInvocation` oplog entry referenced by `pending` and reconstructs the
-    /// full invocation, downloading its payload from external storage if needed. The status record
-    /// only keeps a lightweight reference, so callers that need to execute the invocation hydrate
-    /// it on demand.
-    ///
-    /// A storage that did not answer gives `RecoveryRequired`. An entry or payload that does not
-    /// decode, or another entry at the referenced index, gives `OplogFailed` for this agent.
+    /// Materialize only the selected request, using its committed trace and payload reference.
     pub(in crate::worker) async fn hydrate_pending_invocation(
         &self,
         pending: &PendingInvocationRef,
+        status: &AgentStatusRecord,
     ) -> Result<HydratedInvocation, WorkerExecutorError> {
-        let entry = self.oplog.read(pending.oplog_index).await?;
-        match entry {
-            OplogEntry::PendingAgentInvocation {
-                invocation_id: idempotency_key,
-                operation,
-                payload,
-                trace_id,
-                trace_states,
-                invocation_context,
-                ancestors,
-                ..
-            } => {
-                let operation = *operation;
-                let agent_payload = self
-                    .oplog
-                    .download_request_classified(operation.clone(), payload.clone())
-                    .await
-                    .map_err(|error| {
-                        self.invocation_payload_read_error(
-                            "pending invocation request payload",
-                            pending.oplog_index,
-                            error,
-                        )
-                    })?;
-                let invocation_context = InvocationContextStack::from_oplog_data(
-                    trace_id,
-                    trace_states,
-                    invocation_context,
-                );
-                let invocation = AgentInvocation::from_parts(
-                    idempotency_key,
-                    agent_payload,
-                    invocation_context,
-                    *ancestors,
-                );
-                Ok(HydratedInvocation {
-                    invocation,
-                    operation,
-                    payload,
-                })
-            }
-            other => Err(WorkerExecutorError::oplog_failed(
-                self.agent_id(),
-                format!(
-                    "expected a PendingAgentInvocation oplog entry at index {}, but found {other:?}",
-                    pending.oplog_index
-                ),
-            )),
-        }
+        let index = pending.oplog_index;
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        let (request, context) = status
+            .history
+            .requests
+            .get(&index)
+            .zip(status.history.pending_contexts.get(&index))
+            .filter(|(request, _)| {
+                pending
+                    .idempotency_key
+                    .is_none_or(|key| key == request.invocation_id)
+            })
+            .ok_or_else(|| {
+                WorkerExecutorError::oplog_failed(
+                    self.agent_id(),
+                    format!("Missing pending invocation at index {index}"),
+                )
+            })?;
+        let operation = request.operation.clone();
+        let payload = request.payload.clone();
+        let agent_payload = self
+            .oplog
+            .download_request_classified(operation.clone(), payload.clone())
+            .await
+            .map_err(|error| {
+                self.invocation_payload_read_error(
+                    "pending invocation request payload",
+                    pending.oplog_index,
+                    error,
+                )
+            })?;
+        let invocation_context = InvocationContextStack::from_oplog_data(
+            context.trace_id.clone(),
+            context.trace_states.clone(),
+            context.invocation_context.clone(),
+        );
+        let invocation = AgentInvocation::from_parts(
+            request.invocation_id,
+            agent_payload,
+            invocation_context,
+            context.ancestors.clone(),
+        );
+        Ok(HydratedInvocation {
+            invocation,
+            operation,
+            payload,
+        })
     }
     /// Enqueue invocation of an exported function. Uses
     /// `UnknownAssumeMutating` as a safe default for callers without
@@ -2421,14 +2417,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     return Ok(outcome);
                 }
                 let schema_entry = status.promises[&number].schema_entry;
+                self.oplog
+                    .retention()
+                    .check_agent_from(&self.agent_id(), schema_entry)?;
+                let schema = status.promises[&number].schema.clone();
                 drop(status);
-                let OplogEntry::PromiseCreated { schema, .. } =
-                    self.oplog.read(schema_entry).await?
-                else {
-                    return Err(WorkerExecutorError::runtime(format!(
-                        "the schema entry {schema_entry} of promise {number} is not a PromiseCreated entry"
-                    )));
-                };
                 let schema = self
                     .oplog
                     .download_payload(schema)

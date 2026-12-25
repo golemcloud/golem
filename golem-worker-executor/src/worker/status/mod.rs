@@ -223,6 +223,7 @@ fn update_status_with_new_entries_internal(
             skipped,
             unreplayed,
             steps: &steps,
+            promoted: None,
         },
         pending_updates,
     )?))
@@ -279,6 +280,7 @@ struct FoldedRegions<'a> {
     skipped: DeletedRegions,
     unreplayed: DeletedRegions,
     steps: &'a BTreeMap<OplogIndex, UpdateStep>,
+    promoted: Option<OplogIndex>,
 }
 
 /// The status after `new_entries`, with the regions and the update steps of `regions`, which a
@@ -298,6 +300,7 @@ fn update_status_with_precomputed_regions(
         skipped,
         unreplayed,
         steps,
+        promoted,
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
@@ -535,7 +538,8 @@ fn update_status_with_precomputed_regions(
             .map(|revision| (*index, revision))
     }));
 
-    Ok(AgentStatusRecord {
+    let mut status = AgentStatusRecord {
+        history: last_known.history,
         agent_id,
         oplog_idx: new_entries
             .keys()
@@ -609,7 +613,191 @@ fn update_status_with_precomputed_regions(
         rejected_periodic_snapshots,
         invocations_since_snapshot,
         agent_mode,
-    })
+    };
+    status.history.stderr = requests.stderr;
+    fold_history(&mut status, &new_entries, promoted);
+    Ok(status)
+}
+
+fn record_stderr(
+    history: &mut golem_common::model::agent::StderrHistory,
+    index: OplogIndex,
+    entry: &OplogEntry,
+) {
+    use golem_common::model::oplog::LogLevel;
+    match entry {
+        OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+            if history
+                .invocation
+                .is_some_and(|(previous, _)| previous != *invocation_id)
+            {
+                history.logs.clear();
+            }
+            history.invocation = Some((*invocation_id, index));
+        }
+        OplogEntry::Log {
+            level: LogLevel::Warn | LogLevel::Error | LogLevel::Critical | LogLevel::Stderr,
+            ..
+        } => {
+            if let Some((_, start)) = history.invocation {
+                history.logs.push_back((start, index));
+                let limit = history.limit as usize;
+                history
+                    .logs
+                    .drain(..history.logs.len().saturating_sub(limit));
+            }
+        }
+        _ => {}
+    }
+    match entry {
+        OplogEntry::RecoverySucceeded { .. }
+        | OplogEntry::AgentInvocationStarted { .. }
+        | OplogEntry::AgentInvocationFailed { .. }
+        | OplogEntry::AgentInvocationFinished { .. } => {
+            history.last_error = None;
+            history.error_boundary = Some(index);
+        }
+        OplogEntry::Error {
+            error, retry_from, ..
+        } => {
+            // A retry sequence reports the latest error with the first attempt's context.
+            let stderr = history
+                .last_error
+                .as_ref()
+                .filter(|last| last.retry_from == *retry_from)
+                .map_or(&history.logs, |last| &last.stderr)
+                .clone();
+            history.last_error = Some(Arc::new(golem_common::model::agent::RecordedError {
+                index,
+                error: error.clone(),
+                retry_from: *retry_from,
+                stderr,
+            }));
+        }
+        _ => {}
+    }
+}
+
+fn fold_history(
+    status: &mut AgentStatusRecord,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    promoted: Option<OplogIndex>,
+) {
+    use golem_common::model::InvocationRequestOperation;
+    use golem_common::model::agent::{
+        InvocationPayloadRef, PendingInvocationContext, SnapshotRecord,
+    };
+    use golem_common::model::oplog::UpdateDescription;
+
+    let history = &mut status.history;
+    let pending: HashSet<_> = status
+        .pending_invocations
+        .iter()
+        .map(|p| p.oplog_index)
+        .collect();
+    let mut active = pending.clone();
+    active.extend(status.running.iter().map(|running| running.request().index));
+    history.requests.retain(|index, _| active.contains(index));
+    history
+        .pending_contexts
+        .retain(|index, _| pending.contains(index));
+    let mut baselines = HashSet::new();
+    baselines.extend(promoted);
+    baselines.extend(status.authoritative_snapshot.iter().map(|s| s.index));
+    baselines.extend(status.last_automatic_snapshot.iter().map(|s| s.index));
+    baselines.extend(
+        status
+            .previous_usable_automatic_snapshot
+            .iter()
+            .map(|s| s.index),
+    );
+    for update in &status.pending_updates {
+        baselines.insert(update.oplog_index);
+        baselines.insert(update.admission_index);
+        if let PendingUpdateKind::SnapshotAssistedAutomatic(selection) = &update.kind {
+            baselines.insert(selection.snapshot.index);
+        }
+    }
+    history.updates.retain(|index, _| baselines.contains(index));
+    history
+        .snapshots
+        .retain(|index, _| baselines.contains(index));
+    for (&index, entry) in entries {
+        if active.contains(&index)
+            && let Some(request) = InvocationPayloadRef::from_entry(entry)
+        {
+            history.requests.insert(index, Arc::new(request));
+        }
+        if pending.contains(&index)
+            && let OplogEntry::PendingAgentInvocation {
+                trace_id,
+                trace_states,
+                invocation_context,
+                ancestors,
+                ..
+            } = entry
+        {
+            history.pending_contexts.insert(
+                index,
+                Arc::new(PendingInvocationContext {
+                    trace_id: trace_id.clone(),
+                    trace_states: trace_states.clone(),
+                    invocation_context: invocation_context.clone(),
+                    ancestors: ancestors.as_ref().clone(),
+                }),
+            );
+        }
+        if status.deleted_regions.is_in_deleted_region(index) {
+            continue;
+        }
+        match entry {
+            OplogEntry::PendingAgentInvocation {
+                invocation_id,
+                operation,
+                ..
+            }
+            | OplogEntry::AgentInvocationStarted {
+                invocation_id,
+                operation,
+                ..
+            } if **operation == InvocationRequestOperation::AgentInitialization => {
+                history
+                    .initialization
+                    .get_or_insert((index, *invocation_id));
+            }
+            OplogEntry::PendingUpdate {
+                description,
+                requester,
+                ..
+            } if baselines.contains(&index) => {
+                let mut description = description.clone();
+                if let UpdateDescription::SnapshotBased { payload, .. } = &mut description {
+                    *payload = payload.reference();
+                }
+                history
+                    .updates
+                    .insert(index, Arc::new((description, requester.as_ref().clone())));
+            }
+            OplogEntry::Snapshot {
+                data,
+                mime_type,
+                active_cards,
+                wallet_generation,
+                ..
+            } if baselines.contains(&index) => {
+                history.snapshots.insert(
+                    index,
+                    Arc::new(SnapshotRecord {
+                        data: data.reference(),
+                        mime_type: mime_type.clone(),
+                        active_cards: active_cards.clone(),
+                        wallet_generation: *wallet_generation,
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The fields of the status that the component updates and the automatic snapshot entries decide.

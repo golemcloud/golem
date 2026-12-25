@@ -1452,6 +1452,26 @@ impl<T: BinaryCodec + Debug + Clone + PartialEq> Debug for OplogPayload<T> {
 }
 
 impl<T: BinaryCodec + Debug + Clone + PartialEq> OplogPayload<T> {
+    /// Keep the stored representation without pinning the writer's decoded value in a projection.
+    pub fn reference(&self) -> Self {
+        match self {
+            Self::Inline(_) => self.clone(),
+            Self::SerializedInline { bytes, .. } => Self::SerializedInline {
+                bytes: bytes.clone(),
+                cached: None,
+            },
+            Self::External {
+                payload_id,
+                md5_hash,
+                ..
+            } => Self::External {
+                payload_id: payload_id.clone(),
+                md5_hash: md5_hash.clone(),
+                cached: None,
+            },
+        }
+    }
+
     pub fn try_into_raw(self) -> Result<RawOplogPayload, String> {
         match self {
             OplogPayload::Inline(data) => {

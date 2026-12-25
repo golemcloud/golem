@@ -704,12 +704,11 @@ impl OwnerExecution {
         let boundary = self.card_boundary.clone().lock_owned().await;
         self.commit(CommitLevel::Always).await?;
         let status = self.commit.repaired_status().await?;
-        let baseline = self
-            .wallet()
-            .await?
-            .baseline
-            .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
-            .await?;
+        let baseline = self.wallet().await?.baseline.reselect(
+            self.oplog.as_ref(),
+            &status,
+            initial_snapshot_skip_end,
+        )?;
         let overlap = self
             .generation
             .read()

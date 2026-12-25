@@ -12922,11 +12922,10 @@ async fn wallet_replay_fixture(
             revisions: Default::default(),
         }),
         &metadata,
-        oplog.as_ref(),
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(
@@ -13018,11 +13017,10 @@ async fn standalone_wallet_registry_interest_excludes_only_its_exact_local_initi
                 revisions: Default::default(),
             }),
             None,
-            &InMemoryOplog::new(),
+            &golem_common::model::AgentStatusRecord::default(),
             None,
             Vec::new(),
         )
-        .await
         .unwrap();
         let index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
         let wallet = OwnerWallet::new(
@@ -16163,11 +16161,10 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
         ResolvedOwnerContext::OplogProcessor,
         components.clone(),
         &metadata,
-        oplog.as_ref(),
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(
@@ -16290,6 +16287,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
     let selected = stored_test_card(CardId::new());
     let audit = stored_test_card(CardId::new());
     let oplog = Arc::new(InMemoryOplog::new());
+    let mut status = golem_common::model::AgentStatusRecord::default();
     for entry in [
         remove_retry_policy(),
         OplogEntry::card_installed(None, None, Box::new(before.clone()), 1),
@@ -16312,6 +16310,16 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
         },
         remove_retry_policy(),
     ] {
+        if matches!(entry, OplogEntry::Snapshot { .. }) {
+            status = crate::worker::status::update_status_with_new_entries(
+                golem_common::model::agent::AgentMode::Durable,
+                status,
+                [(OplogIndex::from_u64(3), entry.clone())].into(),
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        }
         oplog.add(entry).await.unwrap();
     }
     let baseline = WalletBaseline::new(
@@ -16322,13 +16330,12 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
             revisions: Default::default(),
         }),
         &metadata,
-        oplog.as_ref(),
+        &status,
         Some(OplogIndex::from_u64(3)),
         Vec::new(),
     )
-    .await
     .unwrap();
-    assert_eq!(*oplog.reads.lock().unwrap(), [OplogIndex::from_u64(3)]);
+    assert!(oplog.reads.lock().unwrap().is_empty());
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(
         baseline,
@@ -16339,7 +16346,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
     )
     .await
     .unwrap();
-    assert_eq!(*oplog.reads.lock().unwrap(), [OplogIndex::from_u64(3)]);
+    assert!(oplog.reads.lock().unwrap().is_empty());
     wallet.activate_interest().await;
     let replay = ReplayState::new_for_owner(
         None,
@@ -16454,11 +16461,10 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
                 revisions: Default::default(),
             }),
             &metadata,
-            oplog.as_ref(),
+            &golem_common::model::AgentStatusRecord::default(),
             None,
             Vec::new(),
         )
-        .await
         .unwrap();
         let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
         let wallet = OwnerWallet::new(
@@ -16608,11 +16614,10 @@ async fn failed_wallet_publication_poison_is_local_and_rebuild_retains_the_entry
                 revisions: Default::default(),
             }),
             &metadata,
-            oplog.as_ref(),
+            &golem_common::model::AgentStatusRecord::default(),
             None,
             Vec::new(),
         )
-        .await
         .unwrap();
         let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
         let owner = OwnerWallet::new(
@@ -16728,11 +16733,10 @@ async fn owner_boundary_admission_precedes_poll_and_drains_cancelled_acquisition
             revisions: Default::default(),
         }),
         &metadata,
-        &oplog,
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     for phase in 0..3 {
         let append_tasks = Arc::new(RuntimeAppendTasks::default());
@@ -17796,11 +17800,10 @@ async fn a_runtime_card_audit_survives_the_close_of_an_overlapping_invocation() 
             revisions: Default::default(),
         }),
         &metadata,
-        oplog.as_ref(),
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(

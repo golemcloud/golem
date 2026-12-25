@@ -16,7 +16,7 @@ use super::*;
 use test_r::test;
 
 use crate::services::golem_config::GolemConfig;
-use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, dated_entry, idx};
+use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry, idx};
 use crate::storage::keyvalue::KeyValueStorageError;
 use crate::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
@@ -29,9 +29,9 @@ use golem_common::model::oplog::payload::OplogPayload;
 use golem_common::model::retry_policy::RetryPolicyState;
 use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload, Timestamp};
 
-/// The services of the error history walks over an oplog behind the retention layer.
 struct Retained {
     oplog: RetainedOplog,
+    status: AgentStatusRecord,
     config: Arc<GolemConfig>,
 }
 
@@ -53,11 +53,24 @@ impl Retained {
     }
 
     async fn with_oplog(oplog: RetainedOplog, entries: Vec<OplogEntry>) -> Self {
+        let status = crate::worker::status::update_status_with_new_entries(
+            AgentMode::Durable,
+            Default::default(),
+            std::iter::once(oplog.create_entry())
+                .chain(entries.iter().cloned())
+                .enumerate()
+                .map(|(i, e)| (idx(i as u64 + 1), e))
+                .collect(),
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap();
         oplog
             .add(std::iter::once(oplog.create_entry()).chain(entries))
             .await;
         Self {
             oplog,
+            status,
             config: Arc::new(GolemConfig::default()),
         }
     }
@@ -128,12 +141,44 @@ fn started() -> OplogEntry {
     }
 }
 
-/// The last error walks back to the retained start and reads no entry below it. When a
-/// failed agent has no error and no invocation boundary at or after the start, its error is
-/// below the start, and the last error is the expired error with the start. When the start is
-/// at index 1, the walk reads the whole oplog and finds the error.
 #[test]
-async fn the_last_error_walk_stops_at_the_retained_start() {
+async fn retries_keep_the_first_diagnostics_and_the_latest_error_across_a_checkpoint() {
+    let retained = Retained::new(vec![started(), stderr("first"), error(4, 2)]).await;
+    let bytes = golem_common::serialization::serialize(&retained.status).unwrap();
+    let mut latest = error(6, 2);
+    if let OplogEntry::Error { error, .. } = &mut latest {
+        *error = AgentError::Unknown("latest".into());
+    }
+    let suffix = [(idx(5), stderr("later")), (idx(6), latest)];
+    retained
+        .oplog
+        .add(suffix.iter().map(|(_, entry)| entry.clone()))
+        .await;
+    let mut status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        golem_common::serialization::decode(&bytes).unwrap(),
+        suffix.into(),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    status.status = AgentStatus::Failed;
+    let last = last_error(
+        &retained,
+        &retained.oplog.owned_agent_id,
+        AgentMode::Durable,
+        &status,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(last.stderr, "first");
+    assert_eq!(last.error, AgentError::Unknown("latest".into()));
+    assert_eq!(last.retry_from, idx(2));
+}
+
+#[test]
+async fn the_folded_last_error_expires_at_the_retained_start() {
     let retained = Retained::new(vec![
         OplogEntry::Error {
             timestamp: Timestamp::from(2),
@@ -153,7 +198,7 @@ async fn the_last_error_walk_stops_at_the_retained_start() {
     .await;
     let status = AgentStatusRecord {
         status: AgentStatus::Failed,
-        ..Default::default()
+        ..retained.status.clone()
     };
     let last = || {
         last_error(
@@ -180,8 +225,6 @@ async fn the_last_error_walk_stops_at_the_retained_start() {
     );
 }
 
-/// A walk that ends at an invocation boundary at or after the start gives no last error, also
-/// when the start is above 1: the error of the agent is not in the current invocation.
 #[test]
 async fn a_boundary_after_the_retained_start_gives_no_last_error() {
     let retained =
@@ -189,7 +232,7 @@ async fn a_boundary_after_the_retained_start_gives_no_last_error() {
     retained.oplog.advance(3).await;
     let failed = AgentStatusRecord {
         status: AgentStatus::Failed,
-        ..Default::default()
+        ..retained.status.clone()
     };
     assert_eq!(
         last_error(
@@ -205,8 +248,6 @@ async fn a_boundary_after_the_retained_start_gives_no_last_error() {
     );
 }
 
-/// An agent that is not failed or retrying, but has a retry state, gives no expired error
-/// when the walk reaches the start: it has no error to report.
 #[test]
 async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
     let retained = Retained::new(vec![error(2, 1), dated_entry(3), dated_entry(4)]).await;
@@ -216,7 +257,7 @@ async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
         current_retry_state: [(idx(2), RetryPolicyState::Counter(1))]
             .into_iter()
             .collect(),
-        ..Default::default()
+        ..retained.status.clone()
     };
     assert_eq!(
         last_error(
@@ -232,10 +273,8 @@ async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
     );
 }
 
-/// The stderr walk collects the logs of the last invocation back to the retained start. The
-/// logs below the start are not read.
 #[test]
-async fn the_stderr_walk_stops_at_the_retained_start() {
+async fn diagnostics_exclude_attempts_that_started_below_the_retained_start() {
     let retained = Retained::new(vec![
         stderr("old"),
         started(),
@@ -249,7 +288,7 @@ async fn the_stderr_walk_stops_at_the_retained_start() {
             &retained,
             &retained.oplog.owned_agent_id,
             AgentMode::Durable,
-            idx(6),
+            &retained.status.history.stderr.logs,
         )
     };
     assert_eq!(logs().await, "newtail");
@@ -257,14 +296,12 @@ async fn the_stderr_walk_stops_at_the_retained_start() {
     assert_eq!(logs().await, "tail");
 }
 
-/// When the retention of the oplog does not read, the last error is the read failure: the walk
-/// does not guess a start, because the oplog can drop index 1.
 #[test]
 async fn a_retention_that_does_not_read_is_the_last_error() {
     let (retained, faults) = Retained::with_faults(vec![error(2, 1)]).await;
     let status = AgentStatusRecord {
         status: AgentStatus::Failed,
-        ..Default::default()
+        ..retained.status.clone()
     };
     faults.fail("read_retention", 1, unavailable());
 
@@ -285,8 +322,6 @@ async fn a_retention_that_does_not_read_is_the_last_error() {
     );
 }
 
-/// When the retention of the oplog does not read, the stderr walk reads no entry and gives no
-/// stderr.
 #[test]
 async fn a_retention_that_does_not_read_gives_no_stderr() {
     let (retained, faults) = Retained::with_faults(vec![started(), stderr("tail")]).await;
@@ -297,27 +332,17 @@ async fn a_retention_that_does_not_read_gives_no_stderr() {
             &retained,
             &retained.oplog.owned_agent_id,
             AgentMode::Durable,
-            idx(3),
+            &retained.status.history.stderr.logs,
         )
         .await,
         ""
     );
 }
 
-/// The stderr walk keeps the stderr of the windows that it read when a later window does not
-/// read.
 #[test]
-async fn a_window_that_does_not_read_keeps_the_stderr_of_the_later_windows() {
-    let last = BACKWARD_OPLOG_SCAN_WINDOW + 2;
-    let (retained, faults) = Retained::with_faults(
-        (2..=last - 2)
-            .map(dated_entry)
-            .chain([started(), stderr("tail")])
-            .collect(),
-    )
-    .await;
-    // The walk reads the record for its retention and once for each window read, so the
-    // third read is the read of the second window.
+async fn an_unreadable_log_keeps_the_later_diagnostics() {
+    let (retained, faults) =
+        Retained::with_faults(vec![started(), stderr("older"), stderr("tail")]).await;
     faults.fail_after("read_retention", 2, 1, unavailable());
     let reads_before = faults.calls("read_retention");
 
@@ -326,44 +351,10 @@ async fn a_window_that_does_not_read_keeps_the_stderr_of_the_later_windows() {
             &retained,
             &retained.oplog.owned_agent_id,
             AgentMode::Durable,
-            idx(last),
+            &retained.status.history.stderr.logs,
         )
         .await,
         "tail"
     );
     assert_eq!(faults.calls("read_retention") - reads_before, 3);
-}
-
-fn window(start: u64, count: u64) -> Option<OplogReadBatch> {
-    Some(OplogReadBatch {
-        start: idx(start),
-        count,
-    })
-}
-
-#[test]
-fn a_backward_scan_window_ends_at_the_retained_start() {
-    assert_eq!(
-        backward_scan_window(OplogRetention::FULL, idx(10_000)),
-        window(
-            10_000 - BACKWARD_OPLOG_SCAN_WINDOW + 1,
-            BACKWARD_OPLOG_SCAN_WINDOW
-        )
-    );
-    assert_eq!(
-        backward_scan_window(OplogRetention::FULL, idx(BACKWARD_OPLOG_SCAN_WINDOW)),
-        window(1, BACKWARD_OPLOG_SCAN_WINDOW)
-    );
-    assert_eq!(
-        backward_scan_window(OplogRetention::FULL, idx(10)),
-        window(1, 10)
-    );
-    assert_eq!(backward_scan_window(at(4), idx(10)), window(4, 7));
-    assert_eq!(backward_scan_window(at(10), idx(10)), window(10, 1));
-    assert_eq!(backward_scan_window(at(11), idx(10)), None);
-    assert_eq!(backward_scan_window(at(4), idx(3)), None);
-    assert_eq!(
-        backward_scan_window(OplogRetention::FULL, OplogIndex::NONE),
-        None
-    );
 }
