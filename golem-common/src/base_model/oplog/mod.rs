@@ -19,8 +19,6 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
-#[cfg(feature = "full")]
-use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -34,6 +32,8 @@ use crate::base_model::webhook::{PendingInvocationRemovalReason, WebhookKind, We
 use crate::base_model::{
     AgentFingerprint, AgentId, InvocationId, OplogIndex, Timestamp, TransactionId,
 };
+#[cfg(feature = "full")]
+use crate::base_model::{InvocationAncestors, InvocationCreationRecord};
 use crate::model::account::AccountId;
 #[cfg(feature = "full")]
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
@@ -137,6 +137,7 @@ oplog_entry! {
             durable_function_type: DurableFunctionType,
             span_started: Option<Box<SpanStarted>>,
             denial: Option<String>,
+            creation_record: Option<Box<InvocationCreationRecord>>,
         }
         public {
             parent_start_index: Option<OplogIndex>,
@@ -387,6 +388,7 @@ oplog_entry! {
             invocation_context: Vec<SpanData>,
             ancestors: Box<InvocationAncestors>,
             caller_waits: bool,
+            creation_record: Option<Box<InvocationCreationRecord>>,
         }
         public {
             invocation: PublicAgentInvocation,

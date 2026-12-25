@@ -1008,6 +1008,7 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
         vec![],
         Default::default(),
         true,
+        None,
     );
     for round in 0..3 {
         let producer = DurableStreamStore::load(

@@ -22,6 +22,7 @@ use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::workerctx::ReplayAdmissionStage;
 use futures::future::BoxFuture;
 use golem_common::SafeDisplay;
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::card::PermissionTarget;
 use golem_common::model::entity::{AgentEntity, OwnerRuntime};
 use golem_common::model::oplog::DurableInvocationId;
@@ -415,8 +416,19 @@ pub struct AccessClaimOptions {
     /// The denial a live call records in its `Start` (see [`OplogEntry::Start`]). A call that
     /// claims a recorded `Start` ignores it and uses the recorded denial.
     pub(crate) denial: Option<String>,
+    /// Supplies the creation record that a live tool invocation records in its `Start`. A call
+    /// that claims a recorded `Start` never runs it.
+    pub(crate) creation_record: Option<CreationRecordSource>,
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
+
+/// Gives the creation record of a tool invocation from its `Start` index, inside the serialized
+/// oplog step that appends the `Start`.
+pub(crate) type CreationRecordSource = Box<
+    dyn FnOnce(OplogIndex) -> Result<Option<InvocationCreationRecord>, WorkerExecutorError>
+        + Send
+        + Sync,
+>;
 
 /// The permission targets of a call. A denial in place of the targets is recorded as it is.
 pub(crate) enum PermissionTargets {

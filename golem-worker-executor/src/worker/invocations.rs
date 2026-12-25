@@ -16,6 +16,7 @@
 //! oplog. Nothing here is stored besides the per-invocation entries that the status fold keeps.
 
 use crate::worker::*;
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{
@@ -76,6 +77,8 @@ pub struct InvocationListEntry {
     /// Whether a recorded cancel request is in effect: from the request until the invocation
     /// and its background work end. A request is a flag, never a state.
     pub cancel_requested: bool,
+    /// The creation record of the acceptance, when it has one. Only its supplier decodes it.
+    pub creation_record: Option<InvocationCreationRecord>,
 }
 
 impl InvocationListEntry {
@@ -103,6 +106,7 @@ impl InvocationListEntry {
             accepted_at: position.accepted_at.map(Timestamp::rounded),
             changed_at: position.changed_at.rounded(),
             cancel_requested: false,
+            creation_record: position.creation_record,
         }
     }
 
@@ -122,6 +126,7 @@ impl InvocationListEntry {
             changed_at: pending.timestamp.rounded(),
             last_change: pending.oplog_index,
             cancel_requested: false,
+            creation_record: pending.creation_record.clone(),
         }
     }
 
@@ -152,6 +157,7 @@ impl InvocationListEntry {
             changed_at: last_change_at.rounded(),
             last_change: *last_change,
             cancel_requested: false,
+            creation_record: running.request().creation_record.clone(),
         })
     }
 }

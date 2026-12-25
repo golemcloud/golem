@@ -24,6 +24,7 @@ pub mod checkpoint_server;
 pub mod component_service;
 pub mod component_service_outage;
 pub mod component_writer;
+pub mod creation_records;
 pub mod dsl_impl;
 pub mod emulated_registry_service;
 pub mod emulated_worker_service;
@@ -79,6 +80,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
 use golem_common::model::application::ApplicationId;
@@ -221,7 +223,7 @@ use golem_worker_executor::worker::{
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
     CallCountManagement, EntityCallIdentity, EntityInvocationBodyHook, EntityInvocationManagement,
-    ExternalOperations, FuelManagement, InvocationContextManagement, InvocationHooks,
+    ExternalOperations, FuelManagement, GuestCallEnd, InvocationContextManagement, InvocationHooks,
     InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance,
     ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
@@ -3601,6 +3603,9 @@ pub struct TestExecutorOverrides {
     /// The worker service that the executor calls; see
     /// [`TestExecutorOverrides::with_worker_service`].
     pub worker_service: Option<EmulatedWorkerService>,
+    /// The owner of the creation records of accepted invocations; see
+    /// [`TestExecutorOverrides::with_creation_records`]. When `None`, no invocation has one.
+    pub creation_records: Option<Arc<creation_records::CreationRecordSupplier>>,
 }
 
 impl TestExecutorOverrides {
@@ -4311,7 +4316,10 @@ async fn start_executor_with_config(
     // between the bootstrap (via `create_additional_deps`) and the
     // `TestWorkerExecutor` returned to the test (so tests can observe and
     // mutate per-worker test-only state, e.g. eviction).
-    let additional_test_deps = AdditionalTestDeps::new();
+    let additional_test_deps = AdditionalTestDeps {
+        creation_records: overrides.creation_records.clone(),
+        ..AdditionalTestDeps::new()
+    };
     let services = Arc::new(Mutex::new(None));
     let worker_service = overrides.worker_service.clone();
 
@@ -5298,6 +5306,16 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         .await
     }
 
+    fn on_invocation_accepted<T: HasAll<TestWorkerCtx> + Send + Sync>(
+        this: &T,
+        acceptance: &golem_worker_executor::worker::InvocationAcceptance<'_>,
+    ) -> Result<Option<InvocationCreationRecord>, WorkerExecutorError> {
+        Ok(this
+            .extra_deps()
+            .creation_records
+            .map(|supplier| supplier.supply(acceptance)))
+    }
+
     async fn prepare_instance(
         agent_id: &AgentId,
         store: &mut golem_worker_executor::worker::instance::PrimaryRuntime<TestWorkerCtx>,
@@ -5412,8 +5430,8 @@ impl InvocationHooks for TestWorkerCtx {
             .await
     }
 
-    async fn on_agent_invocation_finished(&mut self) {
-        self.durable_ctx.on_agent_invocation_finished().await
+    async fn on_agent_invocation_finished(&mut self, end: GuestCallEnd) {
+        self.durable_ctx.on_agent_invocation_finished(end).await
     }
 
     async fn on_invocation_failure(
@@ -8662,6 +8680,7 @@ type InvocationFailureReturnGates = HashMap<
 
 #[derive(Clone)]
 pub struct AdditionalTestDeps {
+    creation_records: Option<Arc<creation_records::CreationRecordSupplier>>,
     primary_context_probes: Arc<std::sync::Mutex<HashMap<AgentId, PrimaryContextProbe>>>,
     invocation_failure_return_gates: Arc<std::sync::Mutex<InvocationFailureReturnGates>>,
     instance_preparation_probes: Arc<
@@ -8777,6 +8796,7 @@ impl AdditionalTestDeps {
         let oplog_failures = Arc::new(scc::HashMap::new());
         let rdbms_tx_failures = Arc::new(scc::HashMap::new());
         Self {
+            creation_records: None,
             primary_context_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             invocation_failure_return_gates: Arc::default(),
             instance_preparation_probes: Arc::default(),

@@ -422,6 +422,7 @@ fn invocation_results_config_constructs_configured_membership() {
                 operation: None,
                 accepted_at: None,
                 changed_at: golem_common::model::Timestamp::from(0),
+                creation_record: None,
             },
         );
     }

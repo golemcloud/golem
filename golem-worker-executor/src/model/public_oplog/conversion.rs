@@ -423,6 +423,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 durable_function_type,
                 span_started,
                 denial,
+                creation_record: _,
             } => {
                 let request_value = match request {
                     Some(request_payload) => Some(
@@ -770,6 +771,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 invocation_context,
                 ancestors,
                 caller_waits: _,
+                creation_record: _,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)

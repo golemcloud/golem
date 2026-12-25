@@ -34,6 +34,7 @@ use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::entity::{AgentEntity, EntityInvocationId, OwnedAgentEntityId};
 use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
 };
@@ -48,6 +49,7 @@ use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::creation_records::CreationRecordSupplier;
 use std::sync::Mutex;
 use test_r::{test, timeout};
 
@@ -605,6 +607,103 @@ async fn a_chain_keeps_the_original_caller(
     );
     for (name, recorded) in recorded {
         assert_eq!(recorded, agent_caller, "{name}");
+    }
+    Ok(())
+}
+
+/// The `Start` of a tool invocation stores the record that the acceptance supplied. The agent
+/// finds it by the ID of the tool invocation, also after a restart, whose replay runs the tool's
+/// body again without a second acceptance.
+#[test]
+#[timeout("3m")]
+async fn a_tool_invocation_keeps_the_creation_record_of_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+    let agent = harness.agent("record-a");
+    let before = harness.run_mode("record-a", &user, "caller").await?;
+
+    let accepted = supplier.tool_invocations();
+    let [(invocation, record)] = &accepted[..] else {
+        panic!("the agent runs one tool invocation: {accepted:?}");
+    };
+    assert_eq!(invocation.owner_id(), &agent);
+    let starts = harness
+        .executor
+        .stored_oplog(&agent.agent_id)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::Start {
+                creation_record, ..
+            } => creation_record.map(|record| *record),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(&starts, std::slice::from_ref(record));
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, invocation)
+            .await?
+            .as_ref(),
+        Some(record)
+    );
+    let other_tool = EntityInvocationId::new(
+        OwnedAgentEntityId {
+            owner: agent.clone(),
+            entity: AgentEntity::Tool(
+                ToolName::try_from("another-tool").map_err(anyhow::Error::msg)?,
+            ),
+        },
+        invocation.start_index(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, &other_tool)
+            .await?,
+        None,
+        "the Start belongs to another tool"
+    );
+
+    let harness = ChainHarness {
+        executor: harness.executor.restart(Teardown::Drop).await?,
+        ..harness
+    };
+    let after = harness.run_mode("record-a", &user, "caller").await?;
+    assert_eq!(after, before);
+    let accepted = supplier.tool_invocations();
+    assert_eq!(
+        accepted.len(),
+        2,
+        "only the tool invocation after the restart is a new acceptance: {accepted:?}"
+    );
+    for (invocation, record) in &accepted {
+        assert_eq!(
+            harness
+                .executor
+                .tool_creation_record(&agent, invocation)
+                .await?
+                .as_ref(),
+            Some(record)
+        );
     }
     Ok(())
 }

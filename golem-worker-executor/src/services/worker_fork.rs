@@ -1970,6 +1970,7 @@ mod tests {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -2151,6 +2152,7 @@ mod tests {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         };
         let entries = [
             automatic_admission(3),
@@ -2245,6 +2247,7 @@ mod tests {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         };
         assert!(matches!(
             ForkUpdates::update_entry(stored, Some(revision(4))),

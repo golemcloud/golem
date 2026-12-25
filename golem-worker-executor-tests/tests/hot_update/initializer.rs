@@ -808,6 +808,7 @@ async fn diverge_at_first_initializer_call(
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
         )
         .await?;

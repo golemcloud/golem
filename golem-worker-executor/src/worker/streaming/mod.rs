@@ -17,6 +17,7 @@ use golem_common::model::durable_stream::{AttachmentId, StreamInvocationId};
 use golem_common::serialization::DecodeError;
 use std::ops::ControlFlow;
 
+use super::acceptance::accept_pending_invocation;
 use super::ingress::EnqueueInvocationOutcome;
 use super::state_actor::{InvocationAdmission, StoredAppend};
 
@@ -486,11 +487,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// The acceptance entry of `invocation`. It runs the acceptance hook, so the caller has
+    /// decided under the lifecycle lock that the invocation is new, and writes the entry next.
     pub(in crate::worker) async fn pending_streaming_invocation_entry(
         &self,
         invocation: AgentInvocation,
     ) -> Result<OplogEntry, WorkerExecutorError> {
         self.accept_ephemeral_invocation(&invocation)?;
+        let caller = invocation.caller().cloned();
         let (idempotency_key, invocation_payload, invocation_context, ancestors) =
             invocation.into_parts();
         let invocation_context = invocation_context
@@ -505,7 +509,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 ))
             })?;
         let invocation_context_spans = invocation_context.to_oplog_data();
-        Ok(OplogEntry::pending_agent_invocation(
+        let mut entry = OplogEntry::pending_agent_invocation(
             None,
             idempotency_key,
             Box::new(operation),
@@ -515,7 +519,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_context_spans,
             Box::new(ancestors),
             true,
-        ))
+            None,
+        );
+        accept_pending_invocation(
+            &self.deps,
+            &self.owned_agent_id,
+            self.initial_worker_metadata.fingerprint,
+            caller.as_ref(),
+            &mut entry,
+        )?;
+        Ok(entry)
     }
     /// Accepts a durable streaming invocation with metering and attempt reporting.
     pub async fn accept_durable_streaming_invocation(

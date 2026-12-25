@@ -49,6 +49,7 @@ use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
 use fields::calculate_rpc_waiters;
 use fields::calculate_source_card_transfers;
+use fields::calculate_tool_creation_records;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
@@ -396,6 +397,11 @@ fn update_status_with_precomputed_regions(
         deleted_regions,
         &new_entries,
     )?;
+    let tool_creation_records = calculate_tool_creation_records(
+        last_known.tool_creation_records,
+        deleted_regions,
+        &new_entries,
+    );
     let resolved_names = resolved_names::calculate_resolved_names(
         last_known.resolved_names,
         &unreplayed,
@@ -572,6 +578,7 @@ fn update_status_with_precomputed_regions(
         source_card_transfers,
         secret_stand_ins,
         entity_replay_progress,
+        tool_creation_records,
         resolved_names,
         durable_stream_sessions,
         awaited_rpc,

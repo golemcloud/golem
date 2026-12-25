@@ -46,6 +46,7 @@ use crate::services::{HasAll, HasOplog, HasWorker, worker_enumeration};
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker, WorkerDeletionHook};
 use async_trait::async_trait;
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
 use golem_common::model::InterruptKind;
@@ -538,6 +539,17 @@ pub trait StatusManagement {
     fn set_running(&self);
 }
 
+/// Whether the end of an invocation's guest call is the invocation's final outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestCallEnd {
+    /// The call ended with the invocation's result.
+    FinalOutcome,
+    /// The invocation has no outcome yet: the call did not start, was suspended, interrupted or
+    /// stopped with its Store, or trapped. [`InvocationHooks::on_invocation_failure`] decides
+    /// whether a trap is the outcome or is retried.
+    Undecided,
+}
+
 /// The invocation hooks interface of a worker context has some functions called around
 /// worker invocation. These hooks can be used observe the beginning and the end (either
 /// successful or failed) of invocations.
@@ -552,8 +564,11 @@ pub trait InvocationHooks {
         input: Option<&SchemaValue>,
     ) -> impl Future<Output = Result<bool, WorkerExecutorError>> + Send;
 
-    /// Clears invocation-scoped runtime state after the guest call returns or traps.
-    fn on_agent_invocation_finished(&mut self) -> impl Future<Output = ()> + Send;
+    /// Clears invocation-scoped runtime state after the guest call of the loop's invocation ended.
+    fn on_agent_invocation_finished(
+        &mut self,
+        end: GuestCallEnd,
+    ) -> impl Future<Output = ()> + Send;
 
     /// Called when a worker invocation fails.
     fn on_invocation_failure(
@@ -659,6 +674,18 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
         agent_mode: AgentMode,
         latest_worker_status: &AgentStatusRecord,
     ) -> impl Future<Output = Result<Option<LastError>, crate::services::oplog::UnreadableOplog>> + Send;
+
+    /// Supplies the creation record of a new invocation, which its acceptance entry stores.
+    ///
+    /// Called once per accepted invocation, right before the durable write that accepts it. A
+    /// retry that finds the invocation already accepted does not reach it. An error refuses the
+    /// invocation. The call runs in the writer of the agent's oplog, so it must not block.
+    fn on_invocation_accepted<T: HasAll<Ctx> + Send + Sync>(
+        _this: &T,
+        _acceptance: &crate::worker::InvocationAcceptance<'_>,
+    ) -> Result<Option<InvocationCreationRecord>, WorkerExecutorError> {
+        Ok(None)
+    }
 
     /// Prepares a primary runtime after it has been created, but before it can be invoked.
     /// This can be used to restore the previous state of the worker, but by general it can be no-op.

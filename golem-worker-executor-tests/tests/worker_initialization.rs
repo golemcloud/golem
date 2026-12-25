@@ -3227,6 +3227,7 @@ async fn prepare_session(
                 invocation_context.clone(),
                 Default::default(),
                 true,
+                None,
             ))
             .await?,
         pending_index
@@ -3335,6 +3336,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
             invocation_context.clone(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();

@@ -253,6 +253,7 @@ pub(crate) async fn write_guest_result(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             Box::new(move |start_index| OplogEntry::End {
                 timestamp: now,

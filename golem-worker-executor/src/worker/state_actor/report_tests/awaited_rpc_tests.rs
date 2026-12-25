@@ -258,6 +258,7 @@ impl Fixture {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();
@@ -493,11 +494,13 @@ impl Fixture {
             context.to_oplog_data(),
             Box::default(),
             true,
+            None,
         );
         let status = self.actor.repaired_status().await.unwrap();
         self.actor
             .append_invocation_if_version(
                 entry,
+                None,
                 Some(admission),
                 None,
                 self.binding.invocation_id(),
@@ -1474,6 +1477,7 @@ async fn awaited_rpc_ephemeral_withdrawal_includes_the_unstarted_constructor() {
                 context.to_oplog_data(),
                 Box::default(),
                 true,
+                None,
             ))
             .await
             .unwrap();

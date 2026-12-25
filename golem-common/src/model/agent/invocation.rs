@@ -1354,6 +1354,8 @@ pub struct PendingInvocationRef {
     pub ancestors_here: std::collections::BTreeSet<crate::base_model::AncestorInvocation>,
     /// Whether the caller that appended the entry waits for its result. A trigger does not.
     pub caller_waits: bool,
+    /// The creation record of the entry, when it has one.
+    pub creation_record: Option<crate::base_model::InvocationCreationRecord>,
 }
 
 impl PendingInvocationRef {

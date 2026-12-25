@@ -1706,14 +1706,20 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         )
         .await?;
     // Queued behind the drain, so it runs after the drain ended.
-    executor
-        .invoke_and_await_agent(
+    let after_return = executor
+        .invoke_and_await_typed::<Vec<Option<SchemaCardId>>>(
             &component,
             &target,
             "lent_scope_observations_after_return",
             data_value!(),
         )
         .await?;
+    assert_eq!(
+        after_return,
+        vec![None],
+        "a crash after the final outcome must not give the lent scope card back to the \
+         background work"
+    );
 
     let target_oplog = executor
         .get_oplog(&target_worker, OplogIndex::INITIAL)
@@ -7492,6 +7498,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
@@ -7655,6 +7662,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
@@ -7816,6 +7824,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             150 => OplogEntry::StreamSession {
                 timestamp,
@@ -8623,6 +8632,7 @@ impl ForgedRpcEnd {
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 }
             } else if index == Self::SESSION.as_u64() {
                 let value = golem_common::schema::streaming::encode_recursive_stream_value(

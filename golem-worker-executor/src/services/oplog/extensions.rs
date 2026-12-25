@@ -318,6 +318,7 @@ pub trait OplogOps: Oplog {
             durable_function_type: function_type,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
         let (start_idx, end_idx) = self
             .add_pair(

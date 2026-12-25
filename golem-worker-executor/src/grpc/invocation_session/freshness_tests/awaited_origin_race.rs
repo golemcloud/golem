@@ -350,6 +350,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();
@@ -448,6 +449,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 context.to_oplog_data(),
                 Box::default(),
                 true,
+                None,
             ))
             .await
             .unwrap();

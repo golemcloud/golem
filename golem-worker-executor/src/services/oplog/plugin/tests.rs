@@ -1514,6 +1514,7 @@ async fn reserved_start_forwarded_in_initiation_order_and_reaches_plugin() {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     };
 
@@ -2292,6 +2293,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();

@@ -368,6 +368,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     };
     let ready = PendingInvocationRef {
         not_before: None,
@@ -431,6 +432,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     };
     let mut queue = ResidentQueue::default();
     queue.push_snapshot_front();

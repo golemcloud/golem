@@ -1774,6 +1774,7 @@ async fn a_used_webhook_whose_delivery_start_was_reverted_keeps_its_refusal_afte
         Vec::new(),
         Box::default(),
         false,
+        None,
     ))
     .await?;
     let started_at = commit(OplogEntry::AgentInvocationStarted {

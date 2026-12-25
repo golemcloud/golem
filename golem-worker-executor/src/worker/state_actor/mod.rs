@@ -49,6 +49,7 @@
 //! (`last_known_status`, an `ArcSwap`) and its `detached` flag; every other component reads them
 //! lock-free.
 
+use super::acceptance::accept_pending_invocation;
 use super::lifecycle::UpdateRefusal;
 use super::owner_wallet::{CardEventBoundary, OwnerWallet, WalletCommit, WalletPublicationFailure};
 use super::snapshot_selection::{kept_rejections, persisted_rejections};
@@ -79,6 +80,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, FinishedTarget, WebhookState};
+use golem_common::model::caller::Caller;
 use golem_common::model::oplog::{
     AwaitedRpcBinding, AwaitedRpcRecord, DroppedRpcCancelDisposition, DurableStreamEventSummary,
     FilesystemSnapshotName, OplogEntry, OplogIndex,
@@ -520,6 +522,8 @@ enum StatusJob {
     },
     AppendInvocationIfVersion {
         entry: Box<OplogEntry>,
+        /// Who started the invocation, for the acceptance hook.
+        caller: Option<Box<Caller>>,
         admission: Option<Arc<InvocationAdmission>>,
         attachment: Option<Box<golem_common::model::durable_stream::StreamSessionAttachedRecord>>,
         idempotency_key: InvocationId,
@@ -1268,7 +1272,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         let _ = done.send(result);
                     }
                     StatusJob::AppendInvocationIfVersion {
-                        entry,
+                        mut entry,
+                        caller,
                         admission,
                         attachment,
                         idempotency_key,
@@ -1312,6 +1317,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     append_admission.check(&status, &state.owned_agent_id.agent_id)?;
                                 }
                                 drop(status);
+                                accept_pending_invocation(
+                                    &state.deps,
+                                    &state.owned_agent_id,
+                                    state.fingerprint,
+                                    caller.as_deref(),
+                                    &mut entry,
+                                )?;
                                 let appended = if let Some(mut attachment) = attachment {
                                     state.oplog.add_pair(*entry, Box::new(move |index| {
                                         attachment.pending_invocation_oplog_index = index;
@@ -1841,6 +1853,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     pub(super) async fn append_invocation_if_version(
         &self,
         entry: OplogEntry,
+        caller: Option<Caller>,
         admission: Option<Arc<InvocationAdmission>>,
         attachment: Option<golem_common::model::durable_stream::StreamSessionAttachedRecord>,
         idempotency_key: InvocationId,
@@ -1852,6 +1865,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         self.commit
             .run_status_job(|done| StatusJob::AppendInvocationIfVersion {
                 entry: Box::new(entry),
+                caller: caller.map(Box::new),
                 admission,
                 attachment: attachment.map(Box::new),
                 idempotency_key,
@@ -3395,6 +3409,7 @@ mod tests {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -3737,6 +3752,7 @@ mod tests {
             operation: None,
             accepted_at: None,
             changed_at: golem_common::model::Timestamp::from(0),
+            creation_record: None,
         }
     }
 
@@ -3762,6 +3778,7 @@ mod tests {
                 index: OplogIndex::INITIAL,
                 accepted_at: golem_common::model::Timestamp::from(0),
                 operation: None,
+                creation_record: None,
             },
             golem_common::model::Timestamp::from(0),
         );

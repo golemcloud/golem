@@ -1072,8 +1072,7 @@ pub(super) mod tests {
                 request: Some(OplogPayload::Inline(Box::new(golem_common::model::oplog::HostRequestNoInput {}.into()))),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
-                denial: None,
-            }).await.unwrap();
+                denial: None, creation_record: None, }).await.unwrap();
             let close = finished();
             let terminal = if terminal_kind == "cancelled" {
                 OplogEntry::Cancelled {
@@ -1210,6 +1209,7 @@ pub(super) mod tests {
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();
