@@ -4521,7 +4521,6 @@ dependencies = [
  "crc32fast",
  "desert_rust",
  "fd-lock",
- "figment",
  "futures",
  "golem-api-grpc",
  "golem-async-trait",
