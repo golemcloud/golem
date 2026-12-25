@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 mod network;
-pub use network::{Discovery, Limits, discover};
+pub use network::{Discovery, Limits, discover, discover_server};
 
 #[derive(Deserialize)]
 pub struct ProtectedResourceMetadata {
@@ -133,29 +133,16 @@ impl AuthorizationServer {
         &self.metadata.token_endpoint
     }
 
+    /// Consent needs the callback URL; a refresh does not.
     pub fn client(
         &self,
         client_id: &str,
         client_secret: Option<&str>,
-        callback: &str,
+        callback: Option<&str>,
         resource: &str,
     ) -> Result<OAuthClient, TransportError> {
         https_url(resource)?;
-        let callback_url = Url::parse(callback).map_err(|_| invalid("invalid OAuth callback"))?;
-        if callback.bytes().any(|b| b.is_ascii_control())
-            || callback.trim() != callback
-            || !(callback_url.scheme() == "https"
-                || (callback_url.scheme() == "http"
-                    && matches!(
-                        callback_url.host_str(),
-                        Some("localhost" | "127.0.0.1" | "[::1]")
-                    )))
-            || callback_url.fragment().is_some()
-            || !callback_url.username().is_empty()
-            || callback_url.password().is_some()
-        {
-            return Err(invalid("OAuth callback requires HTTPS or loopback HTTP"));
-        }
+        let callback = callback.map(callback_url).transpose()?;
         let methods = self
             .metadata
             .token_endpoint_auth_methods_supported
@@ -180,8 +167,10 @@ impl AuthorizationServer {
                 TokenUrl::new(self.metadata.token_endpoint.clone())
                     .map_err(|_| invalid("invalid token endpoint"))?,
             )
-            .set_redirect_uri(RedirectUrl::from_url(callback_url))
             .set_auth_type(auth);
+        if let Some(callback) = callback {
+            client = client.set_redirect_uri(RedirectUrl::from_url(callback));
+        }
         if let Some(secret) = client_secret {
             client = client.set_client_secret(ClientSecret::new(secret.to_owned()));
         }
@@ -310,6 +299,23 @@ pub fn authorization_metadata_urls(issuer: &str) -> Result<Vec<Url>, TransportEr
         result.push(base);
     }
     Ok(result)
+}
+
+/// Validates the URL that receives the code of a consent.
+pub fn callback_url(callback: &str) -> Result<Url, TransportError> {
+    let url = Url::parse(callback).map_err(|_| invalid("invalid OAuth callback"))?;
+    if callback.bytes().any(|b| b.is_ascii_control())
+        || callback.trim() != callback
+        || !(url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid("OAuth callback requires HTTPS or loopback HTTP"));
+    }
+    Ok(url)
 }
 
 /// Validate resources and provider URLs before any OAuth network request.

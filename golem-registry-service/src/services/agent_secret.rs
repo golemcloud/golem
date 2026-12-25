@@ -82,6 +82,7 @@ pub enum AgentSecretError {
 /// The environment of a secret, as today's card check and the decision request name it.
 #[derive(Clone, Debug)]
 struct SecretOwner {
+    account_id: AccountId,
     pattern: EnvironmentOwnerPattern,
     target: Target,
 }
@@ -89,6 +90,7 @@ struct SecretOwner {
 impl SecretOwner {
     fn of_environment(environment: &Environment) -> Self {
         Self {
+            account_id: environment.owner_account_id,
             pattern: EnvironmentOwnerPattern::Environment {
                 account: environment.owner_account_email.clone(),
                 application: environment.application_name.clone(),
@@ -104,6 +106,7 @@ impl SecretOwner {
 
     fn of_record(agent_secret: &AgentSecretAuthExtRevisionRecord) -> Self {
         Self {
+            account_id: AccountId(agent_secret.owner_account_id),
             pattern: EnvironmentOwnerPattern::Environment {
                 account: AccountEmail::new(agent_secret.owner_account_email.clone()),
                 application: ApplicationName(agent_secret.application_name.clone()),
@@ -587,15 +590,7 @@ impl AgentSecretService {
         destinations: Option<Vec<SecretDestination>>,
         auth: &AuthCtx,
     ) -> Result<AgentSecret, AgentSecretError> {
-        let (mut agent_secret, owner) = self.get_with_environment(agent_secret_id, auth).await?;
-
-        self.authorize_secret(
-            auth,
-            &owner,
-            &agent_secret.path,
-            EnvironmentAgentSecretVerb::Update,
-        )
-        .await?;
+        let (mut agent_secret, _) = self.get_for_update(agent_secret_id, auth).await?;
 
         if update.current_revision != agent_secret.revision {
             return Err(AgentSecretError::ConcurrentModification);
@@ -867,6 +862,23 @@ impl AgentSecretService {
             .map(TryInto::try_into)
             .transpose()
             .map_err(Into::into)
+    }
+
+    /// Reads a secret that the caller may update, with the account that owns its environment.
+    pub(crate) async fn get_for_update(
+        &self,
+        agent_secret_id: AgentSecretId,
+        auth: &AuthCtx,
+    ) -> Result<(AgentSecret, AccountId), AgentSecretError> {
+        let (agent_secret, owner) = self.get_with_environment(agent_secret_id, auth).await?;
+        self.authorize_secret(
+            auth,
+            &owner,
+            &agent_secret.path,
+            EnvironmentAgentSecretVerb::Update,
+        )
+        .await?;
+        Ok((agent_secret, owner.account_id))
     }
 
     async fn get_with_environment(

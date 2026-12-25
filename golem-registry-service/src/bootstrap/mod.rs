@@ -89,6 +89,7 @@ use crate::services::mcp_deployment::McpDeploymentService;
 use crate::services::mcp_import::McpImportResolver;
 use crate::services::mcp_oauth::McpOAuthService;
 use crate::services::native_tool_catalog::{NativeToolCatalog, compiled_native_tools};
+use crate::services::oauth_secret::OAuthSecretService;
 use crate::services::permission_share::PermissionShareService;
 use crate::services::plan::PlanService;
 use crate::services::plugin_registration::PluginRegistrationService;
@@ -160,6 +161,7 @@ pub struct Services {
     pub audit_sink: Arc<dyn AuditSink>,
     pub mcp_deployment_service: Arc<McpDeploymentService>,
     pub mcp_oauth_service: Arc<McpOAuthService>,
+    pub oauth_secret_service: Arc<OAuthSecretService>,
     pub mcp_import_resolver: Arc<McpImportResolver>,
     pub native_tool_catalog: Arc<NativeToolCatalog>,
     pub login_system: LoginSystem,
@@ -579,6 +581,15 @@ impl Services {
             decisions.clone(),
         ));
 
+        let oauth_secret_service = Arc::new(OAuthSecretService::new(
+            agent_secret_service.clone(),
+            repos.agent_secret_repo.clone(),
+            repos.oauth_secret_repo.clone(),
+            account_usage_service.clone(),
+            registry_change_notifier.clone(),
+            config.mcp_oauth,
+        ));
+
         let retry_policy_service = Arc::new(RetryPolicyService::new(
             repos.retry_policy_repo.clone(),
             environment_service.clone(),
@@ -740,6 +751,7 @@ impl Services {
             http_api_deployment_service,
             mcp_deployment_service,
             mcp_oauth_service,
+            oauth_secret_service,
             mcp_import_resolver,
             native_tool_catalog,
             login_system,

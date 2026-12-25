@@ -72,13 +72,34 @@ pub async fn discover<S: HttpSend>(
         let metadata_scopes = metadata.scopes_supported.unwrap_or_default();
         let scopes = challenge.scopes.unwrap_or(metadata_scopes);
         validate_scopes(&scopes)?;
-        let metadata: AuthorizationServerMetadata =
-            fetch_metadata(sender, issuer_urls, limits).await?;
-        let server = AuthorizationServer::validate(metadata, configured_issuer)?;
+        let server = fetch_server(sender, issuer_urls, configured_issuer, limits).await?;
         Ok(Discovery { server, scopes })
     })
     .await
     .map_err(|_| TransportError::Timeout)?
+}
+
+/// Reads only the metadata of a server that the caller already trusts for its resource.
+pub async fn discover_server<S: HttpSend>(
+    sender: &mut S,
+    issuer: &str,
+    limits: Limits,
+) -> Result<AuthorizationServer, S::Error> {
+    let limits = limits.validate()?;
+    let urls = authorization_metadata_urls(issuer)?;
+    tokio::time::timeout(limits.timeout, fetch_server(sender, urls, issuer, limits))
+        .await
+        .map_err(|_| TransportError::Timeout)?
+}
+
+async fn fetch_server<S: HttpSend>(
+    sender: &mut S,
+    urls: Vec<Url>,
+    issuer: &str,
+    limits: Limits,
+) -> Result<AuthorizationServer, S::Error> {
+    let metadata: AuthorizationServerMetadata = fetch_metadata(sender, urls, limits).await?;
+    Ok(AuthorizationServer::validate(metadata, issuer)?)
 }
 
 #[derive(Default)]

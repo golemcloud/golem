@@ -52,6 +52,19 @@ pub struct AgentSecretOAuth {
     pub definition: OAuthDefinition,
     pub status: OAuthSecretStatus,
     pub access_expires_at: Option<Timestamp>,
+    /// Set only by a live read of the current revision that found no usable access token. The
+    /// secret then has no value.
+    pub refusal: Option<OAuthSecretRefusal>,
+}
+
+/// Why a new request cannot use an OAuth-backed secret now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthSecretRefusal {
+    /// Only a new consent helps.
+    ConsentPending,
+    /// The token request failed or was refused before it was sent, or another caller's refresh
+    /// did not end in time.
+    TokenEndpoint,
 }
 
 impl From<AgentSecret> for golem_common::model::agent_secret::AgentSecretDto {
@@ -139,7 +152,8 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecret> for AgentSecre
 impl From<AgentSecretOAuth> for golem_api_grpc::proto::golem::registry::AgentSecretOAuth {
     fn from(value: AgentSecretOAuth) -> Self {
         use golem_api_grpc::proto::golem::registry::{
-            OAuthDefinition as ProtoDefinition, OAuthSecretStatus as ProtoStatus,
+            OAuthDefinition as ProtoDefinition, OAuthSecretRefusal as ProtoRefusal,
+            OAuthSecretStatus as ProtoStatus,
         };
         let status = match value.status {
             OAuthSecretStatus::PendingConsent => ProtoStatus::PendingConsent,
@@ -161,6 +175,13 @@ impl From<AgentSecretOAuth> for golem_api_grpc::proto::golem::registry::AgentSec
                 seconds: at.as_second(),
                 nanos: at.subsec_nanosecond(),
             }),
+            refusal: value.refusal.map(|refusal| {
+                match refusal {
+                    OAuthSecretRefusal::ConsentPending => ProtoRefusal::ConsentPending,
+                    OAuthSecretRefusal::TokenEndpoint => ProtoRefusal::TokenEndpoint,
+                }
+                .into()
+            }),
         }
     }
 }
@@ -171,7 +192,9 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecretOAuth> for Agent
     fn try_from(
         value: golem_api_grpc::proto::golem::registry::AgentSecretOAuth,
     ) -> Result<Self, Self::Error> {
-        use golem_api_grpc::proto::golem::registry::OAuthSecretStatus as ProtoStatus;
+        use golem_api_grpc::proto::golem::registry::{
+            OAuthSecretRefusal as ProtoRefusal, OAuthSecretStatus as ProtoStatus,
+        };
         let status = match value.status() {
             ProtoStatus::PendingConsent => OAuthSecretStatus::PendingConsent,
             ProtoStatus::Granted => OAuthSecretStatus::Granted,
@@ -180,6 +203,14 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecretOAuth> for Agent
             ProtoStatus::Disconnected => OAuthSecretStatus::Disconnected,
             ProtoStatus::Unspecified => return Err("Missing OAuth secret status".to_string()),
         };
+        let refusal = value
+            .refusal
+            .map(|_| match value.refusal() {
+                ProtoRefusal::ConsentPending => Ok(OAuthSecretRefusal::ConsentPending),
+                ProtoRefusal::TokenEndpoint => Ok(OAuthSecretRefusal::TokenEndpoint),
+                ProtoRefusal::Unspecified => Err("Invalid OAuth secret refusal"),
+            })
+            .transpose()?;
         let definition = value.definition.ok_or("Missing OAuth definition")?;
         Ok(Self {
             definition: OAuthDefinition {
@@ -197,6 +228,7 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecretOAuth> for Agent
                         .map_err(|error| format!("Invalid access token expiry: {error}"))
                 })
                 .transpose()?,
+            refusal,
         })
     }
 }
@@ -258,18 +290,31 @@ mod tests {
             },
             status,
             access_expires_at,
+            refusal: None,
         }
     }
 
     #[test]
     fn oauth_state_survives_the_wire_and_counts_as_a_value() {
         let expiry = Some(Timestamp::new(1_800_000_000, 250_000_000).unwrap());
-        for (status, expiry, value) in [
-            (OAuthSecretStatus::PendingConsent, None, None),
-            (OAuthSecretStatus::Granted, expiry, Some("access")),
-            (OAuthSecretStatus::Refreshing, expiry, Some("access")),
-            (OAuthSecretStatus::ReauthorizationRequired, None, None),
-            (OAuthSecretStatus::Disconnected, None, Some("access")),
+        let consent_pending = Some(OAuthSecretRefusal::ConsentPending);
+        let token_endpoint = Some(OAuthSecretRefusal::TokenEndpoint);
+        for (status, expiry, value, refusal) in [
+            (
+                OAuthSecretStatus::PendingConsent,
+                None,
+                None,
+                consent_pending,
+            ),
+            (OAuthSecretStatus::Granted, expiry, Some("access"), None),
+            (OAuthSecretStatus::Refreshing, expiry, Some("access"), None),
+            (
+                OAuthSecretStatus::ReauthorizationRequired,
+                None,
+                None,
+                token_endpoint,
+            ),
+            (OAuthSecretStatus::Disconnected, None, Some("access"), None),
         ] {
             let secret = AgentSecret {
                 id: AgentSecretId::new(),
@@ -280,7 +325,10 @@ mod tests {
                 revision: AgentSecretRevision::INITIAL,
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: value.map(|value| SchemaValue::String(value.to_string())),
-                oauth: Some(oauth(status, expiry)),
+                oauth: Some(AgentSecretOAuth {
+                    refusal,
+                    ..oauth(status, expiry)
+                }),
             };
             let wire: golem_api_grpc::proto::golem::registry::AgentSecret =
                 secret.clone().try_into().unwrap();

@@ -98,6 +98,8 @@ pub trait AgentSecretRepo: Send + Sync {
     ) -> Result<Vec<AgentSecretExtRevisionRecord>, AgentSecretRepoError>;
 
     /// Historical reads include soft-deleted secrets and parents, but never deletion revisions.
+    /// A live read of a fixed revision does not return an access token from before the current
+    /// OAuth grant.
     async fn get_revision(
         &self,
         environment_id: Uuid,
@@ -682,6 +684,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
                         JOIN accounts a ON a.account_id = ap.account_id
                         JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = COALESCE($4, sec.current_revision_id)
                         WHERE sec.environment_id = $1 AND sec.agent_secret_id = $2 AND sec.path = $3 AND secr.deleted = FALSE
+                            AND ($4 IS NULL OR oa.agent_secret_id IS NULL OR secr.revision_id >= oa.usable_from_revision)
                             AND sec.deleted_at IS NULL
                             AND e.deleted_at IS NULL
                             AND ap.deleted_at IS NULL

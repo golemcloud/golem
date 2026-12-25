@@ -725,7 +725,7 @@ pub async fn secret_reads_carry_the_oauth_state(deps: &Deps) {
     assert_eq!(edited.oauth.as_ref(), Some(&state));
 
     // An older revision carries its own value and the state of the secret now.
-    for mode in [AgentSecretReadMode::Live, AgentSecretReadMode::Historical] {
+    let read_first = async |mode| -> Option<AgentSecret> {
         let read = deps
             .agent_secret_repo
             .get_revision(
@@ -738,9 +738,21 @@ pub async fn secret_reads_carry_the_oauth_state(deps: &Deps) {
             )
             .await
             .unwrap();
-        let read: AgentSecret = read.unwrap().try_into().unwrap();
+        read.map(|read| read.try_into().unwrap())
+    };
+    for mode in [AgentSecretReadMode::Live, AgentSecretReadMode::Historical] {
+        let read = read_first(mode).await.unwrap();
         assert_eq!((read.revision, &read.secret_value), (first, &access));
         assert_eq!(read.oauth.as_ref(), Some(&state));
+    }
+
+    // A disconnect ends live use of the older revision, also after a new consent.
+    assert!(fixture.disconnect().await);
+    for _ in 0..2 {
+        assert!(read_first(AgentSecretReadMode::Live).await.is_none());
+        let read = read_first(AgentSecretReadMode::Historical).await.unwrap();
+        assert_eq!(read.secret_value, access);
+        assert!(fixture.consent("access-1", "refresh-1").await);
     }
 }
 

@@ -306,6 +306,31 @@ async fn timeout_closes_the_real_http_response_stream() {
 
 #[test]
 #[timeout("10s")]
+async fn refused_connection_is_not_an_unknown_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let mut sender = HttpSender::new(Policy::new(&url)).unwrap();
+    let client = Client::new(&url, None, Limits::default()).unwrap();
+    assert_eq!(
+        client.list_tools(&mut sender).await.unwrap_err(),
+        TestError::Transport(TransportError::Unreachable)
+    );
+
+    // This server accepts the TCP connection but never answers the TLS handshake.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/mcp", listener.local_addr().unwrap());
+    let http = HttpClient::with_connect_timeout(Duration::from_millis(200), None).unwrap();
+    let mut sender = http.sender(Policy::new(&url));
+    let client = Client::new(&url, None, Limits::default()).unwrap();
+    assert_eq!(
+        client.list_tools(&mut sender).await.unwrap_err(),
+        TestError::Transport(TransportError::Unreachable)
+    );
+}
+
+#[test]
+#[timeout("10s")]
 async fn lost_response_does_not_resend_the_request() {
     use tokio::io::AsyncReadExt;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

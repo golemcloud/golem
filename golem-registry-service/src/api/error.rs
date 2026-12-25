@@ -2291,6 +2291,10 @@ mod tests {
                 api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE,
             ),
             (
+                McpOAuthError::Transport(TransportError::Unreachable).into(),
+                api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE,
+            ),
+            (
                 McpOAuthError::Transport(TransportError::Network).into(),
                 api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE,
             ),

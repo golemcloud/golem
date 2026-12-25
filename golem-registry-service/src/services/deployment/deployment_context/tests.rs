@@ -4617,6 +4617,7 @@ fn oauth_secrets_are_never_filled_or_replaced_and_need_their_client_secret() {
             },
             status: OAuthSecretStatus::PendingConsent,
             access_expires_at: None,
+            refusal: None,
         }),
         ..stored_agent_secret(&[path.to_string()], string(), None)
     };

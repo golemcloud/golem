@@ -334,6 +334,7 @@ impl TryFrom<AgentSecretOAuthColumns> for Option<AgentSecretOAuth> {
             definition: definition.0,
             status: status.parse()?,
             access_expires_at: columns.oauth_access_expires_at.map(SqlDateTime::into_utc),
+            refusal: None,
         }))
     }
 }

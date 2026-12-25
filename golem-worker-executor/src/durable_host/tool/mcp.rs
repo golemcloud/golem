@@ -403,7 +403,8 @@ fn classify_error(error: &anyhow::Error) -> HostFailureKind {
     }
     match error.downcast_ref::<TransportError>() {
         Some(
-            TransportError::Network
+            TransportError::Unreachable
+            | TransportError::Network
             | TransportError::Timeout
             | TransportError::HttpStatus(429 | 500..=599),
         ) => HostFailureKind::Transient,

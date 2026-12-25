@@ -299,8 +299,8 @@ impl HttpSend for Queue {
     }
 }
 
-fn callback(url: &Url) -> McpOAuthCallback {
-    McpOAuthCallback {
+fn callback(url: &Url) -> OAuthCallback {
+    OAuthCallback {
         state: url
             .query_pairs()
             .find(|(key, _)| key == "state")

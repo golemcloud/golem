@@ -85,7 +85,7 @@ fn authorization_requests_bind_resource_callback_scope_and_pkce() {
         .client(
             "registered-client",
             Some("do-not-print"),
-            "https://golem.example/callback",
+            Some("https://golem.example/callback"),
             RESOURCE,
         )
         .unwrap();
@@ -119,7 +119,7 @@ fn callback_and_client_authentication_constraints_are_enforced() {
             .client(
                 "client",
                 Some("secret"),
-                "http://localhost:8080/callback",
+                Some("http://localhost:8080/callback"),
                 RESOURCE
             )
             .is_ok()
@@ -129,7 +129,7 @@ fn callback_and_client_authentication_constraints_are_enforced() {
             .client(
                 "client",
                 Some("secret"),
-                "http://evil.example/callback",
+                Some("http://evil.example/callback"),
                 RESOURCE
             )
             .is_err()
@@ -139,14 +139,19 @@ fn callback_and_client_authentication_constraints_are_enforced() {
             .client(
                 "client",
                 Some("secret"),
-                "https://golem.example/callback#fragment",
+                Some("https://golem.example/callback#fragment"),
                 RESOURCE,
             )
             .is_err()
     );
     assert!(
         server
-            .client("client", None, "https://golem.example/callback", RESOURCE)
+            .client(
+                "client",
+                None,
+                Some("https://golem.example/callback"),
+                RESOURCE
+            )
             .is_err()
     );
     let mut input = metadata();
@@ -157,7 +162,7 @@ fn callback_and_client_authentication_constraints_are_enforced() {
             .client(
                 "client",
                 Some("secret"),
-                "https://golem.example/callback",
+                Some("https://golem.example/callback"),
                 RESOURCE
             )
             .is_err()
@@ -265,7 +270,7 @@ fn client() -> OAuthClient {
         .client(
             "client",
             Some("secret"),
-            "https://golem.example/callback",
+            Some("https://golem.example/callback"),
             RESOURCE,
         )
         .unwrap()
@@ -709,7 +714,7 @@ async fn client_post_and_public_authentication_keep_secrets_out_of_uris() {
             .client(
                 "client&",
                 secret,
-                "https://golem.example/callback",
+                Some("https://golem.example/callback"),
                 RESOURCE,
             )
             .unwrap();
