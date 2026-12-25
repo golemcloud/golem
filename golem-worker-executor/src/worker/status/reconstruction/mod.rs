@@ -300,7 +300,7 @@ pub(in crate::worker) async fn fold_committed_status<T>(
     agent_mode: AgentMode,
     commit_level: CommitLevel,
     appended_through: OplogIndex,
-    baseline: AgentStatusRecord,
+    mut baseline: AgentStatusRecord,
     mut entries: BTreeMap<OplogIndex, OplogEntry>,
 ) -> (
     Result<Option<AgentStatusRecord>, StatusError>,

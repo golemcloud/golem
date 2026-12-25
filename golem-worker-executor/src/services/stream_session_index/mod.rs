@@ -179,7 +179,10 @@ struct RefoldRows {
 }
 
 impl RefoldRows {
-    fn account(&mut self, fields: &[(String, Vec<u8>)]) -> Result<(), SessionError> {
+    fn account(&mut self, fields: &[(String, Vec<u8>)], removals: &HashSet<String>) -> Result<(), SessionError> {
+        for key in removals {
+            self.bytes -= self.sizes.remove(key).unwrap_or_default();
+        }
         for (key, value) in fields {
             // Include the namespace prefix and the per-row directory, not just the payload.
             let size = value.len() + 2 * key.len() + 512;
@@ -1777,7 +1780,7 @@ impl StreamSessionIndexService {
                 }
             };
             if let Some(rows) = &mut rows {
-                rows.account(&fields)?;
+                rows.account(&fields, &removals)?;
             }
             let refs: Vec<_> = fields
                 .iter()
