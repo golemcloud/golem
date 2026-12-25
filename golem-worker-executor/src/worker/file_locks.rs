@@ -25,6 +25,7 @@
 //! A replayed grant adds its Store without asking, so during replay several Stores can hold one
 //! lock; a live request then waits until all of them released it.
 
+use crate::filesystem::sandbox::ToolView;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::oneshot;
@@ -32,7 +33,12 @@ use tokio::sync::oneshot;
 /// The path of a file as a lock key: absolute, without empty, `.` and `..` segments. A `..`
 /// above the root stays at the root, and symbolic links are not followed.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct FileLockPath(String);
+pub struct FileLockPath {
+    path: String,
+    /// The tool invocation whose scratch directory holds the file. Two invocations of a tool have
+    /// different files at one path there.
+    scratch_of: Option<u64>,
+}
 
 impl FileLockPath {
     pub fn new(path: &str) -> Self {
@@ -46,7 +52,17 @@ impl FileLockPath {
                 segment => segments.push(segment),
             }
         }
-        Self(format!("/{}", segments.join("/")))
+        Self {
+            path: format!("/{}", segments.join("/")),
+            scratch_of: None,
+        }
+    }
+
+    /// The key of the file that `path` names for the tool invocation with `view`.
+    pub(crate) fn in_view(path: &str, view: &ToolView) -> Self {
+        let key = Self::new(path);
+        let scratch_of = view.is_scratch_path(&key.path).then(|| view.serial());
+        Self { scratch_of, ..key }
     }
 }
 
@@ -310,6 +326,22 @@ mod tests {
         match request {
             FileLockRequest::Waiting(wait) => wait,
             FileLockRequest::Decided(outcome) => panic!("expected a wait, got {outcome:?}"),
+        }
+    }
+
+    #[test]
+    async fn scratch_files_of_two_invocations_have_different_locks() {
+        let first = ToolView::without_storage("shell", true);
+        let second = ToolView::without_storage("shell", true);
+        let scratch = |view| FileLockPath::in_view("/tmp/x/../shell//a.db", view);
+        assert_eq!(
+            scratch(&first),
+            FileLockPath::in_view("/tmp/shell/a.db", &first)
+        );
+        assert_ne!(scratch(&first), scratch(&second));
+        assert_ne!(scratch(&first), path("/tmp/shell/a.db"));
+        for shared in ["/data/a.db", "/tmp/shellx/a.db", "/tmp/shell/../a.db"] {
+            assert_eq!(FileLockPath::in_view(shared, &first), path(shared));
         }
     }
 

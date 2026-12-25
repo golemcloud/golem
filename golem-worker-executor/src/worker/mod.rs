@@ -137,8 +137,8 @@ use crate::services::agent_filesystem::{
     abort_reconstruction, bind_configured_resource_usage_metering,
     delete as delete_agent_filesystem, delete_created, finish_reconstruction, finish_replay,
     materialize_baseline, open as open_agent_filesystem, open_resource_usage_window,
-    prepare_initial_files, provision_initial_files, reconstruction_generation_handle,
-    resident_generation_handle, tree_mark,
+    open_tool_view, prepare_initial_files, provision_initial_files,
+    reconstruction_generation_handle, resident_generation_handle, tree_mark,
 };
 use crate::services::agent_filesystem_snapshots;
 use crate::services::card_interest::CardInterestIndex;
@@ -217,7 +217,8 @@ use golem_common::model::component::ComponentId;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::entity::{
-    ExecutableTarget, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
+    EntityActivationPolicy, EntityInvocationId, ExecutableTarget, FilesystemCapability,
+    InvocationExecutionMode, OwnerRuntime,
 };
 use golem_common::model::filesystem::{FileByteSelection, FileReadError, validate_file_read_path};
 use golem_common::model::invocation_context::InvocationContextStack;

@@ -453,11 +453,27 @@ impl ReplayState {
         progress: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
     ) -> Result<(), WorkerExecutorError> {
         #[cfg(test)]
-        if matches!(blocked, BlockedOn::ActiveBody(_)) {
+        if matches!(
+            blocked,
+            BlockedOn::ActiveBody(_) | BlockedOn::Reconstruction { .. }
+        ) {
             self.cursor
                 .active_body_waits
                 .send_modify(|waits| *waits += 1);
         }
+        self.unless_owner_ended(async {
+            blocked.wait(progress).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Runs `wait`, and gives an error instead when the owner fails or its tasks stop first: the
+    /// cursor does not move any more then, so a wait for it would never end.
+    pub(in crate::durable_host) async fn unless_owner_ended<T>(
+        &self,
+        wait: impl Future<Output = Result<T, WorkerExecutorError>>,
+    ) -> Result<T, WorkerExecutorError> {
         let owner_tasks_stopped = async {
             match self.cursor.oplog.task_owner() {
                 Some(tasks) => tasks.stopped().await,
@@ -472,7 +488,7 @@ impl ReplayState {
             () = owner_tasks_stopped => Err(WorkerExecutorError::Interrupted {
                 kind: golem_common::model::InterruptKind::Jump,
             }),
-            _ = blocked.wait(progress) => Ok(()),
+            result = wait => result,
         }
     }
 

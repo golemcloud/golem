@@ -26,6 +26,9 @@ use super::{
 };
 #[cfg(test)]
 use super::{SkippedToolAttachmentEndpoints, ToolStdinEntry};
+use crate::durable_host::concurrent::HistoricalReconstruction;
+use crate::durable_host::filesystem::{EffectHistory, FilesystemOrder};
+use crate::services::agent_filesystem;
 use operation::TerminalResolution;
 
 pub(super) fn recorded_tool_body_is_skipped(
@@ -546,6 +549,7 @@ where
     let owner_execution = accessor.execution.clone();
     let owner_operations = owner_execution.tool_operations();
     let failed_resources = Arc::new(Mutex::new(None));
+    let discard_hold = Arc::new(Mutex::new(None));
     let execution_future = Box::pin(execute_accepted_tool_call_inner(
         accessor,
         accepted,
@@ -553,6 +557,7 @@ where
         input_recordings,
         execution,
         failed_resources.clone(),
+        discard_hold.clone(),
         inner_supervisor_started,
     ));
     let execution_future = async {
@@ -697,7 +702,68 @@ where
         }
     }
     drop(reconstruction_hold);
+    drop(discard_hold);
     result
+}
+
+/// The ordering point of the removal of a tool's private directories, anchored at the entity
+/// `Start`.
+const DISCARD_POINT: u64 = 0;
+
+/// Removes the private directories of the tool body `invocation`, after its terminal is recorded
+/// and before the caller has the result.
+///
+/// The removal frees space that the effects of other bodies then use, so it takes a place in the
+/// order of the file effects. Without a file effect of the body there is nothing to remove, and
+/// the removal takes no place. `effects_can_follow` tells that a replay of the body can run file
+/// effects that this run did not reach; the removal then takes its place in any case.
+async fn discard_private_directories<Ctx: WorkerCtx>(
+    accessor: &ToolCaller<Ctx>,
+    invocation: &golem_common::model::entity::EntityInvocationId,
+    body: SerializableEntityBodyExecution,
+    effects_can_follow: bool,
+    history: EffectHistory,
+) -> Result<(), WorkerExecutorError> {
+    let replay = &accessor.settlement.replay;
+    let start = invocation.start_index();
+    let filesystem = accessor
+        .primary
+        .owner_runtime_resources()
+        .filesystem_generation_handle()?;
+    let view = filesystem.take_tool_view(invocation);
+    let ran_effect = view.as_ref().is_some_and(|view| view.ran_effect());
+    let handle = filesystem.clone();
+    let removal = async move {
+        let Some(view) = view.filter(|view| view.ran_effect()) else {
+            return;
+        };
+        if let Err(error) = handle
+            .call_when_ready(|handle| {
+                agent_filesystem::remove_private_directories(handle, view.clone())
+            })
+            .await
+        {
+            tracing::warn!(%start, %error, "Failed to remove the private directories of a tool");
+        }
+    };
+    if body == SerializableEntityBodyExecution::Skipped {
+        // Replay runs no body for this terminal, so it has nothing to remove at a recorded place.
+        removal.await;
+        return Ok(());
+    }
+    let recorded = matches!(history, EffectHistory::Recorded)
+        && replay.has_filesystem_ordering_point(start, DISCARD_POINT);
+    if !(ran_effect || effects_can_follow || recorded) {
+        return Ok(());
+    }
+    let order = FilesystemOrder::outside_stores(
+        accessor.settlement.oplog.clone(),
+        replay.clone(),
+        filesystem,
+    );
+    replay
+        .unless_owner_ended(order.run(start, DISCARD_POINT, history, removal))
+        .await
 }
 
 pub(super) async fn execute_accepted_tool_call_inner<Ctx>(
@@ -707,6 +773,7 @@ pub(super) async fn execute_accepted_tool_call_inner<Ctx>(
     input_recordings: Vec<tokio_util::task::task_tracker::TaskTrackerToken>,
     execution: Option<&ToolExecution>,
     failed_resources: Arc<Mutex<Option<FailedRetainedEntityResources>>>,
+    discard_hold: Arc<Mutex<Option<HistoricalReconstruction>>>,
     mut completed_supervisor_started: Option<oneshot::Sender<()>>,
 ) -> anyhow::Result<ToolInvokeResponse>
 where
@@ -718,7 +785,8 @@ where
         stdin: _,
         mut graph_registration,
     } = accepted;
-    let start = durability.scope().invocation_id().start_index();
+    let invocation_id = durability.scope().invocation_id().clone();
+    let start = invocation_id.start_index();
     let call_mode = durability.call_mode();
     if let Some(recorded) = durability
         .recorded_terminal_owned(&accessor.settlement)
@@ -1069,6 +1137,27 @@ where
     if replaying_incomplete && let Some(started) = completed_supervisor_started.take() {
         let _ = started.send(());
     }
+    let replaying_completed = execution_mode == InvocationExecutionMode::ReplayingCompleted;
+    let discard_history = if accessor.suppressed {
+        EffectHistory::Unpersisted
+    } else if replaying_completed {
+        EffectHistory::Recorded
+    } else {
+        EffectHistory::Live
+    };
+    // The recorded ordering point of the discard follows the terminal that ends the
+    // reconstruction. The hold keeps the point consumable until the discard ends. Without a
+    // recorded point the discard waits for the replay tail, which a hold would never let end.
+    // After an error the caller of this function drops the hold, once the owner failure is
+    // selected, so that no reader reports the unconsumed point as a divergence first.
+    if replaying_completed
+        && accessor
+            .settlement
+            .replay
+            .has_filesystem_ordering_point(start, DISCARD_POINT)
+    {
+        *discard_hold.lock().unwrap() = durability.historical_reconstruction_hold();
+    }
     let outcome = durability
         .drive_owned(
             &accessor.settlement,
@@ -1113,7 +1202,8 @@ where
             let terminal = terminal.lock().unwrap().take().ok_or_else(|| {
                 anyhow!("completed tool body did not select an operation terminal")
             })?;
-            let trapped = terminal.body_execution == SerializableEntityBodyExecution::Trapped;
+            let body_execution = terminal.body_execution;
+            let trapped = body_execution == SerializableEntityBodyExecution::Trapped;
             let failure = skipped_attachment_failure(&terminal);
             let resources = match resources {
                 Some(mut retained) => {
@@ -1165,6 +1255,15 @@ where
             if let Some(resources) = resources {
                 resources.settle_after_parent_end().await?;
             }
+            discard_private_directories(
+                accessor,
+                &invocation_id,
+                body_execution,
+                false,
+                discard_history,
+            )
+            .await?;
+            drop(discard_hold.lock().unwrap().take());
             if has_input_streams
                 || result_streams
                     .persisted_result()
@@ -1230,6 +1329,15 @@ where
             if let Some(resources) = resources {
                 resources.settle_after_parent_end().await?;
             }
+            discard_private_directories(
+                accessor,
+                &invocation_id,
+                response_terminal.body_execution,
+                replaying_incomplete,
+                discard_history,
+            )
+            .await?;
+            drop(discard_hold.lock().unwrap().take());
             if live_admission_rejected {
                 let failure = skipped_attachment_failure(&response_terminal);
                 complete_owner_attachment_terminals(

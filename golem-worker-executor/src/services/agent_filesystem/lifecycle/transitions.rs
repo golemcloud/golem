@@ -219,6 +219,7 @@ impl<Adapter: SandboxFilesystemAdapter> Clone for FilesystemGenerationHandle<Ada
             generation: self.generation.clone(),
             phase: self.phase,
             invocation: self.invocation.clone(),
+            tool_view: self.tool_view.clone(),
         }
     }
 }
@@ -311,6 +312,7 @@ pub(super) async fn create_fresh_with_recovery<Adapter: SandboxFilesystemAdapter
             accounting,
             namespace: Arc::new(NamespaceCoordinator::new()),
             scratch,
+            tool_views: Mutex::default(),
         })),
         stage: Some(Created),
     })
@@ -409,6 +411,7 @@ pub(crate) fn reconstruction_generation_handle<Adapter: SandboxFilesystemAdapter
         generation: Arc::downgrade(generation),
         phase: GenerationHandlePhase::Reconstruction,
         invocation: None,
+        tool_view: None,
     })
 }
 
@@ -428,6 +431,7 @@ pub(crate) fn resident_generation_handle<Adapter: SandboxFilesystemAdapter>(
         ),
         phase: GenerationHandlePhase::Resident,
         invocation: None,
+        tool_view: None,
     }
 }
 

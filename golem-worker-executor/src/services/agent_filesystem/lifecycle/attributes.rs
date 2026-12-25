@@ -189,6 +189,9 @@ async fn open_followed_object<Adapter: SandboxFilesystemAdapter>(
     // The node is not registered and is used only in this operation, so a refusal drops it, as
     // the end of the operation does.
     refuse_read_only_change(opened.is_read_only_file())?;
+    if opened.lies_in_read_only_view() {
+        return Err(Error::Access(AccessError::ReadOnly));
+    }
     Ok(opened)
 }
 
@@ -202,7 +205,9 @@ async fn execute_set_size<Adapter: SandboxFilesystemAdapter>(
     if before.size == size {
         return Ok(());
     }
-    generation.registry.record(Counted::Fresh);
+    if !target.lies_in_scratch() {
+        generation.registry.record(Counted::Fresh);
+    }
     let growing = size > before.size;
     let mut budget = RetryBudget::new(2);
     loop {
@@ -259,7 +264,9 @@ async fn execute_set_times<Adapter: SandboxFilesystemAdapter>(
     if time_changes_satisfied(&before, &before, times, None) {
         return Ok(());
     }
-    if let Some(counted) = set_times_change(before.modified, times.modified, origin) {
+    if !target.lies_in_scratch()
+        && let Some(counted) = set_times_change(before.modified, times.modified, origin)
+    {
         generation.registry.record(counted);
     }
     let mut budget = RetryBudget::new(2);
@@ -442,6 +449,9 @@ fn authorize_attribute_target(
             } else {
                 AccessError::NotPermitted
             });
+        }
+        Target::Open(node) if node_ownership(node).sandbox().lies_in_read_only_view() => {
+            return Err(AccessError::ReadOnly);
         }
         Target::Path(target, _) => target.require_mutable()?,
         Target::Open(_) => {}

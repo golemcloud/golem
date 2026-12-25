@@ -34,7 +34,7 @@ pub(crate) fn open<Adapter: SandboxFilesystemAdapter>(
     let opened_access = open_access(options);
     let lease = generation_handle.lease_call(
         &generation.registry,
-        if open_changes_filesystem(options) {
+        if open_changes_filesystem(options) && !target.sandbox.is_confined_to_scratch() {
             CallEffect::Changes
         } else {
             CallEffect::Read
@@ -44,10 +44,7 @@ pub(crate) fn open<Adapter: SandboxFilesystemAdapter>(
     Ok(FilesystemCall::new(lease, async move {
         let mut opened =
             execute_coordinated_open(generation, target.sandbox, options, opened_access).await?;
-        match &mut opened.node {
-            OpenNode::File(file) => file.ownership.invocation = invocation,
-            OpenNode::Directory(directory) => directory.ownership.invocation = invocation,
-        }
+        opened.node.retain_invocation(invocation);
         Ok(opened)
     }))
 }
@@ -211,7 +208,12 @@ pub(crate) fn write<Adapter: SandboxFilesystemAdapter>(
     if !file.ownership.access.can_write() {
         return Err(AccessError::NotPermitted);
     }
-    let lease = generation_handle.lease_call(&generation.registry, CallEffect::Changes)?;
+    let effect = if file.ownership.sandbox().lies_in_scratch() {
+        CallEffect::Read
+    } else {
+        CallEffect::Changes
+    };
+    let lease = generation_handle.lease_call(&generation.registry, effect)?;
     let SandboxHandle::File(file) = file.ownership.sandbox() else {
         unreachable!("file wrapper must contain a sandbox file")
     };

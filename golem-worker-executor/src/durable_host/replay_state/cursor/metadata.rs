@@ -1043,6 +1043,20 @@ fn started_invocation(
 }
 
 impl ReplayCursor {
+    /// Whether `head` is an ordering point anchored at an entity `Start` whose reconstruction is
+    /// still held. Such an effect follows the entity's terminal, so the holder consumes the
+    /// ordering point, not the body, which settled already.
+    pub(in crate::durable_host::replay_state) fn held_entity_consumes(
+        &self,
+        head: &OplogEntry,
+    ) -> bool {
+        matches!(
+            head,
+            OplogEntry::FilesystemOrderingPoint { anchor, .. }
+                if self.reconstruction_claims.is_reconstruction_held(*anchor)
+        )
+    }
+
     /// The first visible terminal (an `AgentInvocationFinished` or an invocation-local
     /// `AgentInvocationFailed`) of the invocation started at `anchor`, after the cursor and before
     /// `end`. Reads only the scanned invocation boundaries.

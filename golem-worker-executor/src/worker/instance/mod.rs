@@ -1589,7 +1589,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
                     .expect("Entity instance host must pin its activation"),
                 self.owner_component_metadata.clone(),
                 authority_wallet,
-                scope.map(|scope| scope.invocation_id().start_index()),
+                scope.map(|scope| scope.invocation_id().clone()),
                 filesystem,
             )
             .await?;

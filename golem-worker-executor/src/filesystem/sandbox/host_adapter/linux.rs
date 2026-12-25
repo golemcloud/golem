@@ -34,11 +34,16 @@ pub(in crate::filesystem::sandbox) enum QuotaAuthority {
 }
 
 impl NativeRoot {
-    pub(super) fn from_directory(path: PathBuf, directory: Arc<cap_std::fs::Dir>) -> Self {
+    pub(super) fn from_directory(
+        path: PathBuf,
+        directory: Arc<cap_std::fs::Dir>,
+        container: Arc<cap_std::fs::Dir>,
+    ) -> Self {
         Self::from_handles(
             path,
             NativeRootHandles {
                 directory,
+                container,
                 seed_flusher: None,
             },
         )

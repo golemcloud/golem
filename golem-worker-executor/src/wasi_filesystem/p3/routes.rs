@@ -359,10 +359,8 @@ pub(super) fn agent_path_target(
     descriptor: &AgentDescriptor,
     path: impl Into<PathBuf>,
 ) -> FilesystemResult<PathTarget> {
-    descriptor.with_node(|node| match node {
-        OpenNode::Directory(directory) => Ok(PathTarget::at(directory, path)),
-        OpenNode::File(_) => Err(types::ErrorCode::NotDirectory.into()),
-    })
+    crate::wasi_filesystem::agent_path_target(descriptor, path)
+        .ok_or_else(|| types::ErrorCode::NotDirectory.into())
 }
 
 pub(super) fn agent_descriptor_flags(

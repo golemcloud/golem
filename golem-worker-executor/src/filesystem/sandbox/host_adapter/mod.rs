@@ -16,8 +16,11 @@ use self::path_resolution::resolve_host_path_target;
 use self::sandbox_cleanup::{
     ExclusiveFilesystemLease, LeaseState, RestoringLeaseState, rollback_created_filesystem,
 };
+use self::tool_view::{Intent, Walked};
 use self::tree_copy::{CapabilityTempFile, file_transfer};
-use super::object_identity::{SandboxDirectoryId, SandboxObjectId, native_file_identity};
+use super::object_identity::{
+    NativeFileIdentity, SandboxDirectoryId, SandboxObjectId, native_file_identity,
+};
 use super::open_handles::{
     AppendCoordinatorRegistry, NativeAppendCoordination, NativeDirectoryHandle, NativeFileHandle,
     SandboxDirectory, SandboxFile, SandboxFilePermissions, SandboxHandle,
@@ -57,6 +60,7 @@ pub(in crate::filesystem::sandbox) mod directory_provisioning;
 pub(in crate::filesystem::sandbox) mod path_resolution;
 pub(in crate::filesystem::sandbox) mod sandbox_cleanup;
 pub(in crate::filesystem::sandbox) mod sandbox_provisioning;
+mod tool_view;
 pub(in crate::filesystem::sandbox) mod tree_copy;
 
 #[cfg(target_os = "linux")]
@@ -72,7 +76,13 @@ pub(in crate::filesystem::sandbox) use path_resolution::{
 };
 pub(in crate::filesystem::sandbox) use platform::QuotaAuthority;
 pub(crate) use sandbox_provisioning::{SandboxFilesystemName, SandboxFilesystemProvisioning};
+pub(in crate::filesystem::sandbox) use tool_view::{Place, PrivateDirectory, ViewDirectory};
+pub(crate) use tool_view::{ToolView, ViewRefusal};
 pub(crate) use tree_copy::TreeExclusions;
+
+/// The directory of a sandbox that holds the files of the agent. The sandbox root itself is only
+/// the container that is charged, limited and deleted as a whole.
+const AGENT_DIRECTORY: &str = "agent";
 
 pub(crate) struct SandboxFilesystem {
     pub(in crate::filesystem::sandbox) root: NativeRoot,
@@ -84,6 +94,7 @@ pub(crate) struct SandboxFilesystem {
     pub(in crate::filesystem::sandbox) append_coordinators: Arc<AppendCoordinatorRegistry>,
 }
 
+/// The root of the agent's files in a sandbox.
 pub(in crate::filesystem::sandbox) struct NativeRoot {
     pub(in crate::filesystem::sandbox) path: Box<Path>,
     pub(in crate::filesystem::sandbox) directory: Arc<Mutex<Option<NativeRootHandles>>>,
@@ -94,6 +105,9 @@ pub(in crate::filesystem::sandbox) struct NativeRoot {
 #[derive(Clone)]
 pub(in crate::filesystem::sandbox) struct NativeRootHandles {
     pub(in crate::filesystem::sandbox) directory: Arc<cap_std::fs::Dir>,
+    /// The root of the sandbox, which holds the files of the agent and the private directories of
+    /// its tools.
+    pub(in crate::filesystem::sandbox) container: Arc<cap_std::fs::Dir>,
     pub(in crate::filesystem::sandbox) seed_flusher: Option<Arc<cap_std::fs::File>>,
 }
 
@@ -109,6 +123,7 @@ impl NativeRoot {
     pub(in crate::filesystem::sandbox) fn new(
         path: PathBuf,
         directory: File,
+        container: cap_std::fs::Dir,
         platform: tree_copy::SeedSyncPlatform,
     ) -> std::io::Result<Self> {
         let directory = Arc::new(cap_std::fs::Dir::from_std_file(directory));
@@ -124,15 +139,27 @@ impl NativeRoot {
             path,
             NativeRootHandles {
                 directory,
+                container: Arc::new(container),
                 seed_flusher,
             },
         ))
     }
 
-    async fn initialize(path: PathBuf, directory: File) -> Result<Self, FilesystemStorageError> {
+    async fn initialize(
+        path: PathBuf,
+        directory: File,
+        container: cap_std::fs::Dir,
+    ) -> Result<Self, FilesystemStorageError> {
         let error_path = path.clone().into_boxed_path();
         BlockingTask::Spawn
-            .run(move || Self::new(path, directory, tree_copy::native_seed_sync_platform()))
+            .run(move || {
+                Self::new(
+                    path,
+                    directory,
+                    container,
+                    tree_copy::native_seed_sync_platform(),
+                )
+            })
             .await
             .map_err(|error| {
                 FilesystemStorageError::from(OperationContext::task_failure(
@@ -270,6 +297,7 @@ pub(in crate::filesystem::sandbox) struct NativeOpenFlags {
 pub(in crate::filesystem::sandbox) enum HostHandle {
     File(Arc<cap_std::fs::File>),
     Directory(Arc<cap_std::fs::Dir>),
+    View(ViewDirectory),
 }
 
 /// Tells whether `metadata` describes a regular file without write permission.
@@ -433,6 +461,41 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         Ok(filesystem)
     }
 
+    fn tool_view(&self, tool: &str, sees_agent_files: bool) -> Arc<ToolView> {
+        Arc::new(ToolView::new(
+            self.root_directory_state(),
+            tool,
+            sees_agent_files,
+            self.name_mode_source,
+            self.name_mode_probe.clone(),
+        ))
+    }
+
+    fn tool_view_root(
+        &self,
+        view: Arc<ToolView>,
+    ) -> Result<SandboxDirectory, FilesystemStorageError> {
+        view.root_directory()
+            .and_then(|root| root.opened(self.root().to_path_buf()))
+            .map_err(|error| {
+                FilesystemStorageError::io("open the root of a tool view", Some(self.root()), error)
+            })
+    }
+
+    async fn remove_private_directories(
+        &self,
+        view: Arc<ToolView>,
+    ) -> Result<(), FilesystemStorageError> {
+        let operation = "remove the private directories of a tool";
+        BlockingTask::Spawn
+            .run(move || view.remove_private_directories())
+            .await
+            .map_err(|error| {
+                FilesystemStorageError::from(OperationContext::task_failure(operation, None, error))
+            })?
+            .map_err(|error| FilesystemStorageError::cleanup_io(operation, None, error))
+    }
+
     fn open(
         &self,
         target: SandboxPath,
@@ -445,7 +508,6 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let root_directory = self.root_directory_state();
         async move {
             task.run(move || {
-                let directory = directory_for(&root_directory, &target)?;
                 let mut native_options = cap_std::fs::OpenOptions::new();
                 native_options.maybe_dir(true);
                 let request = open_request(options);
@@ -458,7 +520,7 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
                     }
                     // Reject FIFOs/devices before opening. Recheck the opened descriptor below.
                     check_inspection_kind(
-                        &directory.symlink_metadata(&target.path)?,
+                        &directory_for(&root_directory, &target)?.symlink_metadata(&target.path)?,
                         request.expected,
                     )?;
                 }
@@ -478,7 +540,30 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
                 } else {
                     FollowSymlinks::No
                 });
-                let opened = directory.open_with(&target.path, &native_options)?;
+                let (opened, parent) = match target.view() {
+                    None => {
+                        let directory = directory_for(&root_directory, &target)?;
+                        (directory.open_with(&target.path, &native_options)?, None)
+                    }
+                    Some(base) => {
+                        let opened = tool_view::open(
+                            base,
+                            &target.path,
+                            target.confined,
+                            request,
+                            flags,
+                            &mut native_options,
+                        )?;
+                        match opened {
+                            tool_view::Opened::Directory(directory) => {
+                                return Ok(SandboxHandle::Directory(
+                                    directory.opened(opened_path)?,
+                                ));
+                            }
+                            tool_view::Opened::Object { object, parent } => (object, Some(parent)),
+                        }
+                    }
+                };
                 let metadata = opened.metadata()?;
                 if request.inspection {
                     check_inspection_kind(&metadata, request.expected)?;
@@ -488,10 +573,15 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
                 let node = match kind {
                     SandboxObjectKind::Directory => {
                         let identity = native_file_identity(&metadata)?;
+                        let directory =
+                            Arc::new(cap_std::fs::Dir::from_std_file(opened.into_std()));
                         SandboxHandle::Directory(SandboxDirectory {
-                            handle: NativeDirectoryHandle::Host(Arc::new(
-                                cap_std::fs::Dir::from_std_file(opened.into_std()),
-                            )),
+                            handle: match parent {
+                                None => NativeDirectoryHandle::Host(directory),
+                                Some(parent) => {
+                                    NativeDirectoryHandle::View(parent.directory_below(directory))
+                                }
+                            },
                             path: opened_path.clone(),
                             directory_id: SandboxDirectoryId(identity),
                         })
@@ -506,6 +596,7 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
                                 append_coordinators,
                             ),
                             permissions: SandboxFilePermissions::from_metadata(&metadata),
+                            private: parent.and_then(|parent| parent.private()),
                         })
                     }
                     SandboxObjectKind::Symlink => {
@@ -551,6 +642,9 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let root_directory = self.root_directory_state();
         async move {
             task.run(move || {
+                if let Some(base) = target.view() {
+                    return tool_view::resolve(base, &target.path, target.confined, parent_path);
+                }
                 let base = directory_for(&root_directory, &target)?;
                 resolve_host_path_target(
                     base,
@@ -627,12 +721,15 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         directory: &SandboxDirectory,
     ) -> impl Future<Output = Result<Vec<SandboxDirectoryEntry>, FilesystemStorageError>> + Send
     {
-        let host = directory.host().cloned();
+        let directory = directory.clone();
         let path = directory.path.clone();
         async move {
-            let directory = host?;
             BlockingTask::Spawn
                 .run(move || {
+                    if let Some(directory) = directory.view() {
+                        return directory.list();
+                    }
+                    let directory = directory.host().map_err(std::io::Error::other)?;
                     let mut result = Vec::new();
                     for entry in directory.entries()? {
                         let entry = entry?;
@@ -671,8 +768,16 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
-                let directory = directory_for(&root_directory, &path)?;
-                directory.read_link(&path.path).map(SandboxSymlinkTarget)
+                let at = locate(&root_directory, path, Intent::Read)?;
+                // The link can point outside its directory, which the view permits.
+                let in_view = matches!(at, Located::Tool(..));
+                let (directory, path) = at.on_disk()?;
+                if in_view {
+                    directory.read_link_contents(path)
+                } else {
+                    directory.read_link(path)
+                }
+                .map(SandboxSymlinkTarget)
             })
             .await
             .map_err(|error| {
@@ -749,7 +854,7 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             let node = node?;
-            task.run(move || node.metadata().and_then(attributes))
+            task.run(move || node.attributes())
                 .await
                 .map_err(|error| {
                     FilesystemStorageError::from(OperationContext::task_failure(
@@ -778,6 +883,9 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
+                if let Some(base) = target.view() {
+                    return tool_view::path_attributes(base, &target.path, target.confined, follow);
+                }
                 let directory = directory_for(&root_directory, &target)?;
                 path_metadata(&directory, &target.path, follow).and_then(attributes)
             })
@@ -810,21 +918,18 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         async move {
             let left = left?;
             let right = right?;
-            task.run(move || {
-                Ok(native_file_identity(&left.metadata()?)?
-                    == native_file_identity(&right.metadata()?)?)
-            })
-            .await
-            .map_err(|error| {
-                FilesystemStorageError::from(OperationContext::task_failure(
-                    "compare sandbox filesystem objects",
-                    None,
-                    error,
-                ))
-            })?
-            .map_err(|error| {
-                FilesystemStorageError::io("compare sandbox filesystem objects", None, error)
-            })
+            task.run(move || Ok(left.identity()? == right.identity()?))
+                .await
+                .map_err(|error| {
+                    FilesystemStorageError::from(OperationContext::task_failure(
+                        "compare sandbox filesystem objects",
+                        None,
+                        error,
+                    ))
+                })?
+                .map_err(|error| {
+                    FilesystemStorageError::io("compare sandbox filesystem objects", None, error)
+                })
         }
     }
 
@@ -891,6 +996,15 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
+                if let Some(base) = target.view() {
+                    return tool_view::set_path_times(
+                        base,
+                        &target.path,
+                        target.confined,
+                        follow,
+                        times,
+                    );
+                }
                 let directory = directory_for(&root_directory, &target)?;
                 set_path_times(&directory, &target.path, follow, times)
             })
@@ -917,8 +1031,8 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
-                let directory = directory_for(&root_directory, &path)?;
-                directory.create_dir(path.path)
+                let (directory, path) = locate(&root_directory, path, Intent::Create)?.on_disk()?;
+                directory.create_dir(path)
             })
             .await
             .map_err(|error| {
@@ -948,8 +1062,8 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
-                let directory = directory_for(&root_directory, &path)?;
-                directory.symlink(target.0, path.path)
+                let (directory, path) = locate(&root_directory, path, Intent::Create)?.on_disk()?;
+                directory.symlink(target.0, path)
             })
             .await
             .map_err(|error| {
@@ -979,9 +1093,11 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let root_directory = self.root_directory_state();
         async move {
             task.run(move || {
-                let source_directory = directory_for(&root_directory, &source)?;
-                let destination_directory = directory_for(&root_directory, &destination)?;
-                source_directory.hard_link(source.path, &destination_directory, destination.path)
+                let (source, destination) = locate_both(
+                    locate(&root_directory, source, Intent::Read)?,
+                    locate(&root_directory, destination, Intent::Create)?,
+                )?;
+                source.0.hard_link(source.1, &destination.0, destination.1)
             })
             .await
             .map_err(|error| {
@@ -1011,9 +1127,11 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let root_directory = self.root_directory_state();
         async move {
             task.run(move || {
-                let source_directory = directory_for(&root_directory, &source)?;
-                let destination_directory = directory_for(&root_directory, &destination)?;
-                source_directory.rename(source.path, &destination_directory, destination.path)
+                let (source, destination) = locate_both(
+                    locate(&root_directory, source, Intent::Remove)?,
+                    locate(&root_directory, destination, Intent::Replace)?,
+                )?;
+                source.0.rename(source.1, &destination.0, destination.1)
             })
             .await
             .map_err(|error| {
@@ -1042,8 +1160,8 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
-                let directory = directory_for(&root_directory, &path)?;
-                directory.remove_dir(path.path)
+                let (directory, path) = locate(&root_directory, path, Intent::Remove)?.on_disk()?;
+                directory.remove_dir(path)
             })
             .await
             .map_err(|error| {
@@ -1072,8 +1190,8 @@ impl SandboxFilesystemAdapter for SandboxFilesystem {
         let task = self.short_task();
         async move {
             task.run(move || {
-                let directory = directory_for(&root_directory, &path)?;
-                directory.remove_file_or_symlink(path.path)
+                let (directory, path) = locate(&root_directory, path, Intent::Remove)?.on_disk()?;
+                directory.remove_file_or_symlink(path)
             })
             .await
             .map_err(|error| {
@@ -1359,6 +1477,73 @@ pub(in crate::filesystem::sandbox) fn directory_for(
     })
 }
 
+/// A directory, and the path in it on which an operation runs.
+type OnDisk = (Arc<cap_std::fs::Dir>, PathBuf);
+
+/// Where an operation on the entry at a path runs.
+enum Located {
+    /// A path of the agent, from a directory.
+    Agent(Arc<cap_std::fs::Dir>, PathBuf),
+    /// A path that the operation uses with an intent in the view of a tool.
+    Tool(Walked, Intent),
+}
+
+impl Located {
+    /// The directory and the path in it for the operation. Call this after every check that can
+    /// refuse the operation (see [`Walked::on_disk`]).
+    fn on_disk(self) -> std::io::Result<OnDisk> {
+        match self {
+            Self::Agent(directory, path) => Ok((directory, path)),
+            Self::Tool(walked, intent) => walked.on_disk(intent),
+        }
+    }
+
+    /// The private directory of the tool that holds the entry.
+    fn private(&self) -> Option<PrivateDirectory> {
+        match self {
+            Self::Agent(..) => None,
+            Self::Tool(walked, _) => walked.private(),
+        }
+    }
+}
+
+fn locate(
+    root: &Arc<Mutex<Option<NativeRootHandles>>>,
+    target: SandboxPath,
+    intent: Intent,
+) -> std::io::Result<Located> {
+    let Some(base) = target.view() else {
+        return Ok(Located::Agent(directory_for(root, &target)?, target.path));
+    };
+    let walked = tool_view::walk(
+        base,
+        &target.path,
+        SandboxFollow::No,
+        intent,
+        target.confined,
+    )?;
+    if intent == Intent::Create && walked.is_directory_of_view() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(Located::Tool(walked, intent))
+}
+
+/// The places for an operation that gives the object at `source` the name `destination`.
+///
+/// A private directory of a tool is a mount for the tool, so an object cannot get a name on the
+/// other side of its boundary. A hard link would also make a file that a tool can only read a
+/// file in its scratch directory, which it can write.
+fn locate_both(source: Located, destination: Located) -> std::io::Result<(OnDisk, OnDisk)> {
+    if source.private() != destination.private() {
+        return Err(std::io::ErrorKind::CrossesDevices.into());
+    }
+    let source = source.on_disk()?;
+    if matches!(destination, Located::Tool(..)) {
+        source.0.symlink_metadata(&source.1)?;
+    }
+    Ok((source, destination.on_disk()?))
+}
+
 #[cfg(test)]
 pub(in crate::filesystem::sandbox) fn benchmark_disable_root_capability_reuse() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1407,12 +1592,19 @@ pub(in crate::filesystem::sandbox) fn set_path_times(
 }
 
 impl HostHandle {
-    pub(in crate::filesystem::sandbox) fn metadata(
-        &self,
-    ) -> std::io::Result<cap_std::fs::Metadata> {
+    fn attributes(&self) -> std::io::Result<SandboxAttributes> {
         match self {
-            Self::File(file) => file.metadata(),
-            Self::Directory(directory) => directory.dir_metadata(),
+            Self::File(file) => file.metadata().and_then(attributes),
+            Self::Directory(directory) => directory.dir_metadata().and_then(attributes),
+            Self::View(directory) => directory.attributes(),
+        }
+    }
+
+    fn identity(&self) -> std::io::Result<NativeFileIdentity> {
+        match self {
+            Self::File(file) => native_file_identity(&file.metadata()?),
+            Self::Directory(directory) => native_file_identity(&directory.dir_metadata()?),
+            Self::View(directory) => Ok(directory.identity()?.0),
         }
     }
 
@@ -1426,6 +1618,12 @@ impl HostHandle {
         match self {
             Self::File(file) => file.set_times(accessed, modified),
             Self::Directory(directory) => directory.set_times(accessed, modified),
+            Self::View(directory) => match directory.on_disk()? {
+                Some(directory) => {
+                    fs_set_times::SetTimes::set_times(&directory, accessed, modified)
+                }
+                None => Ok(()),
+            },
         }
     }
 
@@ -1436,6 +1634,12 @@ impl HostHandle {
         let file = match self {
             Self::File(file) => file.as_ref().try_clone()?.into_std(),
             Self::Directory(directory) => return native_io::flush_directory(directory, level),
+            Self::View(directory) => {
+                return match directory.on_disk()? {
+                    Some(directory) => native_io::flush_directory(&directory, level),
+                    None => Ok(()),
+                };
+            }
         };
         let result = match level {
             SandboxFlushLevel::Data => file.sync_data(),
@@ -1532,9 +1736,12 @@ pub(in crate::filesystem::sandbox) fn host_handle(
         SandboxHandle::File(file) => Ok(HostHandle::File(
             file.host().cloned().map_err(std::io::Error::other)?,
         )),
-        SandboxHandle::Directory(directory) => Ok(HostHandle::Directory(
-            directory.host().cloned().map_err(std::io::Error::other)?,
-        )),
+        SandboxHandle::Directory(directory) => match directory.view() {
+            Some(directory) => Ok(HostHandle::View(directory.clone())),
+            None => Ok(HostHandle::Directory(
+                directory.host().cloned().map_err(std::io::Error::other)?,
+            )),
+        },
     }
 }
 
@@ -1551,6 +1758,7 @@ pub(in crate::filesystem::sandbox) fn into_host_handle(
         },
         SandboxHandle::Directory(directory) => match directory.handle {
             NativeDirectoryHandle::Host(directory) => Ok(HostHandle::Directory(directory)),
+            NativeDirectoryHandle::View(directory) => Ok(HostHandle::View(directory)),
             #[cfg(test)]
             NativeDirectoryHandle::Scripted(_) => Err(std::io::Error::other(
                 scripted_handle_error("use scripted directory"),

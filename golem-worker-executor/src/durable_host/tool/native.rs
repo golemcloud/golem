@@ -157,7 +157,7 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
             scope.activation().clone(),
             owner_component_metadata,
             scope.authority_wallet().to_vec(),
-            Some(scope.invocation_id().start_index()),
+            Some(scope.invocation_id().clone()),
             filesystem,
         ),
     )

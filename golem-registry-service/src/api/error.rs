@@ -259,6 +259,9 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         | DeployValidationError::ToolFilesystemRequirement { .. } => {
             api::error_code::deployment_validation::INVALID_TOOL
         }
+        DeployValidationError::ReservedInitialFilePath { .. } => {
+            api::error_code::deployment_validation::RESERVED_INITIAL_FILE_PATH
+        }
         DeployValidationError::DuplicateToolImplementation { .. } => {
             api::error_code::deployment_validation::DUPLICATE_TOOL_IMPLEMENTATION
         }

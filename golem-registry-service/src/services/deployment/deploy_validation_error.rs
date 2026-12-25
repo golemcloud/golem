@@ -18,6 +18,7 @@ use golem_common::model::agent::{AgentTypeName, HttpMethod};
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
 use golem_common::model::component::ComponentName;
 use golem_common::model::domain_registration::Domain;
+use golem_common::model::path::AgentFilePath;
 use golem_common::model::quota::ResourceName;
 use golem_common::model::security_scheme::SecuritySchemeName;
 use golem_common::model::tool::ToolName;
@@ -233,6 +234,10 @@ pub enum DeployValidationError {
     InvalidToolInitialPermissions { tool_name: ToolName, reason: String },
     #[error("Tool {tool_name} filesystem configuration is invalid: {error}")]
     ToolFilesystemRequirement { tool_name: ToolName, error: String },
+    #[error(
+        "{owner} cannot have the initial file {path}: Golem supplies the files in /etc/{owner}"
+    )]
+    ReservedInitialFilePath { owner: String, path: AgentFilePath },
     #[error("Tool {tool_name} in component {component_name} could not be serialized: {error}")]
     ToolMetadataSerialization {
         component_name: ComponentName,

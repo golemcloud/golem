@@ -159,6 +159,7 @@ mod moonbit_tool_guest_exports;
 mod native_config_policy;
 mod node_tool_processes;
 mod path_policy_acceptance;
+mod private_directories;
 mod python_sidecar;
 mod rdbms_drop;
 mod retention_storage;

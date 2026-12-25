@@ -144,6 +144,14 @@ impl FilesystemClose {
 }
 
 impl OpenNode {
+    /// Makes the open node a part of the drain boundary of `invocation`.
+    pub(super) fn retain_invocation(&mut self, invocation: Option<InvocationLease>) {
+        match self {
+            Self::File(file) => file.ownership.invocation = invocation,
+            Self::Directory(directory) => directory.ownership.invocation = invocation,
+        }
+    }
+
     /// Returns whether this open node is a file or directory.
     ///
     /// Host adapters use this after `open`; the value describes the opened object in its original

@@ -61,7 +61,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         activation: Arc<golem_common::model::entity::EntityActivation>,
         owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         authority_wallet: Vec<StoredCard>,
-        entity_start_index: Option<OplogIndex>,
+        entity_invocation: Option<EntityInvocationId>,
         filesystem_generation: crate::services::agent_filesystem::FilesystemGenerationHandle,
     ) -> Result<Ctx, WorkerExecutorError> {
         if !matches!(runtime, OwnerRuntime::Entity(_)) {
@@ -165,7 +165,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
         }
-        let filesystem_context = create_filesystem_context(filesystem_generation).await?;
+        let filesystem_context = match (activation.policy(), &entity_invocation) {
+            (EntityActivationPolicy::Tool { binding, .. }, Some(invocation)) => {
+                let (generation_handle, root) = open_tool_view(
+                    filesystem_generation,
+                    invocation.clone(),
+                    binding.tool_name.to_string(),
+                    filesystem == FilesystemCapability::Capable,
+                )
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                .await
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                WorkerFilesystemContext::new(generation_handle, root)
+            }
+            _ => create_filesystem_context(filesystem_generation).await?,
+        };
         let initial_linear_memory = match &executable {
             WorkerCtxExecutable::Component(component) => {
                 component.metadata.initial_linear_memory_bytes()
@@ -250,7 +264,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 filesystem_snapshots::ReplayBaseline::initial_files(),
                 agent_effective_surface,
                 Some(authority_wallet),
-                entity_start_index,
+                entity_invocation.map(|invocation| invocation.start_index()),
                 owner_component_metadata,
             ),
             self.execution_status.clone(),

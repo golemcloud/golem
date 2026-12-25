@@ -320,6 +320,8 @@ pub(super) fn classify_failure(
 ) -> FailureCause {
     if invalidates_generation(error) {
         FailureCause::TerminalInfrastructure
+    } else if error.view_refusal().is_some() {
+        FailureCause::Guest
     } else if error.is_storage_exhaustion() && facts.quota_exhausted {
         FailureCause::AgentQuota
     } else if error.is_storage_exhaustion() && facts.physical_capacity_exhausted {
@@ -351,18 +353,19 @@ pub(super) fn invalidates_generation(error: &FilesystemStorageError) -> bool {
 }
 
 pub(super) fn error_proves_no_effect(error: &FilesystemStorageError) -> bool {
-    matches!(
-        error.io_kind(),
-        Some(std::io::ErrorKind::WouldBlock)
-            | Some(std::io::ErrorKind::NotFound)
-            | Some(std::io::ErrorKind::AlreadyExists)
-            | Some(std::io::ErrorKind::InvalidInput)
-            | Some(std::io::ErrorKind::InvalidFilename)
-            | Some(std::io::ErrorKind::IsADirectory)
-            | Some(std::io::ErrorKind::NotADirectory)
-            | Some(std::io::ErrorKind::CrossesDevices)
-            | Some(std::io::ErrorKind::PermissionDenied)
-            | Some(std::io::ErrorKind::StorageFull)
-            | Some(std::io::ErrorKind::QuotaExceeded)
-    )
+    error.view_refusal().is_some()
+        || matches!(
+            error.io_kind(),
+            Some(std::io::ErrorKind::WouldBlock)
+                | Some(std::io::ErrorKind::NotFound)
+                | Some(std::io::ErrorKind::AlreadyExists)
+                | Some(std::io::ErrorKind::InvalidInput)
+                | Some(std::io::ErrorKind::InvalidFilename)
+                | Some(std::io::ErrorKind::IsADirectory)
+                | Some(std::io::ErrorKind::NotADirectory)
+                | Some(std::io::ErrorKind::CrossesDevices)
+                | Some(std::io::ErrorKind::PermissionDenied)
+                | Some(std::io::ErrorKind::StorageFull)
+                | Some(std::io::ErrorKind::QuotaExceeded)
+        )
 }

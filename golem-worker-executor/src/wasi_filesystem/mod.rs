@@ -96,6 +96,33 @@ pub(crate) fn agent_descriptor_guest_path(
     canonical_guest_path_from_descriptor_path(descriptor.path(), relative)
 }
 
+/// The target of the descriptor-relative `path`, or `None` when `descriptor` is a file.
+///
+/// A path that names the scratch directory of a tool needs no permission (see
+/// [`filesystem_permission_targets`]), so its target must not lead anywhere else.
+pub(crate) fn agent_path_target(
+    descriptor: &AgentDescriptor,
+    path: impl Into<PathBuf>,
+) -> Option<PathTarget> {
+    let path = path.into();
+    descriptor.with_node(|node| {
+        let OpenNode::Directory(directory) = node else {
+            return None;
+        };
+        let names_scratch = directory.tool_view().is_some_and(|view| {
+            path.to_str()
+                .and_then(|path| agent_descriptor_guest_path(descriptor, path).ok())
+                .is_some_and(|path| view.is_scratch_path(path.as_str()))
+        });
+        let target = PathTarget::at(directory, path);
+        Some(if names_scratch {
+            target.confined_to_scratch()
+        } else {
+            target
+        })
+    })
+}
+
 fn canonical_guest_path_from_descriptor_path(
     descriptor_path: &Path,
     relative: &str,
@@ -148,6 +175,8 @@ pub(crate) fn permission_check_request(
     }
 }
 
+/// The permissions that `requests` need. A tool needs none for its scratch directory;
+/// [`agent_path_target`] keeps the paths of such requests in it.
 pub(crate) fn filesystem_permission_targets<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     requests: &[(FilesystemVerb, CanonicalGuestPath)],
@@ -161,8 +190,11 @@ pub(crate) fn filesystem_permission_targets<Ctx: WorkerCtx>(
         }
         _ => agent_owner(ctx)?.into(),
     };
+    let generation_handle = ctx.filesystem_generation_handle();
+    let view = generation_handle.tool_view();
     Ok(requests
         .iter()
+        .filter(|(_, path)| !view.is_some_and(|view| view.is_scratch_path(path.as_str())))
         .map(|(verb, path)| filesystem_target(owner.clone(), *verb, path))
         .collect())
 }

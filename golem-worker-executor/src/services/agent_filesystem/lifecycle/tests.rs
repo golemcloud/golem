@@ -114,7 +114,8 @@ pub(super) async fn native_resident(parent: &Path) -> (ResidentFilesystem, PathB
     let root = parent
         .join(id.environment_id.to_string())
         .join(format!("{:08x}", id.agent_id.type_tag()))
-        .join(agent_path_segment(&id.agent_id));
+        .join(agent_path_segment(&id.agent_id))
+        .join("agent");
     let created = create_fresh(
         sandbox_provisioning(&FilesystemStorageConfig {
             mode: FilesystemStorageMode::Directory {
@@ -6880,7 +6881,8 @@ async fn unmanaged_reconstruction_materializes_initial_files_with_declared_permi
         .path()
         .join(id.environment_id.to_string())
         .join(format!("{:08x}", id.agent_id.type_tag()))
-        .join(agent_path_segment(&id.agent_id));
+        .join(agent_path_segment(&id.agent_id))
+        .join("agent");
     let service = Arc::new(InitialAgentFilesService::new(Arc::new(
         InMemoryBlobStorage::new(),
     )));
@@ -7073,7 +7075,8 @@ async fn a_truncating_open_empties_a_writable_file_and_keeps_the_bytes_of_a_read
         .path()
         .join(id.environment_id.to_string())
         .join(format!("{:08x}", id.agent_id.type_tag()))
-        .join(agent_path_segment(&id.agent_id));
+        .join(agent_path_segment(&id.agent_id))
+        .join("agent");
     let service = Arc::new(InitialAgentFilesService::new(Arc::new(
         InMemoryBlobStorage::new(),
     )));
@@ -9137,6 +9140,8 @@ mod unix_cleanup {
             .as_ref()
             .unwrap()
             .root_for_test()
+            .parent()
+            .unwrap()
             .to_path_buf();
         let component = root.parent().unwrap();
         let moved = component.with_extension("moved");

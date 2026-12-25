@@ -132,6 +132,31 @@ and `LINES`. The executor knows nothing about what they mean.
   `TOOL_CONFIG`. The guest's `get-environment` records the admitted view, so completed replay
   returns the recorded values.
 
+### Private directories
+
+- A tool activation (`EntityActivationPolicy::Tool`) gets a `ToolView` of the sandbox in
+  `create_entity_context`; middleware and the agent do not. The view shows the invocation's own
+  `/tmp/<tool>`, `/etc/<tool>` and `/mnt/<tool>` in place of the agent's files there
+  (`filesystem/sandbox/host_adapter/tool_view/`). The agent's files are in `<sandbox>/agent` and the
+  private directories in `<sandbox>/invocations/<serial>`, so snapshots and inspections never see
+  them, and both count against the sandbox quota.
+- Only an ordered file effect creates the private directories. A stat has no place in the order and
+  a completed replay does not run it, so it creates nothing.
+- A path that names scratch needs no permission. `agent_path_target` marks it confined: the walk
+  fails when the path leads anywhere else. Use this helper for each path target of a descriptor.
+- Changes in scratch do not change the `TreeMark` of the agent's tree.
+- `discard_private_directories` in `durable_host/tool/accepted.rs` removes the directories after the
+  terminal of the body is stored and its Store is gone, before the caller has the result. The removal
+  frees quota that overlapping bodies can use, so it is an ordered effect with one
+  `FilesystemOrderingPoint` anchored at the entity `Start`, point 0. It writes the point only when
+  the body ran an ordered file effect, or when a cancelled body was still replaying incomplete. A
+  `Skipped` terminal writes none, because replay runs no body.
+- That ordering point follows the terminal. A completed reconstruction therefore keeps a
+  `HistoricalReconstruction` hold until the removal ends, and the cursor lets a held entity consume
+  a point that is anchored at its own `Start`.
+- A crash between the terminal and the point leaves no point; the removal then runs live at the
+  replay tail. An owner failure or an interruption removes nothing: the whole sandbox goes.
+
 ### Wallet publication and historical reconstruction
 
 Live wallet writes prepare from the serialized predecessor under the card-event boundary and

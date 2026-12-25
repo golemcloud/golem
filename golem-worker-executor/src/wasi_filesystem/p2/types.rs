@@ -35,6 +35,7 @@ use crate::durable_host::{
     DurabilityHost, DurableCallSession, DurableWorkerCtx, EffectHistory, EffectRelease,
     FilesystemOrder, LiveAuthorizationPermit, NotCancellable,
 };
+use crate::filesystem::sandbox::ViewRefusal;
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, AttributeChanges, Attributes as AgentAttributes,
     Error as AgentFilesystemError, File as AgentFile, FilesystemGenerationHandle,
@@ -56,12 +57,12 @@ use golem_common::model::oplog::{
 
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, FilesystemInterruptSignal,
-    advance_write_placement, agent_descriptor_guest_path, calculate_metadata_hash_parts,
-    delete_agent_descriptor, flush_level, get_agent_descriptor, live_permission_decision,
-    observe_filesystem_operation, permission_check_request, push_agent_descriptor,
-    resize_attribute_changes, route_agent_flush, route_agent_namespace_edit, route_agent_open,
-    route_agent_set_attributes, route_agent_write, route_replay_timestamp_restoration,
-    run_agent_filesystem_call,
+    advance_write_placement, agent_descriptor_guest_path, agent_path_target,
+    calculate_metadata_hash_parts, delete_agent_descriptor, flush_level, get_agent_descriptor,
+    live_permission_decision, observe_filesystem_operation, permission_check_request,
+    push_agent_descriptor, resize_attribute_changes, route_agent_flush, route_agent_namespace_edit,
+    route_agent_open, route_agent_set_attributes, route_agent_write,
+    route_replay_timestamp_restoration, run_agent_filesystem_call,
 };
 
 async fn observe_p2_filesystem<T>(
@@ -298,6 +299,14 @@ async fn p2_recorded_stat_result<R: Future<Output = Result<(), FsError>>>(
 fn p2_agent_storage_error(error: FilesystemStorageError) -> FsError {
     if error.is_sandbox_escape() {
         return ErrorCode::Access.into();
+    }
+    if let Some(refusal) = error.view_refusal() {
+        return match refusal {
+            ViewRefusal::ReadOnly => ErrorCode::ReadOnly,
+            ViewRefusal::Busy => ErrorCode::Busy,
+            ViewRefusal::LeavesScratch => ErrorCode::NotPermitted,
+        }
+        .into();
     }
     match error.io_error() {
         Some(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
@@ -668,10 +677,7 @@ fn p2_agent_path_target(
     descriptor: &AgentDescriptor,
     path: impl Into<std::path::PathBuf>,
 ) -> Result<PathTarget, FsError> {
-    descriptor.with_node(|node| match node {
-        OpenNode::Directory(directory) => Ok(PathTarget::at(directory, path)),
-        OpenNode::File(_) => Err(ErrorCode::NotDirectory.into()),
-    })
+    agent_path_target(descriptor, path).ok_or_else(|| ErrorCode::NotDirectory.into())
 }
 
 fn p2_agent_flags(descriptor: &AgentDescriptor) -> Result<DescriptorFlags, FsError> {
