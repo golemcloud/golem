@@ -25,17 +25,18 @@
 
 use super::codec::Decline;
 use super::codec::{
-    ENCODE_SLACK, HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE, RuntimeImage,
-    StoreImage, apply_chain,
+    ENCODE_SLACK, GuestTasks, HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE,
+    RuntimeImage, StoreImage, apply_chain,
 };
 use super::memory::{InitialPlan, MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
 use crate::services::active_agents::MemoryGrant;
+use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::oplog::OplogIndex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use wasmtime::component::Instance;
-use wasmtime::snapshot::HandleInfo;
+use wasmtime::component::{Instance, TaskGroupId};
+use wasmtime::snapshot::{HandleInfo, SuspendedImage, SuspendedLocals};
 use wasmtime::{Memory, StoreContextMut};
 
 /// The bases of one resident agent.
@@ -66,6 +67,9 @@ pub struct PendingImage {
     /// The executor memory for the image and the pages that its full image adds to the bases,
     /// and after [`Self::reserve_write`] for its stored copies while it is written.
     pub(crate) grant: MemoryGrant,
+    /// The waiting guest tasks, which the caller adds to the image with their entries.
+    pub guest_tasks: SuspendedImage,
+    pub guest_locals: SuspendedLocals,
 }
 
 /// The stored copies of an image that exist at once beside it while it is written: its bytes and
@@ -266,7 +270,8 @@ impl AgentImages {
         self.retained.shrink_to(bytes);
     }
 
-    /// Captures `instance`, which must be idle. The image is a link on the last full image while
+    /// Captures `instance`, whose guest tasks must all wait in their async callback; see
+    /// [`state::capture`] for `host_futures` and `rank`. The image is a link on the last full image while
     /// fewer than `links_per_full` links follow it and its last link holds fewer page bytes than
     /// it, and a full image otherwise. `binding` names what the image restores into.
     ///
@@ -276,12 +281,18 @@ impl AgentImages {
     /// the pages are encoded, it takes a bound of the encoded pages and of the pages its full
     /// image adds to the bases. After the encoding, the grant shrinks to what the image holds.
     /// The caller reserves the stored copies with [`PendingImage::reserve_write`].
-    pub(crate) async fn capture<T: Send + 'static, A: Future<Output = Option<MemoryGrant>>>(
+    pub(crate) async fn capture<
+        T: Send + 'static,
+        K: Ord,
+        A: Future<Output = Option<MemoryGrant>>,
+    >(
         &self,
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
         binding: ImageBinding,
         links_per_full: u32,
+        host_futures: usize,
+        rank: impl FnMut(TaskGroupId) -> K,
         gc_heap_capacity: usize,
         mut acquire: impl FnMut(u64) -> A,
     ) -> Result<PendingImage, Decline> {
@@ -295,7 +306,7 @@ impl AgentImages {
                 "the executor has no memory for the {copy} bytes that copying the state may take"
             ))
         })?;
-        let captured = state::capture(store, instance).await?;
+        let captured = state::capture(store, instance, host_futures, rank).await?;
         // The allowance of the bound covers the lists whose length the capture learns only from
         // the copy, such as the handle tables; more than it must still be reserved.
         let copied = captured.held_bytes() + candidate_lists;
@@ -361,6 +372,8 @@ impl AgentImages {
                 binding,
                 base,
                 links,
+                open_entries_through: OplogIndex::NONE,
+                open_entries: RuntimeImageOpenEntries::default(),
                 stores: vec![StoreImage {
                     memories,
                     globals: captured.globals,
@@ -369,11 +382,15 @@ impl AgentImages {
                     gc_heap: captured.gc_heap,
                     handles: captured.handles,
                     host_resources: Vec::new(),
+                    guest_tasks: GuestTasks::default(),
+                    invocations: Vec::new(),
                 }],
                 host_state: HostState::default(),
             },
             host_handles: captured.host_handles,
             grant,
+            guest_tasks: captured.guest_tasks,
+            guest_locals: captured.guest_locals,
         };
         let resident = pending.resident_bytes()?;
         pending.grant.shrink_to(resident);
@@ -541,12 +558,8 @@ impl AgentImages {
 /// image's GC heap that the restore hands to Wasmtime.
 pub fn restore_bytes(chain: &[(OplogIndex, RuntimeImage)]) -> u64 {
     let pages = |image: &RuntimeImage| -> usize {
-        image
-            .store()
-            .memories
-            .iter()
-            .map(|delta| delta.pages.len())
-            .sum()
+        let memories = &image.store().memories;
+        memories.iter().map(|delta| delta.pages.len()).sum()
     };
     let full = chain.first().map_or(0, |(_, image)| pages(image));
     let all: usize = chain.iter().map(|(_, image)| pages(image)).sum();

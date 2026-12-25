@@ -165,6 +165,17 @@ impl CursorTx<'_> {
         .await
     }
 
+    /// Whether the visible entry at `index` is an open entry of the runtime image that replay
+    /// started from. Every reader retains such a `Start`: the calls of the image continue only
+    /// after replay began every invocation of the image, so the owner of a `Start` before the
+    /// `AgentInvocationStarted` of another invocation cannot claim it while the cursor stops
+    /// there.
+    fn is_open_entry_of_image(&self, index: OplogIndex) -> bool {
+        self.st
+            .initial_snapshot_skip_end
+            .is_some_and(|end| index <= end)
+    }
+
     /// Consumes a delivery marker or consumer observation at its exact position and transfers
     /// the global advance gate. A native stream observation has no durable-call Start.
     pub(in crate::durable_host::replay_state) async fn consume_delivery_boundary(
@@ -461,7 +472,8 @@ impl CursorTx<'_> {
             if condition(&entry) {
                 self.commit_consumed_entry(read_idx, &entry).await?;
                 return Ok(Some((read_idx, entry)));
-            } else if unclaimed_starts == UnclaimedStarts::Retain
+            } else if (unclaimed_starts == UnclaimedStarts::Retain
+                || self.is_open_entry_of_image(read_idx))
                 && Self::is_retainable_start(&entry)
             {
                 // A durable-call `Start` this reader is not entitled to: neither its own entry

@@ -589,6 +589,11 @@ impl InvocationExecutionState {
         }
     }
 
+    /// Whether the export call of the invocation runs.
+    pub fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+
     /// Whether the operator authorizes the host calls of the invocation.
     pub fn operator_authorized(&self) -> bool {
         self.operator_authorized

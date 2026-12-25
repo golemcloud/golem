@@ -440,6 +440,9 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     /// The bases of the runtime images of an agent whose snapshots are runtime images: the
     /// memories after the core initializer, and the last image written or restored.
     pub(crate) runtime_images: Option<runtime_image::agent::AgentImages>,
+    /// The state of each invocation of the restored runtime image that replay did not begin yet, by
+    /// its `AgentInvocationStarted`.
+    pub(crate) image_invocations: BTreeMap<OplogIndex, runtime_image::codec::InvocationImage>,
     _store_alive_guard: StoreAliveGuard,
 }
 

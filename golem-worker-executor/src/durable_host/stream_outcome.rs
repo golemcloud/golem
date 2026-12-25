@@ -226,6 +226,11 @@ impl InvocationStreams {
         self.producers.producers.extend(closed.producers);
     }
 
+    /// Whether the invocation has no stream state.
+    pub fn is_empty(&self) -> bool {
+        self.producers.producers.is_empty() && self.outputs_idle()
+    }
+
     pub fn producers(&self) -> &InvocationProducers {
         &self.producers
     }

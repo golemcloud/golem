@@ -153,6 +153,17 @@ impl DeletedRegions {
         self.regions.push(temp.pop().unwrap());
     }
 
+    /// Takes the entries at `indexes` out of the regions, so that replay reads them.
+    pub fn uncover(&mut self, indexes: impl IntoIterator<Item = OplogIndex>) {
+        let current = self.regions.pop().unwrap();
+        let mut builder = DeletedRegionsBuilder::from_regions(current.into_values());
+        for index in indexes {
+            builder.regions.remove(index.into());
+        }
+        let mut temp = builder.build().regions;
+        self.regions.push(temp.pop().unwrap());
+    }
+
     /// Sets an override of the deleted regions.This is not stacked, if there was an override already
     /// it is going to be replaced. The override can be dropped using `drop_override`.
     pub fn set_override(&mut self, other: DeletedRegions) {
@@ -324,6 +335,18 @@ mod tests {
                 oplog_region(20, 24),
                 oplog_region(30, 40),
             ]
+        );
+    }
+
+    #[test]
+    pub fn uncover_splits_the_regions_and_ignores_visible_entries() {
+        let mut deleted_regions =
+            DeletedRegionsBuilder::from_regions(vec![oplog_region(2, 8), oplog_region(20, 22)])
+                .build();
+        deleted_regions.uncover([2, 5, 6, 10, 22].map(OplogIndex::from_u64));
+        assert_eq!(
+            deleted_regions.into_regions().collect::<Vec<_>>(),
+            vec![oplog_region(3, 4), oplog_region(7, 8), oplog_region(20, 21),]
         );
     }
 

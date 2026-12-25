@@ -72,6 +72,26 @@ impl ImportOrdinals {
         })))
     }
 
+    /// The next ordinal under each anchor, by anchor.
+    pub(crate) fn next_ordinals(&self) -> Vec<(OplogIndex, u64)> {
+        let ordinals = self.0.lock().unwrap();
+        let mut next = ordinals
+            .next
+            .iter()
+            .map(|(anchor, next)| (*anchor, *next))
+            .collect::<Vec<_>>();
+        next.sort_unstable();
+        next
+    }
+
+    /// Continues the numbering of the invocation at `root` from `next`.
+    pub(crate) fn restore(&self, root: OplogIndex, next: &[(OplogIndex, u64)]) {
+        *self.0.lock().unwrap() = Ordinals {
+            root: Some(root),
+            next: next.iter().copied().collect(),
+        };
+    }
+
     pub fn next_id(&self, root: OplogIndex, anchor: OplogIndex) -> DurableInvocationId {
         let mut ordinals = self.0.lock().unwrap();
         if ordinals.root != Some(root) {
@@ -97,6 +117,9 @@ pub(crate) enum ImportNumbering {
         anchor: OplogIndex,
         ordinals: ImportOrdinals,
     },
+    /// The import continues a call of a restored runtime image, which reserved this id when the
+    /// guest made it.
+    Recorded(DurableInvocationId),
     Unidentified(UnidentifiedReason),
 }
 
@@ -156,6 +179,9 @@ impl NumberingState {
                  that started it",
             )),
             Some(ImportState::Identified(identity)) => Ok(identity),
+            Some(ImportState::Numbered(ImportNumbering::Recorded(id))) => {
+                Ok(GuestImportIdentity::Id(id))
+            }
             Some(ImportState::Numbered(ImportNumbering::Unidentified(reason))) => {
                 let identity = GuestImportIdentity::Unidentified(reason);
                 self.imports
@@ -197,8 +223,18 @@ impl GuestImportNumbering {
     /// Called from the runtime observer when a guest import activity starts.
     pub(crate) fn import_started(&self, activity: RuntimeActivityId) {
         let mut state = self.state.lock().unwrap();
+        let numbering = state.next.take();
+        // The guest does not make this call now, so it is neither the newest call of the guest nor
+        // the one whose host function runs inside a guest call.
+        if let Some(ImportNumbering::Recorded(id)) = numbering {
+            state.imports.insert(
+                activity,
+                ImportState::Identified(GuestImportIdentity::Id(id)),
+            );
+            return;
+        }
         state.latest = Some(activity);
-        let Some(numbering) = state.next.take() else {
+        let Some(numbering) = numbering else {
             return;
         };
         state
@@ -224,6 +260,14 @@ impl GuestImportNumbering {
         state.imports.remove(&activity);
         if state.in_host_call == Some(activity) {
             state.in_host_call = None;
+        }
+    }
+
+    /// The id that the guest import `activity` reserved.
+    pub(crate) fn reserved_id(&self, activity: RuntimeActivityId) -> Option<DurableInvocationId> {
+        match self.state.lock().unwrap().imports.get(&activity) {
+            Some(ImportState::Identified(identity)) => identity.invocation_id(),
+            _ => None,
         }
     }
 

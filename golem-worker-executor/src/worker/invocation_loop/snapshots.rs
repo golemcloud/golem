@@ -557,11 +557,18 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     async fn capture_runtime_image(
         &mut self,
     ) -> Result<crate::durable_host::runtime_image::agent::PendingImage, CommandOutcome> {
-        use crate::durable_host::runtime_image::{codec::Decline, recipes, recovery};
+        use crate::durable_host::runtime_image::{
+            codec::Decline, open_entries, recipes, recovery, suspended,
+        };
         let links_per_full = self.parent.config().oplog.runtime_image_links_per_full;
         let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
             return Err(CommandOutcome::Continue);
         };
+        let in_flight = match suspended::InFlight::of(store.data().durable_ctx()) {
+            Ok(in_flight) => in_flight,
+            Err(decline) => return Err(declined_runtime_image(&decline)),
+        };
+        let attribution = store.data().durable_ctx().attribution.clone();
         let started = std::time::Instant::now();
         let admission = recovery::admission(store.data().durable_ctx());
         let images = store.data_mut().durable_ctx_mut().runtime_images.take();
@@ -577,6 +584,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         instance,
                         binding,
                         links_per_full,
+                        in_flight.host_futures(),
+                        |group| in_flight.start(attribution.key_of_group(group)),
                         gc_heap_capacity,
                         |bytes| {
                             let admission = admission.clone();
@@ -615,6 +624,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .map(|()| pending),
             Err(decline) => Err(decline),
         };
+        let result = match (result, in_flight.first_start()) {
+            (Ok(mut pending), Some(first)) => {
+                let ctx = store.data().durable_ctx();
+                open_entries::since(
+                    self.parent.oplog.as_ref(),
+                    first,
+                    &self.parent.get_last_known_status().await.skipped_regions,
+                )
+                .await
+                .map_err(|error| Decline(format!("the entries cannot be read: {error}")))
+                .and_then(|entries| suspended::add_to_image(ctx, &mut pending, in_flight, &entries))
+                .map(|()| pending)
+            }
+            (result, _) => result,
+        };
         let result = match result {
             Ok(mut pending) => async {
                 let bytes = recovery::host_state_bytes(store.data().durable_ctx())?;
@@ -644,11 +668,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 );
                 Ok(pending)
             }
-            Err(decline) => {
-                crate::metrics::workers::record_runtime_image_capture("declined");
-                tracing::info!(reason = %decline, "Declined the runtime image capture; no snapshot this interval");
-                Err(CommandOutcome::Continue)
-            }
+            Err(decline) => Err(declined_runtime_image(&decline)),
         }
     }
 
@@ -993,6 +1013,15 @@ pub(super) fn periodic_failure_outcome(failure: &PeriodicFailure) -> CommandOutc
     }
 }
 
+/// Counts and logs a declined capture. The agent takes no snapshot this interval.
+fn declined_runtime_image(
+    decline: &crate::durable_host::runtime_image::codec::Decline,
+) -> CommandOutcome {
+    crate::metrics::workers::record_runtime_image_capture("declined");
+    tracing::info!(reason = %decline, "Declined the runtime image capture; no snapshot this interval");
+    CommandOutcome::Continue
+}
+
 /// The invocation loop as the host of a periodic snapshot.
 impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
     type Stop = CommandOutcome;
@@ -1090,6 +1119,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
                 let binding = recovery::recorded_binding(ctx)
                     .ok_or_else(|| "the agent has no component".to_string())?;
                 let base = recovery::recorded_base(pending.image.base);
+                let open_entries = Box::new(pending.image.open_entries.clone());
                 self.written_image
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1101,8 +1131,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
                     base,
                     binding: Box::new(binding),
                     digest: Box::new(digest),
-                    // The agent is idle, so no earlier entry is open.
-                    open_entries: Box::default(),
+                    open_entries,
                 }
             }
         };

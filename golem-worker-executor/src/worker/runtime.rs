@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::replay_state::{InvocationOverlap, ReplayOverlap, ReplayState};
+use crate::durable_host::runtime_image::open_entries;
 use crate::worker::filesystem_snapshots::InitializerReplay;
 use crate::worker::instance::{InstanceCreationFailure, InstanceCreationStage};
 use crate::worker::*;
@@ -767,9 +768,14 @@ impl RunningWorker {
             &parent.owner_context,
         )?;
 
-        let skipped_regions = start_filesystem
+        let mut skipped_regions = start_filesystem
             .replay()
             .skipped_regions(&worker_metadata.last_known_status.skipped_regions);
+        // Replay still consumes the entries of the invocations and calls that were in flight at
+        // a runtime image.
+        if let Some((record, _)) = start_filesystem.replay().snapshot {
+            skipped_regions.uncover(open_entries::of_record(parent.oplog.as_ref(), record).await);
+        }
         // A replay waits for the records of other open invocations only when the agent's
         // invocations may overlap: its agent type is not serial. The flag can change in an
         // update, so replay takes the mode of every revision an update in the history targets.

@@ -640,7 +640,7 @@ impl CursorTx<'_> {
     pub(in crate::durable_host::replay_state) async fn get_out_of_skipped_region(
         &mut self,
     ) -> Result<(), UnreadableOplog> {
-        let initial_snapshot_skip_end = self.st.initial_snapshot_skip_end.take();
+        let initial_snapshot_skip_end = self.st.initial_snapshot_skip_end;
         // Loop: after jumping a region, the freshly looked-up next region may start immediately
         // after the jump target (adjacent regions recorded separately), requiring another jump.
         while self.cursor.has_replay_remaining() {

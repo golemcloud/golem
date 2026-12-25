@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Runtime images: an idle agent's component instance captured as its Wasm state, and restored
+//! Runtime images: an agent's component instance captured as its Wasm state, and restored
 //! into a fresh instance in place of the guest's `load-snapshot`.
 
 pub mod agent;
 pub mod codec;
 pub mod memory;
+pub(crate) mod open_entries;
 pub mod pagemap;
 pub mod recipes;
 pub(crate) mod recovery;
 pub mod resources;
 pub mod state;
+pub(crate) mod suspended;

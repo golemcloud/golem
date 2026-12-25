@@ -151,6 +151,8 @@ impl Agent {
                 &self.instance,
                 binding(),
                 links_per_full,
+                0,
+                |_| 0,
                 gc_heap_capacity,
                 |bytes| std::future::ready(Some(MemoryGrant::inert(bytes))),
             )
@@ -379,6 +381,8 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
                 binding(),
                 2,
                 0,
+                |_| 0,
+                0,
                 |bytes| {
                     calls += 1;
                     std::future::ready((calls <= granted).then(|| MemoryGrant::inert(bytes)))
@@ -396,6 +400,8 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
             &live.instance,
             binding(),
             2,
+            0,
+            |_| 0,
             0,
             |bytes| {
                 requested.push(bytes);
@@ -483,6 +489,8 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
             &live.instance,
             binding(),
             2,
+            0,
+            |_| 0,
             gc_heap_capacity,
             |bytes| {
                 requested.push(bytes);
@@ -515,6 +523,8 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
             binding(),
             2,
             0,
+            |_| 0,
+            0,
             |bytes| {
                 empty_requested.push(bytes);
                 std::future::ready(Some(MemoryGrant::inert(bytes)))
@@ -533,6 +543,8 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
             &live.instance,
             binding(),
             2,
+            0,
+            |_| 0,
             gc_heap_capacity,
             |bytes| {
                 calls += 1;

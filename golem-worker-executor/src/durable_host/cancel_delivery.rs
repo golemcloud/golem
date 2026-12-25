@@ -147,6 +147,17 @@ impl CancelDelivery {
         drop(slot);
     }
 
+    /// Restores a delivery whose request reached the guest code before the runtime image that the
+    /// start loaded. Its marker precedes the image, so replay does not see it.
+    pub fn restore_delivered(&self) {
+        self.phase.send_replace(Phase::Delivered);
+    }
+
+    /// Whether the request reached the guest code.
+    pub fn is_delivered(&self) -> bool {
+        *self.phase.borrow() == Phase::Delivered
+    }
+
     /// Completes once the request reached the guest code, and delivers it while the Store polls
     /// it. It completes in its first poll when the request already reached the guest code, and
     /// never completes after the delivery closed.

@@ -1,9 +1,11 @@
 use super::*;
+use crate::durable_host::runtime_image::open_entries;
 use crate::services::oplog::UnreadableOplog;
 use crate::services::oplog::{CommitLevel, OplogAddReceipt, OrderedOplogStart, PendingUpload};
 use crate::services::worker_fork::ForkCallOwner;
 use crate::services::worker_fork::publication::write_guest_result;
 use async_trait::async_trait;
+use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::InterruptKind;
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
@@ -23,7 +25,8 @@ use golem_common::model::oplog::{
     HostRequestGolemToolInvocationRejected, HostRequestMonotonicClockDuration, HostRequestNoInput,
     HostResponse, HostResponseGolemApiFork, HostResponseMonotonicClockTimestamp,
     HostResponseP3HttpClientConsumeBodyChunk, HostResponseP3HttpClientConsumeBodyResult,
-    HostStreamKind, OplogErrorKind, OplogPayload, PayloadId, RawOplogPayload,
+    HostStreamKind, OplogErrorKind, OplogPayload, PayloadId, RawOplogPayload, RuntimeImageBinding,
+    SnapshotState,
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, ForkResult, Timestamp};
@@ -3075,6 +3078,197 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
         }
         other => panic!("expected a completion delivered at its marker, got {other:?}"),
     }
+}
+
+/// The history of two invocations that wait at a runtime image: the first one at 2 waits for its
+/// call at 5, and the second one at 7 has not received the recorded result of its call at 8. The
+/// image is the entry at 10.
+fn history_with_an_image_of_two_invocations() -> Vec<OplogEntry> {
+    let call = |anchor: u64, ordinal: u64, value: i32| {
+        let mut entry = custom_start("call", value, None, ordinal);
+        let OplogEntry::Start { invocation_id, .. } = &mut entry else {
+            unreachable!();
+        };
+        *invocation_id = Some(DurableInvocationId::new(
+            OplogIndex::from_u64(anchor),
+            ordinal,
+        ));
+        entry
+    };
+    let installed = || OplogEntry::CardInstalled {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index: None,
+        queued_event_index: None,
+        card: Box::new(stored_test_card(CardId::new())),
+        wallet_generation: 1,
+    };
+    vec![
+        remove_retry_policy(),
+        invocation_started_for(uuid::Uuid::from_u128(1).into(), unpinned_wallet_pin()),
+        call(2, 1, 10),
+        custom_end(3, 100),
+        call(2, 2, 11),
+        installed(),
+        invocation_started_for(uuid::Uuid::from_u128(2).into(), unpinned_wallet_pin()),
+        call(7, 1, 12),
+        custom_end(8, 102),
+        OplogEntry::Snapshot {
+            timestamp: Timestamp::now_utc(),
+            state: SnapshotState::RuntimeImage {
+                payload: OplogPayload::Inline(Box::new(Vec::new())),
+                size: 0,
+                base: golem_common::model::oplog::RuntimeImageBase::Full(golem_schema::Empty {}),
+                binding: Box::new(RuntimeImageBinding {
+                    component_revision: ComponentRevision::INITIAL,
+                    wasm_hash: golem_common::model::diff::Hash::empty(),
+                    format_version: 1,
+                }),
+                digest: Box::new(golem_common::model::diff::Hash::empty()),
+                open_entries: Box::new(RuntimeImageOpenEntries {
+                    invocations: vec![OplogIndex::from_u64(2), OplogIndex::from_u64(7)],
+                    calls: [5, 8, 9].map(OplogIndex::from_u64).to_vec(),
+                }),
+            },
+            active_cards: Vec::new(),
+            wallet_generation: 1,
+            filesystem_snapshot: None,
+            bootstrap: None,
+        },
+        installed(),
+        custom_end(5, 101),
+        call(2, 3, 13),
+        custom_end(13, 103),
+    ]
+}
+
+async fn replay_from_image_of_two_invocations() -> (ReplayState, Arc<InMemoryOplog>) {
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = history_with_an_image_of_two_invocations();
+    let replay =
+        replay_from_image_with_open(&oplog, [2, 5, 7, 8, 9].map(OplogIndex::from_u64)).await;
+    (replay, oplog)
+}
+
+async fn replay_from_image_with_open(
+    oplog: &Arc<InMemoryOplog>,
+    open: impl IntoIterator<Item = OplogIndex>,
+) -> ReplayState {
+    let mut skipped = DeletedRegions::from_regions([OplogRegion::from_range(2..=10)]);
+    skipped.uncover(open);
+    ReplayState::new_for_owner(
+        test_agent_id(),
+        oplog.clone(),
+        skipped,
+        Some(OplogIndex::from_u64(10)),
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        OplogIndex::from_u64(14),
+        None,
+        false,
+        ReplayOverlap::new(InvocationOverlap::Overlapping, BTreeMap::new()),
+    )
+    .await
+    .unwrap()
+}
+
+/// A read failure while the start looks for the open entries must not fail the start. The restore
+/// then finds that replay skips the entries, although it can read them itself.
+#[test]
+async fn a_start_that_cannot_read_an_open_entry_skips_them_all() {
+    let (_, oplog) = replay_from_image_of_two_invocations().await;
+    let record = OplogIndex::from_u64(10);
+    let open = [2, 5, 7, 8, 9].map(OplogIndex::from_u64);
+    assert_eq!(open_entries::of_record(oplog.as_ref(), record).await, open);
+
+    *oplog.fail_next_read_at.lock().unwrap() = Some(OplogIndex::from_u64(7));
+    let unread = open_entries::of_record(oplog.as_ref(), record).await;
+    assert_eq!(unread, []);
+
+    let replay = replay_from_image_with_open(&oplog, unread).await;
+    assert_eq!(
+        replay.first_skipped(open.into_iter()).await,
+        Some(OplogIndex::from_u64(2))
+    );
+    let replay = replay_from_image_with_open(&oplog, open).await;
+    assert_eq!(replay.first_skipped(open.into_iter()).await, None);
+}
+
+/// The calls of a restored image continue only after replay began every invocation of the image,
+/// so the second invocation must begin while nobody claimed the call of the first one.
+#[test]
+async fn an_image_start_begins_every_open_invocation_before_a_call_continues() {
+    let (replay, _) = replay_from_image_of_two_invocations().await;
+    for start in [2, 7] {
+        let started = tokio::time::timeout(
+            Duration::from_secs(5),
+            replay.wait_for_agent_invocation_started_at_head(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("replay does not reach the invocation at {start}"))
+        .unwrap();
+        assert!(started);
+        let entry = replay
+            .get_oplog_entry_agent_invocation_started()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.oplog_index, OplogIndex::from_u64(start));
+    }
+
+    // The second invocation claims first: the calls of the image continue in any order.
+    for (anchor, ordinal, start, end) in [(7, 1, 8, 9), (2, 2, 5, 12), (2, 3, 13, 14)] {
+        let claimed = claim_custom_start(
+            &replay,
+            &HostFunctionName::Custom("call".to_string()),
+            &DurableFunctionType::ReadRemote,
+            None,
+            DurableInvocationId::new(OplogIndex::from_u64(anchor), ordinal),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.handle.start_idx(), OplogIndex::from_u64(start));
+        match replay.await_resolution(claimed.handle).await.unwrap() {
+            Resolution::Completed { end_idx, .. } => {
+                assert_eq!(end_idx, OplogIndex::from_u64(end))
+            }
+            other => panic!("expected the recorded result at {end}, got {other:?}"),
+        }
+    }
+    assert!(replay.at_replay_tail());
+
+    // The wallet of the image already holds the card installed at 6.
+    let installed = replay
+        .take_new_replay_events()
+        .into_iter()
+        .filter(|event| matches!(event, ReplayEvent::CardInstalled { .. }))
+        .count();
+    assert_eq!(installed, 1);
+}
+
+#[test]
+async fn an_image_start_reads_only_the_open_entries_before_the_image() {
+    let (replay, oplog) = replay_from_image_of_two_invocations().await;
+    for _ in 0..2 {
+        assert!(
+            replay
+                .wait_for_agent_invocation_started_at_head()
+                .await
+                .unwrap()
+        );
+        replay
+            .get_oplog_entry_agent_invocation_started()
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let skipped = oplog
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|index| index.as_u64())
+        .filter(|index| [3, 4, 6, 10].contains(index))
+        .collect::<Vec<_>>();
+    assert_eq!(skipped, Vec::<u64>::new());
 }
 
 fn stdout_log(message: &str) -> OplogEntry {

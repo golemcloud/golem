@@ -311,6 +311,11 @@ impl InvocationAttribution {
             .unwrap_or(0)
     }
 
+    /// The invocation that the task group `group` belongs to.
+    pub(crate) fn key_of_group(&self, group: TaskGroupId) -> Option<InvocationKey> {
+        self.state.lock().unwrap().groups.get(&group).copied()
+    }
+
     /// Whether an export task of `key`, or a subtask of one, has not exited yet.
     pub fn has_task_group(&self, key: InvocationKey) -> bool {
         self.has_task_group_of(|group| group == key)

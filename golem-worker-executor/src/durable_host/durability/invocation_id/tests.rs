@@ -257,3 +257,36 @@ fn an_import_cannot_reserve_after_a_later_import_started() {
         id(ROOT, 0)
     );
 }
+
+#[test]
+fn a_reissued_import_keeps_its_recorded_id_and_leaves_the_guest_numbering_alone() {
+    let ids = activities(3);
+    let ordinals = ImportOrdinals::default();
+    ordinals.restore(ROOT, &[(ROOT, 7)]);
+    let root = under(&ordinals, ROOT, ROOT);
+    let numbering = GuestImportNumbering::default();
+    // The guest runs `ids[0]`, which reserves only after the reissued import started.
+    numbering.number_next_import(root.clone());
+    numbering.import_started(ids[0]);
+    let recorded = DurableInvocationId::new(ROOT, 3);
+    numbering.number_next_import(ImportNumbering::Recorded(recorded));
+    numbering.import_started(ids[1]);
+
+    assert_eq!(
+        numbering.reserve_import_identity(Some(ids[1])).unwrap(),
+        id(ROOT, 3)
+    );
+    assert_eq!(numbering.reserved_id(ids[1]), Some(recorded));
+    assert_eq!(numbering.reserved_id(ids[0]), None);
+    assert_eq!(
+        numbering.reserve_import_identity(Some(ids[0])).unwrap(),
+        id(ROOT, 7)
+    );
+    numbering.host_call_returned();
+    import(&numbering, ids[2], &root);
+    assert_eq!(
+        numbering.reserve_import_identity(Some(ids[2])).unwrap(),
+        id(ROOT, 8)
+    );
+    assert_eq!(ordinals.next_ordinals(), vec![(ROOT, 9)]);
+}

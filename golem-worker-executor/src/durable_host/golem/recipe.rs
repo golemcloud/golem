@@ -34,6 +34,7 @@ use crate::durable_host::golem::v1x::{
 };
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
+use crate::model::InvocationContext;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::agent::AgentTypeName;
@@ -96,7 +97,7 @@ struct InvocationContextRecord {
 }
 
 /// A span and its ancestors as the agent's invocation context holds them.
-#[derive(BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub(crate) struct SpanChainRecord {
     /// The span and its ancestors, the span first.
     spans: Vec<SpanData>,
@@ -104,7 +105,7 @@ pub(crate) struct SpanChainRecord {
     held: Vec<HeldSpan>,
 }
 
-#[derive(BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 enum HeldSpan {
     /// The context does not hold the span, for example because it finished.
     No,
@@ -117,21 +118,30 @@ enum HeldSpan {
     },
 }
 
-/// The chain of the span `span_id` of the agent's invocation context, when the context holds it.
+/// The chain of the span `span_id`, when the context of an open invocation or of the loop holds it.
 pub(crate) fn record_span<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     span_id: &SpanId,
 ) -> Option<SpanChainRecord> {
-    let context = &ctx.state.loop_invocation_state().invocation_context;
-    let span = context.get(span_id).ok()?;
-    Some(record_chain(ctx, &span))
+    contexts(ctx).find_map(|context| {
+        let span = context.get(span_id).ok()?;
+        Some(record_chain(context, &span))
+    })
 }
 
-fn record_chain<Ctx: WorkerCtx>(
+/// The invocation contexts of the Store, the one of the invocation that the loop runs first.
+fn contexts<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
+) -> impl Iterator<Item = &InvocationContext> {
+    std::iter::once(ctx.state.loop_invocation_state())
+        .chain(ctx.state.invocations.entries().map(|(_, entry)| entry))
+        .map(|entry| &entry.invocation_context)
+}
+
+pub(crate) fn record_chain(
+    context: &InvocationContext,
     span: &Arc<InvocationContextSpan>,
 ) -> SpanChainRecord {
-    let context = &ctx.state.loop_invocation_state().invocation_context;
     let chain = span.to_chain();
     let held = chain
         .iter()
@@ -152,16 +162,27 @@ fn record_chain<Ctx: WorkerCtx>(
     }
 }
 
-/// Rebuilds the chain from its root, puts the spans that the context held back into the agent's
-/// invocation context, and gives the span of the chain.
+/// Rebuilds the chain in the invocation context of the loop; see [`restore_chain`].
 pub(crate) fn restore_span<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
+    record: SpanChainRecord,
+) -> Result<Arc<InvocationContextSpan>, String> {
+    restore_chain(
+        &mut ctx.state.loop_invocation_state_mut().invocation_context,
+        record,
+    )
+}
+
+/// Rebuilds the chain from its root, puts the spans that the context held back into `context`,
+/// and gives the span of the chain. A span that `context` holds already is kept, with the
+/// attributes of the record.
+pub(crate) fn restore_chain(
+    context: &mut InvocationContext,
     record: SpanChainRecord,
 ) -> Result<Arc<InvocationContextSpan>, String> {
     if record.spans.len() != record.held.len() {
         return Err("the span chain does not say for each span whether it is held".to_string());
     }
-    let context = &mut ctx.state.loop_invocation_state_mut().invocation_context;
     let mut span: Option<Arc<InvocationContextSpan>> = None;
     for (data, held) in record.spans.into_iter().zip(record.held).rev() {
         let span_id = match &data {
@@ -174,7 +195,18 @@ pub(crate) fn restore_span<Ctx: WorkerCtx>(
             HeldSpan::Yes | HeldSpan::WithOrigin { .. } => context.spans.get(&span_id).cloned(),
         };
         let restored = match existing {
-            Some(existing) => existing,
+            Some(existing) => {
+                if let (
+                    InvocationContextSpan::Local { .. },
+                    SpanData::LocalSpan { attributes, .. },
+                ) = (&*existing, data)
+                {
+                    for (key, value) in attributes {
+                        existing.set_attribute(key, value);
+                    }
+                }
+                existing
+            }
             None => {
                 let restored = match data {
                     SpanData::ExternalSpan { span_id } => {
@@ -353,15 +385,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         name: "golem:api/retry-policy-scope",
         copies: fixed,
         record: |_, entry| Ok(entry.scope_id),
-        // Replay opens the scopes again in their order, so the next scope gets a later ID.
-        recreate: |ctx, scope_id| {
-            let after = scope_id
-                .checked_add(1)
-                .ok_or_else(|| format!("the retry policy scope ID {scope_id} is the last one"))?;
-            let next = &mut ctx.state.next_retry_policy_scope_id;
-            *next = (*next).max(after);
-            Ok(RetryPolicyScopeEntry { scope_id })
-        },
+        recreate: |_, scope_id| Ok(RetryPolicyScopeEntry { scope_id }),
     }));
     recipes.push(Box::new(Plain::<Ctx, SpanEntry, SpanRecord> {
         name: "golem:api/span",
@@ -399,7 +423,16 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         record: |ctx, entry| {
             Ok(InvocationContextRecord {
                 trace_id: TraceId::from_string(&entry.trace_id).map_err(Decline)?,
-                chain: record_chain(ctx, &entry.span),
+                chain: record_chain(
+                    contexts(ctx)
+                        .find(|context| {
+                            context
+                                .get(entry.span.span_id())
+                                .is_ok_and(|held| Arc::ptr_eq(&held, &entry.span))
+                        })
+                        .unwrap_or(&ctx.state.loop_invocation_state().invocation_context),
+                    &entry.span,
+                ),
             })
         },
         recreate: |ctx, record| {
