@@ -191,12 +191,14 @@ impl ReplayState {
         let next_skipped_region = skipped_regions.find_next_deleted_region(OplogIndex::NONE);
         let mut tool_attachment_reconstruction = ToolAttachmentReconstruction::default();
         let metadata_floor = recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end);
-        let open_calls = Arc::new(OpenCalls::new(skipped_regions.clone(), metadata_floor));
-        if bootstrap.is_none() && !never_live {
+        let open_calls = Arc::new(OpenCalls::new(&skipped_regions, metadata_floor));
+        let installation_horizon = if bootstrap.is_none() && !never_live {
             oplog
                 .track_calls(CallTracking::Install(open_calls.tracker()))
-                .await;
-        }
+                .await.0
+        } else {
+            OplogIndex::NONE
+        };
         let ScannedRecoveryMetadata {
             history,
             completion_markers,
@@ -216,7 +218,7 @@ impl ReplayState {
             last_oplog_index,
             &skipped_regions,
             &mut tool_attachment_reconstruction,
-            bootstrap.is_none().then_some(&open_calls),
+            (bootstrap.is_none() && !never_live).then_some((&open_calls, installation_horizon)),
         )
         .await?;
         crate::metrics::workers::record_replay_metadata_scan(
@@ -227,6 +229,7 @@ impl ReplayState {
             },
             (last_oplog_index.as_u64() + 1).saturating_sub(metadata_floor.as_u64()),
         );
+        let starts = ReplayStarts::default();
         let mut facts = facts::ClaimFacts::default();
         facts.extend(
             claim_delta,
@@ -234,8 +237,8 @@ impl ReplayState {
             &stream_observations,
             &skipped_regions,
             &HashMap::new(),
+            &starts,
         );
-        let starts = ReplayStarts::default();
         let reconstruction_claims = starts.reconstruction_claims();
         let invocation_overlap = overlap.initial();
         let cursor = ReplayCursor {
@@ -332,7 +335,7 @@ impl ReplayState {
         to: OplogIndex,
         skipped_regions: &DeletedRegions,
         attachments: &mut ToolAttachmentReconstruction,
-        open_calls: Option<&OpenCalls>,
+        open_calls: Option<(&OpenCalls, OplogIndex)>,
     ) -> Result<ScannedRecoveryMetadata, WorkerExecutorError> {
         let mut history = ReplayHistory::new(store);
         let mut markers = CompletionMarkers::default();
@@ -348,15 +351,25 @@ impl ReplayState {
         } else {
             from
         };
-        let mut source = source::ForwardSource::new(oplog.as_ref(), agent_id, first, to);
-        while let Some(entries) = source.next_batch().await? {
+        let through = open_calls.map_or(to, |(_, horizon)| to.max(horizon));
+        let mut source = source::ForwardSource::new(oplog.as_ref(), agent_id, first, through);
+        while let Some(mut entries) = source.next_batch().await? {
+            // Only the append fold can see buffered entries above the sampled replay target.
+            if let Some((calls, _)) = open_calls {
+                for (&index, entry) in entries.range(from..) {
+                    calls.append(index, entry);
+                }
+                if through > to {
+                    entries.retain(|index, _| *index <= to);
+                }
+            }
             history.ingest(&entries, from).await?;
             for (marker_idx, entry) in entries {
                 if marker_idx < from {
+                    if skipped_regions.is_in_deleted_region(marker_idx) {
+                        claim_delta.record_deleted_start(marker_idx, &entry);
+                    }
                     continue;
-                }
-                if let Some(calls) = open_calls {
-                    calls.append(marker_idx, &entry);
                 }
                 claim_delta.record(
                     marker_idx,
@@ -1020,7 +1033,7 @@ impl ReplayState {
                 new_target,
                 &skipped,
                 &mut attachments,
-                cursor.bootstrap.is_none().then_some(&cursor.open_calls),
+                None,
             )
             .await?;
             Some((delta, attachments))
@@ -1138,7 +1151,7 @@ impl ReplayState {
                     cancellations.extend(cancel_deliveries);
                     cursor.history.extend(history);
                     let st = &mut *tx.st;
-                    st.facts.extend(claim_delta, &invocation_boundaries, &stream_observations, &st.skipped_regions, &st.custom_subtrees);
+                    st.facts.extend(claim_delta, &invocation_boundaries, &stream_observations, &st.skipped_regions, &st.custom_subtrees, &st.starts);
                     cursor.stream_observations.lock().unwrap().extend(stream_observations);
                     {
                         let mut current = cursor.transaction_markers.lock().unwrap();

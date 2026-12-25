@@ -25,11 +25,17 @@ pub struct ClaimDelta {
 }
 
 impl ClaimDelta {
+    /// Below the snapshot floor only the identity of a deleted attempt survives.
+    pub fn record_deleted_start(&mut self, index: OplogIndex, entry: &OplogEntry) {
+        if let Some(start) = RecordedStart::of(entry) {
+            self.deleted.insert(index, start);
+        }
+    }
+
     pub fn record(&mut self, index: OplogIndex, entry: &OplogEntry, deleted: bool) {
         if deleted {
-            if let Some(start) = RecordedStart::of(entry) {
-                self.deleted.insert(index, start);
-            } else if let Some(event) = commit::wallet_event(entry) {
+            self.record_deleted_start(index, entry);
+            if let Some(event) = commit::wallet_event(entry) {
                 self.wallet.insert(index, event);
             }
             return;
@@ -97,6 +103,7 @@ impl ClaimFacts {
         streams: &StreamObservationPositions,
         skipped: &DeletedRegions,
         inert: &HashMap<OplogIndex, OplogIndex>,
+        reservations: &ReplayStarts,
     ) {
         self.revision += 1;
         for (&index, boundary) in boundaries {
@@ -111,7 +118,9 @@ impl ClaimFacts {
             }
         }
         for (index, start) in delta.starts {
-            self.ahead.insert(index, start.clone());
+            if !reservations.is_claimed_ahead(&index) {
+                self.ahead.insert(index, start.clone());
+            }
             self.starts.insert(index, start);
         }
         for (index, start) in delta.deleted {

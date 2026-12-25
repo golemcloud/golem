@@ -45,7 +45,11 @@ use super::cursor::{boundary_divergence, is_custom_invocation_start, is_entity_i
 #[derive(Debug, Default)]
 struct CallEvidence {
     through: OplogIndex,
-    owners: OwnerMap,
+    invocations: BTreeMap<OplogIndex, InvocationId>,
+    // Append order permits binary search. A completed Start can still acquire children,
+    // but settlement needs only its invocation (NONE for agent-level work), never its body.
+    starts: Vec<(OplogIndex, OplogIndex)>,
+    identity_anchors: BTreeSet<OplogIndex>,
     open: BTreeMap<OplogIndex, BTreeSet<OplogIndex>>,
     unknown_owner: bool,
     // A push can arrive before the metadata walk has reached the registration horizon.
@@ -58,35 +62,66 @@ enum CallEvent {
     Start {
         anchor: Option<OplogIndex>,
         reference: Option<OplogIndex>,
-        entity: bool,
-        custom: bool,
+        identity_anchor: bool,
     },
     Terminal(OplogIndex),
 }
 
 impl CallEvidence {
+    fn start_owner(&self, start: OplogIndex) -> Option<OplogIndex> {
+        let position = self
+            .starts
+            .binary_search_by_key(&start, |&(index, _)| index)
+            .ok()?;
+        Some(self.starts[position].1)
+    }
+
+    fn resolve(&self, reference: OplogIndex, by_id: bool) -> Option<OplogIndex> {
+        if self.invocations.contains_key(&reference) {
+            return Some(reference);
+        }
+        if by_id && !self.identity_anchors.contains(&reference) {
+            return None;
+        }
+        self.start_owner(reference)
+    }
+
     fn apply(&mut self, index: OplogIndex, event: Option<CallEvent>) {
         self.through = index;
+        if self.unknown_owner {
+            return;
+        }
         match event {
-            Some(CallEvent::Invocation(id)) => self.owners.commit_invocation_started(index, id),
+            Some(CallEvent::Invocation(id)) => {
+                self.invocations.insert(index, id);
+            }
             Some(CallEvent::Start {
                 anchor,
                 reference,
-                entity,
-                custom,
+                identity_anchor,
             }) => {
-                let Ok(owner) = self.owners.resolve_owner(index, anchor, reference, false) else {
+                // Both references must resolve. As in OwnerMap::resolve_owner, the id
+                // decides the invocation when the parent belongs to another invocation.
+                let Some(parent) =
+                    reference.map_or(Some(OplogIndex::NONE), |r| self.resolve(r, false))
+                else {
                     self.unknown_owner = true;
                     return;
                 };
-                if let InvocationOwner::Anchor(anchor) = owner.invocation {
-                    self.open.entry(anchor).or_default().insert(index);
+                let Some(owner) = anchor.map_or(Some(parent), |a| self.resolve(a, true)) else {
+                    self.unknown_owner = true;
+                    return;
+                };
+                if owner != OplogIndex::NONE {
+                    self.open.entry(owner).or_default().insert(index);
                 }
-                self.owners.insert_owner(index, owner, entity, custom);
+                if identity_anchor {
+                    self.identity_anchors.insert(index);
+                }
+                self.starts.push((index, owner));
             }
             Some(CallEvent::Terminal(start)) => {
-                if let Some(InvocationOwner::Anchor(anchor)) =
-                    self.owners.owner(start).map(|owner| owner.invocation)
+                if let Some(anchor) = self.start_owner(start)
                     && let Some(open) = self.open.get_mut(&anchor)
                 {
                     open.remove(&start);
@@ -102,12 +137,22 @@ impl CallEvidence {
 
 #[derive(Debug)]
 pub struct OpenCalls {
-    skipped: super::DeletedRegions,
+    skipped: Vec<super::OplogRegion>,
     evidence: Mutex<CallEvidence>,
 }
 
 impl OpenCalls {
-    pub fn new(skipped: super::DeletedRegions, floor: OplogIndex) -> Self {
+    pub fn new(regions: &super::DeletedRegions, floor: OplogIndex) -> Self {
+        let mut skipped: Vec<super::OplogRegion> = Vec::new();
+        for region in regions.regions() {
+            if let Some(last) = skipped.last_mut()
+                && region.start <= last.end
+            {
+                last.end = last.end.max(region.end);
+            } else {
+                skipped.push(region.clone());
+            }
+        }
         Self {
             skipped,
             evidence: Mutex::new(CallEvidence {
@@ -128,7 +173,9 @@ impl CallTracker for OpenCalls {
         if index <= evidence.through {
             return;
         }
-        let event = if self.skipped.is_in_deleted_region(index) {
+        let deleted = self.skipped.last().is_some_and(|r| index <= r.end)
+            && self.skipped[self.skipped.partition_point(|r| r.end < index)].start <= index;
+        let event = if deleted {
             None
         } else {
             match entry {
@@ -143,8 +190,8 @@ impl CallTracker for OpenCalls {
                 } => Some(CallEvent::Start {
                     anchor: invocation_id.map(|id| id.anchor),
                     reference: parent_start_index.or(*observational_owner),
-                    entity: is_entity_invocation_start(entry),
-                    custom: is_custom_invocation_start(entry),
+                    identity_anchor: is_entity_invocation_start(entry)
+                        || is_custom_invocation_start(entry),
                 }),
                 OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. } => {
                     Some(CallEvent::Terminal(*start_index))
@@ -175,10 +222,7 @@ impl CallTracker for OpenCalls {
         evidence.through != horizon
             || evidence.unknown_owner
             || evidence.open.contains_key(&anchor)
-            || evidence
-                .owners
-                .open_invocation_at(anchor)
-                .is_none_or(|open| open.id != invocation)
+            || evidence.invocations.get(&anchor) != Some(&invocation)
     }
 }
 
@@ -198,7 +242,8 @@ impl super::ReplayState {
                 anchor,
                 invocation,
             ))
-            .await)
+            .await
+            .1)
     }
 }
 

@@ -716,7 +716,7 @@ impl Oplog for PrimaryOplog {
         self.run_job(|done| OplogJob::CurrentIndex { done }).await
     }
 
-    async fn track_calls(&self, request: super::super::CallTracking) -> bool {
+    async fn track_calls(&self, request: super::super::CallTracking) -> (OplogIndex, bool) {
         self.run_job(|done| OplogJob::TrackCalls { request, done })
             .await
     }

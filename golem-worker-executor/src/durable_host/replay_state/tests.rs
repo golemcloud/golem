@@ -5335,6 +5335,43 @@ async fn unregister_after_scan_ahead_prefetch_keeps_exact_terminal_drainage() {
 
 #[test]
 #[test_r::timeout("10s")]
+async fn regrowth_preserves_registered_and_unregistered_ahead_claims() {
+    for unregister in [false, true] {
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            start_with_parent(2),
+            start_with_parent(2),
+        ])
+        .await;
+        let parent = OplogIndex::from_u64(2);
+        let claim = || {
+            rs.claim_owned_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+                parent,
+            )
+        };
+        let first = claim().await.unwrap();
+        assert_eq!(first.start_idx(), OplogIndex::from_u64(3));
+        if unregister {
+            rs.cursor
+                .state
+                .lock()
+                .await
+                .starts
+                .unregister(first.start_idx());
+        }
+        rs.set_replay_target(parent).await.unwrap();
+        rs.set_replay_target(OplogIndex::from_u64(4)).await.unwrap();
+        assert_eq!(claim().await.unwrap().start_idx(), OplogIndex::from_u64(4));
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
 async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
     let rs = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -17023,6 +17060,51 @@ fn anchored_start(anchor: u64, ordinal: u64) -> OplogEntry {
         ordinal,
     ));
     entry
+}
+
+#[test]
+async fn stopped_settlement_covers_buffered_work_before_tracker_installation() {
+    let (owner, oplog) = cursor::open_primary_oplog("stopped-installation-gap").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started(unpinned_wallet_pin()),
+        ],
+    )
+    .await;
+    let target = oplog.current_oplog_index().await;
+    oplog.add(anchored_start(2, 0)).await.unwrap();
+    let replay = ReplayState::new_for_owner(
+        owner,
+        oplog.clone(),
+        DeletedRegions::new(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        target,
+        None,
+        false,
+        ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay.replay_target(), target);
+    assert!(
+        replay
+            .has_open_calls_of(target, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    oplog.add(end_for(3, 42)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(target, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    assert_eq!(replay.replay_target(), target);
 }
 
 #[test]

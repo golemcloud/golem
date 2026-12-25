@@ -341,7 +341,7 @@ impl StartClaim {
 
 /// The identity of a recorded `Start` entry: the fields a [`StartClaim`] matches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct RecordedStart {
+pub struct RecordedStart {
     pub(super) function_name: HostFunctionName,
     function_type: DurableFunctionType,
     parent_start_index: Option<OplogIndex>,

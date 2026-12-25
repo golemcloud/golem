@@ -566,8 +566,8 @@ impl TrackedCalls {
         }
     }
 
-    pub fn apply(&mut self, request: CallTracking, horizon: OplogIndex) -> bool {
-        match request {
+    pub fn apply(&mut self, request: CallTracking, horizon: OplogIndex) -> (OplogIndex, bool) {
+        let open = match request {
             CallTracking::Install(tracker) => {
                 self.0 = Some(tracker);
                 true
@@ -578,7 +578,8 @@ impl TrackedCalls {
                 .filter(|current| current.ptr_eq(&tracker))
                 .and_then(Weak::upgrade)
                 .is_none_or(|current| current.has_open_calls(horizon, anchor, invocation)),
-        }
+        };
+        (horizon, open)
     }
 }
 
@@ -1029,11 +1030,12 @@ pub trait Oplog: Any + Debug + Send + Sync {
         }
     }
 
-    /// A missing tracker cannot prove settlement.
-    async fn track_calls(&self, request: CallTracking) -> bool {
+    /// Installation and checks sample the horizon in the same FIFO job. A missing
+    /// tracker cannot prove settlement.
+    async fn track_calls(&self, request: CallTracking) -> (OplogIndex, bool) {
         match self.inner() {
             Some(inner) => inner.track_calls(request).await,
-            None => true,
+            None => (OplogIndex::NONE, true),
         }
     }
 

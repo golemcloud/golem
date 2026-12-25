@@ -128,7 +128,7 @@ impl CursorTx<'_> {
 
     /// The owner of `entry` at `read_idx` when it is a `Start`, validated against the recorded
     /// prefix without mutating the owner map. A pruned Start remains in the visible index.
-    pub(super) fn validate_start_owner(
+    pub fn validate_start_owner(
         &mut self,
         read_idx: OplogIndex,
         entry: &OplogEntry,

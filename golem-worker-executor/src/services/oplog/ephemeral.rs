@@ -126,7 +126,7 @@ enum EphemeralJob {
     },
     TrackCalls {
         request: super::CallTracking,
-        done: tokio::sync::oneshot::Sender<bool>,
+        done: tokio::sync::oneshot::Sender<(OplogIndex, bool)>,
     },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
@@ -1315,7 +1315,7 @@ impl Oplog for EphemeralOplog {
             .await
     }
 
-    async fn track_calls(&self, request: super::CallTracking) -> bool {
+    async fn track_calls(&self, request: super::CallTracking) -> (OplogIndex, bool) {
         self.run_job(|done| EphemeralJob::TrackCalls { request, done })
             .await
     }
