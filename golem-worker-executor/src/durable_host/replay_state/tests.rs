@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::oplog::UnreadableOplog;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{CommitLevel, OplogAddReceipt, OrderedOplogStart, PendingUpload};
 use crate::services::worker_fork::ForkCallOwner;
 use crate::services::worker_fork::publication::write_guest_result;
@@ -11,6 +12,7 @@ use golem_common::model::card::{
     AgentCardHolder, Card, CardHolder, CardId, InvocationWalletPin, StoredCard, WalletVersionToken,
 };
 use golem_common::model::component::ComponentId;
+use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::entity::EntityCallMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
@@ -25,9 +27,13 @@ use golem_common::model::oplog::{
     HostResponseP3HttpClientConsumeBodyChunk, HostResponseP3HttpClientConsumeBodyResult,
     HostStreamKind, OplogErrorKind, OplogPayload, PayloadId, RawOplogPayload,
 };
+use golem_common::model::oplog::{FinishedResult, ReturnedValue};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, ForkResult, Timestamp};
 use golem_common::schema::IntoTypedSchemaValue;
+use golem_common::schema::streaming::encode_recursive_stream_value;
+use golem_service_base::error::worker_executor::OplogFailure;
+use prost::Message;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use test_r::test;
@@ -38,6 +44,7 @@ type StoredExternalPayload = (PayloadId, Vec<u8>, Vec<u8>);
 
 /// Minimal in-memory `Oplog` used to drive a [`ReplayState`] over hand-built entries.
 struct InMemoryOplog {
+    retention: OplogRetention,
     entries: std::sync::Mutex<Vec<OplogEntry>>,
     /// Every index served by `read_exact`, in order.
     reads: std::sync::Mutex<Vec<OplogIndex>>,
@@ -50,6 +57,7 @@ struct InMemoryOplog {
 impl InMemoryOplog {
     fn new() -> Self {
         Self {
+            retention: OplogRetention::FULL,
             entries: std::sync::Mutex::new(Vec::new()),
             reads: std::sync::Mutex::new(Vec::new()),
             payload_downloads: AtomicUsize::new(0),
@@ -71,6 +79,10 @@ impl std::fmt::Debug for InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    fn retention(&self) -> OplogRetention {
+        self.retention
+    }
+
     async fn add_atomic_batch(
         &self,
         entries: Vec<OplogEntry>,
@@ -4322,12 +4334,63 @@ async fn read_invocation_finished(
 ) -> Result<Option<AgentInvocationResult>, WorkerExecutorError> {
     rs.get_oplog_entry_agent_invocation_finished(&replayed_invocation_id())
         .await
-        .map(|finished| finished.map(|(_, result)| result))
+        .map(|finished| finished.map(|terminal| terminal.result))
+}
+
+#[test]
+async fn invocation_result_replay_keeps_the_return_reference_without_reading_the_entry_again() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    let output = 73u32.into_typed_schema_value().unwrap();
+    let value = encode_recursive_stream_value(output.value(), |_, _| unreachable!())
+        .unwrap()
+        .encode_to_vec();
+    let returned = OplogIndex::from_u64(3);
+    let finished = OplogIndex::from_u64(4);
+    let terminal = OplogEntry::agent_invocation_finished(
+        replayed_invocation_id(),
+        FinishedResult::Returned(returned),
+        None,
+        0,
+        ComponentRevision::INITIAL,
+        false,
+    );
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        OplogEntry::agent_invocation_returned(
+            replayed_invocation_id(),
+            OplogPayload::Inline(Box::new(ReturnedValue {
+                value,
+                stream_bindings: vec![],
+            })),
+            None,
+            ComponentRevision::INITIAL,
+        ),
+        terminal.clone(),
+    ];
+    let replay = test_replay_state(test_agent_id(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    oplog.reads.lock().unwrap().clear();
+
+    let result = replay
+        .agent_invocation_finished((finished, terminal))
+        .await
+        .unwrap();
+
+    assert_eq!(result.finished_index, finished);
+    assert_eq!(result.returned_index, Some(returned));
+    assert_eq!(
+        result.result,
+        AgentInvocationResult::AgentMethod {
+            output: output.into_parts().1
+        }
+    );
+    assert!(oplog.reads.lock().unwrap().is_empty());
 }
 
 #[test]
 async fn invocation_result_replay_rejects_a_reference_to_another_invocation_or_kind() {
-    use golem_common::model::oplog::{FinishedResult, ReturnedValue};
     for wrong_kind in [false, true] {
         let source = if wrong_kind {
             OplogEntry::suspend()
@@ -4431,13 +4494,17 @@ async fn replayed_finished_naming_the_replayed_invocation_is_accepted() {
     ])
     .await;
 
-    let (finished_index, result) = rs
+    let terminal = rs
         .get_oplog_entry_agent_invocation_finished(&replayed_invocation_id())
         .await
         .unwrap()
         .expect("expected the matching invocation terminal");
-    assert_eq!(finished_index, OplogIndex::from_u64(2));
-    assert!(matches!(result, AgentInvocationResult::AgentInitialization));
+    assert_eq!(terminal.finished_index, OplogIndex::from_u64(2));
+    assert_eq!(terminal.returned_index, None);
+    assert!(matches!(
+        terminal.result,
+        AgentInvocationResult::AgentInitialization
+    ));
 }
 
 async fn replay_invocation_with_error(
@@ -5671,6 +5738,194 @@ fn consumer_observation_with_parent(
     OplogEntry::stream_session(None, OplogPayload::Inline(Box::new(record)), summary)
 }
 
+fn reobserved_item(original: OplogIndex, slot: u32) -> OplogEntry {
+    let mut entry = consumer_observation(slot, true, false);
+    let OplogEntry::StreamSession {
+        record: OplogPayload::Inline(record),
+        ..
+    } = &mut entry
+    else {
+        unreachable!()
+    };
+    let StreamSessionRecord::ConsumerItemValue(item) = record.as_mut() else {
+        unreachable!()
+    };
+    item.reobserves = Some(original);
+    entry
+}
+
+#[test]
+async fn stream_reobservation_reports_an_expired_original_below_the_snapshot() {
+    let original = OplogIndex::from_u64(2);
+    let snapshot = original.next();
+    let retained = snapshot.next();
+    let oplog = Arc::new(InMemoryOplog {
+        retention: OplogRetention::at_boundary(retained, ComponentRevision::INITIAL),
+        ..InMemoryOplog::new()
+    });
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        consumer_observation(7, true, false),
+        remove_retry_policy(),
+        reobserved_item(original, 7),
+    ];
+
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=snapshot)]),
+        Some(snapshot),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, WorkerExecutorError::OplogFailed {
+        failure: OplogFailure::Expired { retained_start }, ..
+    } if retained_start == retained));
+    assert_eq!(*oplog.reads.lock().unwrap(), [retained]);
+}
+
+#[test]
+async fn stream_reobservation_rejects_an_original_of_another_kind_at_the_replacement() {
+    let original = OplogIndex::from_u64(2);
+    let replacement = original.next();
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::suspend(),
+        reobserved_item(original, 7),
+    ];
+
+    let error = test_replay_state(test_agent_id(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, WorkerExecutorError::UnexpectedOplogEntry { divergence }
+        if divergence.oplog_index == replacement)
+    );
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        [OplogIndex::INITIAL, original, replacement]
+    );
+}
+
+#[test]
+async fn stream_reobservation_reports_an_unavailable_external_original_at_its_own_index() {
+    let original = OplogIndex::from_u64(2);
+    let mut source = consumer_observation(7, true, false);
+    let OplogEntry::StreamSession { record, .. } = &mut source else {
+        unreachable!()
+    };
+    *record = OplogPayload::External {
+        payload_id: PayloadId::new(),
+        md5_hash: vec![1; 16],
+        cached: None,
+    };
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        source,
+        reobserved_item(original, 7),
+    ];
+
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=original)]),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    // The transient error carries the payload index only in its diagnostic.
+    assert!(
+        matches!(error, WorkerExecutorError::RecoveryRequired { details, .. }
+        if details.contains(&format!("oplog index {original}")))
+    );
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        [OplogIndex::INITIAL, original, original.next()]
+    );
+}
+
+#[test]
+async fn stream_reobservation_validates_against_the_replaced_snapshot_prefix_during_growth() {
+    let original = OplogIndex::from_u64(2);
+    let snapshot = OplogIndex::from_u64(3);
+    let target = OplogIndex::from_u64(4);
+    let replacement = target.next();
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        consumer_observation(7, true, false),
+        remove_retry_policy(),
+        start_now(),
+    ];
+    let replay = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=snapshot)]),
+        Some(snapshot),
+    )
+    .await
+    .unwrap();
+    oplog.reads.lock().unwrap().clear();
+    oplog
+        .entries
+        .lock()
+        .unwrap()
+        .push(reobserved_item(original, 8));
+
+    let error = replay.set_replay_target(replacement).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { divergence } if divergence.oplog_index == replacement
+    ));
+    assert_eq!(replay.replay_target(), target);
+    assert_eq!(*oplog.reads.lock().unwrap(), [replacement]);
+
+    oplog.reads.lock().unwrap().clear();
+    *oplog.entries.lock().unwrap().last_mut().unwrap() = reobserved_item(original, 7);
+    replay.set_replay_target(replacement).await.unwrap();
+    assert_eq!(*oplog.reads.lock().unwrap(), [replacement]);
+    assert_eq!(replay.replay_target(), replacement);
+}
+
+#[test]
+async fn stream_reobservation_uses_the_reexposed_deleted_original_after_truncation() {
+    let original = OplogIndex::from_u64(3);
+    let replacement = original.next();
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        start_now(),
+        consumer_observation(7, true, false),
+        reobserved_item(original, 7),
+    ];
+    let replay = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=original)]),
+        None,
+    )
+    .await
+    .unwrap();
+    replay
+        .set_replay_target(OplogIndex::from_u64(2))
+        .await
+        .unwrap();
+    oplog.entries.lock().unwrap()[2] = consumer_observation(9, true, false);
+    oplog.reads.lock().unwrap().clear();
+
+    let error = replay.set_replay_target(replacement).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { divergence } if divergence.oplog_index == replacement
+    ));
+    assert_eq!(*oplog.reads.lock().unwrap(), [original, replacement]);
+}
+
 fn attachment_terminal_observation(guest: bool, parent: Option<OplogIndex>) -> OplogEntry {
     use golem_common::model::durable_stream::StreamConsumerObservation;
     use golem_common::model::oplog::attachment::{
@@ -6122,6 +6377,7 @@ async fn attachment_index_retains_deleted_original_for_reobservation() {
     let mut entries = attachment_index_fixture(OplogPayload::Inline(Box::new(b"abc".to_vec())));
     let mut reobservation = entries[3].clone();
     let OplogEntry::ToolAttachmentRead {
+        entity_parent_start_index,
         observation,
         payload,
         ..
@@ -6129,6 +6385,8 @@ async fn attachment_index_retains_deleted_original_for_reobservation() {
     else {
         unreachable!()
     };
+    let replacement_parent = OplogIndex::from_u64(2);
+    *entity_parent_start_index = Some(replacement_parent);
     observation.reobserves = Some(OplogIndex::from_u64(4));
     observation.read_attempt_ordinal = 5;
     *payload = None;
@@ -6142,10 +6400,19 @@ async fn attachment_index_retains_deleted_original_for_reobservation() {
     )
     .await
     .unwrap();
+    oplog.reads.lock().unwrap().clear();
+    assert_eq!(
+        replay
+            .tool_attachment_parent(OplogIndex::from_u64(5))
+            .await
+            .unwrap(),
+        Some(replacement_parent)
+    );
     let (source, read, bytes) = replay
         .hydrate_tool_attachment_observation(OplogIndex::from_u64(5), 3)
         .await
         .unwrap();
+    assert!(oplog.reads.lock().unwrap().is_empty());
     assert_eq!(source, OplogIndex::from_u64(4));
     assert_eq!(bytes, Some(b"abc".to_vec()));
     assert_eq!(read.read_attempt_ordinal, 5);

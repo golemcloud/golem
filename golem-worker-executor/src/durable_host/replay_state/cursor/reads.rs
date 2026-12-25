@@ -1,5 +1,17 @@
 use super::super::owners::InvocationOwner;
 use super::*;
+use crate::services::oplog::{
+    decode_returned_value, invocation_return_payload, unreadable_invocation_result,
+};
+use golem_common::model::oplog::FinishedResult;
+
+/// The result of the consumed terminal and the earlier return it names, if any.
+#[derive(Debug)]
+pub struct ReplayedInvocationResult {
+    pub finished_index: OplogIndex,
+    pub returned_index: Option<OplogIndex>,
+    pub result: AgentInvocationResult,
+}
 
 /// Acceptance predicate of the unconditional positional readers of the Store whose entries are
 /// attributed to `scope` (`None` for the primary agent Store, the entity invocation `Start` index
@@ -1333,7 +1345,7 @@ impl ReplayState {
     pub async fn get_oplog_entry_agent_invocation_finished(
         &self,
         invocation_id: &golem_common::model::InvocationId,
-    ) -> Result<Option<(OplogIndex, AgentInvocationResult)>, WorkerExecutorError> {
+    ) -> Result<Option<ReplayedInvocationResult>, WorkerExecutorError> {
         match self
             .get_oplog_entry_agent_invocation_terminal(invocation_id)
             .await?
@@ -1348,7 +1360,7 @@ impl ReplayState {
     pub async fn agent_invocation_finished(
         &self,
         terminal: (OplogIndex, OplogEntry),
-    ) -> Result<(OplogIndex, AgentInvocationResult), WorkerExecutorError> {
+    ) -> Result<ReplayedInvocationResult, WorkerExecutorError> {
         match terminal {
             (
                 index,
@@ -1358,41 +1370,60 @@ impl ReplayState {
                     ..
                 },
             ) => {
-                let result = match result {
-                    golem_common::model::oplog::FinishedResult::Payload(payload) => self
-                        .cursor
-                        .oplog
-                        .download_payload_classified(payload)
-                        .await
-                        .map_err(|error| {
-                            self.unreadable_payload(
-                                "replayed agent invocation result payload",
+                let (result, returned_index) = match result {
+                    FinishedResult::Payload(payload) => (
+                        self.cursor
+                            .oplog
+                            .download_payload_classified(payload)
+                            .await
+                            .map_err(|error| {
+                                self.unreadable_payload(
+                                    "replayed agent invocation result payload",
+                                    index,
+                                    error,
+                                )
+                            })?,
+                        None,
+                    ),
+                    FinishedResult::Returned(reference) => {
+                        let unreadable = |error| {
+                            unreadable_invocation_result(
+                                &self.cursor.owned_agent_id.agent_id,
                                 index,
+                                reference,
                                 error,
                             )
-                        })?,
-                    golem_common::model::oplog::FinishedResult::Returned(reference) => {
-                        let oplog = &self.cursor.oplog;
-                        crate::services::oplog::resolve_finished_result(
-                            oplog,
-                            index,
-                            invocation_id,
-                            golem_common::model::oplog::FinishedResult::Returned(reference),
+                        };
+                        if reference >= index {
+                            return Err(unreadable(anyhow::anyhow!(
+                                "invocation result at {index} refers to non-earlier entry {reference}"
+                            )).into());
+                        }
+                        self.cursor.oplog.retention().check_agent_read(
+                            &self.cursor.owned_agent_id.agent_id,
+                            reference,
+                            1,
+                        )?;
+                        let entry = self.cursor.history.returned(reference).await?;
+                        let payload = invocation_return_payload(invocation_id, reference, entry)
+                            .map_err(unreadable)?;
+                        let value = self
+                            .cursor
+                            .oplog
+                            .download_payload_classified(payload)
+                            .await
+                            .map_err(|error| unreadable(error.into()))?;
+                        (
+                            decode_returned_value(reference, value).map_err(unreadable)?,
+                            Some(reference),
                         )
-                        .await
-                        .map_err(|error| {
-                            WorkerExecutorError::from(
-                                crate::services::oplog::unreadable_invocation_result(
-                                    &self.cursor.owned_agent_id.agent_id,
-                                    index,
-                                    reference,
-                                    error,
-                                ),
-                            )
-                        })?
                     }
                 };
-                Ok((index, result))
+                Ok(ReplayedInvocationResult {
+                    finished_index: index,
+                    returned_index,
+                    result,
+                })
             }
             (index, entry) => Err(WorkerExecutorError::unexpected_oplog_entry(
                 index,

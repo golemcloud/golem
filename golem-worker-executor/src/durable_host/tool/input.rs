@@ -390,9 +390,8 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
                 )
                 .await?;
             if let Some((index, _)) = boundary {
-                let entry = self.oplog.read(index).await?;
                 if !read.observation.same_read_boundary(&self.observation)
-                    || entry.entity_parent_start_index() != self.parent
+                    || self.delivery.replay.tool_attachment_parent(index).await? != self.parent
                 {
                     return Err(self.delivery.replay.fail_stream_observation(index).into());
                 }

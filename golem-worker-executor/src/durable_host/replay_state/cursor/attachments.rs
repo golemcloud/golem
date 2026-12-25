@@ -1,6 +1,19 @@
 use super::*;
 
 impl ReplayState {
+    /// A replacement boundary may have a different entity parent from its original input.
+    pub async fn tool_attachment_parent(
+        &self,
+        boundary: OplogIndex,
+    ) -> Result<Option<OplogIndex>, WorkerExecutorError> {
+        Ok(self
+            .cursor
+            .history
+            .attachment(boundary)
+            .await?
+            .entity_parent_start_index())
+    }
+
     /// Finds the original logical input and its retained boundary's native read attempt.
     pub(crate) fn tool_attachment_observation(
         &self,

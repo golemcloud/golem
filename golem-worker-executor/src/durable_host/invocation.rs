@@ -1962,13 +1962,11 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         .await?
                 }
             };
-            if let Some((finished_index, recorded_result)) = response {
-                let worker = self.public_state.worker();
-                let refers_to_return = if let OplogEntry::AgentInvocationFinished {
-                    result: golem_common::model::oplog::FinishedResult::Returned(index),
-                    ..
-                } = worker.oplog().read(finished_index).await?
-                {
+            if let Some(replayed) = response {
+                let finished_index = replayed.finished_index;
+                let recorded_result = replayed.result;
+                if let Some(index) = replayed.returned_index {
+                    let worker = self.public_state.worker();
                     let producer = worker.durable_stream_producer().await?;
                     let session_key = producer.qualify_session(
                         &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
@@ -1992,11 +1990,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                             format!("FinishedResult::Returned({index})"),
                         ));
                     }
-                    true
-                } else {
-                    false
-                };
-                if !refers_to_return && !recorded_result.replay_equivalent(&output.result) {
+                } else if !recorded_result.replay_equivalent(&output.result) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         finished_index,
                         format!(

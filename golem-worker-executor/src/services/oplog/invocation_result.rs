@@ -86,11 +86,19 @@ pub async fn read_invocation_returned(
         index < terminal,
         "invocation result at {terminal} refers to non-earlier entry {index}"
     );
-    let OplogEntry::AgentInvocationReturned {
+    invocation_return_payload(invocation_id, index, Some(reader.read(index).await?))
+}
+
+pub fn invocation_return_payload(
+    invocation_id: InvocationId,
+    index: OplogIndex,
+    entry: Option<OplogEntry>,
+) -> anyhow::Result<OplogPayload<ReturnedValue>> {
+    let Some(OplogEntry::AgentInvocationReturned {
         invocation_id: recorded_id,
         result,
         ..
-    } = reader.read(index).await?
+    }) = entry
     else {
         anyhow::bail!("invocation result reference {index} is not AgentInvocationReturned");
     };
@@ -139,31 +147,36 @@ pub async fn resolve_finished_result(
         FinishedResult::Payload(value) => reader.download(value).await,
         FinishedResult::Returned(index) => {
             let result = read_invocation_returned(reader, terminal, invocation_id, index).await?;
-            let result = reader.download(result).await?;
-            // The decoder text can hold a stored value, so the error names only the entry.
-            let undecodable = || anyhow::anyhow!("the returned value at {index} does not decode");
-            let value =
-                golem_schema::proto::golem::schema::SchemaValue::decode(result.value.as_slice())
-                    .map_err(|_| undecodable())?;
-            let mut unknown_binding = None;
-            let value = decode_recursive_stream_value(value, |handle, _| {
-                if handle as u128 >= result.stream_bindings.len() as u128 {
-                    unknown_binding = Some(handle);
-                    return Err(String::new());
-                }
-                Ok(SchemaValueStream::from_host_endpoint(()))
-            })
-            .map_err(|_| match unknown_binding {
-                Some(handle) => {
-                    anyhow::anyhow!("unknown returned stream binding {handle} at {index}")
-                }
-                None => undecodable(),
-            })?;
-            Ok(AgentInvocationResult::AgentMethod {
-                output: strip_streams(value),
-            })
+            decode_returned_value(index, reader.download(result).await?)
         }
     }
+}
+
+pub fn decode_returned_value(
+    index: OplogIndex,
+    result: ReturnedValue,
+) -> anyhow::Result<AgentInvocationResult> {
+    // The decoder text can hold a stored value, so the error names only the entry.
+    let undecodable = || anyhow::anyhow!("the returned value at {index} does not decode");
+    let value = golem_schema::proto::golem::schema::SchemaValue::decode(result.value.as_slice())
+        .map_err(|_| undecodable())?;
+    let mut unknown_binding = None;
+    let value = decode_recursive_stream_value(value, |handle, _| {
+        if handle as u128 >= result.stream_bindings.len() as u128 {
+            unknown_binding = Some(handle);
+            return Err(String::new());
+        }
+        Ok(SchemaValueStream::from_host_endpoint(()))
+    })
+    .map_err(|_| match unknown_binding {
+        Some(handle) => {
+            anyhow::anyhow!("unknown returned stream binding {handle} at {index}")
+        }
+        None => undecodable(),
+    })?;
+    Ok(AgentInvocationResult::AgentMethod {
+        output: strip_streams(value),
+    })
 }
 
 #[cfg(test)]

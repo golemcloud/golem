@@ -751,18 +751,52 @@ impl ReplayState {
                                 "corrupt consumer observation at {marker_idx}"
                             )));
                         }
-                        crate::durable_host::durable_stream::DurableStreamStore::validate_consumer_reobservation(
-                            agent_id, oplog.as_ref(), marker_idx, &record,
-                        ).await.map_err(|error| match error {
-                            crate::durable_host::durable_stream::StreamStoreError::Unreadable(
-                                unreadable,
-                            ) => unreadable.into(),
-                            error => WorkerExecutorError::unexpected_oplog_entry(
-                                marker_idx,
-                                "unchanged logical consumer input",
-                                error.to_string(),
-                            ),
-                        })?;
+                        if let Some(original_index) = record.reobserves() {
+                            let invalid = |reason: String| {
+                                WorkerExecutorError::unexpected_oplog_entry(
+                                    marker_idx,
+                                    "unchanged logical consumer input",
+                                    crate::durable_host::durable_stream::StreamStoreError::CorruptHistory(reason).to_string(),
+                                )
+                            };
+                            if original_index >= marker_idx {
+                                return Err(invalid(
+                                    "consumer re-observation does not reference an earlier record"
+                                        .into(),
+                                ));
+                            }
+                            // An extension can refer to either the published prefix or the
+                            // private suffix. Deleted observations remain evidence in both.
+                            oplog
+                                .retention()
+                                .check_agent_read(agent_id, original_index, 1)?;
+                            let source = base.filter(|_| original_index < from).unwrap_or(&history);
+                            let Some(OplogEntry::StreamSession {
+                                record: original, ..
+                            }) = source.session(original_index).await?
+                            else {
+                                return Err(invalid(
+                                    "consumer re-observation does not reference a consumer record"
+                                        .into(),
+                                ));
+                            };
+                            let original = oplog
+                                .download_payload_classified(original)
+                                .await
+                                .map_err(|error| {
+                                    unreadable_history_payload(
+                                        agent_id,
+                                        "consumer re-observation original",
+                                        original_index,
+                                        error,
+                                    )
+                                })?;
+                            if !record.matches_reobserved(&original) {
+                                return Err(invalid(format!(
+                                    "consumer re-observation at {marker_idx} differs from original at {original_index}"
+                                )));
+                            }
+                        }
                         let observation = match record {
                             StreamSessionRecord::ConsumerItemValue(record) => {
                                 Some(record.observation)
