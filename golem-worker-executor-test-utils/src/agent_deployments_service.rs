@@ -42,7 +42,7 @@ use golem_worker_executor::services::environment_state::{
     get_accessible_tool_from_snapshot, get_accessible_tools_from_snapshot,
     get_tool_activation_from_deployment,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -149,6 +149,7 @@ pub struct TestEnvironmentStateService {
     agent_secrets: RwLock<HashMap<EnvironmentId, HashMap<CanonicalAgentSecretPath, AgentSecret>>>,
     agent_secret_history:
         RwLock<HashMap<(EnvironmentId, AgentSecretId, AgentSecretRevision), AgentSecret>>,
+    deleted_agent_secrets: RwLock<HashSet<(EnvironmentId, AgentSecretId)>>,
     tool_deployments:
         RwLock<HashMap<(EnvironmentId, ComponentId, ComponentRevision), TestToolDeployment>>,
     agent_secret_revision_calls: AtomicUsize,
@@ -267,7 +268,7 @@ impl TestEnvironmentStateService {
             .insert(secret.path.clone(), secret);
     }
 
-    /// Deletes the secret at `path` with all its revisions, as the registry does.
+    /// Removes the secret and its history entirely.
     pub fn remove_agent_secret(
         &self,
         environment_id: EnvironmentId,
@@ -291,6 +292,26 @@ impl TestEnvironmentStateService {
 
     pub fn agent_secret_revision_calls(&self) -> usize {
         self.agent_secret_revision_calls.load(Ordering::SeqCst)
+    }
+
+    /// Hides a deleted identity from live reads while retaining its historical revisions.
+    pub fn tombstone_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) {
+        let removed = self
+            .agent_secrets
+            .write()
+            .unwrap()
+            .get_mut(&environment_id)
+            .and_then(|secrets| secrets.remove(path));
+        if let Some(secret) = removed {
+            self.deleted_agent_secrets
+                .write()
+                .unwrap()
+                .insert((environment_id, secret.id));
+        }
     }
 
     pub fn agent_secret_revision_lookups(
@@ -600,6 +621,15 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .write()
             .unwrap()
             .push((selector, mode));
+        if mode == AgentSecretReadMode::Live
+            && self
+                .deleted_agent_secrets
+                .read()
+                .unwrap()
+                .contains(&(environment_id, agent_secret_id))
+        {
+            return Ok(None);
+        }
         let secret = match selector {
             AgentSecretRevisionSelector::Current => self
                 .agent_secrets
