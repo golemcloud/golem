@@ -894,6 +894,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 route_scope: route_scope.clone(),
                 expiry_policy: request.expiry_policy,
                 expiry_deadline_millis: request.expiry_deadline_millis,
+                input_ends_with_connection: request.input_ends_with_connection,
                 attempt,
                 stream_mappings: foreign_mappings
                     .iter()
@@ -961,6 +962,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let public_session_id = request.public_session_id.clone();
             let expiry_policy = request.expiry_policy;
             let expiry_deadline_millis = request.expiry_deadline_millis;
+            let input_ends_with_connection = request.input_ends_with_connection;
             let prepared = producer
                 .prepare_session(
                     None,
@@ -977,6 +979,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         session_key: local_session_key,
                         expiry_policy,
                         expiry_deadline_millis,
+                        input_ends_with_connection,
                         stream_mappings: bindings,
                         attempt,
                     },
@@ -1558,6 +1561,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 }
 
+pub(crate) mod connection_loss;
 pub(in crate::worker) mod sessions;
 
 /// A queued method that a resume attaches to, with the projection admission its session holds.
@@ -1634,6 +1638,7 @@ mod tests {
             route_scope: route_scope.map(str::to_string),
             expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 60 },
             expiry_deadline_millis: Some(1_000),
+            input_ends_with_connection: false,
             effective_identity: vec![1, 2],
             execution_config: execution_config(false),
             live_join_buffer_events: 16,

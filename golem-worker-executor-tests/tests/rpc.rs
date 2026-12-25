@@ -105,6 +105,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::Instrument;
 
+mod connection_loss;
 mod create_crash_window;
 mod gc_timed_cleanup;
 pub(crate) mod guest_invocation_handles;

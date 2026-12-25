@@ -3317,6 +3317,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     let freshness_disposition =
                         freshness_disposition_for_dispatch(freshness_disposition, &first_dispatch);
                     let mut start = InvocationStart {
+                        input_ends_with_connection: false,
                         requires_own_record,
                         awaited_rpc_proof: None,
                         target: None,

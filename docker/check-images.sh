@@ -259,13 +259,13 @@ upgrade_served_by() {
         "http://$address$2" | tr -d '\r' |
         sed -n -e 's/^HTTP\/[0-9.]* \([0-9]*\).*/\1/p' -e 's/^x-protocol: //p' -e 's/^x-service: //p'
 }
-# The WebSockets of the management API reach the worker service over HTTP/1.1. HTTP API
-# deployments serve no WebSockets, so the router refuses an upgrade for them.
+# The WebSockets of the management API and of the HTTP API deployments reach the worker service
+# over HTTP/1.1.
 # <host> <path> <result>
 cases=(
     "management.test /v1/runtime/envs/e/invoke-agent-session 200 HTTP/1.1 worker"
     "management.test /v1/runtime/envs/e/agents/a/connect 200 HTTP/1.1 worker"
-    "app.test /ws 403"
+    "app.test /ws 200 HTTP/1.1 custom"
 )
 for case in "${cases[@]}"; do
     read -r host path expected <<<"$case"

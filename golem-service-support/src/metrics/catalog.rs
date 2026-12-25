@@ -523,8 +523,9 @@ catalog! {
         metric HTTP_API_ACTIVE_STREAMS: IntGaugeVec = Metric::new(
             "golem_http_api_active_streams", NoUnit, &["kind"],
             "Open long-lived HTTP streams of the worker service. `kind` is `connect` (actor \
-             connect WebSockets), `invocation_session` (invocation session WebSockets) or \
-             `durable_stream_sse` (durable stream reads with `live=sse`)");
+             connect WebSockets), `invocation_session` (invocation session WebSockets), \
+             `durable_stream_sse` (durable stream reads with `live=sse`) or `web_socket_route` \
+             (connections to `webSocket` routes)");
         metric INTERNAL_GRPC_SUCCESS_SECONDS: HistogramVec = Metric::histogram(
             "golem_internal_grpc_success_seconds", Seconds, &["target", "op"],
             DEFAULT_TIME_BUCKETS,

@@ -34,6 +34,8 @@ use test_r::test;
 
 #[path = "live_files_tests.rs"]
 mod live_files;
+#[path = "web_socket_tests.rs"]
+mod web_socket;
 
 fn compiled_input(input_schema: InputSchema) -> CompiledInputSchema {
     let graph = SchemaGraph::anonymous(SchemaType::record(
@@ -2189,7 +2191,7 @@ fn request_handler_with_authority(
             worker_service.clone(),
             Arc::new(CallAgentHandler::new(worker_service.clone())),
             &crate::config::DurableStreamsConfig::default(),
-            route_authority,
+            route_authority.clone(),
         )),
         Arc::new(OidcHandler::new(
             Arc::new(UnusedSessionStore),
@@ -2198,6 +2200,8 @@ fn request_handler_with_authority(
         Arc::new(WebhookCallbackHandler::new(worker_service.clone(), vec![])),
         worker_service.clone(),
         Default::default(),
+        Default::default(),
+        route_authority,
         initial_files,
         Arc::new(OpenApiService::new(worker_service)),
         crate::config::RequestBodyLimits::default().http_api,

@@ -15,3 +15,4 @@ mod reentrancy;
 mod rich_types;
 mod snapshot_load;
 mod snapshot_save;
+mod web_socket;

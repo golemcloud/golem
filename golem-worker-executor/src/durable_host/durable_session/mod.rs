@@ -26,7 +26,8 @@ use crate::durable_host::durable_stream::{
     RecoveredMappings, ResultMaterializationState, ResultStreamRegistration,
     RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl, SessionControlMetadata,
     SessionError, SourceWaitWake, StreamAttachmentConsumerProbe, StreamAttachmentControl,
-    StreamSegmentSource, StreamStoreError, StreamWriteAdmission, StreamWriteContext,
+    StreamConnection, StreamSegmentSource, StreamStoreError, StreamWriteAdmission,
+    StreamWriteContext,
 };
 use crate::durable_host::input_observation::{
     EnqueueInputObservation, InputObservationDelivery, InputReadObserver as StreamReadObserver,

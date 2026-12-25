@@ -2007,6 +2007,7 @@ async fn append_prepared_pending(
                 session_key: identity.invocation.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: identity.invocation.clone(),
@@ -11402,6 +11403,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
                 session_key: identity.invocation.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: identity.invocation.clone(),
@@ -12085,6 +12087,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
                 session_key: consumer.invocation.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: consumer.invocation.clone(),
@@ -12591,6 +12594,7 @@ async fn local_topology_cannot_activate_before_exact_session_attachment() {
                 session_key: identity.invocation.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: identity.invocation.clone(),
@@ -13118,6 +13122,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
                 session_key: session_key.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: session_key.clone(),
@@ -13353,6 +13358,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
                 session_key: session_key.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: session_key.clone(),
@@ -13903,6 +13909,7 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
                 session_key: consumer.invocation.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: consumer.invocation.clone(),

@@ -490,6 +490,14 @@ pub(crate) enum NativeSessions {
     HoldUntilReleased,
 }
 
+/// The answers of the executor to an invocation session, from the session's start.
+pub(crate) type SessionScript = Box<
+    dyn FnOnce(
+            &golem_api_grpc::proto::golem::worker::InvocationStart,
+        ) -> Vec<golem_api_grpc::proto::golem::worker::InvocationResponse>
+        + Send,
+>;
+
 /// The invocation sessions that the recording worker client received.
 pub(crate) struct NativeSessionLog {
     pub(crate) mode: NativeSessions,
@@ -504,6 +512,8 @@ pub(crate) struct NativeSessionLog {
     pub(crate) tails: VecDeque<crate::service::worker::InvocationRequestStream>,
     /// The release of each session held until released, oldest first.
     pub(crate) releases: VecDeque<tokio::sync::oneshot::Sender<()>>,
+    /// The answers to the next session, instead of what `mode` says. The session then stays open.
+    pub(crate) script: Option<SessionScript>,
     /// The number of sessions received so far.
     pub(crate) opened: tokio::sync::watch::Sender<usize>,
 }
@@ -1082,6 +1092,15 @@ impl WorkerClient for RecordingWorkerClient {
         };
         let mut log = self.native_sessions.lock().unwrap();
         log.keys.push(Arc::from(key.unwrap_or_default()));
+        if let Some(script) = log.script.take() {
+            let answers = script(log.starts.last().expect("the session has a start"));
+            log.tails.push_back(tail);
+            log.opened.send_modify(|opened| *opened += 1);
+            return Ok(Box::pin(futures::StreamExt::chain(
+                futures::stream::iter(answers.into_iter().map(Ok)),
+                futures::stream::pending(),
+            )));
+        }
         let answer: crate::service::worker::InvocationResponseStream = match log.mode {
             NativeSessions::Refuse => {
                 log.opened.send_modify(|opened| *opened += 1);
@@ -1415,6 +1434,7 @@ impl InvocationHarness {
             appends: Vec::new(),
             tails: VecDeque::new(),
             releases: VecDeque::new(),
+            script: None,
             opened: tokio::sync::watch::Sender::new(0),
         }));
         let worker_client = Arc::new(RecordingWorkerClient {

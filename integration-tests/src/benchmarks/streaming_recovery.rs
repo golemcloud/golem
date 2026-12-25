@@ -1268,6 +1268,7 @@ mod tests {
                     route_scope: None,
                     expiry_policy: StreamSessionExpiryPolicy::None,
                     expiry_deadline_millis: None,
+                    input_ends_with_connection: false,
                     effective_identity: Vec::new(),
                     execution_config: Vec::new(),
                     live_join_buffer_events: 8,

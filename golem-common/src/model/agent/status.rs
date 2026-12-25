@@ -1474,11 +1474,23 @@ pub struct DurableStreamSessionStatus {
     pub expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
     pub expired: bool,
+    pub input_ends_with_connection: bool,
     pub export_fork_initialized: bool,
     pub export_source_invocation: Option<crate::model::durable_stream::StreamInvocationId>,
 }
 
 impl DurableStreamSessionStatus {
+    /// The current attachment epoch of a session whose input ends with its connection, while the
+    /// invocation can still read that input.
+    pub fn connection_epoch(&self) -> Option<u64> {
+        self.attachment_epoch.filter(|_| {
+            self.input_ends_with_connection
+                && !self.invocation_ended
+                && self.finished.is_none()
+                && self.lifecycle_error.is_none()
+        })
+    }
+
     fn invalidate_initial_attachment(&mut self) {
         self.lifecycle_error =
             Some("durable Attached record does not identify an ordered pending invocation".into());
@@ -1653,6 +1665,7 @@ impl DurableStreamSessionStatus {
                     self.route_scope = v.acceptance.route_scope.clone();
                     self.expiry_policy = v.acceptance.expiry_policy;
                     self.expiry_deadline_millis = v.acceptance.expiry_deadline_millis;
+                    self.input_ends_with_connection = v.acceptance.input_ends_with_connection;
                     self.initial_attachment_epoch = Some(v.epoch);
                     self.initial_attachment_attempt_id = Some(v.attempt_id);
                     self.initial_pending_invocation_oplog_index =
@@ -1956,6 +1969,15 @@ impl AgentStatusRecord {
                 && session.finished.is_none()
                 && (session.invocation_ended || session.invocation_result.is_some() || owner_failed)
         })
+    }
+
+    /// Whether the input of a session can still end because its connection is lost. An executor
+    /// that crashes schedules nothing for the connections it held, so its successor loads the
+    /// agent to do so, also when the agent is suspended.
+    pub fn has_connection_bound_input(&self) -> bool {
+        self.durable_stream_sessions
+            .iter()
+            .any(|(_, session)| session.connection_epoch().is_some())
     }
 
     /// Whether a cancel request was recorded after the `Suspend` entry of a suspended agent. The

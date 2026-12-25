@@ -3192,6 +3192,7 @@ async fn prepare_session(
         session_key: idempotency_key,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: false,
         attempt: StartAttemptDescriptor {
             format_version: 1,
             session_key: session_key.clone(),

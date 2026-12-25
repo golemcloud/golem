@@ -253,6 +253,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                                 route_scope,
                                 expiry_policy: request.expiry_policy,
                                 expiry_deadline_millis: request.expiry_deadline_millis,
+                                input_ends_with_connection: request.input_ends_with_connection,
                                 stream_mappings: if foreign.is_empty() {
                                     bindings
                                 } else {

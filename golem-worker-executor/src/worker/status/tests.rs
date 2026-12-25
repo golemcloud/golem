@@ -8541,6 +8541,7 @@ async fn cold_recompute_classifies_external_stream_session_payload_failures_and_
         session_key: session_key.idempotency_key,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: false,
         attempt: StartAttemptDescriptor {
             format_version: 1,
             session_key: session_key.clone(),

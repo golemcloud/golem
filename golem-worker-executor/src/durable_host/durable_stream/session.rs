@@ -686,6 +686,29 @@ impl DurableStreamStore {
         lock
     }
 
+    pub(crate) fn hold_connection(
+        self: &Arc<Self>,
+        session_key: &StreamSessionKey,
+    ) -> StreamConnection {
+        *self
+            .connections
+            .lock()
+            .expect("durable stream connection map poisoned")
+            .entry(session_key.clone())
+            .or_default() += 1;
+        StreamConnection {
+            store: self.clone(),
+            session_key: session_key.clone(),
+        }
+    }
+
+    pub(crate) fn has_connection(&self, session_key: &StreamSessionKey) -> bool {
+        self.connections
+            .lock()
+            .expect("durable stream connection map poisoned")
+            .contains_key(session_key)
+    }
+
     pub(crate) async fn refresh_session_expiry_admitted(
         self: &Arc<Self>,
         admission: &Arc<StreamWriteAdmission>,

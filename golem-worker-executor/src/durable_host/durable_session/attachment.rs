@@ -212,6 +212,27 @@ impl StreamSession {
         Ok(true)
     }
 
+    /// Marks the session as served by a transport of this process until the result is dropped.
+    pub(crate) fn hold_connection(&self) -> StreamConnection {
+        self.producer.hold_connection(&self.session_key)
+    }
+
+    /// The epoch of the current attachment, when the input of the session ends with its connection
+    /// and no later attempt holds that attachment.
+    pub(crate) async fn lost_connection_epoch(&self) -> Result<Option<u64>, SessionError> {
+        let status = self
+            .oplog
+            .raw_durable_stream_session_status(&self.session_key)
+            .await
+            .status?;
+        Ok(status
+            .filter(|status| {
+                status.attachment_attached != Some(true)
+                    || status.attachment_attempt_id == self.attachment_attempt_id
+            })
+            .and_then(|status| status.connection_epoch()))
+    }
+
     #[tracing::instrument(
         name = "durable_stream.resume_attempt",
         skip_all,

@@ -150,6 +150,7 @@ pub(crate) fn capture_session_acceptance(
             route_scope: None,
             expiry_policy: golem_common::model::durable_stream::StreamSessionExpiryPolicy::None,
             expiry_deadline_millis: None,
+            input_ends_with_connection: request.input_ends_with_connection,
             effective_identity: effective_session_identity(&request.auth_ctx, &request.caller)?,
             execution_config: session_execution_config(request)?,
             live_join_buffer_events: u32::try_from(live_join_buffer_events).map_err(|_| {
@@ -667,6 +668,7 @@ pub(crate) fn build_durable_streaming_request<'a>(
         public_session_id: idempotency_key.to_string(),
         expiry_policy: golem_common::base_model::durable_stream::StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: request.input_ends_with_connection,
         attempt,
         registrations,
         foreign_mappings,

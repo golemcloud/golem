@@ -969,6 +969,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         worker.ensure_owns_key(target.new_owner.as_ref())?;
 
         let start = InvocationStart {
+            input_ends_with_connection: false,
             requires_own_record: false,
             awaited_rpc_proof: awaited_rpc_proof
                 .clone()

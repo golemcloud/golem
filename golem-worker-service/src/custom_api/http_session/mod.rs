@@ -19,7 +19,14 @@
 //! loss replays the exact attempt. Only an authoritative attachment-state rejection changes
 //! Resume to Takeover (or vice versa); epoch rejection is terminal rather than guessed around.
 
-use golem_api_grpc::proto::golem::worker::{InvocationAccepted, InvocationStart, StreamEnd};
+use golem_api_grpc::proto::golem::worker::{
+    AgentId as ProtoAgentId, InvocationAccepted, InvocationStart, StreamEnd, StreamTerminalAuthor,
+};
+use golem_common::model::AgentId;
+use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use prost::Message;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Semaphore, mpsc};
@@ -40,13 +47,16 @@ use transport::{CleanupOutcome, SessionTransport};
 
 const INPUT_STREAM_ID: u64 = 1;
 const MAX_RAW_CHUNK: usize = 64 * 1024;
+/// The bytes that an input frame is charged for its durable identity, sequence and envelope.
+const ENVELOPE_BYTES: usize = 128;
 
 pub use crate::config::HttpSessionLimits;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpSessionError {
     InvalidStart(String),
-    Rejected,
+    /// The executor refused the session, with its error when it named one.
+    Rejected(Option<Box<WorkerExecutorError>>),
     InvocationIdentityConflict(String),
     Protocol(String),
     TransportUnavailable,
@@ -60,7 +70,7 @@ impl HttpSessionError {
     fn metric_label(&self) -> &'static str {
         match self {
             Self::InvalidStart(_) => "invalid_start",
-            Self::Rejected => "rejected",
+            Self::Rejected(_) => "rejected",
             Self::InvocationIdentityConflict(_) => "invocation_identity_conflict",
             Self::Protocol(_) => "protocol",
             Self::TransportUnavailable => "transport_unavailable",
@@ -104,13 +114,55 @@ pub struct HttpSessionInput {
     input_bytes: Arc<Semaphore>,
     input_frames: Arc<Semaphore>,
     max_chunk: usize,
+    max_charge: usize,
+}
+
+/// Whom a session serves, which decides what the loss of that owner does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionOwner {
+    /// One HTTP exchange. Losing it cancels the invocation.
+    Exchange,
+    /// A client connection. Losing it ends the open inputs and leaves the invocation running.
+    Connection,
 }
 
 impl HttpSessionInput {
+    /// Sends one item of the input stream `stream_id`. It waits until the retained input has room
+    /// for the item, so an executor that does not acknowledge stops the caller.
+    pub async fn send_item(
+        &self,
+        stream_id: u64,
+        value: SchemaValue,
+    ) -> Result<(), HttpSessionError> {
+        // An item above the whole budget is sent alone.
+        let charge = (value.encoded_len() + ENVELOPE_BYTES).min(self.max_charge);
+        let credits = self.reserve(charge).await?;
+        self.tx
+            .send(Command::Item {
+                stream_id,
+                value,
+                credits,
+            })
+            .await
+            .map_err(|_| HttpSessionError::Cancelled)
+    }
+
+    /// Ends the input stream `stream_id` cleanly, after the items sent before.
+    pub async fn finish_stream(&self, stream_id: u64) -> Result<(), HttpSessionError> {
+        self.end(
+            stream_id,
+            StreamTerminal::Finished,
+            StreamTerminalAuthor::Guest,
+        )
+        .await
+    }
+
     async fn credits(&self, raw_bytes: usize) -> Result<InputCredits, HttpSessionError> {
-        // A canonical list<u8> uses a protobuf node per byte. Charge a conservative
-        // encoded bound, including durable identity, sequence and envelope overhead.
-        let bytes = raw_bytes * 8 + 128;
+        // A canonical list<u8> uses a protobuf node per byte, so this charge is conservative.
+        self.reserve(raw_bytes * 8 + ENVELOPE_BYTES).await
+    }
+
+    async fn reserve(&self, bytes: usize) -> Result<InputCredits, HttpSessionError> {
         let frame = self
             .input_frames
             .clone()
@@ -132,43 +184,76 @@ impl HttpSessionInput {
     pub async fn send_chunk(&self, bytes: impl Into<Vec<u8>>) -> Result<(), HttpSessionError> {
         let bytes = bytes.into();
         if bytes.is_empty() {
-            let permit = self.credits(0).await?;
-            return self
-                .tx
-                .send(Command::Input(bytes, permit))
-                .await
-                .map_err(|_| HttpSessionError::Cancelled);
+            return self.send_bytes(&bytes).await;
         }
         for chunk in bytes.chunks(self.max_chunk) {
-            let permit = self.credits(chunk.len()).await?;
-            self.tx
-                .send(Command::Input(chunk.to_vec(), permit))
-                .await
-                .map_err(|_| HttpSessionError::Cancelled)?;
+            self.send_bytes(chunk).await?;
         }
         Ok(())
     }
 
-    pub async fn finish(&self) -> Result<(), HttpSessionError> {
-        let permit = self.credits(0).await?;
+    async fn send_bytes(&self, bytes: &[u8]) -> Result<(), HttpSessionError> {
+        let credits = self.credits(bytes.len()).await?;
+        let value = SchemaValue {
+            value: Some(schema_value::Value::ListValue(ListValue {
+                elements: bytes
+                    .iter()
+                    .map(|byte| SchemaValue {
+                        value: Some(schema_value::Value::U8Value(u32::from(*byte))),
+                    })
+                    .collect(),
+            })),
+        };
         self.tx
-            .send(Command::InputEof(permit))
+            .send(Command::Item {
+                stream_id: INPUT_STREAM_ID,
+                value,
+                credits,
+            })
             .await
             .map_err(|_| HttpSessionError::Cancelled)
     }
 
-    pub async fn fail_idle_timeout(&self) -> Result<(), HttpSessionError> {
-        // The fixed terminal fits within the envelope allowance, including at the minimum budget.
-        let permit = self.credits(0).await?;
+    async fn end(
+        &self,
+        stream_id: u64,
+        terminal: StreamTerminal,
+        author: StreamTerminalAuthor,
+    ) -> Result<(), HttpSessionError> {
+        // The fixed terminals fit within the envelope allowance, including at the minimum budget.
+        let credits = self.credits(0).await?;
         self.tx
-            .send(Command::InputIdleFailure(permit))
+            .send(Command::End {
+                stream_id,
+                terminal,
+                author,
+                credits,
+            })
             .await
             .map_err(|_| HttpSessionError::Cancelled)
+    }
+
+    pub async fn finish(&self) -> Result<(), HttpSessionError> {
+        self.finish_stream(INPUT_STREAM_ID).await
+    }
+
+    /// A stalled request body fails the input stream; it does not interrupt the invocation.
+    pub async fn fail_idle_timeout(&self) -> Result<(), HttpSessionError> {
+        self.end(
+            INPUT_STREAM_ID,
+            StreamTerminal::Failed(StreamError::Interrupted(
+                "HTTP request body idle timeout".into(),
+            )),
+            StreamTerminalAuthor::Host,
+        )
+        .await
     }
 
     pub async fn dispose(&self) -> Result<(), HttpSessionError> {
         self.control_tx
-            .send(Command::DisposeInput)
+            .send(Command::DisposeInput {
+                stream_id: INPUT_STREAM_ID,
+            })
             .await
             .map_err(|_| HttpSessionError::Cancelled)
     }
@@ -287,7 +372,44 @@ impl HttpSession {
         Self::start_with_transport(prepared_start, worker_service, limits)
     }
 
+    /// Starts a session for a client connection. Dropping it does not cancel the invocation: the
+    /// session delivers what it was given, ends each input that is still open as interrupted, and
+    /// detaches. The start can name `agent` by its key.
+    pub fn connect(
+        agent: AgentId,
+        prepared_start: InvocationStart,
+        worker_service: Arc<WorkerService>,
+        limits: HttpSessionLimits,
+    ) -> Result<Self, HttpSessionError> {
+        Self::run(
+            SessionOwner::Connection,
+            agent.into(),
+            prepared_start,
+            worker_service,
+            limits,
+        )
+    }
+
     fn start_with_transport(
+        prepared_start: InvocationStart,
+        transport: Arc<dyn SessionTransport>,
+        limits: HttpSessionLimits,
+    ) -> Result<Self, HttpSessionError> {
+        let agent = *prepared_start.target_agent_id().ok_or_else(|| {
+            HttpSessionError::InvalidStart("prepared start does not name its agent by ID".into())
+        })?;
+        Self::run(
+            SessionOwner::Exchange,
+            agent,
+            prepared_start,
+            transport,
+            limits,
+        )
+    }
+
+    fn run(
+        owner: SessionOwner,
+        agent: ProtoAgentId,
         prepared_start: InvocationStart,
         transport: Arc<dyn SessionTransport>,
         limits: HttpSessionLimits,
@@ -299,6 +421,7 @@ impl HttpSession {
         let input_bytes = Arc::new(Semaphore::new(limits.retained_input_bytes));
         let input_frames = Arc::new(Semaphore::new(limits.retained_input_frames));
         let max_chunk = MAX_RAW_CHUNK.min((limits.retained_input_bytes - 128) / 8);
+        let max_charge = limits.retained_input_bytes;
         let (event_tx, event_rx) = mpsc::channel(limits.event_queue_frames);
         let failure = Arc::new(OnceLock::new());
         let event_tx = SessionOutput {
@@ -323,12 +446,14 @@ impl HttpSession {
         let prepared_cleanup_identity = prepared_unkeyed_identity(&prepared_start);
         let session_span = info_span!(
             "http_invocation_session",
-            agent = ?cleanup_start.target_agent_id(),
+            agent = ?agent,
             idempotency_key = cleanup_start.idempotency_key.as_ref().map(|key| key.value.as_str()),
         );
         tokio::spawn(async move {
             let outcome = {
                 let session = run_session(
+                    owner,
+                    agent,
                     prepared_start,
                     transport,
                     limits,
@@ -340,7 +465,11 @@ impl HttpSession {
                     close_token.clone(),
                 );
                 tokio::pin!(session);
-                tokio::select! {
+                if owner == SessionOwner::Connection {
+                    // The driver itself ends the inputs and detaches when the connection is gone.
+                    session.await;
+                    None
+                } else { tokio::select! {
                     _ = &mut session => close_token
                         .is_cancelled()
                         .then_some(HttpSessionError::Cancelled),
@@ -353,7 +482,7 @@ impl HttpSession {
                         let _ = tokio::time::timeout(cleanup_limits.cleanup_timeout, &mut session).await;
                         Some(HttpSessionError::Cancelled)
                     },
-                }
+                } }
             };
             closed_bytes.close();
             closed_frames.close();
@@ -364,6 +493,16 @@ impl HttpSession {
                 let _ = cleanup_events.try_send(HttpSessionEvent::Error(error));
             }
             drop(cleanup_events);
+            if owner == SessionOwner::Connection {
+                if record_cause {
+                    crate::metrics::record_http_session_terminal_cause(
+                        terminal_error
+                            .get()
+                            .map_or("detached", HttpSessionError::metric_label),
+                    );
+                }
+                return;
+            }
             if record_cause {
                 let cause = terminal_error.get().unwrap_or(&HttpSessionError::Cancelled);
                 crate::metrics::record_http_session_terminal_cause(cause.metric_label());
@@ -397,6 +536,7 @@ impl HttpSession {
                 input_bytes,
                 input_frames,
                 max_chunk,
+                max_charge,
             },
             events: HttpSessionEvents {
                 receiver: event_rx,
@@ -422,7 +562,7 @@ fn prepared_unkeyed_identity(
     let golem_common::model::InvocationRequestKey::Unkeyed(uuid) = request_key else {
         return None;
     };
-    let agent = golem_common::model::AgentId::try_from(*start.target_agent_id()?).ok()?;
+    let agent = AgentId::try_from(*start.target_agent_id()?).ok()?;
     let environment_id =
         golem_common::model::environment::EnvironmentId::try_from(start.environment_id?).ok()?;
     Some((

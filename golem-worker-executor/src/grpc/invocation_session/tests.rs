@@ -216,6 +216,7 @@ async fn routed_stream_session_on(
                 session_key: identity.invocation.idempotency_key,
                 expiry_policy: StreamSessionExpiryPolicy::None,
                 expiry_deadline_millis: None,
+                input_ends_with_connection: false,
                 attempt: StartAttemptDescriptor {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: identity.invocation.clone(),
@@ -901,6 +902,7 @@ fn an_undecodable_prepared_input_names_its_entry_without_the_decoder_text() {
         route_scope: None,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: false,
         attempt: StartAttemptDescriptor {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             session_key: identity.invocation.clone(),

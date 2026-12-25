@@ -35,6 +35,7 @@ mod rich_request;
 pub mod route_authority;
 pub mod route_resolver;
 mod session_from_header_security;
+mod web_socket;
 pub mod webhooks;
 
 use self::poem_endpoint::CustomApiPoemEndpoint;

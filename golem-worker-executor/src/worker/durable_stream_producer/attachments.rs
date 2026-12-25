@@ -663,10 +663,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return;
         }
         let interval_duration = this.deps.config().durable_stream.reconciliation_interval;
+        let status_at_load = this.last_known_status.load_full();
         let handle = tokio::spawn(async move {
             scope
                 .run(async move {
                     tokio::task::yield_now().await;
+                    if let Some(worker) = worker.upgrade() {
+                        worker
+                            .schedule_connection_losses_after_load(&status_at_load)
+                            .await;
+                    }
                     loop {
                         let slot_changed = slot.changed().notified();
                         tokio::pin!(slot_changed);

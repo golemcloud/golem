@@ -877,6 +877,30 @@ pub struct DurableStreamStore {
     session_records_changed: Notify,
     session_locks:
         std::sync::Mutex<HashMap<StreamSessionKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// The number of transports of this process that serve each session.
+    connections: std::sync::Mutex<HashMap<StreamSessionKey, usize>>,
+}
+
+/// Marks a session as served by a transport of this process until it is dropped.
+pub(crate) struct StreamConnection {
+    store: Arc<DurableStreamStore>,
+    session_key: StreamSessionKey,
+}
+
+impl Drop for StreamConnection {
+    fn drop(&mut self) {
+        let mut connections = self
+            .store
+            .connections
+            .lock()
+            .expect("durable stream connection map poisoned");
+        if let Some(count) = connections.get_mut(&self.session_key) {
+            *count -= 1;
+            if *count == 0 {
+                connections.remove(&self.session_key);
+            }
+        }
+    }
 }
 
 impl DurableStreamStore {
@@ -1321,6 +1345,7 @@ impl DurableStreamStore {
             live_join_capacity,
             session_records_changed: Notify::new(),
             session_locks: std::sync::Mutex::new(HashMap::new()),
+            connections: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 

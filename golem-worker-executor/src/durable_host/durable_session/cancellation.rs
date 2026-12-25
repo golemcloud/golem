@@ -155,6 +155,50 @@ impl StreamSession {
         Ok(true)
     }
 
+    /// Ends every open input of the session as interrupted. The caller holds the session lock and
+    /// has found that the attachment of `epoch` is lost.
+    pub(crate) async fn interrupt_inputs_owned(
+        &self,
+        admission: &Arc<StreamWriteAdmission>,
+        epoch: u64,
+        session_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), SessionError> {
+        if self.authoritative_attachment_state().await?.epoch != epoch {
+            return Ok(());
+        }
+        self.recover_session_mappings().await?;
+        let ended = self
+            .input_high_waters()
+            .await?
+            .into_iter()
+            .filter(|(_, high_water)| high_water.terminal)
+            .map(|(transport_stream_id, _)| transport_stream_id)
+            .collect::<HashSet<_>>();
+        let records = self.current_control_metadata().await?.interruption_records(
+            epoch,
+            &self.session_reference,
+            "client connection lost",
+            |binding| {
+                binding.role.direction() == SessionStreamRole::Input
+                    && !ended.contains(&binding.transport_stream_id)
+            },
+        );
+        if !records.is_empty() {
+            let attribution = self.entity_parent_start_index;
+            admission
+                .submit(move |owner, context| async move {
+                    owner
+                        .append_session_records_owned(&context, attribution, records)
+                        .await
+                })
+                .await
+                .map_err(SessionError::from)?;
+        }
+        drop(session_guard);
+        self.reconcile_local_cancellation_intents(Some(admission))
+            .await
+    }
+
     /// Journals consumer cancellation before forwarding it to the producer.
     pub async fn cancel_stream(
         &self,

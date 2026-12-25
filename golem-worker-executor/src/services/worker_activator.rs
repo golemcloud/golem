@@ -38,6 +38,11 @@ pub enum ExactExistingDelivery {
     /// Starts the agent only when its status leaves work that only a start runs.
     StartPendingWork,
     CompletePromise(PromiseId),
+    /// Ends the open inputs of the session when the attachment of `epoch` was not replaced.
+    EndDisconnectedSessionInput {
+        session_key: InvocationId,
+        epoch: u64,
+    },
 }
 
 /// Service for activating workers in the background
@@ -673,6 +678,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
             ExactExistingDelivery::Resume => {}
             ExactExistingDelivery::StartPendingWork => {
                 Worker::start_for_pending_work(worker).await?;
+                return Ok(true);
+            }
+            ExactExistingDelivery::EndDisconnectedSessionInput { session_key, epoch } => {
+                worker.deliver_connection_loss(session_key, epoch).await?;
                 return Ok(true);
             }
             ExactExistingDelivery::CompletePromise(promise_id) => {

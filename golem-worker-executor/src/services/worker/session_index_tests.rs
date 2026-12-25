@@ -1461,6 +1461,7 @@ fn prepared_record(id: &OwnedAgentId, key: &InvocationId) -> StreamSessionRecord
         session_key: *key,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: false,
         attempt: StartAttemptDescriptor {
             format_version: 1,
             session_key: session_key.clone(),

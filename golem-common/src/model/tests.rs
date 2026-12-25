@@ -849,6 +849,7 @@ fn stream_acceptance(key: InvocationId) -> crate::model::durable_stream::StreamS
         route_scope: None,
         expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
+        input_ends_with_connection: false,
         effective_identity: Vec::new(),
         execution_config: Vec::new(),
         live_join_buffer_events: 1,
@@ -906,6 +907,7 @@ fn durable_stream_initial_attachment_requires_exact_pending_evidence() {
             session_key: key,
             expiry_policy: StreamSessionExpiryPolicy::None,
             expiry_deadline_millis: None,
+            input_ends_with_connection: false,
             attempt: StartAttemptDescriptor {
                 format_version: 1,
                 session_key: session_key.clone(),
