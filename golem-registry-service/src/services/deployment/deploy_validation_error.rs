@@ -199,6 +199,17 @@ pub enum DeployValidationError {
         agent_secret_type: Box<SchemaGraph>,
         environment_secret_type: Box<SchemaGraph>,
     },
+    #[error(
+        "The secret at path {path} is OAuth-backed, so it cannot be replaced and agents must declare it as a string"
+    )]
+    OAuthSecretNotCompatible { path: CanonicalAgentSecretPath },
+    #[error(
+        "The OAuth-backed secret at path {path} uses the client secret at path {client_secret}, which does not exist"
+    )]
+    OAuthClientSecretNotFound {
+        path: CanonicalAgentSecretPath,
+        client_secret: CanonicalAgentSecretPath,
+    },
     #[error("Agent secret at path {path} has different type across deployed agents")]
     AgentSecretTypeConflict { path: CanonicalAgentSecretPath },
     #[error("Multiple resource definitions for the name: {name}")]

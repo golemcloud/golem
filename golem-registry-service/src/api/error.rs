@@ -154,6 +154,12 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::AgentSecretNotCompatibleWithEnvironmentSecret { .. } => {
             api::error_code::deployment_validation::AGENT_SECRET_NOT_COMPATIBLE
         }
+        DeployValidationError::OAuthSecretNotCompatible { .. } => {
+            api::error_code::deployment_validation::OAUTH_SECRET_NOT_COMPATIBLE
+        }
+        DeployValidationError::OAuthClientSecretNotFound { .. } => {
+            api::error_code::deployment_validation::OAUTH_CLIENT_SECRET_NOT_FOUND
+        }
         DeployValidationError::AgentSecretTypeConflict { .. } => {
             api::error_code::deployment_validation::AGENT_SECRET_TYPE_CONFLICT
         }
