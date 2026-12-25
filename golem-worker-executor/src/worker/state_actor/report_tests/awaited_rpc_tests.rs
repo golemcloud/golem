@@ -152,6 +152,7 @@ impl Fixture {
             caller: golem_common::model::caller::Caller::anonymous(),
             scope_card: None,
             ancestors: Default::default(),
+            authority: None,
         };
         let binding = Box::new(AwaitedRpcBinding {
             source: AwaitedRpcSource {

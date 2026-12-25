@@ -1925,6 +1925,7 @@ pub(crate) async fn invoke_entity_method(
         invocation_context: InvocationContextStack::fresh(),
         caller,
         scope_card: None,
+        authority: None,
     };
     let lowered = lower_invocation(
         method.clone(),

@@ -275,80 +275,68 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         // Cache HIT: still refuse on deleting / startup-failed worker.
-        if let Some(ro) = read_only_ctx.as_ref().filter(|_| !requires_own_record) {
-            let no_cache = !ro.cacheable || is_no_cache(&ro.cfg.cache_policy);
-            if !no_cache {
-                let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
-                let key = read_only_cache::build_read_only_cache_key(
-                    &ro.method_name,
-                    &ro.input,
-                    &ro.caller,
-                    ro.component_revision,
-                    cur_epoch,
-                );
-                if let Some(entry) = self.read_only_cache.try_get(&key).await {
-                    if !entry.is_expired(tokio::time::Instant::now()) {
-                        let instance_guard = self.lock_non_stopping_worker().await;
-                        if instance_guard.ensure_not_deleting().is_err() {
-                            return Err(WorkerExecutorError::invalid_request(
-                                "Cannot enqueue invocation to a deleting worker",
-                            ));
-                        }
-                        if let Some(err) = instance_guard.startup_failure() {
-                            return Err(err.clone());
-                        }
-                        match self.lookup_matching_invocation(&invocation).await? {
-                            LookupResult::Complete(output) => {
-                                return Ok(ResultOrSubscription::Finished(output));
-                            }
-                            LookupResult::Pending => {
-                                return Ok(ResultOrSubscription::Pending(subscription));
-                            }
-                            LookupResult::Interrupted => {
-                                return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
-                            }
-                            LookupResult::New => {}
-                        }
-                        if self
-                            .current_component
-                            .load()
-                            .as_ref()
-                            .is_some_and(|component| component.revision == ro.component_revision)
-                            && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
-                            && !entry.is_expired(tokio::time::Instant::now())
-                            && let InvocationObservation::Observed(output) = self
-                                .state_actor
-                                .observe_invocation(
-                                    invocation_admission.clone(),
-                                    entry.output.clone(),
-                                )
-                                .await?
-                        {
-                            return Ok(ResultOrSubscription::Finished(Ok(*output)));
-                        }
-                    } else {
-                        // Only evict if the stored entry is still ours.
-                        let me = entry.clone();
-                        let _ = self
-                            .read_only_cache
-                            .remove_if_cached(&key, move |current| Arc::ptr_eq(current, &me))
-                            .await;
+        if let Some(ro) = read_only_ctx.as_ref().filter(|_| !requires_own_record)
+            && let Some(result) = &ro.cache_key
+        {
+            let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
+            let key = read_only_cache::ReadOnlyCacheKey {
+                result: result.clone(),
+                epoch: cur_epoch,
+            };
+            if let Some(entry) = self.read_only_cache.try_get(&key).await {
+                if !entry.is_expired(tokio::time::Instant::now()) {
+                    let instance_guard = self.lock_non_stopping_worker().await;
+                    if instance_guard.ensure_not_deleting().is_err() {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "Cannot enqueue invocation to a deleting worker",
+                        ));
                     }
+                    if let Some(err) = instance_guard.startup_failure() {
+                        return Err(err.clone());
+                    }
+                    match self.lookup_matching_invocation(&invocation).await? {
+                        LookupResult::Complete(output) => {
+                            return Ok(ResultOrSubscription::Finished(output));
+                        }
+                        LookupResult::Pending => {
+                            return Ok(ResultOrSubscription::Pending(subscription));
+                        }
+                        LookupResult::Interrupted => {
+                            return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
+                        }
+                        LookupResult::New => {}
+                    }
+                    if self
+                        .current_component
+                        .load()
+                        .as_ref()
+                        .is_some_and(|component| component.revision == ro.component_revision)
+                        && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
+                        && !entry.is_expired(tokio::time::Instant::now())
+                        && let InvocationObservation::Observed(output) = self
+                            .state_actor
+                            .observe_invocation(invocation_admission.clone(), entry.output.clone())
+                            .await?
+                    {
+                        return Ok(ResultOrSubscription::Finished(Ok(*output)));
+                    }
+                } else {
+                    // Only evict if the stored entry is still ours.
+                    let me = entry.clone();
+                    let _ = self
+                        .read_only_cache
+                        .remove_if_cached(&key, move |current| Arc::ptr_eq(current, &me))
+                        .await;
                 }
             }
         }
 
         // Subscribe before enqueue/lookup to avoid missing the completion event.
         let subscription = self.events().subscribe();
-        let observer_sub = if let Some(ro) = &read_only_ctx {
-            if !ro.cacheable || is_no_cache(&ro.cfg.cache_policy) {
-                None
-            } else {
-                Some(self.events().subscribe())
-            }
-        } else {
-            None
-        };
+        let observer_sub = read_only_ctx
+            .as_ref()
+            .and_then(|ro| ro.cache_key.as_ref())
+            .map(|_| self.events().subscribe());
 
         let watch = read_only_ctx
             .as_ref()
@@ -411,9 +399,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // Only populate the cache when this call owns the enqueue (only then
         // do we have a valid epoch).
         if let Some(ro) = read_only_ctx
-            && let (Some(mut obs_sub), Some(epoch), Some(watch)) =
-                (observer_sub, enqueue_epoch, watch)
+            && let (Some(mut obs_sub), Some(epoch), Some(watch), Some(result)) =
+                (observer_sub, enqueue_epoch, watch, ro.cache_key.clone())
         {
+            let key = read_only_cache::ReadOnlyCacheKey { result, epoch };
             // Do not capture `Arc<Self>` - a never-completing invocation would
             // otherwise pin the worker.
             let cache = self.read_only_cache.clone();
@@ -440,7 +429,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     && matches!(output.result, AgentInvocationResult::AgentMethod { .. })
                     && watch.ran_alone()
                 {
-                    populate_read_only_cache(&cache, &read_only_cache_epoch, &ro, epoch, output)
+                    populate_read_only_cache(&cache, &read_only_cache_epoch, &ro, key, output)
                         .await;
                 }
             });
@@ -755,11 +744,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         //
         // Handle existing identities before consulting the current cache epoch.
         let lookup_for_coalesce = if let Some(ro) = self.read_only_context_for(&invocation)
-            && ro.cacheable
-            && !is_no_cache(&ro.cfg.cache_policy)
+            && let Some(result) = ro.cache_key.clone()
         {
             Some((
-                ro,
+                (ro, result),
                 async { self.lookup_matching_invocation(&invocation).await }
                     .instrument(span!(
                         Level::INFO,
@@ -823,18 +811,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             _ => {}
         }
 
-        if let Some((ro, LookupResult::New)) = lookup_for_coalesce {
+        if let Some(((ro, result), LookupResult::New)) = lookup_for_coalesce {
             'observation: {
                 // Use the same key shape as the `invoke` cache HIT path so a hit
                 // there and a coalesced miss here see the same entry.
                 let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
-                let key = read_only_cache::build_read_only_cache_key(
-                    &ro.method_name,
-                    &ro.input,
-                    &ro.caller,
-                    ro.component_revision,
-                    cur_epoch,
-                );
+                let key = read_only_cache::ReadOnlyCacheKey {
+                    result,
+                    epoch: cur_epoch,
+                };
                 let observation_guard = self.lock_non_stopping_worker().await;
                 observation_guard.ensure_not_deleting()?;
                 if let Some(error) = observation_guard.startup_failure() {

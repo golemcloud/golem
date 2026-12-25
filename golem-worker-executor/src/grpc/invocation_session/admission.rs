@@ -32,7 +32,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         accepted: tokio::sync::oneshot::Sender<AcceptedInvocation>,
         scope: &crate::worker::tasks::TaskScope,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
-        Self::validate_auth_ctx(&request.auth_ctx)?;
+        let auth_ctx = Self::validate_auth_ctx(&request.auth_ctx)?;
 
         if request.awaited_rpc_proof.is_some()
             && (request.mode() != golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await
@@ -207,6 +207,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await?;
 
         let caller: Caller = crate::grpc::extract_caller(&request.caller)?;
+        let authority = auth_ctx.request_authority();
 
         let invocation_context = self
             .limit_invocation_context_stack_depth(from_proto_invocation_context(&request.context));
@@ -292,6 +293,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     invocation_context,
                     caller,
                     scope_card,
+                    authority: Some(authority),
                 };
                 let rpc_origin = super::request::capture_rpc_origin(request)?;
                 // The input of the invocation is the payload of the proof's binding.
@@ -699,6 +701,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     invocation_context,
                     caller,
                     scope_card,
+                    authority: Some(authority),
                 };
 
                 match schedule_at {

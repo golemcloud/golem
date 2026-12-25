@@ -31,6 +31,7 @@ use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId}
 use golem_common::schema::validation::value::validate_value;
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::{
     CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, count_agent_invocation_pair_since,
     original_native_method_input, poll_until, within,
@@ -1027,7 +1028,7 @@ async fn t6_two_callers_never_share_a_cached_result(
     .await?;
 
     // First read as B: must also miss because the cache key is partitioned
-    // by the caller digest (see `build_read_only_cache_key`).
+    // by the caller digest (see `ResultCacheKey`).
     let (_, count_b) =
         starts_during(&executor, &worker_id, read_as(&caller_b, "get_count_for")).await?;
     assert_eq!(
@@ -1072,6 +1073,64 @@ async fn t6_two_callers_never_share_a_cached_result(
             count.started
         );
     }
+
+    Ok(())
+}
+
+/// The same caller with other permissions does not get the result of an earlier read, and gets
+/// its own result again when its permissions are the earlier ones.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn t6c_one_caller_with_two_authorities_never_shares_a_cached_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+
+    let agent_id = agent_key!(AGENT_TYPE, format!("t6c-{}", context.redis_prefix()));
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    wait_oplog_settled(&executor, &worker_id).await?;
+
+    let caller = callers::account(AccountId::new());
+    let as_system = executor.as_caller(AuthCtx::system());
+    let read = |executor: &TestWorkerExecutor| {
+        let executor = executor.clone();
+        let (component, agent_id, caller) = (component.clone(), agent_id.clone(), caller.clone());
+        async move {
+            executor
+                .invoke_and_await_agent_as_caller(
+                    &component,
+                    &agent_id,
+                    caller,
+                    "get_count",
+                    data_value!(),
+                )
+                .await
+        }
+    };
+
+    wait_for_cache_hit(&executor, &worker_id, || read(&executor)).await?;
+
+    let (_, other_authority) = starts_during(&executor, &worker_id, read(&as_system)).await?;
+    assert_eq!(
+        other_authority.started, 1,
+        "a read with another authority must run"
+    );
+
+    let (_, first_authority) = starts_during(&executor, &worker_id, read(&executor)).await?;
+    assert_eq!(
+        first_authority.started, 0,
+        "a read with the first authority must still hit the cache"
+    );
 
     Ok(())
 }
@@ -2267,6 +2326,67 @@ async fn read_only_trigger_on_a_warm_cache_records_its_own_invocation(
     assert_triggered_read_is_reachable_after_a_restart(executor, &component, &caller_agent_id, &id)
         .await?;
     Ok(())
+}
+
+/// A triggered read-only invocation fills the target's cache for the calling agent. The cache is
+/// filled just after the result is recorded, so an awaited read can come too early. An awaited
+/// read also fills the cache, so each attempt uses a new target.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_triggered_read_answers_a_later_awaited_read_of_the_same_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let unique_id = context.redis_prefix();
+    let caller_agent_id = agent_key!(CALLER_TYPE, format!("trigger-fills-caller-{unique_id}"));
+    executor
+        .start_agent(&component.id, caller_agent_id.clone())
+        .await?;
+
+    poll_until(
+        SETTLE_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        "an awaited read that a triggered read answers",
+        || async {
+            let target = format!("trigger-fills-target-{}", IdempotencyKey::fresh());
+            let target_worker_id = executor
+                .start_agent(&component.id, agent_key!(AGENT_TYPE, target.clone()))
+                .await?;
+            let id = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &caller_agent_id,
+                    "trigger_read",
+                    data_value!(target.clone()),
+                )
+                .await?
+                .into_typed::<String>()?;
+            oplog_after_invocation_finished(&executor, &target_worker_id, &invocation_id(&id))
+                .await?;
+
+            let (value, count) = starts_during(
+                &executor,
+                &target_worker_id,
+                read_via_rpc(&executor, &component, &caller_agent_id, &target),
+            )
+            .await?;
+            assert_eq!(value, 0);
+            Ok(if count.started == 0 {
+                Ok(())
+            } else {
+                Err(format!("the awaited read ran: {count:?}"))
+            })
+        },
+    )
+    .await
 }
 
 #[test]

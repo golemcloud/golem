@@ -5100,6 +5100,7 @@ pub(crate) fn validate_fresh_invocation(
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     lower_invocation(invocation, component_metadata, owner_context, None).map(|_| ())
 }
@@ -6059,6 +6060,7 @@ mod tests {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         }
     }
 

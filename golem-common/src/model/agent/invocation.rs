@@ -18,7 +18,7 @@ use super::{AgentMethodInput, InvocationOperation, InvocationStatus, TypedAgentC
 use crate::base_model::InvocationAncestors;
 use crate::base_model::caller::Caller;
 use crate::model::account::AccountId;
-use crate::model::card::ScopeCard;
+use crate::model::card::{RequestAuthority, ScopeCard};
 use crate::model::component::ComponentRevision;
 use crate::model::entity::EnvOverlay;
 use crate::model::invocation_context::InvocationContextStack;
@@ -72,6 +72,11 @@ pub enum AgentInvocation {
         ancestors: InvocationAncestors,
         caller: Caller,
         scope_card: Option<ScopeCard>,
+        /// The authority of the request that starts the invocation. The recorded payload does not
+        /// hold it, so an invocation that is read back has none. A read-only invocation without
+        /// it neither uses nor fills the result cache, so `None` is also correct on a path that
+        /// never reads the cache.
+        authority: Option<RequestAuthority>,
     },
     ExternalTool {
         idempotency_key: InvocationId,
@@ -998,6 +1003,7 @@ impl AgentInvocation {
                 ancestors,
                 caller,
                 scope_card,
+                authority: None,
             },
             AgentInvocationPayload::ExternalTool {
                 tool_name,
@@ -1107,6 +1113,7 @@ impl AgentInvocation {
                 ancestors,
                 caller,
                 scope_card,
+                authority: _,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::AgentMethod {

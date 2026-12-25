@@ -1753,6 +1753,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
                 invocation_context: InvocationContextStack::fresh(),
                 caller: callers::anonymous(),
                 scope_card: None,
+                authority: None,
             };
             let error = if scheduled {
                 worker

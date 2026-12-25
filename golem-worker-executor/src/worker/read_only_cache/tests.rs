@@ -14,6 +14,7 @@
 
 use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
+use golem_common::model::card::EffectiveSurface;
 
 #[test]
 async fn pending_admission_preserves_queued_signal() {
@@ -50,14 +51,11 @@ fn rev(n: u64) -> ComponentRevision {
 #[test]
 fn cache_observations_expire_when_execution_selects_another_revision_or_ran_alongside_a_writer() {
     let context = ReadOnlyContext {
-        method_name: "get".to_string(),
-        input: SchemaValue::Record { fields: Vec::new() },
-        caller: Caller::anonymous(),
         cfg: ReadOnlyConfig {
             cache_policy: CachePolicy::UntilWrite(Empty {}),
         },
         component_revision: rev(1),
-        cacheable: true,
+        cache_key: None,
     };
     for (selected_revision, ran_alone) in [
         (Some(rev(1)), true),
@@ -390,12 +388,63 @@ fn profile_invocation_payload_passes() {
     }
 }
 
+fn agent(number: u128) -> AgentId {
+    AgentId(Uuid::from_u128(number))
+}
+
+fn method_key(
+    method_name: &str,
+    input: &SchemaValue,
+    caller: &Caller,
+    component_revision: ComponentRevision,
+    epoch: u64,
+) -> ReadOnlyCacheKey {
+    ReadOnlyCacheKey {
+        result: ResultCacheKey::method(
+            agent(1),
+            component_revision,
+            method_name,
+            input,
+            RequestAuthority::system(),
+            caller,
+        ),
+        epoch,
+    }
+}
+
+#[test]
+fn a_result_key_differs_by_target_authority_and_supplied_card() {
+    let input = tuple(vec![SchemaValue::U32(1)]);
+    let key = |agent_id, authority| {
+        ResultCacheKey::method(
+            agent_id,
+            rev(1),
+            "m",
+            &input,
+            authority,
+            &Caller::anonymous(),
+        )
+    };
+    let no_grants = EffectiveSurface::default().request_authority();
+    let base = key(agent(1), RequestAuthority::system());
+
+    assert_eq!(base, key(agent(1), RequestAuthority::system()));
+    assert_ne!(base, key(agent(2), RequestAuthority::system()));
+    assert_ne!(base, key(agent(1), no_grants));
+    let with_card = |number| ResultCacheKey {
+        attached_card: Some(CardId(Uuid::from_u128(number))),
+        ..base.clone()
+    };
+    assert_ne!(base, with_card(1));
+    assert_ne!(with_card(1), with_card(2));
+}
+
 #[test]
 fn equal_inputs_produce_equal_keys() {
     let a = tuple(vec![SchemaValue::U32(1), SchemaValue::U32(2)]);
     let b = tuple(vec![SchemaValue::U32(1), SchemaValue::U32(2)]);
-    let ka = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(7), 3);
-    let kb = build_read_only_cache_key("m", &b, &Caller::anonymous(), rev(7), 3);
+    let ka = method_key("m", &a, &Caller::anonymous(), rev(7), 3);
+    let kb = method_key("m", &b, &Caller::anonymous(), rev(7), 3);
     assert_eq!(ka, kb);
 }
 
@@ -403,8 +452,8 @@ fn equal_inputs_produce_equal_keys() {
 fn different_inputs_produce_different_keys() {
     let a = tuple(vec![SchemaValue::U32(1)]);
     let b = tuple(vec![SchemaValue::U32(2)]);
-    let ka = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(7), 3);
-    let kb = build_read_only_cache_key("m", &b, &Caller::anonymous(), rev(7), 3);
+    let ka = method_key("m", &a, &Caller::anonymous(), rev(7), 3);
+    let kb = method_key("m", &b, &Caller::anonymous(), rev(7), 3);
     assert_ne!(ka, kb);
 }
 
@@ -412,8 +461,8 @@ fn different_inputs_produce_different_keys() {
 fn swapped_tuple_positions_produce_different_keys() {
     let a = tuple(vec![SchemaValue::U32(1), SchemaValue::U32(2)]);
     let b = tuple(vec![SchemaValue::U32(2), SchemaValue::U32(1)]);
-    let ka = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(7), 3);
-    let kb = build_read_only_cache_key("m", &b, &Caller::anonymous(), rev(7), 3);
+    let ka = method_key("m", &a, &Caller::anonymous(), rev(7), 3);
+    let kb = method_key("m", &b, &Caller::anonymous(), rev(7), 3);
     assert_ne!(ka, kb);
 }
 
@@ -421,24 +470,24 @@ fn swapped_tuple_positions_produce_different_keys() {
 fn multimodal_field_renames_produce_different_keys() {
     let a = multimodal(vec![("x", SchemaValue::U32(1))]);
     let b = multimodal(vec![("y", SchemaValue::U32(1))]);
-    let ka = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(7), 3);
-    let kb = build_read_only_cache_key("m", &b, &Caller::anonymous(), rev(7), 3);
+    let ka = method_key("m", &a, &Caller::anonymous(), rev(7), 3);
+    let kb = method_key("m", &b, &Caller::anonymous(), rev(7), 3);
     assert_ne!(ka, kb);
 }
 
 #[test]
 fn epoch_in_key_changes_key_when_epoch_bumps() {
     let a = tuple(vec![SchemaValue::U32(1)]);
-    let k1 = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(1), 1);
-    let k2 = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(1), 2);
+    let k1 = method_key("m", &a, &Caller::anonymous(), rev(1), 1);
+    let k2 = method_key("m", &a, &Caller::anonymous(), rev(1), 2);
     assert_ne!(k1, k2);
 }
 
 #[test]
 fn component_revision_in_key_changes_key_after_update() {
     let a = tuple(vec![SchemaValue::U32(1)]);
-    let k1 = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(1), 1);
-    let k2 = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(2), 1);
+    let k1 = method_key("m", &a, &Caller::anonymous(), rev(1), 1);
+    let k2 = method_key("m", &a, &Caller::anonymous(), rev(2), 1);
     assert_ne!(k1, k2);
 }
 
@@ -446,17 +495,14 @@ fn component_revision_in_key_changes_key_after_update() {
 fn cache_key_always_includes_the_caller_digest() {
     // Two callers never share a key, even for a method that never reads the caller.
     let a = tuple(vec![SchemaValue::U32(1)]);
-    let anonymous = build_read_only_cache_key("m", &a, &Caller::anonymous(), rev(1), 1);
-    let agent = build_read_only_cache_key("m", &a, &caller(1), rev(1), 1);
+    let anonymous = method_key("m", &a, &Caller::anonymous(), rev(1), 1);
+    let agent = method_key("m", &a, &caller(1), rev(1), 1);
     assert_ne!(anonymous, agent);
-    assert_ne!(anonymous.caller_digest, agent.caller_digest);
+    assert_ne!(anonymous.result.caller_digest, agent.result.caller_digest);
     // The worker service's HTTP validators use the same digest of the caller.
-    assert_eq!(agent.caller_digest, caller(1).digest());
+    assert_eq!(agent.result.caller_digest, caller(1).digest());
     // The same caller gives the same key.
-    assert_eq!(
-        agent,
-        build_read_only_cache_key("m", &a, &caller(1), rev(1), 1)
-    );
+    assert_eq!(agent, method_key("m", &a, &caller(1), rev(1), 1));
 }
 
 #[test]
@@ -465,7 +511,7 @@ fn cache_key_distinguishes_callers_by_every_field() {
     use golem_common::model::caller::{Claims, Principal, TokenProvenance, UserPrincipal};
 
     let a = tuple(vec![SchemaValue::U32(1)]);
-    let key = |caller: &Caller| build_read_only_cache_key("m", &a, caller, rev(1), 1);
+    let key = |caller: &Caller| method_key("m", &a, caller, rev(1), 1);
     let base = sample_caller();
     let base_key = key(&base);
 
@@ -505,8 +551,8 @@ fn cache_key_distinguishes_callers_by_every_field() {
 #[test]
 fn method_name_changes_the_key() {
     let a = tuple(vec![SchemaValue::U32(1)]);
-    let k1 = build_read_only_cache_key("foo", &a, &Caller::anonymous(), rev(1), 1);
-    let k2 = build_read_only_cache_key("bar", &a, &Caller::anonymous(), rev(1), 1);
+    let k1 = method_key("foo", &a, &Caller::anonymous(), rev(1), 1);
+    let k2 = method_key("bar", &a, &Caller::anonymous(), rev(1), 1);
     assert_ne!(k1, k2);
 }
 
@@ -608,6 +654,7 @@ fn classify_unknown_metadata_is_unknown_assume_mutating() {
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     assert_eq!(
         classify_invocation(None, None, &m),
