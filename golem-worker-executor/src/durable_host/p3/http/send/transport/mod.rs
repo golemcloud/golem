@@ -105,9 +105,14 @@ where
 {
     let (final_transmission_tx, final_transmission_rx) = oneshot::channel();
     let final_transmission_tx = restored_transmission.unwrap_or(final_transmission_tx);
-    let (hooks, oplog) = store.with(|mut access| {
+    let (hooks, frames) = store.with(|mut access| {
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-        (ctx.http_hooks.clone(), ctx.state.oplog.clone())
+        (
+            ctx.http_hooks.clone(),
+            ctx.state
+                .replay_state
+                .live_http_request_frames(send_start_index),
+        )
     });
     let converted = store.convert_request(req, final_transmission_rx).await;
 
@@ -170,13 +175,7 @@ where
         version: parts.version,
         headers: parts.headers,
         body: restored_body.unwrap_or_else(|| {
-            DurableRequestBody::new(
-                body,
-                oplog,
-                send_start_index,
-                recording_enabled,
-                structural_append_tasks,
-            )
+            DurableRequestBody::new(body, frames, recording_enabled, structural_append_tasks)
         }),
         options,
         secrets,

@@ -152,6 +152,7 @@ impl ReplayState {
             transaction_markers,
             claim_delta,
             invocation_boundaries,
+            http_frames,
         } = Self::scan_completion_markers(
             &oplog,
             &owned_agent_id.agent_id,
@@ -198,6 +199,7 @@ impl ReplayState {
             stream_observations: std::sync::Mutex::new(stream_observations),
             overlap,
             invocation_boundaries: std::sync::Mutex::new(invocation_boundaries),
+            http_frames: Arc::new(std::sync::Mutex::new(http_frames)),
             position: PublishedPosition {
                 last_replayed_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
                 last_replayed_non_hint_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
@@ -280,6 +282,7 @@ impl ReplayState {
         let mut transaction_markers = TransactionMarkers::new();
         let mut claim_delta = facts::ClaimDelta::default();
         let mut invocation_boundaries = InvocationBoundaries::new();
+        let mut http_frames = super::super::HttpFrameIndex::default();
         let mut next = from;
         while next <= to {
             let available = u64::from(to) - u64::from(next) + 1;
@@ -297,6 +300,17 @@ impl ReplayState {
                     &entry,
                     skipped_regions.is_in_deleted_region(marker_idx),
                 );
+                // Request-body repair merges physical attempts, including frames from
+                // deleted regions. They are not positional replay events.
+                if let OplogEntry::HostStreamFrame {
+                    parent_start_index,
+                    kind: golem_common::model::oplog::HostStreamKind::P3HttpRequestBody,
+                    ..
+                } = &entry
+                    && *parent_start_index < marker_idx
+                {
+                    http_frames.insert(*parent_start_index, marker_idx, history.frame(marker_idx)?);
+                }
                 if let OplogEntry::ToolAttachmentRead {
                     observation,
                     payload,
@@ -749,6 +763,7 @@ impl ReplayState {
             transaction_markers,
             claim_delta,
             invocation_boundaries,
+            http_frames,
         })
     }
 
@@ -924,6 +939,7 @@ impl ReplayState {
                         !entries.is_empty()
                     });
                     cursor.invocation_boundaries.lock().unwrap().retain(|index, _| *index <= new_target);
+                    cursor.http_frames.lock().unwrap().truncate(new_target);
                     cursor.tool_attachment_reconstruction.lock().unwrap()
                         .truncate(new_target);
                 }
@@ -937,6 +953,7 @@ impl ReplayState {
                         transaction_markers,
                         claim_delta,
                         invocation_boundaries,
+                        http_frames,
                     } = Self::scan_completion_markers(
                         &cursor.oplog,
                         &cursor.owned_agent_id.agent_id,
@@ -1010,6 +1027,7 @@ impl ReplayState {
                         }
                     }
                     cursor.invocation_boundaries.lock().unwrap().extend(invocation_boundaries);
+                    cursor.http_frames.lock().unwrap().extend(http_frames);
                     let mut current = cursor.tool_attachment_reconstruction.lock().unwrap();
                     current.starts.extend(attachments.starts);
                     current.accepted.extend(attachments.accepted);

@@ -13,10 +13,15 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::replay_state::{
+    FrameStore, HttpRequestFrames, ReplayOverlap, ReplayState,
+};
+use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::services::oplog::UnreadableOplog;
 use crate::services::oplog::{CommitLevel, Oplog, OplogAddReceipt, OrderedOplogStart};
 use async_trait::async_trait;
 use bytes::Bytes;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::payload::types::{
     SerializableDnsErrorPayload, SerializableFieldSizePayload, SerializableHttpErrorCode,
     SerializableP3HttpRequestBodyFrame, SerializableTlsAlertReceivedPayload,
@@ -24,6 +29,7 @@ use golem_common::model::oplog::payload::types::{
 use golem_common::model::oplog::{
     HostRequest, HostStreamKind, OplogEntry, OplogIndex, OplogPayload, PayloadId, RawOplogPayload,
 };
+use golem_common::model::{AgentId, OwnedAgentId};
 use http::{HeaderMap, HeaderValue};
 use http_body::Frame;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -31,6 +37,7 @@ use http_body_util::{BodyExt as _, Full};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use wasmtime_wasi::ResourceTable;
 use wasmtime_wasi_http::{FieldMap, WasiHttpCtx};
@@ -67,14 +74,16 @@ fn transport_error_mapping_preserves_durable_error_codes() {
 pub(super) struct FrameTestOplog {
     entries: std::sync::Mutex<Vec<OplogEntry>>,
     upload_gate: tokio::sync::Semaphore,
+    pub reads: AtomicUsize,
+    pub downloads: AtomicUsize,
+    pub payloads: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Vec<u8>>>,
 }
 
 impl FrameTestOplog {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entries: std::sync::Mutex::new(Vec::new()),
-            upload_gate: tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS),
-        })
+        let oplog = Self::gated();
+        oplog.release_uploads(tokio::sync::Semaphore::MAX_PERMITS);
+        oplog
     }
 
     /// An oplog whose frame recordings stay in flight until
@@ -83,7 +92,34 @@ impl FrameTestOplog {
         Arc::new(Self {
             entries: std::sync::Mutex::new(Vec::new()),
             upload_gate: tokio::sync::Semaphore::new(0),
+            reads: AtomicUsize::new(0),
+            downloads: AtomicUsize::new(0),
+            payloads: Default::default(),
         })
+    }
+
+    pub fn frames(self: &Arc<Self>, send: OplogIndex) -> HttpRequestFrames {
+        HttpRequestFrames::live(send, FrameStore::memory_only(), self.clone())
+    }
+
+    pub async fn replay(self: &Arc<Self>) -> ReplayState {
+        ReplayState::new_for_owner(
+            None,
+            OwnedAgentId {
+                environment_id: EnvironmentId::new(),
+                agent_id: AgentId::from_parts(7, 1),
+            },
+            self.clone(),
+            Default::default(),
+            None,
+            OwnerToolOperations::new(),
+            self.current_oplog_index().await,
+            None,
+            false,
+            ReplayOverlap::SERIAL,
+        )
+        .await
+        .unwrap()
     }
 
     pub(super) fn release_uploads(&self, n: usize) {
@@ -103,14 +139,22 @@ impl FrameTestOplog {
         self.entries.lock().unwrap().clone()
     }
 
-    pub(super) fn make_frame_payload_unavailable(&self, index: OplogIndex) {
+    pub fn externalize_frame(&self, index: OplogIndex) {
         let mut entries = self.entries.lock().unwrap();
         let OplogEntry::HostStreamFrame { payload, .. } = &mut entries[index.as_u64() as usize - 1]
         else {
             panic!("expected a request-body frame");
         };
+        let OplogPayload::SerializedInline { bytes, .. } = payload else {
+            panic!("expected an inline frame");
+        };
+        let payload_id = PayloadId::new();
+        self.payloads
+            .lock()
+            .unwrap()
+            .insert(payload_id.0, std::mem::take(bytes));
         *payload = OplogPayload::External {
-            payload_id: PayloadId::new(),
+            payload_id,
             md5_hash: Vec::new(),
             cached: None,
         };
@@ -253,6 +297,7 @@ impl Oplog for FrameTestOplog {
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let entries = self.entries.lock().unwrap();
         let start: u64 = oplog_index.into();
         let mut result = BTreeMap::new();
@@ -284,10 +329,16 @@ impl Oplog for FrameTestOplog {
 
     async fn download_raw_payload(
         &self,
-        _payload_id: PayloadId,
+        payload_id: PayloadId,
         _md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        Err("test payload storage is unavailable".to_string())
+        self.downloads.fetch_add(1, Ordering::Relaxed);
+        self.payloads
+            .lock()
+            .unwrap()
+            .get(&payload_id.0)
+            .cloned()
+            .ok_or_else(|| "test payload storage is unavailable".to_string())
     }
 }
 

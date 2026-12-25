@@ -16,12 +16,11 @@ use super::serialization::{deserialize_error_code, serialize_error_code, seriali
 use super::*;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
+use crate::durable_host::replay_state::HttpRequestFrames;
 use crate::durable_host::tail_work::TailActivity;
-use crate::services::oplog::Oplog;
 use crate::workerctx::WorkerCtx;
 use anyhow::Context as _;
 use bytes::Bytes;
-use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::payload::types::{
     SerializableP3HttpClientSendResult, SerializableP3HttpRequestBodyFrame,
     SerializableResponseHeaders,
@@ -46,8 +45,7 @@ use wasmtime_wasi_http::p3::bindings::http::types::{ErrorCode, Request, Response
 
 /// Identity of a replayed send's recorded request-body frame stream.
 pub(super) struct ReplayedRequestBodyRecording {
-    /// The send's `Start` index — the `parent_start_index` key of its frames.
-    pub(super) send_start_index: OplogIndex,
+    pub frames: HttpRequestFrames,
     pub(super) trap_context: crate::durable_host::durability::DurableCallTrapContext,
     /// Whether the recording had already reached its terminal frame when the
     /// send result was recorded. If true the recording is complete and the
@@ -367,30 +365,23 @@ where
             _phantom,
         } = self;
         let trap_context = recorded_body.as_ref().map(|recorded| recorded.trap_context);
-        let send_start_index = recorded_body
-            .as_ref()
-            .map(|recorded| recorded.send_start_index);
         let (result, mut recording_result) = match recorded_body
+            .as_ref()
             .filter(|recorded| !recorded.recording_complete_at_end)
         {
             None => (activity.park(drain_request_body(body)).await, None),
             Some(recorded_body) => {
-                let (oplog, recording_enabled) = accessor.with(|mut access| {
+                let recording_enabled = accessor.with(|mut access| {
                     let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-                    (ctx.state.oplog.clone(), !ctx.state.snapshotting_mode)
+                    !ctx.state.snapshotting_mode
                 });
                 if recording_enabled {
-                    let scan = scan_recorded_request_body_frames(
-                        oplog.clone(),
-                        recorded_body.send_start_index,
-                    )
-                    .await;
+                    let scan = scan_recorded_request_body_frames(&recorded_body.frames).await;
                     let outcome = match scan {
                         Ok(scan) => {
                             drain_past_recorded_prefix(
                                 body,
-                                oplog,
-                                recorded_body.send_start_index,
+                                &recorded_body.frames,
                                 scan,
                                 &activity,
                                 &progress,
@@ -427,15 +418,9 @@ where
                 }
             }
         };
-        if let Some(Ok(proof)) = &recording_result {
+        if let (Some(Ok(proof)), Some(recorded)) = (&recording_result, recorded_body) {
             let proof = *proof;
-            let oplog = accessor.with(|mut access| {
-                durable_worker_ctx::<Ctx, U>(access.data_mut())
-                    .state
-                    .oplog
-                    .clone()
-            });
-            let scan = scan_recorded_request_body_frames(oplog, send_start_index.unwrap()).await;
+            let scan = scan_recorded_request_body_frames(&recorded.frames).await;
             let has_live_continuation = progress.continuation.lock().unwrap().is_some();
             recording_result = Some(scan.and_then(|scan| {
                 scan.validate_reproduction(Some(proof), has_live_continuation)?;
@@ -518,14 +503,12 @@ pub(super) struct ReplayRequestBodyDrainOutcome {
 #[cfg(test)]
 pub(super) async fn drain_replayed_request_body_completing_recording(
     body: UnsyncBoxBody<Bytes, ErrorCode>,
-    oplog: Arc<dyn Oplog>,
-    send_start_index: OplogIndex,
+    frames: &HttpRequestFrames,
     activity: &TailActivity,
 ) -> ReplayRequestBodyDrainOutcome {
     drain_replayed_request_body_completing_recording_with_progress(
         body,
-        oplog,
-        send_start_index,
+        frames,
         activity,
         &Arc::new(ReplayedRequestBodyDrainProgress::default()),
     )
@@ -535,12 +518,11 @@ pub(super) async fn drain_replayed_request_body_completing_recording(
 #[cfg(test)]
 async fn drain_replayed_request_body_completing_recording_with_progress(
     body: UnsyncBoxBody<Bytes, ErrorCode>,
-    oplog: Arc<dyn Oplog>,
-    send_start_index: OplogIndex,
+    frames: &HttpRequestFrames,
     activity: &TailActivity,
     progress: &Arc<ReplayedRequestBodyDrainProgress>,
 ) -> ReplayRequestBodyDrainOutcome {
-    let scan = match scan_recorded_request_body_frames(oplog.clone(), send_start_index).await {
+    let scan = match scan_recorded_request_body_frames(frames).await {
         Ok(scan) => scan,
         Err(error) => {
             return ReplayRequestBodyDrainOutcome {
@@ -549,7 +531,7 @@ async fn drain_replayed_request_body_completing_recording_with_progress(
             };
         }
     };
-    drain_past_recorded_prefix(body, oplog, send_start_index, scan, activity, progress).await
+    drain_past_recorded_prefix(body, frames, scan, activity, progress).await
 }
 
 async fn next_replayed_request_body_frame(
@@ -586,8 +568,7 @@ async fn drain_request_body_with_progress(
 /// the guest body's terminal result plus the recording-health proof.
 async fn drain_past_recorded_prefix(
     mut body: UnsyncBoxBody<Bytes, ErrorCode>,
-    oplog: Arc<dyn Oplog>,
-    send_start_index: OplogIndex,
+    frames: &HttpRequestFrames,
     scan: RecordedRequestBodyScan,
     activity: &TailActivity,
     progress: &Arc<ReplayedRequestBodyDrainProgress>,
@@ -635,8 +616,7 @@ async fn drain_past_recorded_prefix(
                     if recording.is_ok() && end > scan.covered_len {
                         let skip = scan.covered_len.saturating_sub(pos);
                         recording = record_frame_or_warn(
-                            &oplog,
-                            send_start_index,
+                            frames,
                             SerializableP3HttpRequestBodyFrame::Data {
                                 offset: pos.max(scan.covered_len),
                                 bytes: data.slice(skip as usize..).to_vec(),
@@ -650,8 +630,7 @@ async fn drain_past_recorded_prefix(
                     reproduced_trailers = true;
                     if recording.is_ok() && !trailers_recorded {
                         recording = record_frame_or_warn(
-                            &oplog,
-                            send_start_index,
+                            frames,
                             SerializableP3HttpRequestBodyFrame::Trailers(Some(serialize_headers(
                                 &trailers,
                             ))),
@@ -665,8 +644,7 @@ async fn drain_past_recorded_prefix(
             Err(error) => {
                 if recording.is_ok() {
                     recording = record_frame_or_warn(
-                        &oplog,
-                        send_start_index,
+                        frames,
                         SerializableP3HttpRequestBodyFrame::Error(serialize_error_code(&error)),
                     )
                     .await;
@@ -689,12 +667,7 @@ async fn drain_past_recorded_prefix(
         }
     }
     if recording.is_ok() && !terminal_recorded {
-        recording = record_frame_or_warn(
-            &oplog,
-            send_start_index,
-            SerializableP3HttpRequestBodyFrame::End,
-        )
-        .await;
+        recording = record_frame_or_warn(frames, SerializableP3HttpRequestBodyFrame::End).await;
     }
     ReplayRequestBodyDrainOutcome {
         transmission: Ok(()),
@@ -709,15 +682,14 @@ async fn drain_past_recorded_prefix(
 /// continue. An append failure stops recording (a later frame would leave a
 /// gap that hides the failure) but never fails the drain itself.
 async fn record_frame_or_warn(
-    oplog: &Arc<dyn Oplog>,
-    send_start_index: OplogIndex,
+    frames: &HttpRequestFrames,
     frame: SerializableP3HttpRequestBodyFrame,
 ) -> Result<(), super::request_body::RecordedFrameError> {
-    match record_frame_entry(oplog.clone(), send_start_index, frame).await {
+    match record_frame_entry(frames, frame).await {
         Ok(_) => Ok(()),
         Err(error) => {
             warn!(
-                send_start_index = %send_start_index,
+                send_start_index = %frames.send(),
                 error = %error,
                 "Failed to append a p3 HTTP request-body frame while completing a replayed send's recording; leaving the recording incomplete"
             );
@@ -777,6 +749,7 @@ mod tests {
     use crate::durable_host::p3::http::test_support::*;
     use core::pin::Pin;
     use core::task::{Context, Poll};
+    use golem_common::model::oplog::OplogIndex;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use test_r::{test, timeout};
@@ -1104,17 +1077,11 @@ mod tests {
         );
     }
 
-    /// The parent index used for the send under test. `NONE` (0) makes the
-    /// scan window (`parent.next()` ..= oplog end) cover a fresh test oplog
-    /// from its first entry, so tests do not need a placeholder `Start` entry.
+    /// The fixture records frames from the first index without a placeholder `Start`.
     const PARENT: OplogIndex = OplogIndex::NONE;
 
-    async fn record(
-        oplog: &Arc<FrameTestOplog>,
-        parent: OplogIndex,
-        frame: SerializableP3HttpRequestBodyFrame,
-    ) {
-        record_frame_entry(oplog.clone(), parent, frame)
+    async fn record(frames: &HttpRequestFrames, frame: SerializableP3HttpRequestBodyFrame) {
+        record_frame_entry(frames, frame)
             .await
             .expect("failed to record a test frame");
     }
@@ -1167,10 +1134,11 @@ mod tests {
     #[timeout("10s")]
     async fn recorded_request_body_scan_merges_overlapping_generations() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(3, b"lo")).await;
-        record(&oplog, PARENT, data(0, b"hel")).await;
-        record(&oplog, PARENT, data(0, b"hell")).await;
-        let scan = scan_recorded_request_body_frames(oplog.clone(), PARENT)
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(3, b"lo")).await;
+        record(&frames, data(0, b"hel")).await;
+        record(&frames, data(0, b"hell")).await;
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 5);
@@ -1185,15 +1153,11 @@ mod tests {
     #[timeout("10s")]
     async fn recorded_request_body_scan_stops_at_first_gap() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"ab")).await;
-        record(&oplog, PARENT, data(4, b"cd")).await;
-        record(
-            &oplog,
-            PARENT,
-            SerializableP3HttpRequestBodyFrame::Trailers(None),
-        )
-        .await;
-        let scan = scan_recorded_request_body_frames(oplog.clone(), PARENT)
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"ab")).await;
+        record(&frames, data(4, b"cd")).await;
+        record(&frames, SerializableP3HttpRequestBodyFrame::Trailers(None)).await;
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 2);
@@ -1208,18 +1172,15 @@ mod tests {
     #[test]
     #[timeout("10s")]
     async fn recorded_request_body_scan_skips_frames_of_other_sends() {
-        let foreign = OplogIndex::from_u64(999);
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"ab")).await;
-        record(&oplog, foreign, data(0, b"zzzzzz")).await;
-        record(
-            &oplog,
-            foreign,
-            SerializableP3HttpRequestBodyFrame::Trailers(None),
-        )
-        .await;
-        record(&oplog, foreign, SerializableP3HttpRequestBodyFrame::End).await;
-        let scan = scan_recorded_request_body_frames(oplog.clone(), PARENT)
+        let frames = oplog.frames(PARENT);
+        let foreign = oplog.frames(OplogIndex::INITIAL);
+        record(&frames, data(0, b"ab")).await;
+        record(&foreign, data(0, b"zzzzzz")).await;
+        record(&foreign, SerializableP3HttpRequestBodyFrame::Trailers(None)).await;
+        record(&foreign, SerializableP3HttpRequestBodyFrame::End).await;
+        let frames = oplog.replay().await.http_request_frames(PARENT);
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 2);
@@ -1236,7 +1197,11 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_completes_interrupted_recording_across_frame_boundaries() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"hello")).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"hello")).await;
+        let replay = oplog.replay().await;
+        let frames = replay.http_request_frames(PARENT);
+        let reads = oplog.reads.load(Ordering::Relaxed);
         let body = frame_body(
             vec![
                 http_body::Frame::data(Bytes::from_static(b"hel")),
@@ -1245,18 +1210,57 @@ mod tests {
             ],
             None,
         );
-        let result = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let result =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
         assert_clean_recording(result, 11, false);
+        let scan = scan_recorded_request_body_frames(&replay.http_request_frames(PARENT))
+            .await
+            .unwrap();
+        assert_eq!(scan.covered_len, 11);
+        assert!(matches!(
+            scan.terminal,
+            Some(RecordedRequestBodyTerminal::End)
+        ));
+        assert_eq!(oplog.reads.load(Ordering::Relaxed), reads);
         let (bytes, trailers, ends, errors) =
             summarize_recording(oplog.recorded_frames_for(PARENT));
         assert_eq!(bytes, b"hello world");
         assert_eq!((trailers, ends, errors), (0, 1, 0));
+    }
+
+    #[test]
+    async fn frame_visibility_tracks_target_and_live_repair() {
+        let oplog = FrameTestOplog::new();
+        record(&oplog.frames(PARENT), data(0, b"abc")).await;
+        let replay = oplog.replay().await;
+        let frames = replay.http_request_frames(PARENT);
+        record(&frames, data(3, b"de")).await;
+        let end = record_frame_entry(&frames, SerializableP3HttpRequestBodyFrame::End)
+            .await
+            .unwrap();
+
+        replay.set_replay_target(end).await.unwrap();
+        let complete = scan_recorded_request_body_frames(&frames).await.unwrap();
+        assert_eq!(
+            complete.data_frames.len(),
+            2,
+            "rediscovery must not duplicate a live frame"
+        );
+        assert_eq!(complete.covered_len, 5);
+        assert!(complete.terminal_recorded());
+
+        replay.set_replay_target(OplogIndex::INITIAL).await.unwrap();
+        let prefix = scan_recorded_request_body_frames(&frames).await.unwrap();
+        assert_eq!(prefix.covered_len, 3);
+        assert!(!prefix.terminal_recorded());
+
+        replay.set_replay_target(end).await.unwrap();
+        let restored = scan_recorded_request_body_frames(&frames).await.unwrap();
+        assert_eq!(restored.covered_len, 5);
+        assert!(matches!(
+            restored.terminal,
+            Some(RecordedRequestBodyTerminal::End)
+        ));
     }
 
     /// A recording whose terminal frame landed after the send result still has
@@ -1266,20 +1270,16 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_leaves_complete_recording_untouched() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"abc")).await;
-        record(&oplog, PARENT, SerializableP3HttpRequestBodyFrame::End).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"abc")).await;
+        record(&frames, SerializableP3HttpRequestBodyFrame::End).await;
         let entries_before = oplog.entry_count();
         let body = frame_body(
             vec![http_body::Frame::data(Bytes::from_static(b"abc"))],
             None,
         );
-        let result = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let result =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
         assert_clean_recording(result, 3, false);
         assert_eq!(oplog.entry_count(), entries_before);
     }
@@ -1291,24 +1291,20 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_heals_gap_even_when_end_is_already_recorded() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"ab")).await;
-        record(&oplog, PARENT, data(4, b"ef")).await;
-        record(&oplog, PARENT, SerializableP3HttpRequestBodyFrame::End).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"ab")).await;
+        record(&frames, data(4, b"ef")).await;
+        record(&frames, SerializableP3HttpRequestBodyFrame::End).await;
         let body = frame_body(
             vec![http_body::Frame::data(Bytes::from_static(b"abcdef"))],
             None,
         );
 
-        let outcome = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let outcome =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
 
         assert_clean_recording(outcome, 6, false);
-        let scan = scan_recorded_request_body_frames(oplog, PARENT)
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 6);
@@ -1324,29 +1320,25 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_rejects_failed_healing_despite_recorded_end() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"ab")).await;
-        record(&oplog, PARENT, data(4, b"ef")).await;
-        record(&oplog, PARENT, SerializableP3HttpRequestBodyFrame::End).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"ab")).await;
+        record(&frames, data(4, b"ef")).await;
+        record(&frames, SerializableP3HttpRequestBodyFrame::End).await;
         oplog.fail_uploads();
         let body = frame_body(
             vec![http_body::Frame::data(Bytes::from_static(b"abcdef"))],
             None,
         );
 
-        let outcome = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let outcome =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
 
         assert!(matches!(&outcome.transmission, Ok(())));
         assert!(matches!(
             outcome.recording,
             Err(super::super::request_body::RecordedFrameError::Infrastructure(_))
         ));
-        let scan = scan_recorded_request_body_frames(oplog, PARENT)
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 2);
@@ -1360,14 +1352,14 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_stops_on_upload_failure_before_a_guest_error() {
         let oplog = FrameTestOplog::new();
+        let frames = oplog.frames(PARENT);
         oplog.fail_uploads();
         let outcome = drain_replayed_request_body_completing_recording(
             frame_body(
                 vec![http_body::Frame::data(Bytes::from_static(b"upload"))],
                 Some(ErrorCode::HttpProtocolError),
             ),
-            oplog.clone(),
-            PARENT,
+            &frames,
             &test_activity(),
         )
         .await;
@@ -1392,7 +1384,8 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_records_missing_trailers() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"abc")).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"abc")).await;
         let mut guest_trailers = HeaderMap::new();
         guest_trailers.insert("x-checksum", HeaderValue::from_static("abc"));
         let body = frame_body(
@@ -1402,13 +1395,8 @@ mod tests {
             ],
             None,
         );
-        let result = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let result =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
         assert_clean_recording(result, 3, true);
         let (bytes, trailers, ends, errors) =
             summarize_recording(oplog.recorded_frames_for(PARENT));
@@ -1422,12 +1410,12 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_does_not_duplicate_recorded_trailers() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"abc")).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"abc")).await;
         let mut recorded_trailers = HeaderMap::new();
         recorded_trailers.insert("x-checksum", HeaderValue::from_static("abc"));
         record(
-            &oplog,
-            PARENT,
+            &frames,
             SerializableP3HttpRequestBodyFrame::Trailers(Some(serialize_headers(
                 &recorded_trailers,
             ))),
@@ -1442,13 +1430,8 @@ mod tests {
             ],
             None,
         );
-        let result = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let result =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
         assert_clean_recording(result, 3, true);
         let (bytes, trailers, ends, errors) =
             summarize_recording(oplog.recorded_frames_for(PARENT));
@@ -1463,18 +1446,14 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_records_error_terminal_and_returns_the_error() {
         let oplog = FrameTestOplog::new();
-        record(&oplog, PARENT, data(0, b"ab")).await;
+        let frames = oplog.frames(PARENT);
+        record(&frames, data(0, b"ab")).await;
         let body = frame_body(
             vec![http_body::Frame::data(Bytes::from_static(b"ab"))],
             Some(ErrorCode::HttpProtocolError),
         );
-        let result = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let result =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
         assert!(
             matches!(&result.transmission, Err(ErrorCode::HttpProtocolError)),
             "drain must surface the guest body error, got {:?}",
@@ -1494,14 +1473,10 @@ mod tests {
     #[timeout("10s")]
     async fn replay_drain_records_end_for_empty_unrecorded_body() {
         let oplog = FrameTestOplog::new();
+        let frames = oplog.frames(PARENT);
         let body = frame_body(vec![], None);
-        let result = drain_replayed_request_body_completing_recording(
-            body,
-            oplog.clone(),
-            PARENT,
-            &test_activity(),
-        )
-        .await;
+        let result =
+            drain_replayed_request_body_completing_recording(body, &frames, &test_activity()).await;
         assert_clean_recording(result, 0, false);
         let (bytes, trailers, ends, errors) =
             summarize_recording(oplog.recorded_frames_for(PARENT));

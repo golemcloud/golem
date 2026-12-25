@@ -192,12 +192,14 @@ impl BlockedOn {
 mod abandoned;
 mod claims;
 mod cursor;
+mod http;
 mod owners;
 mod resolution;
 mod starts;
 
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
+pub use http::{HttpFrameIndex, HttpRequestFrames};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 
@@ -490,6 +492,7 @@ struct ScannedRecoveryMetadata {
     transaction_markers: TransactionMarkers,
     claim_delta: cursor::ClaimDelta,
     invocation_boundaries: InvocationBoundaries,
+    http_frames: HttpFrameIndex,
 }
 
 /// The consuming invocation whose earlier retained Starts must be claimed before a native read
@@ -790,6 +793,7 @@ struct ReplayCursor {
     /// oplog, and the settlement walks find the `AgentInvocationSettled` entries the cursor passed
     /// here.
     invocation_boundaries: std::sync::Mutex<InvocationBoundaries>,
+    http_frames: Arc<std::sync::Mutex<HttpFrameIndex>>,
     /// Published physical and claimed positions. Lock-free reads; writes hold `state`.
     position: PublishedPosition,
     /// The oplog index replay runs up to. Read lock-free everywhere; set at phase boundaries via

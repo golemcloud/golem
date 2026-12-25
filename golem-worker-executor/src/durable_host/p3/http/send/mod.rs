@@ -402,6 +402,13 @@ where
     let mut restored_body = None;
     let mut restored_transmission = None;
     if !handle.is_live() {
+        let recorded_request = handle.recorded_request_ref().map_err(HttpError::trap)?;
+        let frames = store.with(|mut access| {
+            durable_worker_ctx::<Ctx, U>(access.data_mut())
+                .state
+                .replay_state
+                .http_request_frames(send_start_index)
+        });
         // Intake cannot wait for send resolution: the guest writer can issue another durable
         // call after its last write, whose retained completion must advance the replay cursor
         // before this send can be classified as incomplete.
@@ -410,7 +417,7 @@ where
             .consume_request(
                 req,
                 Some(ReplayedRequestBodyRecording {
-                    send_start_index,
+                    frames: frames.clone(),
                     trap_context: handle.trap_context(),
                     recording_complete_at_end: false,
                 }),
@@ -470,8 +477,10 @@ where
                                     request: serialized_request,
                                     injected_headers,
                                     recorded_status,
-                                    recorded_request_body: send_start_index,
-                                    durable_body: None,
+                                    body: ResendBody::Replayed {
+                                        request: recorded_request,
+                                        frames,
+                                    },
                                     replayed_request_body_drain,
                                 }),
                                 body_is_placeholder: true,
@@ -564,13 +573,14 @@ where
                     request: serialized_request.clone(),
                     injected_headers: Vec::new(),
                     recorded_status: 0,
-                    recorded_request_body: send_start_index,
-                    durable_body: None,
+                    body: ResendBody::Replayed {
+                        request: recorded_request,
+                        frames: frames.clone(),
+                    },
                     replayed_request_body_drain,
                 };
                 let recovery = RequestBodyRecovery::default();
                 if recorded_request_body_replayability(
-                    store,
                     &mut rebuild,
                     recovery.clone(),
                     continuation.is_some(),
@@ -619,13 +629,7 @@ where
                         .map_err(HttpError::trap)?;
                     return Err(error_code.into());
                 }
-                let oplog = store.with(|mut access| {
-                    durable_worker_ctx::<Ctx, U>(access.data_mut())
-                        .state
-                        .oplog
-                        .clone()
-                });
-                let scan = scan_recorded_request_body_frames(oplog.clone(), send_start_index)
+                let scan = scan_recorded_request_body_frames(&frames)
                     .await
                     .map_err(|error| {
                         let error = error
@@ -650,8 +654,7 @@ where
                 };
                 restored_body = Some(DurableRequestBody::from_recording(
                     continuation,
-                    oplog,
-                    send_start_index,
+                    frames,
                     recording_tasks,
                     scan,
                     recovery,
@@ -1155,7 +1158,6 @@ where
     match send_result {
         Ok((http_response, io)) => {
             let response_status = http_response.status().as_u16();
-            let send_start_index = handle.start_index();
             let mut response = response_resource_from_http::<Ctx, U, _>(
                 store,
                 http_response,
@@ -1201,8 +1203,7 @@ where
                         request: serialized_request,
                         injected_headers,
                         recorded_status: response_status,
-                        recorded_request_body: send_start_index,
-                        durable_body: Some(physical.body.clone()),
+                        body: ResendBody::Live(physical.body.clone()),
                         replayed_request_body_drain: None,
                     }),
                     body_is_placeholder: false,
