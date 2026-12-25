@@ -10,7 +10,7 @@ must not be advertised as implemented operations.
 | Resource | Method | Success | Request / response |
 | --- | --- | --- | --- |
 | Method base | PUT | 201 | Compiled non-stream request body and arguments; optional expiry policy; empty response with the Location of a fresh session |
-| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared |
+| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared; an expired session is 409 with the same body shape and the error `idempotency-key-expired` |
 | Invocation session | HEAD | 200 | No body; JSON Content-Type, Cache-Control: no-store, Stream-Closed: true only when all slots are closed or deleted, and configured expiry policy |
 | Invocation session | GET | 200 | Manifest: session, streams, closed |
 | Invocation session | DELETE | 204 | Cooperative cancellation; repeated cancellation succeeds; history remains readable |
@@ -18,7 +18,7 @@ must not be advertised as implemented operations.
 | Concrete stream slot | HEAD | 200 | No body; stream metadata headers |
 | Concrete stream slot | GET | 200 / 204 / 304 | Catch-up, long-poll, or SSE, selected by query parameters |
 | Concrete input slot | POST | 204, or 200 / 204 with producer headers | Typed JSON messages or bytes; optional atomic closure; metadata and producer response headers |
-| Concrete stream slot | DELETE | 204 | Cancel and tombstone the slot; repeat returns 410 |
+| Concrete stream slot | DELETE | 204 | Tombstone the slot and end its stream `interrupted`; an input slot needs the `send` grant and an output slot needs `cancel`; repeat returns 410 |
 
 Output slots do not advertise POST. A runtime attempt returns 405 with Allow.
 Unknown sessions/slots return 404. Tombstoned slots return 410 for HEAD, GET,
@@ -120,7 +120,11 @@ through the existing schema graph and preserve ordinary REST operations.
 Use x-golem-route-mode: durableStreams and x-golem-stream-slot metadata.
 Operation IDs must be stable and unique across families, slots and methods.
 Stream-TTL is a canonical non-negative decimal sliding idle timeout in seconds;
-Stream-Expires-At is a future RFC3339 timestamp. They are mutually exclusive,
+Stream-Expires-At is a future RFC3339 timestamp. They are valid on every creating
+request: base, session and slot PUT, and an input POST that creates its session.
+An input POST on an existing session with either header returns 400. Setting a
+policy needs the invocation's `cancel` grant as well as start authority; without
+it the request returns 404 and creates nothing. The headers are mutually exclusive,
 duplicates are invalid, and HEAD reports the configured policy without touching
 the deadline. Sliding activity means a new origin GET or an accepted/duplicate
 POST append. Repeated PUT, HEAD, continuation reads within long-poll/SSE, bytes
@@ -133,8 +137,10 @@ do not exist.
 
 Public session IDs are stable URL identities. The invocation key derives from the
 route scope, the operation and the session ID, so every replica resolves the same
-session without a stored binding. After expiry the session returns 404 and a PUT
-does not create it again. Export-fork retries use the immutable target creation
+session without a stored binding. After expiry every request on the session's URLs
+returns 404, as for an unknown session, except a creating request, which returns 409
+with an application/problem+json body whose `error` is `idempotency-key-expired`.
+The expiry is recorded in the agent's oplog, so the ID is never used again. Export-fork retries use the immutable target creation
 receipt, so an already-created target remains discoverable after the source
 advances, expires, is tombstoned or is deleted.
 

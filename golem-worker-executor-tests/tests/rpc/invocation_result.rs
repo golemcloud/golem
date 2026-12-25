@@ -1071,6 +1071,7 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
                 expected_method: "cancellation_output".into(),
                 route_scope: route.into(),
                 caller: Some(executor.requester().into()),
+                invocation_key: None,
             }),
             ..Default::default()
         })
@@ -1300,6 +1301,7 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                         expected_method: "retain_input".into(),
                         route_scope: route.into(),
                         caller: Some(executor.requester().into()),
+                        invocation_key: None,
                     }),
                     ..Default::default()
                 })
@@ -1555,8 +1557,8 @@ async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
     Ok(())
 }
 
-/// An expired session answers as unknown to every request, a creating request included, and no
-/// request starts a second invocation under its key.
+/// An expired session answers a creating request as expired and every other request as unknown, and
+/// no request starts a second invocation under its key.
 #[test]
 #[timeout("3 minutes")]
 async fn an_expired_route_session_is_not_created_again(
@@ -1622,9 +1624,10 @@ async fn an_expired_route_session_is_not_created_again(
     let Created::Failure(failure) = recreated else {
         anyhow::bail!("an expired session was created again: {recreated:?}")
     };
-    // The worker service maps an `InvalidRequest` whose details start with `NotFound:` to 404.
+    // The worker service maps an `InvalidRequest` whose details start with
+    // `IdempotencyKeyExpired:` to `409 idempotency-key-expired`.
     assert!(
-        matches!(&failure.error, Some(ExecutionError::InvalidRequest(error)) if error.details.starts_with("NotFound:")),
+        matches!(&failure.error, Some(ExecutionError::InvalidRequest(error)) if error.details.starts_with("IdempotencyKeyExpired:")),
         "{failure:?}"
     );
     let raw = executor.stored_oplog(&agent.agent_id).await;

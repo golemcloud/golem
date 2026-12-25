@@ -26,7 +26,7 @@ Golem also adds invocation-session manifests and cooperative session cancellatio
 | Types | JSON items are validated against the pinned method schema. Direct byte streams are opaque; other streams are JSON. |
 | Deletion | Stream `DELETE` is a durable soft tombstone. Later authenticated/admitted `GET`, `HEAD`, `POST`, and `DELETE` return `410`; `PUT` returns `409`. The slot cannot be recreated within that existing session. |
 | Retention | Golem retains stream and tombstone history with the actor oplog. There is no configurable retention horizon and no protocol `410` for data falling before a horizon. Retained history still consumes durable storage. |
-| Expiry | Expiry applies to the complete invocation session. After expiry the family is `404`, and a `PUT` with the same public session ID does not create the session again. This differs from a retained manual-delete tombstone. |
+| Expiry | Expiry applies to the complete invocation session. After expiry the family is `404`, and a creating request with the same public session ID returns `409` `idempotency-key-expired`. This differs from a retained manual-delete tombstone. |
 | Subscriptions | Reserved `__ds` subscription paths are not exposed and return `404`. Use `live=sse` for live reads; subscription-management resources are not available. |
 | Session cancellation | Session `DELETE` cooperatively cancels streams but does not interrupt actor computation, roll back state, or undo external effects. |
 | Forks | A protocol fork is a Golem actor fork at the stream cut, not a storage-layer alias. It has an independent continuation and actor state. |
@@ -34,8 +34,8 @@ Golem also adds invocation-session manifests and cooperative session cancellatio
 <Callout type="warning">
   Neither manual deletion nor expiry frees a name for reuse. Manual deletion
   cannot recreate a slot within its existing session, and an expired session ID
-  answers every request, a creating `PUT` included, with `404`. Use a new
-  session ID instead.
+  answers a creating request with `409` `idempotency-key-expired` and every
+  other request with `404`. Use a new session ID instead.
 </Callout>
 
 For the exact statuses and headers, see [Exposing Durable Streams over HTTP](/next/invoke/making-custom-apis/durable-streams#operation-and-status-reference).

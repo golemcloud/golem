@@ -206,8 +206,10 @@ route, another method, an agent fork and an agent deleted and re-created at the 
 another invocation ID, so a source agent's inherited sessions are unreachable on a fork. A fork
 export target derives its key the same way, from the public session ID on the fork agent.
 
-An expired session stays expired. Every request for it, a creating `PUT` included, answers as for
-an unknown session, and nothing starts a second invocation under the same derived key, apart from
+An expired session stays expired. `begin_stream_session_creation` refuses a creating request for it
+with `IdempotencyKeyExpired`, also after a cold reopen, because the `Expired` record is in the oplog.
+The HTTP edge answers `409 idempotency-key-expired`. Every other request answers as for an unknown
+session, and nothing starts a second invocation under the same derived key, apart from
 a revert that removes the original invocation.
 
 `ExpiryRefreshed` durably advances a sliding deadline; `Expired` sets `expired` on exactly the

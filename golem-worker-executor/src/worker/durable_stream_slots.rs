@@ -150,6 +150,9 @@ pub struct ExportStreamControlRequest {
     /// The caller of the route request, recorded as the requester of a cancel that withdraws
     /// the session's queued invocation.
     pub requester: Caller,
+    /// The invocation that the caller's access decision named. A control changes nothing when
+    /// the session names another invocation.
+    pub decided_invocation: Option<InvocationId>,
 }
 
 /// Stable outcome of an export stream control operation.
@@ -716,7 +719,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     /// Admits the creation of a public session. Its invocation ID is derived from the route
     /// scope, the session ID and the method, so a repeated creating request reaches the same
-    /// invocation. An expired session stays expired: no request creates it again.
+    /// invocation. An expired session keeps its invocation ID, so its session ID never starts
+    /// another invocation.
     pub async fn begin_stream_session_creation(
         self: &Arc<Self>,
         public_session_id: String,
@@ -737,7 +741,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let (expiry_policy, expiry_deadline_millis) = match status {
             Some(status) if status.expired => {
                 return Err(WorkerExecutorError::invalid_request(
-                    "NotFound: the public stream session has expired",
+                    "IdempotencyKeyExpired: the public stream session has expired",
                 ));
             }
             Some(status) => {
@@ -1643,6 +1647,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<ExportStreamControlResult, WorkerExecutorError> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
+        if request.decided_invocation.is_some_and(|decided| {
+            decided
+                != self.public_stream_session_key(
+                    &request.route_scope,
+                    &request.session,
+                    &request.expected_method,
+                )
+        }) {
+            return Ok(ExportStreamControlResult::NotFound);
+        }
         self.expire_public_stream_session_if_due(
             &request.route_scope,
             &request.session,

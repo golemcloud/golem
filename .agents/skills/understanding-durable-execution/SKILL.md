@@ -5113,8 +5113,9 @@ P3 HTTP sends substitute stand-ins (`durable_host/http/egress.rs`, `p3/http/send
 The custom Durable Streams HTTP surface uses the public session ID as the invocation's
 idempotency key: the invocation ID is derived from the route scope, the session ID, the method,
 the agent ID and its fingerprint, and each request derives it again and reads the session's
-`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired;
-every request for it answers as for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
+`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired:
+a creating request for it gets `IdempotencyKeyExpired` (HTTP 409), and every other request answers as
+for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
 records; expiry scheduling uses `ExpireDurableStreamSession` fenced by agent fingerprint, invocation
 key and expected deadline. Sliding refreshes are coalesced until they extend the deadline by at
 least 10% of the TTL. Only a new origin GET and an accepted or duplicate append count as sliding
