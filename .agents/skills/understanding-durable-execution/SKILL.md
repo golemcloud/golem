@@ -9,8 +9,7 @@ For writing, refactoring or reviewing executor tests, their helpers or runtime t
 
 The worker executor runs WASM agents whose progress survives the loss of the process running
 them. Read this guide alongside `golem-worker-executor/src/` and `golem-worker-executor-tests/tests/`; when code
-and guide disagree, the code wins and the guide needs a fix. Combined verification of
-the instrumentation removal and adapted tests is pending. The scoped `AGENTS.md` files under
+and guide disagree, the code wins and the guide needs a fix. The scoped `AGENTS.md` files under
 `golem-worker-executor/` and `golem-worker-executor-tests/` state the mandatory rules; this skill explains the mechanisms.
 
 Deeper material lives in `reference/`: `timelines.md` (worked oplog timelines), `crash-matrix.md`
@@ -456,7 +455,7 @@ Rules that follow from it:
 | Area | Files | Responsibility |
 |---|---|---|
 | Oplog model | `golem-common/src/base_model/oplog/{mod.rs,oplog_macro.rs}` | Entry kinds, `is_hint()`, Start/End pairing rules |
-| Replay cursor | `durable_host/replay_state/{mod.rs,cursor.rs,claims.rs}` | Single cursor lock, speculative read vs commit, identity claims, Replaying→Settling→Live |
+| Replay cursor | `durable_host/replay_state/{mod.rs,cursor/,claims.rs}` | Forward history, speculative read vs commit, identity claims, Replaying→Settling→Live |
 | Durable calls | `durable_host/concurrent/{mod.rs,call.rs,delivery.rs,replay.rs}` | `DurableCallSession` state machine, drop policies, completion delivery tokens |
 | Durability guard | `durable_host/durability.rs` | `begin_durable_function`/`end_durable_function`, `DurableFunctionType`, in-function retry |
 | Host context | `durable_host/mod.rs`, `durable_host/recovery.rs` | `prepare_instance`, `replay`, `switch_to_live`, `PendingReplayToLive`, `IdempotencyKeyPosition`, snapshot boundary checks |
@@ -534,13 +533,9 @@ keeps its `Monthly enforcement unavailable` reason. Idle and pre-method suspensi
 ordinary ephemeral agents keep their outer-loop `TryStop` unchanged. Startup retries before a Store exists
 remain unchanged, except that a begun ephemeral agent interrupted by `Restart` or `Jump` before its
 Store exists terminates. A started method never runs again live.
-Replay starts from the chosen snapshot baseline
-(see Snapshots and updates), not necessarily from `OplogIndex::INITIAL`. A new replay generation
-scans the replayed range for recovery metadata (delivery markers, guest stream observations and
-tool attachment indexes) before it resolves any call. A snapshot start scans only the entries
-after the snapshot (`replay_state/cursor.rs::recovery_metadata_floor`): no durable construct
-spans a snapshot, so nothing after it refers to metadata before it. A start without a snapshot
-replays the whole history and scans it. Interruption kinds
+Replay starts from the chosen snapshot baseline (see Snapshots and updates). When the skipped region covers the replaced prefix, `replay_state/cursor/metadata.rs::recovery_metadata_floor` starts visible metadata after the snapshot; otherwise it starts at `INITIAL`. This floor does not bound physical reads: a later consumer re-observation can name a record in the retained prefix. See “Replay cursor, claims and strictness”.
+
+Interruption kinds
 (`Worker::set_interrupting`): `Interrupt` stays interrupted, `Restart` is a simulated crash with
 automatic recovery, `Suspend` unloads and resumes on demand — each of these three reconstructs on
 this same executor. `ShardLost` does not: it means this executor lost the agent's shard (a
@@ -1599,9 +1594,7 @@ a fork export, counts its reads itself and does not move its start. The lookup o
 revision of a fresh public read (`scan_component_revision`) uses the revision before the retained
 start, then folds the retained entries before the page's start. It charges each scanned batch to
 its allowance. An update at the retained start still applies when the reader reads that entry.
-The replay cursor reads each deleted region from the
-retained start (`deleted_region_contains_start`), because a snapshot recovery skips the region
-from index 2 to the snapshot. Some walks need the
+`deleted_region_contains_start` checks deleted identities indexed during forward ingestion, including retained attempts below the snapshot floor. Some walks need the
 whole history, because a walk from the start gives a wrong result: the full status rebuild, the
 revert preflight, the epoch fence of a stream fork revert (`max_issued_epoch`) and the creation
 receipt of a fork export. The full status rebuild, the revert preflight and `max_issued_epoch`
@@ -1628,11 +1621,11 @@ At full retention, `length` keeps the underlying count. After a cut it counts fr
 start through the committed tail and still returns an error if a layer cannot count its storage.
 The last index does not change. A range page checks its
 `to` and its cursor against the start before it checks the range, so a range without `from` whose
-`to` or cursor is below the start is expired. When the walk of the last error reaches the start
-with no invocation boundary and no error while the agent is failed or retrying, the last error is
+`to` or cursor is below the start is expired. When retention has cut the prefix and the status fold has
+neither a retained error boundary nor a retained error while the agent is failed or retrying, the last error is
 the expired error. The revert walk gives no cut when the last index is below the start. The stream readers keep
 the expired error typed: the consumer probe and attachment check the record that introduced the
-reader, the consumer journal scans the retained suffix, and the producer index uses
+reader, the consumer journal uses indexed positions and retained payload references, and the producer index uses
 `unknown_local_stream` to distinguish an expired
 local stream reference from corrupt history. A nested registration whose parent is below the
 start gives `CorruptHistory`. A handle of a stream that the index does not know is expired when
@@ -2210,8 +2203,8 @@ order and skips hints. Key kinds:
   `End { start_index, response, span_finished, span_attributes }` or
   `Cancelled { start_index, partial, span_finished }`. A call is identified by
   its `Start` index; `End`/`Cancelled` is its *terminal*. A terminal is *visible* when it lies
-  below the replay target and outside an operator `Revert`-skipped region
-  (`has_visible_terminal` / `visible_terminal_record`, `replay_state/cursor.rs`). RDBMS transaction
+  at or below the replay target and outside an operator `Revert`-skipped region
+  (`has_visible_terminal` / `visible_terminal_record`, `replay_state/cursor/reads.rs`). RDBMS transaction
   protocols retain request-less `<scope:transaction>` Start/End pairs. A P3 HTTP response body
   uses its actual `consume-body` call as its parent. Neither creates a generic batched scope;
   nesting uses `parent_start_index`, and invocation ids distinguish concurrent calls.
@@ -2221,7 +2214,7 @@ order and skips hints. Key kinds:
 - `CompletionDelivered` / `CompletionDiscarded` (hints, always after their `End`) record the
   guest-observation boundary of an accessor completion.
 - `HostStreamFrame` (hint): a frame of a host-owned stream (e.g. a p3 HTTP request body) attached
-  to its owning call by `parent_start_index`; consumers find frames by scanning, interrupted
+  to its owning call by `parent_start_index`; HTTP repair uses indexed frame references, and interrupted
   recordings need no closing entry.
 - Operator `Revert` metadata marks deleted history without relocating entries.
 - Remote transaction phase entries (`BeginRemoteTransaction`, `PreCommitRemoteTransaction`,
@@ -2632,17 +2625,16 @@ Quota replay applies absolute credit in physical retained End order, including u
 
 ## Replay cursor, claims and strictness
 
-`ReplayCursor` (`replay_state/cursor.rs`) is the single chokepoint: `try_get_oplog_entry` reads
-speculatively, `commit_consumed_entry` commits, `move_replay_idx` advances and emits
-`ReplayFinished` exactly once. Concurrent accessor host calls may append `Start` entries in
-scheduling order that replay does not reproduce, so `claim_start_matching` claims the *first
-unclaimed matching* `Start` between cursor and target. A claim with an invocation id is a lookup:
-the cursor indexes the recorded `Start`s by invocation id (`start_invocation_ids`, built when the
-replay target is set and kept in step with it), and the claim takes the first unclaimed entry
-before the next delivery boundary. Only claims without an id scan the oplog. Either way the
-lookup routes concurrent completions to the right awaiter. It does not license the guest
-to make different calls; when no matching `Start` exists, replay fails with a divergence error
-(after any active entity body that owns the cursor head has consumed it; see below).
+**Read ownership.** Extend the owning fold or index, not an independent oplog scan. Raw entry reads require `&ReadPermit` (`services/oplog/mod.rs::read_owners!`). Each listed owner keeps its witness constructor private; wrappers forward the borrowed permit. Holding an oplog handle is not permission. Keep `TEST_READ` in tests. Choose the evidence by question:
+
+- For replay, `cursor/metadata.rs::ForwardSource` owns `ReplayRead`. It reads contiguous exact batches of up to 1,024 entries in order. The same pass builds `ReplayHistory`, claim facts and recovery indexes. It can retain hidden evidence (deleted attempt identities, stream originals, HTTP frames) without making it claimable. The primary's `OpenCalls` fold also covers the tracker installation horizon and subsequent appends, including buffered calls beyond the replay target. Do not use that physical horizon as replay visibility.
+- For worker recovery, use `AgentStatusRecord.history` for initialization, active requests, update and snapshot evidence and the last error with bounded stderr positions. Hydrate only the indexed records needed (`worker/outcome`, `durable_host/error_history`); stderr is best effort. Use result-index catch-up for older durable results. For stream readers, use session coverage, journal positions and `StreamTail` as described in `reference/streams.md`.
+
+**History lifetime.** `set_replay_target` stages only the newly exposed suffix before publishing a larger target. Shrinking truncates history and indexes; regrowth reads the exposed range again. Forward reading is per build or extension, not once per worker. `try_get_oplog_entry` reads speculatively. `commit_consumed_entry` commits; `move_replay_idx` advances and emits `ReplayFinished` once. Positional records retire as the cursor passes them. Referenced records and pinned frames can outlive that position.
+
+`cursor/history.rs` budgets encoded blocks, not total executor memory. Each `FrameStore` allows 8 MiB resident, 1 GiB of executor `.scratch` charged in 4 KiB units and 2 million record slots; process pools allow 256 MiB, 8 GiB and 8 million respectively. Blocks target 1 MiB; a single encoded record can reach 64 MiB. Scratch files roll at 16 MiB unless a single block is larger. The process allows 768 files and 16 concurrent scratch operations, with separate 256 MiB pools for working bytes and outstanding calls. Indexes, decoded objects, input batches and external payloads are not bounded by the resident limit. Scratch is disposable, not a checkpoint. A refused reservation, unavailable spill space or damaged page requires recovery, not a storage rescan, a missing terminal or permission to run live.
+
+**Claims.** `claim_start_matching` tries retained history first, then the head and eligible ahead positions. `Candidates` (`replay_state/claims.rs`) indexes ordered positions by `RecordedStart` (function name and type, parent, observational owner, optional invocation id and request presence) and separately by invocation id for conflicts. Even an id-less claim uses the identity index. Positions move from ahead to retained or leave on claim. Select the first unclaimed match before the delivery boundary. Use `ClaimFacts` for scope and positional questions, not a second walk. Host scheduling may reorder claims, never guest observations.
 
 When no identity matches but an unclaimed `Start` has the same invocation id, its position
 bounds the delivery wait. A delivery before that conflicting `Start` must still happen first;
@@ -2659,7 +2651,7 @@ returns. A snapshot whose load makes the next
 invocation call something it did not call live therefore fails and falls back instead of
 hanging.
 
-**Invocation ids.** Scan-ahead alone cannot tell apart concurrent calls with the same function:
+**Invocation ids.** Function identity alone cannot tell apart concurrent calls with the same function:
 their host tasks reach the claim in an order that depends on host scheduling (a replayed 600 s
 watchdog `wait-for` could take the record of a completed 300 ms `wait-for` and fire at once). So
 every `Start` carries the invocation id of the guest call that recorded it
@@ -2752,7 +2744,7 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   `CompletionDelivered` marker at the head may belong to a
   retained `Start`, so retained-first ordering is required, not an optimisation.
 - `ReplayStarts` (`replay_state/starts.rs`) owns each active Start's state under the cursor lock. A `Claimed` entry separates `AheadOfCursor`/`Consumed` position from `Waiting`/`Prefetched` terminal ownership. A prefetched result can reach the host before the cursor consumes either the Start or its exact terminal; it does not authorize guest delivery. `UnregisteredAhead` preserves the Start-consumption obligation before successful registration, after registration failure, or after explicit unregistration. Dropping a receiver retains its terminal sender; explicit unregistration removes a waiting sender but keeps an ahead Start, and leaves prefetched-terminal drainage intact. The derived retained-key index visits retained entries only, not every active claim. Subtree ancestry, fork effects, guest-delivery tokens and reconstruction guards remain separate owners.
-- Registration performs fallible terminal lookahead before creating its sender. Failure leaves an ahead Start owed, a head Start consumed, and an adopted retained Start removed with its position/events already published. Do not rewind these effects or treat caller cancellation as registration failure: accepted `run_owned_cursor_op` work survives cancellation. Bulk incomplete resolution belongs to explicit prefix finalization (`CursorTx::switch_to_live`), which retains unclaimed Starts. Merely observing the replay target does not clear claims; the final-terminal path rechecks its receiver under the cursor lock before declaring it incomplete. Registry membership alone cannot replace the distinct claimed-ahead, terminal-ownership, active-awaiter and reconstruction predicates.
+- Registration checks the indexed terminal against its marker and reserves call bytes before creating the sender. Failure leaves an ahead Start owed, a head Start consumed, and an adopted retained Start removed with its position/events already published. A marked End loads after registration while the sender stays `Waiting`. `ReadFence` blocks drainage and live publication during prefetch or a spilled head load. Load outside the state lock and advance gate, then revalidate the exact record and target or marker. A failed or cancelled load latches failure. Do not rewind these effects or treat caller cancellation as registration failure: accepted `run_owned_cursor_op` work survives cancellation. Bulk incomplete resolution belongs to explicit prefix finalization (`CursorTx::switch_to_live`), which retains unclaimed Starts. Merely observing the replay target does not clear claims; the final-terminal path rechecks its receiver under the cursor lock before declaring it incomplete. Registry membership alone cannot replace the distinct claimed-ahead, terminal-ownership, active-awaiter and reconstruction predicates.
 - A delivery barrier blocks physical advancement, not adoption of already-retained history.
   `with_claim_tx_admission` first polls one gate waiter, then uses the restricted `RetainedClaims`
   capability under the state mutex while that gate is unavailable. Using retained history means
@@ -2799,15 +2791,14 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   body encloses the entry at the cursor head. A tool call claims its entity `Start` inline, but
   the cursor drains the body's first entries only when the spawned supervisor is first polled. A
   clock call of the guest that claims in that gap stops at the body's unclaimed `Start`.
-  `head_owner` (`cursor.rs`) names the owner of the head entry and is shared with
+  `head_owner` (`cursor/selection.rs`) names the owner of the head entry and is shared with
   `check_parked_positional_read`: the parent of a nested `Start`, or the entity attribution of
   any other entry. `nearest_active_body` (a pure function) resolves the nearest active body that
   encloses the head, and the one that encloses the claim's parent: it walks parents and stops at
   the first active body, so a scope of a nested entity resolves to that entity even after the
   outer body settled. The parents come from state the cursor already holds: each resolver
   awaiter records the `parent_start_index` of its claimed `Start` at registration, and retained
-  `Start`s keep their entries. The missing-claim path reads no oplog entry; a custom invocation
-  claim takes the head from its own exact-id scan. The pure rule
+  `Start`s keep their entries. A custom invocation also uses the indexed history. The pure rule
   `missing_start_waits_for` then decides: the claim waits for the head's body, unless that body
   issued the claim or the claim's parent was appended live. A call of an entity nested inside
   the head's body still waits, because that entity is another Store.
@@ -2880,7 +2871,7 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   anchors beyond a lowered target; recovery sets the target before replay commits anything, so no
   invocation started or closed beyond it, which a debug assertion checks. The owner of a `Start`
   is validated before a reader commits or retains it (`validate_start_owner`); a `Start` that a
-  scan-ahead claim finds is validated when the cursor reaches it. So a divergent `Start` is the
+  claim finds ahead is validated when the cursor reaches it. So a divergent `Start` is the
   same divergence on every read. Committing a `Start` whose enclosing entity body's recorded
   `Cancelled` precedes it is a divergence. A `Start` of an invocation that already closed, and a
   root `Start` with no id inside an invocation, are work that outlived its invocation and
