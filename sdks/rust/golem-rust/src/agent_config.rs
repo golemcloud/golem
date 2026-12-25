@@ -17,7 +17,7 @@ use crate::golem_agentic::golem::agent::host::get_config_value;
 use crate::schema::wit::direct::{self, FromWire, WireSchema};
 use crate::schema::wit::wire;
 use crate::schema::{SchemaGraph, SchemaType, SchemaValue, SecretSpec};
-use crate::secrets::GuestSecretHandle;
+use crate::secrets::{GuestSecretHandle, MacAlgorithm, MacSignature};
 use heck::ToLowerCamelCase;
 use std::collections::HashSet;
 use std::marker::PhantomData;
@@ -38,6 +38,7 @@ pub struct ExtendedAgentConfigDeclaration {
 pub enum SecretAccessError {
     Config(ConfigValueError),
     Reveal(SecretError),
+    VerifyMac(SecretError),
 }
 
 pub struct Config<T>(PhantomData<T>);
@@ -477,6 +478,23 @@ impl<T> Secret<T> {
                 .await
                 .map_err(SecretAccessError::Reveal)?;
         Ok(direct::decode(value).expect("failed deserializing secret value"))
+    }
+
+    /// Checks the signature of `message` with the current value of this secret, without
+    /// exposing the key to the agent. See [`crate::secrets::verify_mac`].
+    pub async fn verify_mac(
+        &self,
+        algorithm: MacAlgorithm,
+        message: impl Into<Vec<u8>>,
+        signature: MacSignature<'_>,
+    ) -> Result<bool, SecretAccessError>
+    where
+        T: WireSchema,
+    {
+        let handle = self.handle().map_err(SecretAccessError::Config)?;
+        crate::secrets::verify_mac(&handle, algorithm, message, signature)
+            .await
+            .map_err(SecretAccessError::VerifyMac)
     }
 
     pub fn handle(&self) -> Result<GuestSecretHandle, ConfigValueError>

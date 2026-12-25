@@ -27,6 +27,7 @@ const golemAliases = [
   { find: "golem:core/types@2.0.0", replacement: resolve(mockDir, "golem-core-types.ts") },
   { find: "golem:secrets/reveal@0.1.0", replacement: resolve(mockDir, "golem-secrets.ts") },
   { find: "golem:secrets/types@0.1.0", replacement: resolve(mockDir, "golem-secrets.ts") },
+  { find: "golem:secrets/verify-mac@0.1.0", replacement: resolve(mockDir, "golem-secrets.ts") },
   { find: "golem:tool/host@0.1.0", replacement: resolve(mockDir, "golem-tool-host.ts") },
   { find: "golem:api/host@1.5.0", replacement: resolve(mockDir, "golem-api-host.ts") },
   { find: "golem:api/oplog@1.5.0", replacement: resolve(mockDir, "golem-api-oplog.ts") },

@@ -134,6 +134,30 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_go")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_scala")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit_gc")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_update_v2")]
     PrecompiledComponent
 );
@@ -14049,6 +14073,7 @@ mod non_serial_imports;
 pub mod secret_egress;
 mod socket_policy;
 mod unreadable_card_replay;
+mod verify_mac;
 mod wallet_boundary;
 
 const CARD_LIVENESS_FUNCTION: &str = "golem::permissions::types::card-liveness";

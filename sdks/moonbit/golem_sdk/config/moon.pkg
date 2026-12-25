@@ -3,11 +3,13 @@ import {
   "golemcloud/golem_sdk/interface/golem/agent/common",
   "golemcloud/golem_sdk/interface/golem/agent/host",
   "golemcloud/golem_sdk/interface/golem/secrets/reveal",
+  "golemcloud/golem_sdk/interface/golem/secrets/verify-mac",
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model" @model,
   "golemcloud/golem_sdk/schema_model_host" @model_host,
   "golemcloud/golem_sdk/agents",
   "golemcloud/golem_sdk/reflection",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
 }
 
@@ -16,3 +18,9 @@ import {
 } for "wbtest"
 
 supported_targets = "+wasm+wasm-gc"
+
+pkgtype(kind: "library")
+
+options(
+  link: { "wasm-gc": { "export-memory-name": "memory" } },
+)

@@ -379,6 +379,8 @@ func TestSecretErrorToGo(t *testing.T) {
 	}{
 		{"unavailable", secrets.MakeSecretErrorUnavailable("source down"), "unavailable"},
 		{"internal", secrets.MakeSecretErrorInternal("boom"), "internal error"},
+		{"hold", secrets.MakeSecretErrorEgressAuth(secrets.MakeEgressAuthErrorHoldDenied()), "hold-denied"},
+		{"owner", secrets.MakeSecretErrorEgressAuth(secrets.MakeEgressAuthErrorUnsupportedOwner()), "unsupported-owner"},
 	}
 	for _, c := range cases {
 		got := secretErrorToGo([]string{"api", "key"}, c.in).Error()

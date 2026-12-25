@@ -35,6 +35,7 @@ describe("secret capability validation", () => {
           },
           id: () => ({}) as never,
           metadata: () => ({}) as never,
+          verifyMac: () => Promise.reject(new Error("verifyMac is not used here")),
         }),
       )
       for (const prefix of ["first", "second"]) {
@@ -74,6 +75,7 @@ describe("secret capability validation", () => {
           },
           id: () => ({}) as never,
           metadata: () => ({}) as never,
+          verifyMac: () => Promise.reject(new Error("verifyMac is not used here")),
         }),
       )
       const pending = Effect.runPromise(
@@ -135,6 +137,7 @@ describe("secret capability validation", () => {
           },
           id: () => ({}) as never,
           metadata: () => ({}) as never,
+          verifyMac: () => Promise.reject(new Error("verifyMac is not used here")),
         }),
       )
       const base = yield* toWitCodec(WitTypes.Secret(Schema.String))

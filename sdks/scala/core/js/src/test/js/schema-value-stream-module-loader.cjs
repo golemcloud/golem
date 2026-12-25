@@ -348,6 +348,9 @@ Module._load = function (request) {
   if (request === "golem:secrets/reveal@0.1.0") {
     return { reveal: missingHostImport("reveal") };
   }
+  if (request === "golem:secrets/verify-mac@0.1.0") {
+    return { verifyMac: missingHostImport("verifyMac") };
+  }
   if (request === "golem:permissions/types@0.1.0") {
     return {
       id: missingHostImport("id"),

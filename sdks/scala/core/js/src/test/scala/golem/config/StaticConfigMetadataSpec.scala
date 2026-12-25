@@ -265,7 +265,8 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
             () => {
               reveals += 1; Future.successful(codec.decode(ConcreteCodec.string.encodeValue(s"secret:$reveals")))
             },
-            () => throw new AssertionError("No handle requested")
+            () => throw new AssertionError("No handle requested"),
+            (_, _, _) => throw new AssertionError("No signature check requested")
           )
         }
       }

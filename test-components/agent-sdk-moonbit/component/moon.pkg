@@ -2,6 +2,7 @@ import {
   "golemcloud/golem_sdk/async-core" @asyncCore,
   "moonbitlang/core/json",
   "golemcloud/golem_sdk/api",
+  "golemcloud/golem_sdk/config",
   "golemcloud/golem_sdk/gen",
   "golemcloud/golem_sdk/minimal-exports" @minimalExports,
   "golemcloud/golem_sdk/interface/wasi/cli/environment",

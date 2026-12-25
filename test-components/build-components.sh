@@ -5,8 +5,8 @@ IFS=$'\n\t'
 # Spread the multi-component applications across chunks to balance compilation cost.
 rust_test_apps=("tool-streaming" "agent-initializer" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap" "snapshot-decline")
 ts_test_apps=("agent-constructor-parameter-echo" "agent-promise" "agent-sdk-ts" "agent-self-rpc" "agent-rpc" "tool-streaming-ts" "git-network-probe" "fault-matrix-ts")
-effect_test_apps=("tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
-scala_test_apps=("tool-streaming-scala" "fault-matrix-scala" "static-config-scala" "oplog-processor-scala")
+effect_test_apps=("agent-sdk-effect" "tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
+scala_test_apps=("agent-sdk-scala" "tool-streaming-scala" "fault-matrix-scala" "static-config-scala" "oplog-processor-scala")
 moonbit_test_apps=("tool-streaming-moonbit" "tool-streaming-moonbit-lifecycle-gol40" "agent-sdk-moonbit" "agent-config-moonbit" "fault-matrix-moonbit" "oplog-processor-moonbit")
 go_test_apps=("agent-sdk-go" "agent-rpc-go" "tool-streaming-go" "fault-matrix-go" "oplog-processor-go")
 benchmark_apps=("benchmarks")
@@ -84,7 +84,7 @@ print_groups_json() {
     sep=","
   done
   printf '%s{"name":"effect","needs-node":true,"needs-effect":true}' "$sep"
-  printf '%s{"name":"scala","needs-node":false,"needs-scala":true,"expected-artifacts":"golem_it_tool_streaming_scala.wasm golem_it_fault_matrix_scala.wasm golem_it_static_config_scala.wasm"}' "$sep"
+  printf '%s{"name":"scala","needs-node":false,"needs-scala":true,"expected-artifacts":"golem_it_agent_sdk_scala.wasm golem_it_tool_streaming_scala.wasm golem_it_fault_matrix_scala.wasm golem_it_static_config_scala.wasm"}' "$sep"
   printf ',{"name":"moonbit","needs-node":false,"needs-moonbit":true}'
   for ((i=1; i<=GO_CHUNKS; i++)); do
     printf ',{"name":"go-%d","needs-node":false,"needs-go":true}' "$i"
@@ -476,6 +476,9 @@ build_sdk_apps() {
       "$GOLEM_CLI" --preset release build --yes --skip-check
       "$GOLEM_CLI" --preset release exec copy
       case "$subdir" in
+        agent-sdk-scala)
+          test -s ../golem_it_agent_sdk_scala.wasm
+          ;;
         tool-streaming-scala)
           test -s ../golem_it_tool_streaming_scala.wasm
           ;;

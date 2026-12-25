@@ -27,6 +27,11 @@ import (
 
 var errSecretOutsideComponent = errors.New("golem: secrets are only available inside a component")
 
+// verifyMacHost is a variable so that a native test can stand in for the host.
+var verifyMacHost = func(*types.Secret, MacAlgorithm, []byte, MacSignature) (bool, error) {
+	return false, errSecretOutsideComponent
+}
+
 func (s *Secret[T]) secretBindPath([]string) {
 	s.read = func() (T, error) {
 		var zero T

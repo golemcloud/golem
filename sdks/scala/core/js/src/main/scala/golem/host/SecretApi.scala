@@ -16,6 +16,7 @@
 
 package golem.host
 
+import golem.config.{MacAlgorithm, MacSignature}
 import golem.host.js.JsSecretResource
 import golem.host.js.schema.{JsSchemaGraph, JsSchemaValueTree}
 import golem.runtime.autowire.SchemaPayload
@@ -23,6 +24,8 @@ import golem.schema.{FromSchema, GuestSecretHandle, IntoSchema}
 
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
+import scala.scalajs.js.typedarray._
+import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.Future
 import golem.concurrent.Implicits.global
 
@@ -41,6 +44,53 @@ object SecretApi {
     handle
       .withHandleAsync(raw => RevealModule.reveal(raw.asInstanceOf[JsSecretResource], expected).toFuture)
       .getOrElse(throw new IllegalStateException("secret handle was already transferred"))
+
+  /**
+   * Checks the signature of `message` with the current value of a received
+   * secret, as [[golem.config.Secret.verifyMac]] does.
+   */
+  def verifyMac(
+    handle: GuestSecretHandle,
+    algorithm: MacAlgorithm,
+    message: Array[Byte],
+    signature: MacSignature
+  ): Future[Boolean] = {
+    val (bytes, encoding) = signature match {
+      case MacSignature.Hex(text)    => (text.getBytes(UTF_8), "hex": js.UndefOr[String])
+      case MacSignature.Base64(text) => (text.getBytes(UTF_8), "base64": js.UndefOr[String])
+      case MacSignature.Raw(raw)     => (raw, js.undefined)
+    }
+    handle
+      .withHandleAsync(raw =>
+        VerifyMacModule
+          .verifyMac(
+            raw.asInstanceOf[JsSecretResource],
+            algorithm.wireName,
+            toUint8Array(message),
+            toUint8Array(bytes),
+            encoding
+          )
+          .toFuture
+      )
+      .getOrElse(throw new IllegalStateException("secret handle was already transferred"))
+  }
+
+  private def toUint8Array(bytes: Array[Byte]): Uint8Array = {
+    val copy = bytes.toTypedArray
+    new Uint8Array(copy.buffer, copy.byteOffset, copy.length)
+  }
+
+  @js.native
+  @JSImport("golem:secrets/verify-mac@0.1.0", JSImport.Namespace)
+  private object VerifyMacModule extends js.Object {
+    def verifyMac(
+      key: JsSecretResource,
+      algorithm: String,
+      message: Uint8Array,
+      signature: Uint8Array,
+      encoding: js.UndefOr[String]
+    ): js.Promise[Boolean] = js.native
+  }
 
   @js.native
   @JSImport("golem:secrets/reveal@0.1.0", JSImport.Namespace)

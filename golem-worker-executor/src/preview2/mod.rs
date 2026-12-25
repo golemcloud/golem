@@ -92,6 +92,7 @@ wasmtime::component::bindgen!({
         "golem:network/dns.resolve": concurrent | trappable,
         "golem:secrets/disguise.disguise": concurrent | trappable,
         "golem:secrets/reveal.reveal": concurrent | trappable,
+        "golem:secrets/verify-mac.verify-mac": concurrent | trappable,
         "golem:file-lock/locks.acquire": concurrent | trappable,
         "golem:permissions/types.id": concurrent | trappable,
         "golem:permissions/types.parents": concurrent | trappable,

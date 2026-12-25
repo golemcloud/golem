@@ -33,7 +33,8 @@ object SecretSchemaSpec extends ZIOSpecDefault {
               reveals += 1
               scala.concurrent.Future.successful("must-not-encode")
             },
-            () => throw new IllegalStateException("unexpected handle acquisition")
+            () => throw new IllegalStateException("unexpected handle acquisition"),
+            (_, _, _) => throw new IllegalStateException("unexpected signature check")
           )
           val result = scala.util.Try(Schema[Secret[String]].toDynamicValue(secret))
           assertTrue(
