@@ -167,6 +167,13 @@ enum BlockedOn {
     /// the set of active bodies changes. The receiver was subscribed before the body was found
     /// active, so a body that settles afterwards always wakes the claim.
     ActiveBody(tokio::sync::watch::Receiver<HashSet<OplogIndex>>),
+    /// The entry at the cursor head belongs to an entity body that is still active, or to the work
+    /// that follows the terminal of an entity whose reconstruction is still held. Both receivers
+    /// were subscribed before the entry was found, as for [`BlockedOn::ActiveBody`].
+    Reconstruction {
+        bodies: tokio::sync::watch::Receiver<HashSet<OplogIndex>>,
+        fences: tokio::sync::watch::Receiver<HashSet<OplogIndex>>,
+    },
 }
 
 impl BlockedOn {
@@ -177,6 +184,16 @@ impl BlockedOn {
                 tokio::select! {
                     _ = progress => {}
                     _ = bodies.changed() => {}
+                }
+            }
+            Self::Reconstruction {
+                mut bodies,
+                mut fences,
+            } => {
+                tokio::select! {
+                    _ = progress => {}
+                    _ = bodies.changed() => {}
+                    _ = fences.changed() => {}
                 }
             }
         }

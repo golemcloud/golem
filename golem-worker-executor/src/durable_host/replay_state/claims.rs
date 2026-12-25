@@ -453,7 +453,10 @@ impl ReplayState {
         progress: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
     ) -> Result<(), WorkerExecutorError> {
         #[cfg(test)]
-        if matches!(blocked, BlockedOn::ActiveBody(_)) {
+        if matches!(
+            blocked,
+            BlockedOn::ActiveBody(_) | BlockedOn::Reconstruction { .. }
+        ) {
             self.cursor
                 .active_body_waits
                 .send_modify(|waits| *waits += 1);

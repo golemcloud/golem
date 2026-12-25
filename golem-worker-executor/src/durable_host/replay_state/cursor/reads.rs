@@ -988,6 +988,7 @@ impl ReplayState {
             let active_bodies = active_entity_bodies.borrow_and_update().clone();
             let bodies_changed = active_entity_bodies.changed();
             tokio::pin!(bodies_changed);
+            let mut fences = self.cursor.reconstruction_claims.subscribe_fences();
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
@@ -998,6 +999,7 @@ impl ReplayState {
 
             tokio::select! {
                 _ = progress.as_mut() => {}
+                _ = fences.changed() => {}
                 changed = &mut bodies_changed => {
                     if changed.is_err() {
                         return Err(WorkerExecutorError::runtime(
@@ -1063,6 +1065,9 @@ impl ReplayState {
                             .is_some_and(|start_index| st.starts.owns_terminal(start_index, index))
                             || custom_subtree_entry_is_drainable(&st, &entry)
                         {
+                            return Ok(None);
+                        }
+                        if cursor.held_entity_consumes(&entry) {
                             return Ok(None);
                         }
                         let owner = scope_entry_owner(index, &entry);
@@ -1933,6 +1938,16 @@ impl CursorTx<'_> {
             if self.head_waits_for_another_invocation(Some(anchor)) {
                 return Ok(None);
             }
+            // The work that follows an entity's terminal can outlive the primary Store's guest
+            // tasks, so its ordering point at the head waits for it.
+            if self
+                .st
+                .replay_buffer
+                .front()
+                .is_some_and(|(_, head)| self.cursor.held_entity_consumes(head))
+            {
+                return Ok(None);
+            }
             // An entity body replays in its own Store and can outlive the primary Store's guest
             // tasks, so its entry at the head waits for it while it can still consume it.
             if let Some(body) = self.head_body()
@@ -2180,6 +2195,7 @@ impl ReplayState {
             tokio::pin!(progress);
             progress.as_mut().enable();
             let bodies = self.cursor.reconstruction_claims.subscribe_bodies();
+            let fences = self.cursor.reconstruction_claims.subscribe_fences();
             let settled = self
                 .run_owned_cursor_op(move |state| async move {
                     state
@@ -2190,7 +2206,7 @@ impl ReplayState {
             if let Some(settled) = settled {
                 return Ok(settled);
             }
-            self.wait_while_blocked(BlockedOn::ActiveBody(bodies), progress)
+            self.wait_while_blocked(BlockedOn::Reconstruction { bodies, fences }, progress)
                 .await?;
         }
     }

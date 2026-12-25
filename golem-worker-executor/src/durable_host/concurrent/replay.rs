@@ -235,6 +235,12 @@ impl ReconstructionClaimState {
         self.active_bodies.borrow().contains(&start_index)
     }
 
+    /// Whether the reconstruction of the entity started at `start_index` is still held. Its body
+    /// can have settled already: work that follows the entity's terminal still replays.
+    pub(crate) fn is_reconstruction_held(&self, start_index: OplogIndex) -> bool {
+        self.active_fences.borrow().contains(&start_index)
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_for_fences(&self) {
         let mut active = self.active_fences.subscribe();
