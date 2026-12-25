@@ -802,13 +802,6 @@ impl InjectedAppendFailure {
     }
 }
 
-#[derive(Debug)]
-struct ReadBarrier {
-    start: u64,
-    entered: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-}
-
 /// `IndexedStorage` decorator counting read-type operations, used to prove at
 /// the storage level that fresh oplog construction performs no reads before
 /// its first append.
@@ -816,7 +809,6 @@ struct ReadBarrier {
 pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
-    read_barrier: StdMutex<Option<ReadBarrier>>,
     discard_compressed_appends: bool,
     read_error: RwLock<Option<IndexedStorageError>>,
     read_failures: StdMutex<VecDeque<IndexedStorageError>>,
@@ -858,17 +850,6 @@ pub(crate) struct ReadCountingIndexedStorage {
 impl ReadCountingIndexedStorage {
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    pub fn pause_read_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (entered, reached) = oneshot::channel();
-        let (release, proceed) = oneshot::channel();
-        *self.read_barrier.lock().unwrap() = Some(ReadBarrier {
-            start,
-            entered,
-            release: proceed,
-        });
-        (reached, release)
     }
 
     fn discarding_compressed_appends() -> Self {
@@ -1365,8 +1346,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         {
             return Ok(Vec::new());
         }
-        let result = self
-            .inner
+        self.inner
             .read(
                 svc_name,
                 api_name,
@@ -1376,23 +1356,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 start_id,
                 end_id,
             )
-            .await;
-        let barrier = {
-            let mut barrier = self.read_barrier.lock().unwrap();
-            if barrier
-                .as_ref()
-                .is_some_and(|barrier| barrier.start == start_id)
-            {
-                barrier.take()
-            } else {
-                None
-            }
-        };
-        if let Some(barrier) = barrier {
-            let _ = barrier.entered.send(());
-            let _ = barrier.release.await;
-        }
-        result
+            .await
     }
 
     async fn first(
@@ -12101,14 +12065,7 @@ async fn retained_length_keeps_an_unavailable_archive_tail_transient(_tracing: &
     let (_, owner, mut metadata) = archive_open_agent("retained-archive-tail-outage");
     let mode = AgentMode::Ephemeral;
     metadata.agent_mode = mode;
-    store_retention_fixture(
-        kv.as_ref(),
-        &owner,
-        mode,
-        metadata.fingerprint,
-        OplogIndex::from_u64(2),
-    )
-    .await;
+    store_retention_fixture(kv.as_ref(), &owner, mode, OplogIndex::from_u64(2)).await;
     let mut lifecycle = service.lock_lifecycle(&owner.agent_id).await;
     let oplog = service
         .open(

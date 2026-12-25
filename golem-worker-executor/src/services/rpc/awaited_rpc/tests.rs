@@ -1,25 +1,16 @@
 use super::*;
-use crate::services::oplog::tests::{
-    ReadCountingIndexedStorage, create_test_entry, default_execution_status,
-    default_last_known_status, make_agent_metadata,
-};
-use crate::services::oplog::{CommitLevel, Oplog, OplogService, PrimaryOplogService};
 use crate::services::shard::{ShardService, ShardServiceDefault};
 use crate::services::shard_manager::{RenewalDelay, ShardManagerService};
 use golem_common::model::caller::Caller;
-use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::oplog::{
-    AwaitedRpcSource, DurableFunctionType, HostRequestGolemRpcInvoke, OplogPayload,
-};
+use golem_common::model::oplog::{AwaitedRpcSource, HostRequestGolemRpcInvoke};
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
-    RetryConfig, ShardAssignment, ShardEpoch, Timestamp,
+    ShardAssignment, ShardEpoch,
 };
 use golem_common::schema::SchemaValue;
 use golem_service_base::clients::shard_manager::{ExecutorEndpoint, ShardManagerError};
-use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use test_r::{test, timeout};
@@ -51,15 +42,8 @@ impl ShardManagerService for Epochs {
 }
 
 struct Services {
-    oplog: Arc<dyn OplogService>,
     shard: Arc<dyn ShardService>,
     epochs: Arc<Epochs>,
-}
-
-impl HasOplogService for Services {
-    fn oplog_service(&self) -> Arc<dyn OplogService> {
-        self.oplog.clone()
-    }
 }
 
 impl HasShardService for Services {
@@ -74,68 +58,36 @@ impl HasShardManagerService for Services {
     }
 }
 
-struct ProofFixture {
-    services: Services,
-    oplog: Arc<dyn Oplog>,
-    indexed: Arc<ReadCountingIndexedStorage>,
-    binding: Box<AwaitedRpcBinding>,
-    proof: AwaitedRpcProof,
-    origin: Option<StreamInvocationId>,
+impl Services {
+    fn new() -> Self {
+        let shard = Arc::new(ShardServiceDefault::new());
+        shard.install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(0))]));
+        Self {
+            shard,
+            epochs: Arc::new(Epochs(Mutex::new(VecDeque::new()))),
+        }
+    }
+
+    fn will_read(&self, epochs: impl IntoIterator<Item = Option<ShardEpoch>>) {
+        self.epochs.0.lock().unwrap().extend(epochs);
+    }
+
+    fn unread_epochs(&self) -> usize {
+        self.epochs.0.lock().unwrap().len()
+    }
 }
 
-async fn proof_fixture(streaming: bool) -> ProofFixture {
-    let indexed = Arc::new(ReadCountingIndexedStorage::new());
-    let primary = Arc::new(
-        PrimaryOplogService::new(
-            indexed.clone(),
-            Arc::new(InMemoryBlobStorage::new()),
-            10000,
-            10000,
-            1024,
-            32,
-            RetryConfig::default(),
-        )
-        .await,
-    );
-    let shard = Arc::new(ShardServiceDefault::new());
-    shard.install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(0))]));
-    let epochs = Arc::new(Epochs(Mutex::new(VecDeque::new())));
-    let services = Services {
-        oplog: primary.clone(),
-        shard,
-        epochs: epochs.clone(),
-    };
+/// A binding and the `Start` request it was made from.
+fn binding_and_request(streaming: bool) -> (Box<AwaitedRpcBinding>, HostRequest) {
     let environment = EnvironmentId::new();
     let owner = OwnedAgentId::new(environment, &AgentId::from_parts(72, 3));
-    let account = golem_common::model::account::AccountId::new();
-    let metadata = make_agent_metadata(owner.agent_id, account, environment);
-    let fingerprint = metadata.fingerprint;
+    let fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
     let origin = streaming.then(|| StreamInvocationId {
         callee_environment_id: environment,
         callee: owner.agent_id,
         callee_fingerprint: fingerprint,
         idempotency_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
     });
-    let oplog = primary
-        .create_fresh(
-            &mut primary.lock_lifecycle(&owner.agent_id).await,
-            &owner,
-            AgentMode::Durable,
-            create_test_entry(
-                owner.agent_id,
-                AgentMode::Durable,
-                ComponentRevision::INITIAL,
-                environment,
-                account,
-                fingerprint.0,
-            ),
-            metadata,
-            default_last_known_status(),
-            default_execution_status(AgentMode::Durable),
-            None,
-        )
-        .await
-        .unwrap();
     let target = OwnedAgentId::new(environment, &AgentId::from_parts(71, 9));
     let target_fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
     let key = InvocationRequestKey::Internal(IdempotencyKey::fresh());
@@ -153,20 +105,6 @@ async fn proof_fixture(streaming: bool) -> ProofFixture {
         scope_card: None,
         ancestors: Default::default(),
     });
-    let start_index = oplog
-        .add(OplogEntry::Start {
-            timestamp: Timestamp::now_utc(),
-            parent_start_index: None,
-            function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
-            invocation_id: None,
-            observational_owner: None,
-            request: Some(OplogPayload::Inline(Box::new(request.clone()))),
-            durable_function_type: DurableFunctionType::WriteRemote,
-            span_started: None,
-            denial: None,
-        })
-        .await
-        .unwrap();
     let invocation = AgentInvocation::AgentMethod {
         idempotency_key: key
             .finalize(target.agent_id, target_fingerprint, "read")
@@ -183,7 +121,7 @@ async fn proof_fixture(streaming: bool) -> ProofFixture {
         source: AwaitedRpcSource {
             owner,
             fingerprint,
-            start_index,
+            start_index: OplogIndex::from_u64(5),
         },
         target,
         target_fingerprint,
@@ -191,348 +129,107 @@ async fn proof_fixture(streaming: bool) -> ProofFixture {
         method_name: "read".into(),
         payload: invocation.into_parts().1.into_stored().1,
         source_request_digest: AwaitedRpcBinding::request_digest(&request).unwrap(),
-        logical_streaming_origin: origin.clone(),
+        logical_streaming_origin: origin,
     });
-    let binding_index = oplog
-        .add(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
-            AwaitedRpcRecord::Bound {
-                binding: binding.clone(),
-            },
-        ))))
-        .await
-        .unwrap();
-    let proof = AwaitedRpcProof {
-        source: binding.source.clone(),
-        binding_index,
-        source_epoch: ShardEpoch(0),
-    };
-    ProofFixture {
-        services,
-        oplog,
-        indexed,
-        binding,
-        proof,
-        origin,
-    }
+    (binding, request)
 }
 
 #[test]
 #[timeout("60s")]
-async fn dispatch_proof_requires_committed_binding_and_bracketed_live_epoch() {
+async fn dispatch_proof_carries_its_binding_and_requires_the_live_source_epoch() {
     for streaming in [false, true] {
-        let ProofFixture {
-            services,
-            oplog,
-            binding,
-            proof,
-            origin,
-            ..
-        } = proof_fixture(streaming).await;
-        let epochs = &services.epochs;
-        let binding_index = proof.binding_index;
-        epochs.0.lock().unwrap().extend([Some(ShardEpoch(0))]);
-        assert!(
-            validate_dispatch(&services, &proof, origin.as_ref())
-                .await
-                .is_err()
-        );
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        epochs
-            .0
-            .lock()
-            .unwrap()
-            .extend([Some(ShardEpoch(0)), Some(ShardEpoch(0))]);
+        let services = Services::new();
+        let (binding, _) = binding_and_request(streaming);
+        let origin = binding.logical_streaming_origin.clone();
+        let proof = AwaitedRpcProof {
+            binding: binding.clone(),
+            binding_index: OplogIndex::from_u64(6),
+            source_epoch: ShardEpoch(3),
+        };
+
+        services.will_read([Some(ShardEpoch(3))]);
         let verified = validate_dispatch(&services, &proof, origin.as_ref())
             .await
             .unwrap();
         assert_eq!(verified.binding, binding);
+        assert_eq!(services.unread_epochs(), 0);
 
-        let substituted_origin = StreamInvocationId {
-            callee_environment_id: proof.source.owner.environment_id,
-            callee: proof.source.owner.agent_id,
-            callee_fingerprint: proof.source.fingerprint,
-            idempotency_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
-        };
-        epochs
-            .0
-            .lock()
-            .unwrap()
-            .extend([Some(ShardEpoch(0)), Some(ShardEpoch(0))]);
-        assert!(
-            validate_dispatch(&services, &proof, Some(&substituted_origin))
-                .await
-                .is_err()
-        );
-        if streaming {
-            epochs
-                .0
-                .lock()
-                .unwrap()
-                .extend([Some(ShardEpoch(0)), Some(ShardEpoch(0))]);
-            assert!(validate_dispatch(&services, &proof, None).await.is_err());
-        }
-
-        for observations in [
-            vec![None],
-            vec![Some(ShardEpoch(1))],
-            vec![Some(ShardEpoch(0)), None],
-            vec![Some(ShardEpoch(0)), Some(ShardEpoch(1))],
-        ] {
-            epochs.0.lock().unwrap().extend(observations);
-            assert!(
-                matches!(
-                    validate_dispatch(&services, &proof, origin.as_ref()).await,
-                    Err(WorkerExecutorError::ShardingNotReady)
-                ),
-                "a moving source shard is retryable, unlike a proof mismatch"
-            );
-            assert!(epochs.0.lock().unwrap().is_empty());
-        }
-        let mut wrong_incarnation = proof.clone();
-        wrong_incarnation.source.fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
-        epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
-        assert!(
-            validate_dispatch(&services, &wrong_incarnation, origin.as_ref())
-                .await
-                .is_err()
-        );
-        oplog
-            .add(OplogEntry::revert(
-                golem_common::model::regions::OplogRegion {
-                    start: binding_index,
-                    end: binding_index,
-                },
-                golem_common::model::component::ComponentRevision::INITIAL,
-                Box::new(golem_common::model::caller::Caller::anonymous()),
-            ))
-            .await
-            .unwrap();
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
-        assert!(
-            validate_dispatch(&services, &proof, origin.as_ref())
-                .await
-                .is_err()
-        );
-        oplog.stop_and_wait().await.unwrap();
-    }
-}
-
-#[test]
-#[timeout("60s")]
-async fn cancellation_revalidates_a_discovered_pointer_after_a_source_cut() {
-    for change in 0..3 {
-        let fixture = proof_fixture(false).await;
-        let cancelled_index = fixture
-            .oplog
-            .add(OplogEntry::cancelled(
-                fixture.proof.source.start_index,
-                None,
-                None,
-                Some(fixture.proof.binding_index),
-            ))
-            .await
-            .unwrap();
-        fixture.oplog.commit(CommitLevel::Always).await.unwrap();
-        fixture
-            .services
-            .epochs
-            .0
-            .lock()
-            .unwrap()
-            .push_back(Some(ShardEpoch(0)));
-        let proof = DroppedRpcCancelProof {
-            source: fixture.proof.source.clone(),
-            cancelled_index,
-            source_epoch: ShardEpoch(0),
-        };
-        // This storage gate holds the old terminal bytes after its first retained view has
-        // captured its horizon and scanned reverts, but before the validator can follow its pointer.
-        let (discovered, release) = fixture.indexed.pause_read_at(cancelled_index.as_u64());
-        let validation = validate_cancellation(&fixture.services, &proof);
-        tokio::pin!(validation);
-        tokio::select! {
-            _ = discovered => {},
-            result = &mut validation => panic!("validation bypassed its terminal read: {}", result.is_ok()),
-        }
-        match change {
-            0 => {}
-            1 => {
-                fixture
-                    .oplog
-                    .add(OplogEntry::revert(
-                        golem_common::model::regions::OplogRegion {
-                            start: cancelled_index,
-                            end: cancelled_index,
-                        },
-                        golem_common::model::component::ComponentRevision::INITIAL,
-                        Box::new(golem_common::model::caller::Caller::anonymous()),
-                    ))
-                    .await
-                    .unwrap();
-            }
-            _ => {
-                fixture
-                    .oplog
-                    .add(OplogEntry::Suspend {
-                        timestamp: Timestamp::now_utc(),
-                    })
-                    .await
-                    .unwrap();
-            }
-        }
-        fixture.oplog.commit(CommitLevel::Always).await.unwrap();
-        if change != 1 {
-            fixture
-                .services
-                .epochs
-                .0
-                .lock()
-                .unwrap()
-                .push_back(Some(ShardEpoch(0)));
-        }
-        release.send(()).unwrap();
-        let result = validation.await;
-        if change == 1 {
-            assert!(
-                matches!(result, Err(WorkerExecutorError::InvalidRequest { .. })),
-                "the first retained view's pointer cannot authorize a reverted intent"
-            );
-        } else {
-            assert_eq!(
-                result.unwrap().binding,
-                fixture.binding,
-                "an unchanged intent remains valid across an unrelated append"
-            );
-        }
-        assert!(fixture.services.epochs.0.lock().unwrap().is_empty());
-        fixture.oplog.stop_and_wait().await.unwrap();
-    }
-}
-
-#[test]
-#[timeout("60s")]
-async fn cancellation_proof_requires_its_own_committed_terminal_intent() {
-    for streaming in [false, true] {
-        let ProofFixture {
-            services,
-            oplog,
-            binding,
-            proof,
-            ..
-        } = proof_fixture(streaming).await;
-        let epochs = &services.epochs;
-        oplog.commit(CommitLevel::Always).await.unwrap();
-
-        let mut cancellation = DroppedRpcCancelProof {
-            source: proof.source.clone(),
-            cancelled_index: proof.binding_index,
-            source_epoch: proof.source_epoch,
-        };
-        epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
-        assert!(
-            matches!(
-                validate_cancellation(&services, &cancellation).await,
-                Err(WorkerExecutorError::InvalidRequest { .. })
-            ),
-            "a committed dispatch binding does not authorize cancellation"
-        );
-
-        for (start_index, awaited_rpc_binding) in [
-            (proof.source.start_index, None),
-            (proof.source.start_index, Some(proof.source.start_index)),
-            (proof.source.start_index.next(), Some(proof.binding_index)),
-        ] {
-            cancellation.cancelled_index = oplog
-                .add(OplogEntry::Cancelled {
-                    timestamp: Timestamp::now_utc(),
-                    start_index,
-                    partial: None,
-                    span_finished: None,
-                    awaited_rpc_binding,
-                })
-                .await
-                .unwrap();
-            oplog.commit(CommitLevel::Always).await.unwrap();
-            epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
+        // A moving source shard is retryable, unlike a proof that does not match its dispatch.
+        for live in [None, Some(ShardEpoch(2)), Some(ShardEpoch(4))] {
+            services.will_read([live]);
             assert!(matches!(
-                validate_cancellation(&services, &cancellation).await,
-                Err(WorkerExecutorError::InvalidRequest { .. })
-            ));
-        }
-
-        cancellation.cancelled_index = oplog
-            .add(OplogEntry::Cancelled {
-                timestamp: Timestamp::now_utc(),
-                start_index: proof.source.start_index,
-                partial: None,
-                span_finished: None,
-                awaited_rpc_binding: Some(proof.binding_index),
-            })
-            .await
-            .unwrap();
-        epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
-        assert!(
-            matches!(
-                validate_cancellation(&services, &cancellation).await,
-                Err(WorkerExecutorError::InvalidRequest { .. })
-            ),
-            "an uncommitted intent cannot authorize cancellation"
-        );
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        epochs
-            .0
-            .lock()
-            .unwrap()
-            .extend([Some(ShardEpoch(0)), Some(ShardEpoch(0))]);
-        assert_eq!(
-            validate_cancellation(&services, &cancellation)
-                .await
-                .unwrap()
-                .binding,
-            binding
-        );
-
-        for observations in [
-            vec![None],
-            vec![Some(ShardEpoch(1))],
-            vec![Some(ShardEpoch(0)), None],
-            vec![Some(ShardEpoch(0)), Some(ShardEpoch(1))],
-        ] {
-            epochs.0.lock().unwrap().extend(observations);
-            assert!(matches!(
-                validate_cancellation(&services, &cancellation).await,
+                validate_dispatch(&services, &proof, origin.as_ref()).await,
                 Err(WorkerExecutorError::ShardingNotReady)
             ));
-            assert!(epochs.0.lock().unwrap().is_empty());
+            assert_eq!(services.unread_epochs(), 0);
         }
-        let mut wrong_incarnation = cancellation.clone();
-        wrong_incarnation.source.fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
-        epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
+
+        let substituted_origin = StreamInvocationId {
+            callee_environment_id: binding.source.owner.environment_id,
+            callee: binding.source.owner.agent_id,
+            callee_fingerprint: binding.source.fingerprint,
+            idempotency_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+        };
+        let other_origin = if streaming {
+            None
+        } else {
+            Some(&substituted_origin)
+        };
+        for origin in [Some(&substituted_origin), other_origin] {
+            if origin == binding.logical_streaming_origin.as_ref() {
+                continue;
+            }
+            assert!(matches!(
+                validate_dispatch(&services, &proof, origin).await,
+                Err(WorkerExecutorError::InvalidRequest { .. })
+            ));
+        }
+
+        let mut cross_environment = proof.clone();
+        cross_environment.binding.target = OwnedAgentId::new(
+            EnvironmentId::new(),
+            &cross_environment.binding.target.agent_id,
+        );
         assert!(matches!(
-            validate_cancellation(&services, &wrong_incarnation).await,
+            validate_dispatch(&services, &cross_environment, origin.as_ref()).await,
             Err(WorkerExecutorError::InvalidRequest { .. })
         ));
-        oplog
-            .add(OplogEntry::revert(
-                golem_common::model::regions::OplogRegion {
-                    start: cancellation.cancelled_index,
-                    end: cancellation.cancelled_index,
-                },
-                golem_common::model::component::ComponentRevision::INITIAL,
-                Box::new(golem_common::model::caller::Caller::anonymous()),
-            ))
-            .await
-            .unwrap();
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        epochs.0.lock().unwrap().push_back(Some(ShardEpoch(0)));
-        assert!(
-            matches!(
-                validate_cancellation(&services, &cancellation).await,
-                Err(WorkerExecutorError::InvalidRequest { .. })
-            ),
-            "a reverted intent cannot authorize cancellation"
-        );
-        oplog.stop_and_wait().await.unwrap();
+        assert_eq!(services.unread_epochs(), 0);
     }
+}
+
+#[test]
+fn a_binding_must_match_the_start_request_of_its_call() {
+    let (binding, request) = binding_and_request(true);
+    check_binding_request(&binding, &request).unwrap();
+
+    let mutations: [fn(&mut AwaitedRpcBinding); 6] = [
+        |binding| {
+            binding.target =
+                OwnedAgentId::new(binding.target.environment_id, &AgentId::from_parts(70, 1))
+        },
+        |binding| {
+            binding.target = OwnedAgentId::new(EnvironmentId::new(), &binding.target.agent_id)
+        },
+        |binding| binding.method_name = "write".into(),
+        |binding| binding.request_key = InvocationRequestKey::Internal(IdempotencyKey::fresh()),
+        |binding| binding.logical_streaming_origin = None,
+        |binding| binding.source_request_digest[0] ^= 1,
+    ];
+    for mutate in mutations {
+        let mut changed = binding.clone();
+        mutate(&mut changed);
+        assert!(check_binding_request(&changed, &request).is_err());
+    }
+
+    let HostRequest::GolemRpcInvoke(mut requested) = request.clone() else {
+        unreachable!()
+    };
+    requested.input = SchemaValue::Tuple {
+        elements: vec![SchemaValue::U32(18)],
+    };
+    assert!(
+        check_binding_request(&binding, &HostRequest::GolemRpcInvoke(requested)).is_err(),
+        "the request digest covers the input"
+    );
 }

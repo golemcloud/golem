@@ -35,16 +35,6 @@ async fn the_retained_start_survives_a_reopen_and_never_moves_back() {
 #[test]
 async fn each_agent_mode_keeps_its_own_start_through_a_reopen() {
     let oplog = RetainedOplog::new().await;
-    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-        let mut create = oplog.create_entry();
-        let OplogEntry::Create { parameters, .. } = &mut create else {
-            unreachable!()
-        };
-        parameters.agent_mode = mode;
-        let handle = oplog.open_in(mode).await;
-        handle.add(create).await.unwrap();
-        handle.commit(CommitLevel::Always).await.unwrap();
-    }
     assert_eq!(
         oplog.advance_in(AgentMode::Ephemeral, 6).await.start(),
         idx(6)
@@ -163,16 +153,15 @@ async fn a_read_below_the_start_is_expired_and_the_create_entry_stays_readable()
             .get(&idx(4)),
         Some(&dated_entry(4))
     );
-    for entry in [
+    assert_eq!(
         handle.read(idx(1)).await.unwrap(),
-        oplog.read(1, 1).await.unwrap().remove(&idx(1)).unwrap(),
-    ] {
-        assert!(
-            matches!(entry, OplogEntry::Create { parameters, .. }
-            if parameters.instance_id == oplog.fingerprint.0),
-            "the Create identity stays readable"
-        );
-    }
+        dated_entry(1),
+        "the entry at index 1 is kept below the start"
+    );
+    assert_eq!(
+        oplog.read(1, 1).await.unwrap().get(&idx(1)),
+        Some(&dated_entry(1))
+    );
 }
 
 /// The identity read of the worker service reads the `Create` entry alone through
@@ -209,7 +198,7 @@ async fn the_identity_read_through_the_service_gives_the_create_entry_at_a_start
 }
 
 #[test]
-async fn a_missing_create_identity_is_not_hidden_by_the_retained_start() {
+async fn only_a_gap_that_ends_below_the_start_is_expired() {
     let oplog = RetainedOplog::new().await;
     oplog.with_jumps(10).await;
     oplog.open().await.drop_prefix(idx(5)).await;
@@ -222,7 +211,7 @@ async fn a_missing_create_identity_is_not_hidden_by_the_retained_start() {
 
     let gap = oplog.read(4, 3).await.unwrap_err();
     assert!(
-        matches!(gap, OplogReadError::Gap { start, end } if start == idx(1) && end == idx(1)),
+        matches!(gap, OplogReadError::Gap { start, end } if start == idx(4) && end == idx(5)),
         "{gap:?}"
     );
     let gap = oplog
@@ -235,9 +224,7 @@ async fn a_missing_create_identity_is_not_hidden_by_the_retained_start() {
     assert!(matches!(gap, OplogReadError::Gap { .. }), "{gap:?}");
 
     oplog.advance(6).await;
-    assert!(
-        matches!(oplog.read(1, 1).await.unwrap_err(), OplogReadError::Gap { start, .. } if start == idx(1))
-    );
+    assert_eq!(oplog.read(1, 1).await.unwrap_err(), expired(6));
     assert_eq!(
         oplog.open().await.read(idx(1)).await.unwrap_err().error,
         expired(6)
@@ -247,7 +234,7 @@ async fn a_missing_create_identity_is_not_hidden_by_the_retained_start() {
 #[test]
 async fn a_refused_delete_keeps_the_retained_start_and_a_delete_removes_it() {
     let oplog = RetainedOplog::new().await;
-    let handle = oplog.create(oplog.create_entry(), ShardEpoch(5)).await;
+    let handle = oplog.create(dated_entry(1), ShardEpoch(5)).await;
     handle.add_and_commit(dated_entry(2)).await.unwrap();
     drop(handle);
     oplog.advance(2).await;
@@ -278,8 +265,8 @@ async fn a_refused_delete_keeps_the_retained_start_and_a_delete_removes_it() {
     );
 }
 
-/// A failed identity read cannot select an incarnation's retention record. It preserves the
-/// original read error rather than classifying it with another incarnation's boundary.
+/// A failed read of the `Create` entry alone needs the record to classify its error. When the
+/// read of the record fails too, the error of the read stays, because it is the cause.
 #[test]
 async fn a_failed_record_read_keeps_the_error_of_the_read() {
     use crate::storage::keyvalue::KeyValueStorageError;
@@ -309,7 +296,7 @@ async fn a_failed_record_read_keeps_the_error_of_the_read() {
         matches!(gap, OplogReadError::Gap { start, .. } if start == idx(1)),
         "{gap:?}"
     );
-    assert_eq!(faults.calls("read_retention"), calls);
+    assert_eq!(faults.calls("read_retention"), calls + 1);
 }
 
 /// A delete whose removal of the retention record fails reports the failure, so the caller
@@ -329,7 +316,7 @@ async fn a_failed_removal_of_the_retention_record_fails_the_delete() {
             faults.clone(),
         )))
         .await;
-    let handle = oplog.create(oplog.create_entry(), ShardEpoch(5)).await;
+    let handle = oplog.create(dated_entry(1), ShardEpoch(5)).await;
     handle.add_and_commit(dated_entry(2)).await.unwrap();
     drop(handle);
     oplog.advance(2).await;
@@ -345,24 +332,7 @@ async fn a_failed_removal_of_the_retention_record_fails_the_delete() {
         "{failed:?}"
     );
     assert_eq!(faults.calls("remove_retention"), 1);
-    assert_eq!(
-        super::super::read_oplog_retention(
-            oplog.key_value_storage().as_ref(),
-            &oplog.owned_agent_id,
-            AgentMode::Durable,
-            oplog.fingerprint
-        )
-        .await
-        .unwrap()
-        .start(),
-        idx(2),
-        "the failed cleanup keeps the dead incarnation's record"
-    );
-    assert_eq!(
-        oplog.start().await,
-        OplogIndex::INITIAL,
-        "a missing oplog does not select a dead incarnation's record"
-    );
+    assert_eq!(oplog.start().await, idx(2), "the record keeps the start");
 }
 
 /// Every call of an open oplog that the layer does not check reaches the inner oplog with the
@@ -529,14 +499,9 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
     use crate::services::stream_session_index::StreamSessionIndexService;
     use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 
-    let fixture = RetainedOplog::new().await;
-    let owner = fixture.owned_agent_id.clone();
-    let metadata = fixture.metadata();
+    let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
     let other = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 2));
-    let inner = Arc::new(RecordingOplogService::new(
-        owner.clone(),
-        fixture.create_entry(),
-    ));
+    let inner = Arc::new(RecordingOplogService::new(owner.clone()));
     let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
         Arc::new(InMemoryKeyValueStorage::new());
     let service = RetentionOplogService::new(inner.clone(), key_value_storage.clone());
@@ -544,7 +509,6 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
         key_value_storage.as_ref(),
         &owner,
         AgentMode::Durable,
-        fixture.fingerprint,
         idx(4),
     )
     .await;
@@ -662,6 +626,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
         vec![8, 7]
     );
     let recorded = inner.oplog.clone() as Arc<dyn Oplog>;
+    let metadata = RetainedOplog::new().await.metadata();
     let created = service
         .create(
             &mut service.lock_lifecycle(&owner.agent_id).await,
@@ -719,7 +684,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
         idx(14)
     );
     assert!(service.exists(&owner, ephemeral).await.unwrap());
-    assert!(service.exists(&owner, durable).await.unwrap());
+    assert!(!service.exists(&owner, durable).await.unwrap());
     assert!(matches!(
         service.upload_raw_payload(&other, ephemeral, vec![1, 2]).await,
         Ok(RawOplogPayload::SerializedInline(data)) if data == vec![1, 2]
@@ -729,7 +694,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             &mut service.lock_lifecycle(&owner.agent_id).await,
             &owner,
             durable,
-            fixture.fingerprint,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await
@@ -752,11 +717,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             format!("try_get_last_index({owner}, Durable)"),
             format!("assert_owning_epoch({owner}, Durable, {:?})", ShardEpoch(5)),
             format!("assert_owning_epoch({owner}, Durable, {:?})", ShardEpoch(4)),
-            format!("exists({owner}, Durable)"),
-            format!("read_exact({owner}, Durable, 1, 1)"),
             format!("read_source({owner}, Durable, 5, 2)"),
-            format!("exists({owner}, Durable)"),
-            format!("read_exact({owner}, Durable, 1, 1)"),
             format!("try_exists({owner}, Durable)"),
             format!("try_exists({owner}, Ephemeral)"),
             format!(
@@ -796,8 +757,6 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             format!("upload_raw_payload({other}, Ephemeral, [1, 2])"),
             format!("lock_lifecycle({})", owner.agent_id),
             format!("delete({owner}, Durable, {:?})", Some(ShardEpoch(5))),
-            format!("exists({owner}, Durable)"),
-            format!("read_exact({owner}, Durable, 1, 1)"),
             // Without a record the retention is the inner service's.
             format!("retention({owner}, Durable)"),
         ]

@@ -8035,8 +8035,8 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
     assert!(skipped.entries.is_empty());
     assert_eq!(skipped.next_oplog_index, start);
     assert_eq!(skipped.current_component_revision, revision);
-    // Incarnation existence and Create, then the two tail lookups; no candidate batch.
-    assert_eq!(retained.indexed_storage.reads(), 4);
+    // Only the two tail lookups reach indexed storage, not a candidate batch.
+    assert_eq!(retained.indexed_storage.reads(), 2);
 }
 
 /// A guest search whose end is before its start reads no entry, also when the entry at the start

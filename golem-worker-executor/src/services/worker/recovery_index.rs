@@ -14,7 +14,7 @@
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 const EPOCH: &str = "epoch";
 const CLAIM_ATTEMPTS: usize = 8;
@@ -22,9 +22,44 @@ const CLAIM_ATTEMPTS: usize = 8;
 /// Persistent recovery membership. Ownership claims preserve every exact incarnation member.
 pub struct RecoveryIndex {
     storage: Arc<dyn KeyValueStorage + Send + Sync>,
-    locks: StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>,
+    locks: StdMutex<HashMap<OwnedAgentId, Weak<SourceLocks>>>,
     supervisor_started: AtomicBool,
     changed: tokio::sync::Notify,
+}
+
+/// The locks of one source agent on this executor.
+pub struct SourceLocks {
+    membership: Arc<AsyncMutex<()>>,
+    /// The revert generation of the source. A cancellation relay holds it shared while it is in
+    /// flight; a revert takes it exclusively, so it waits for those relays, and increments it.
+    relays: Arc<RwLock<u64>>,
+}
+
+/// The source revert generation under which a pending cancellation was read from the status.
+/// It keeps the source's locks, so a later revert increments this same generation.
+#[derive(Clone)]
+pub struct RelayGeneration {
+    locks: Arc<SourceLocks>,
+    generation: u64,
+}
+
+/// Held while a cancellation relay is in flight. A source revert waits for it.
+pub struct RelayLease {
+    _guard: OwnedRwLockReadGuard<u64>,
+}
+
+impl RelayGeneration {
+    /// Fails when a source revert followed the read of the cancellation, because the revert can
+    /// have removed its intent. Recovery then reads the status again.
+    pub async fn lease(&self) -> Result<RelayLease, WorkerExecutorError> {
+        let guard = self.locks.relays.clone().read_owned().await;
+        if *guard != self.generation {
+            return Err(WorkerExecutorError::runtime(
+                "A source revert followed the read of the cancellation",
+            ));
+        }
+        Ok(RelayLease { _guard: guard })
+    }
 }
 
 /// Serializes one agent's membership changes, including storage retries, across worker shells.
@@ -34,7 +69,7 @@ pub struct RecoveryIndexGuard {
     member: RunningWorker,
     shard_id: ShardId,
     epoch: ShardEpoch,
-    lock: Arc<AsyncMutex<()>>,
+    lock: Arc<SourceLocks>,
     guard: Option<OwnedMutexGuard<()>>,
 }
 
@@ -154,7 +189,10 @@ impl RecoveryIndex {
                 .get(owned_agent_id)
                 .and_then(Weak::upgrade)
                 .unwrap_or_else(|| {
-                    let lock = Arc::new(AsyncMutex::new(()));
+                    let lock = Arc::new(SourceLocks {
+                        membership: Arc::new(AsyncMutex::new(())),
+                        relays: Arc::new(RwLock::new(0)),
+                    });
                     locks.insert(owned_agent_id.clone(), Arc::downgrade(&lock));
                     lock
                 })
@@ -170,7 +208,7 @@ impl RecoveryIndex {
             lock,
             guard: None,
         };
-        guard.guard = Some(guard.lock.clone().lock_owned().await);
+        guard.guard = Some(guard.lock.membership.clone().lock_owned().await);
         guard
     }
 
@@ -208,6 +246,20 @@ impl RecoveryIndex {
 }
 
 impl RecoveryIndexGuard {
+    /// The current revert generation, for the cancellations that are read under this guard.
+    pub async fn relay_generation(&self) -> RelayGeneration {
+        RelayGeneration {
+            locks: self.lock.clone(),
+            generation: *self.lock.relays.read().await,
+        }
+    }
+
+    /// Waits for the cancellation relays in flight and invalidates every cancellation read
+    /// before. A revert calls it before it changes the history.
+    pub async fn fence_relays(&self) {
+        *self.lock.relays.write().await += 1;
+    }
+
     pub async fn register(&mut self) -> Result<(), WorkerExecutorError> {
         self.mutate(true).await
     }

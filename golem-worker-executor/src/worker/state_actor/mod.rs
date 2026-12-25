@@ -459,6 +459,7 @@ enum StatusJob {
     },
     BindAwaitedRpc {
         binding: Box<AwaitedRpcBinding>,
+        request: Box<golem_common::model::oplog::HostRequest>,
         done: oneshot::Sender<Result<OplogIndex, WorkerExecutorError>>,
     },
     RecordDroppedRpc {
@@ -891,15 +892,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 ));
                             }
                             drop(status);
-                            state
-                                .deps
-                                .worker_service()
-                                .protect_awaited_rpc_history(
-                                    &state.owned_agent_id,
-                                    state.agent_mode,
-                                    state.fingerprint,
-                                )
-                                .await?;
                             let record = state
                                 .oplog
                                 .upload_payload_owned(AwaitedRpcRecord::Reserved {
@@ -972,15 +964,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         ));
                                     }
                                     drop(status);
-                                    state
-                                        .deps
-                                        .worker_service()
-                                        .protect_awaited_rpc_history(
-                                            &state.owned_agent_id,
-                                            state.agent_mode,
-                                            state.fingerprint,
-                                        )
-                                        .await?;
                                     let record = state
                                         .oplog
                                         .upload_payload_owned(AwaitedRpcRecord::Reserved {
@@ -1090,7 +1073,11 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         );
                         let _ = done.send(result);
                     }
-                    StatusJob::BindAwaitedRpc { binding, done } => {
+                    StatusJob::BindAwaitedRpc {
+                        binding,
+                        request,
+                        done,
+                    } => {
                         let result = async {
                             state
                                 .commit_and_update_state(CommitLevel::Always, None)
@@ -1106,6 +1093,9 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     "Awaited RPC binding belongs to another source incarnation",
                                 ));
                             }
+                            crate::services::rpc::awaited_rpc::check_binding_request(
+                                &binding, &request,
+                            )?;
                             let digest = binding.digest().map_err(WorkerExecutorError::runtime)?;
                             let status = state.last_known_status.load();
                             if let Some(existing) =
@@ -1120,15 +1110,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 };
                             }
                             drop(status);
-                            state
-                                .deps
-                                .worker_service()
-                                .protect_awaited_rpc_history(
-                                    &state.owned_agent_id,
-                                    state.agent_mode,
-                                    state.fingerprint,
-                                )
-                                .await?;
                             let record = state
                                 .oplog
                                 .upload_payload_owned(AwaitedRpcRecord::Bound { binding })
@@ -2028,9 +2009,14 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     pub async fn bind_awaited_rpc(
         &self,
         binding: Box<AwaitedRpcBinding>,
+        request: Box<golem_common::model::oplog::HostRequest>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
         self.commit
-            .run_status_job(|done| StatusJob::BindAwaitedRpc { binding, done })
+            .run_status_job(|done| StatusJob::BindAwaitedRpc {
+                binding,
+                request,
+                done,
+            })
             .await
     }
 

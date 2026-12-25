@@ -261,17 +261,18 @@ async fn relay_and_acknowledge<Ctx: WorkerCtx>(
 ) -> Result<(), WorkerExecutorError> {
     check_source_epoch(
         deps,
-        &pending.proof.source.owner,
+        &pending.proof.binding.source.owner,
         pending.proof.source_epoch,
     )?;
     let request = AwaitedRpcRelayRequest {
-        agent_id: Some(pending.binding.target.agent_id.into()),
-        environment_id: Some(pending.binding.target.environment_id.into()),
+        agent_id: Some(pending.proof.binding.target.agent_id.into()),
+        environment_id: Some(pending.proof.binding.target.environment_id.into()),
         operation: Some(awaited_rpc_relay_request::Operation::Cancel(
             pending.proof.clone().into(),
         )),
     };
     let result = bounded_io(io, "Awaited RPC cancellation", async {
+        let _lease = pending.relay.lease().await?;
         deps.rpc().relay_awaited_rpc(request).await
     })
     .await?;
