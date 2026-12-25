@@ -75,6 +75,9 @@ service RegistryService {
   // Internal metadata for subsequent resource authorization, without an environment View grant.
   rpc GetEnvironmentOwner (GetEnvironmentOwnerRequest) returns (GetEnvironmentOwnerResponse);
   rpc GetAgentSecretRevision (GetAgentSecretRevisionRequest) returns (GetAgentSecretRevisionResponse);
+  // Marks the access token of an OAuth-backed secret expired after a resource answered 401 to it.
+  // Does nothing when the revision is no longer current.
+  rpc ReportAgentSecretUnauthorized (ReportAgentSecretUnauthorizedRequest) returns (ReportAgentSecretUnauthorizedResponse);
 
   // quotas api
   rpc GetResourceDefinitionById (GetResourceDefinitionByIdRequest) returns (GetResourceDefinitionByIdResponse);
@@ -665,6 +668,18 @@ message GetAgentSecretRevisionResponse {
 
 message GetAgentSecretRevisionSuccessResponse {
   optional AgentSecret agent_secret = 1;
+}
+
+message ReportAgentSecretUnauthorizedRequest {
+  golem.common.UUID agent_secret_id = 1;
+  uint64 revision = 2;
+}
+
+message ReportAgentSecretUnauthorizedResponse {
+  oneof result {
+    golem.common.Empty success = 1;
+    RegistryServiceError error = 2;
+  }
 }
 
 message GetResourceDefinitionByIdRequest {
