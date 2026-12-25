@@ -210,6 +210,7 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
                 start_idx: idx(5),
                 entity_admission: false,
                 close_start_span: false,
+                start_span_id: None,
                 function_type: DurableFunctionType::ReadRemote,
                 request_upload: PendingUpload::already_durable(),
                 cancellation_recorder: None,
@@ -817,6 +818,7 @@ async fn terminal_guard_torn_during_teardown_keeps_cleanup_but_no_marker() {
                 start_idx: idx(1),
                 entity_admission: false,
                 close_start_span: false,
+                start_span_id: None,
                 function_type: DurableFunctionType::ReadLocal,
                 request_upload: PendingUpload::already_durable(),
                 cancellation_recorder: None,
@@ -1531,7 +1533,11 @@ impl Oplog for InMemoryOplog {
         self.enqueue_add(entry).await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> crate::services::oplog::OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> crate::services::oplog::OplogAddReceipt {
         if let Some(fence) = self.fence.clone() {
             return Box::pin(async move { Err(crate::services::oplog::OplogError::Fenced(fence)) });
         }
@@ -1564,6 +1570,9 @@ impl Oplog for InMemoryOplog {
                             .forget();
                     }
                     entries.lock().await.push(entry);
+                    if let Some(assigned) = assigned {
+                        let _ = assigned.send(OplogIndex::from_u64(index));
+                    }
                     *next += 1;
                     drop(next);
                     append_progress.notify_waiters();
@@ -1902,6 +1911,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             start_idx,
             entity_admission: false,
             close_start_span: false,
+            start_span_id: None,
             function_type: DurableFunctionType::ReadRemote,
             request_upload: PendingUpload::already_durable(),
             cancellation_recorder: None,
@@ -2518,6 +2528,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         start_idx: idx(5),
         entity_admission: false,
         close_start_span: false,
+        start_span_id: None,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
         cancellation_recorder: None,
@@ -2530,6 +2541,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         start_idx: idx(8),
         entity_admission: false,
         close_start_span: false,
+        start_span_id: None,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
         cancellation_recorder: None,
@@ -2801,6 +2813,7 @@ async fn access_terminal_effect_acceptance_rechecks_before_enqueue() {
         let accepted = accept_access_terminal_effect(
             &42,
             &erased,
+            None,
             OplogEntry::End {
                 timestamp: Timestamp::now_utc(),
                 start_index: idx(23),
@@ -2897,6 +2910,7 @@ async fn access_terminal_effect_survives_waiter_drop_and_requires_commit() {
         let (publication, append) = accept_access_terminal_effect(
             &(),
             &erased,
+            None,
             OplogEntry::End {
                 timestamp: Timestamp::now_utc(),
                 start_index: idx(23),

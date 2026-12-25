@@ -922,6 +922,28 @@ impl Drop for TerminalReadInProgress {
 }
 
 impl ReplayState {
+    pub async fn entity_root_request(
+        &self,
+        index: OplogIndex,
+    ) -> Result<
+        golem_common::model::oplog::OplogPayload<golem_common::model::oplog::HostRequest>,
+        WorkerExecutorError,
+    > {
+        use golem_common::model::oplog::{HostPayloadPair, host_functions::GolemEntityInvoke};
+        match self.cursor.history.start(index).await? {
+            OplogEntry::Start {
+                function_name,
+                request: Some(request),
+                ..
+            } if function_name == GolemEntityInvoke::HOST_FUNCTION_NAME => Ok(request),
+            _ => Err(WorkerExecutorError::unexpected_oplog_entry(
+                index,
+                "root entity invocation Start with request",
+                "invalid root entity invocation reference",
+            )),
+        }
+    }
+
     /// Marks a read of an invocation terminal in progress until the returned value is dropped.
     pub fn begin_terminal_read(&self) -> TerminalReadInProgress {
         self.cursor.terminal_reads.fetch_add(1, Ordering::AcqRel);

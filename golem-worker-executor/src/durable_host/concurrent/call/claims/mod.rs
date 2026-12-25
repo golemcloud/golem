@@ -207,7 +207,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         &mut self,
         access: &mut impl DurableContext<Ctx>,
         span_observer: Option<Arc<dyn CallSpanObserver>>,
-    ) -> Result<Option<ReplayCallHandle>, WorkerExecutorError> {
+    ) -> Result<Option<(ReplayCallHandle, RecordedRequest)>, WorkerExecutorError> {
         self.resolve_against_history_initiation(
             &mut InlineInitiationAccess::new(access),
             span_observer,
@@ -219,7 +219,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         &mut self,
         access: &mut impl InitiationAccess<Ctx>,
         span_observer: Option<Arc<dyn CallSpanObserver>>,
-    ) -> Result<Option<ReplayCallHandle>, WorkerExecutorError> {
+    ) -> Result<Option<(ReplayCallHandle, RecordedRequest)>, WorkerExecutorError> {
         if self.is_live {
             return Ok(None);
         }
@@ -266,7 +266,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             )
             .await?;
             let replay_ended = match outcome {
-                ReplayStartClaimOutcome::Claimed { handle, .. } => return Ok(Some(handle)),
+                ReplayStartClaimOutcome::Claimed { handle, entry } => {
+                    let start = RecordedRequest {
+                        index: handle.start_idx(),
+                        entry: entry.into(),
+                    };
+                    return Ok(Some((handle, start)));
+                }
                 ReplayStartClaimOutcome::ReplayEnded => true,
                 ReplayStartClaimOutcome::DeletedRegion { .. }
                 | ReplayStartClaimOutcome::StoreAlreadyLive => false,
@@ -649,10 +655,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             .resolve_against_history_initiation(access, None)
             .await?
         {
-            Some(handle) => {
+            Some((handle, start)) => {
                 let start_idx = handle.start_idx();
                 let executed = ExecutedAccessStart {
                     start_idx,
+                    start: Some(start),
                     state: SessionState::replaying(handle),
                     replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: false,

@@ -181,9 +181,10 @@ impl crate::services::oplog::Oplog for ShutdownDrainProbe {
         self.tasks.as_ref()
     }
 
-    fn enqueue_add(
+    fn enqueue_add_with_assignment(
         &self,
         _entry: golem_common::model::oplog::OplogEntry,
+        _assigned: crate::services::oplog::OplogAssignment,
     ) -> crate::services::oplog::OplogAddReceipt {
         panic!("probe does not accept entries")
     }

@@ -158,6 +158,7 @@ pub struct DroppedCall {
     /// cancellation, and no span observer owns the span that its `Start` opened. The
     /// `Cancelled` closes that span.
     pub(super) close_start_span: bool,
+    pub start_span_id: Option<SpanId>,
     pub(super) span_finished: Option<golem_common::model::oplog::SpanFinished>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
     /// The dropped call's own trap classification, captured from its execution scope at drop time.
@@ -231,13 +232,9 @@ impl DroppedCall {
         };
         let span_finished =
             if (self.entity_admission || self.close_start_span) && self.span_finished.is_none() {
-                let span = match oplog.read(self.start_idx).await? {
-                    OplogEntry::Start { span_started, .. } => span_started,
-                    _ => None,
-                };
-                match span {
-                    Some(span) => Some(golem_common::model::oplog::SpanFinished {
-                        span_id: span.span_id,
+                match &self.start_span_id {
+                    Some(span_id) => Some(golem_common::model::oplog::SpanFinished {
+                        span_id: span_id.clone(),
                         finished_at: Timestamp::now_utc(),
                         outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
                     }),

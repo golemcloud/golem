@@ -724,6 +724,9 @@ impl Display for OplogRefusal {
 /// domain. Creating this receipt reserves the entry's position; awaiting it returns the assigned
 /// index after the append finishes.
 pub type OplogAddReceipt = BoxFuture<'static, Result<OplogIndex, OplogError>>;
+/// The leaf writer reports the assigned position before checking its commit threshold.
+/// Dropping the sender without a position means the writer refused the entry before push.
+pub type OplogAssignment = Option<tokio::sync::oneshot::Sender<OplogIndex>>;
 pub type OplogAddPairReceipt = BoxFuture<'static, Result<(OplogIndex, OplogIndex), OplogError>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -798,7 +801,17 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// Replayable implementations and wrapper layers must reserve the entry in the same ordering
     /// domain as [`Self::add`] before this method returns; they must not implement it by merely
     /// boxing an unpolled call to `add`.
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt;
+    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+        self.enqueue_add_with_assignment(entry, None)
+    }
+
+    /// Same ordering as `enqueue_add`. Forward the assignment to the leaf unchanged: even a
+    /// failed receipt can refer to a persisted entry when a commit acknowledgement was lost.
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: OplogAssignment,
+    ) -> OplogAddReceipt;
 
     /// Appends a small batch with no recoverable partial prefix. At most
     /// `MAX_ATOMIC_OPLOG_BATCH_SIZE` entries are accepted. The ephemeral leaf isolates the batch

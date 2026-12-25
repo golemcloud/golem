@@ -76,6 +76,7 @@ fn replaying_call(
         LeaveIncompleteOnDrop,
     > {
         start_idx: index,
+        start: None,
         state,
         cancellation_recorder: None,
         cancellation_span_id: None,

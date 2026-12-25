@@ -97,10 +97,17 @@ impl Oplog for InMemoryOplog {
         Ok(OplogIndex::from_u64(entries.len() as u64))
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let mut entries = self.entries.lock().unwrap();
         entries.push(entry);
         let index = OplogIndex::from_u64(entries.len() as u64);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(index);
+        }
         Box::pin(async move { Ok(index) })
     }
 

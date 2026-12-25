@@ -201,10 +201,14 @@ impl Oplog for RateLimitedOplog {
         self.inner.task_owner()
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> OplogAddReceipt {
         // Reserve the inner oplog position synchronously, then apply back-pressure only while the
         // returned receipt is awaited. This preserves ordering without bypassing write limiting.
-        let pending = self.inner.enqueue_add(entry);
+        let pending = self.inner.enqueue_add_with_assignment(entry, assigned);
         let resource_entry = self.resource_entry.clone();
         let state = self.state.clone();
         let account_id = self.account_id;

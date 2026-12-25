@@ -37,7 +37,6 @@ use crate::services::oplog::Oplog;
 use crate::services::worker::WorkerService;
 use golem_common::model::AgentStatusRecord;
 use golem_common::model::card::{SourceCardTransferRecords, SourceCardTransferState};
-use golem_common::model::oplog::HostPayloadPair;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf};
 
@@ -576,29 +575,9 @@ pub(super) fn source_transfer_progress_in(
 pub(super) async fn load_card_transfer_request(
     oplog: &Arc<dyn Oplog>,
     start_index: OplogIndex,
+    start: crate::durable_host::concurrent::RecordedRequest,
 ) -> Result<HostRequestPermissionCardTransfer, WorkerExecutorError> {
-    let entry = oplog.read(start_index).await?;
-    let (function_name, request) = match entry {
-        OplogEntry::Start {
-            function_name,
-            request: Some(request),
-            ..
-        } => (function_name, request),
-        other => {
-            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                start_index,
-                format!("{other:?}"),
-                "permission-card transfer Start with a request",
-            ));
-        }
-    };
-    if function_name != GolemPermissionsInstallTransfer::HOST_FUNCTION_NAME {
-        return Err(WorkerExecutorError::unexpected_oplog_entry(
-            start_index,
-            function_name.to_string(),
-            GolemPermissionsInstallTransfer::FQFN,
-        ));
-    }
+    let request = start.payload_for::<GolemPermissionsInstallTransfer>()?;
     let request: HostRequest = oplog.download_payload(request).await.map_err(|error| {
         WorkerExecutorError::runtime(format!(
             "failed to load durable permission-card transfer request: {error}"

@@ -239,7 +239,7 @@ where
     let known_fingerprint =
         recorded_target_fingerprint(accessor, this).map_err(|error| handle.trap(error))?;
     let decision = decision.await.ok().flatten();
-    let span_id = restore_recorded_span(accessor, &mut handle, kind).await?;
+    let span_id = restore_recorded_span(accessor, &mut handle, kind)?;
 
     Ok(match decision {
         Some(Err(denial)) if started_live => RpcCallOpening::Denied {
@@ -359,7 +359,7 @@ fn rpc_call_request<Ctx: WorkerCtx>(
 
 /// Restores the span that the call's `Start` recorded, and closes it if the guest drops the
 /// call.
-async fn restore_recorded_span<U, Ctx, Pair>(
+fn restore_recorded_span<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut DurableCallSession<Pair, Cancellable>,
     kind: RpcCallKind,
@@ -370,9 +370,7 @@ where
     Pair: HostPayloadPair,
 {
     let started = handle
-        .recorded_span_started_access(accessor, accessor.getter())
-        .await
-        .map_err(|error| handle.trap(error))?
+        .recorded_span_started()
         .ok_or_else(|| {
             WorkerExecutorError::unexpected_oplog_entry(
                 handle.start_index(),
@@ -580,7 +578,7 @@ impl RpcCall {
         if self.started_live {
             return Ok(CallResolution::Live(handle));
         }
-        let (completed, handle) = self.completed_replay(accessor, handle).await?;
+        let (completed, handle) = self.completed_replay(handle)?;
         Ok(match replay_call(accessor, handle).await? {
             CallResolution::Recorded(response) => CallResolution::Recorded((response, completed)),
             CallResolution::Live(handle) => CallResolution::Live(handle),
@@ -602,7 +600,7 @@ impl RpcCall {
         if self.started_live {
             return Ok(CallResolution::Live(handle));
         }
-        let (completed, handle) = self.completed_replay(accessor, handle).await?;
+        let (completed, handle) = self.completed_replay(handle)?;
         Ok(match replay_call_deferred(accessor, handle).await? {
             CallResolution::Recorded((response, delivery)) => {
                 CallResolution::Recorded((response, delivery, completed))
@@ -612,19 +610,15 @@ impl RpcCall {
     }
 
     /// Reads what the replay of this call claims once it replays the call's `End`.
-    async fn completed_replay<U, Ctx, Pair>(
+    fn completed_replay<Pair>(
         &self,
-        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
         mut handle: DurableCallSession<Pair, Cancellable>,
     ) -> anyhow::Result<(CompletedReplay, DurableCallSession<Pair, Cancellable>)>
     where
-        U: Send + 'static,
-        Ctx: WorkerCtx,
         Pair: HostPayloadPair,
     {
         let denied = handle
-            .recorded_denial_access(accessor, accessor.getter())
-            .await
+            .recorded_denial()
             .map_err(|error| handle.trap(error))?;
         let preparation = (self.prepared.is_ephemeral() && !denied).then(|| {
             (

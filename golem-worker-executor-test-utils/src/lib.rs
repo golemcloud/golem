@@ -7679,7 +7679,11 @@ impl Oplog for TestOplog {
         self.oplog.add_atomic_batch(entries).await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: golem_worker_executor::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
             if attachment.slot == golem_common::model::oplog::attachment::ToolAttachmentSlot::Stdin
@@ -7692,7 +7696,7 @@ impl Oplog for TestOplog {
                 .unwrap()
                 .remove(&self.owned_agent_id.agent_id);
             if let Some(gate) = gate {
-                let pending = self.oplog.enqueue_add(entry);
+                let pending = self.oplog.enqueue_add_with_assignment(entry, assigned);
                 return Box::pin(async move {
                     let _ = gate.entered_tx.send(());
                     let _ = gate.release_rx.await;
@@ -7701,7 +7705,7 @@ impl Oplog for TestOplog {
             }
         }
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(&entry) {
-            let pending = (!fail).then(|| self.oplog.enqueue_add(entry));
+            let pending = (!fail).then(|| self.oplog.enqueue_add_with_assignment(entry, assigned));
             return Box::pin(async move {
                 let _ = gate.entered_tx.send(());
                 let _ = gate.release_rx.await;
@@ -7730,10 +7734,10 @@ impl Oplog for TestOplog {
         if let Some(gate) = call_end_gate {
             // Successful appends reserve their position synchronously, even while their
             // receipt is gated. The before-End checkpoint only simulates a refused write.
-            let pending = gate
-                .after_append
-                .load(Ordering::SeqCst)
-                .then(|| self.oplog.enqueue_add(entry.clone()));
+            let pending = gate.after_append.load(Ordering::SeqCst).then(|| {
+                self.oplog
+                    .enqueue_add_with_assignment(entry.clone(), assigned)
+            });
             let this = self.clone();
             return Box::pin(async move {
                 let index = match pending {
@@ -7794,7 +7798,7 @@ impl Oplog for TestOplog {
             OplogEntry::Start { .. } | OplogEntry::End { .. } | OplogEntry::AwaitedRpc { .. }
         )
         .then(|| entry.clone());
-        let pending = self.oplog.enqueue_add(entry);
+        let pending = self.oplog.enqueue_add_with_assignment(entry, assigned);
         // Delivery hands its receipt to the drain queue and resumes the guest immediately.
         // Arm at enqueue time so the guest's next memory growth cannot race receipt polling.
         if let Some(start_index) = delivered_start {

@@ -134,7 +134,10 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     let start_idx = OplogIndex::from_u64(8);
     let mut session = live_unfinished_handle::<Cancellable>(start_idx, sink.clone());
     let accepted = AcceptedAccessStart::<Cancellable> {
-        result: Some((start_idx, PendingUpload::already_durable())),
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
         call: Some(session.dropped_call_snapshot(None)),
         marker: Arc::new(AtomicBool::new(false)),
         sink: Some(sink.clone()),
@@ -144,12 +147,13 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     };
     session.abandon_for_trap();
     drop(session);
-    let (start_idx, state) = accepted.into_executing(LiveCallPermit::new(counter.clone()));
+    let (start, state) = accepted.into_executing(LiveCallPermit::new(counter.clone()));
     let executed = ExecutedAccessStart::<
         golem_common::model::oplog::host_functions::MonotonicClockNow,
         Cancellable,
     > {
         start_idx,
+        start: Some(start),
         state,
         replay_drop: None,
         requires_agent_authority: false,
@@ -212,7 +216,10 @@ fn guest_drop_before_handover_keeps_the_span_owner_of_the_accepted_start() {
         let mut call = session.dropped_call_snapshot(None);
         call.close_start_span = close_start_span;
         let accepted = AcceptedAccessStart::<Cancellable> {
-            result: Some((start_idx, PendingUpload::already_durable())),
+            result: Some((
+                session.recorded_request_ref().unwrap(),
+                PendingUpload::already_durable(),
+            )),
             call: Some(call),
             marker: Arc::new(AtomicBool::new(false)),
             sink: Some(sink.clone()),
@@ -244,6 +251,12 @@ pub fn live_unfinished_handle_with_counter<P: DropPolicy>(
 ) -> DurableCallSession<golem_common::model::oplog::host_functions::MonotonicClockNow, P> {
     DurableCallSession {
         start_idx,
+        start: Some(RecordedRequest {
+            index: start_idx,
+            entry: Arc::new(clock_start(
+                golem_common::model::oplog::host_functions::MonotonicClockNow::HOST_FUNCTION_NAME,
+            )),
+        }),
         state: SessionState::executing(
             CallRecording::Recorded {
                 request_upload: PendingUpload::already_durable(),
@@ -834,7 +847,10 @@ fn tool_trap_disposal_accepted_start_survives_both_oneshot_drop_boundaries() {
         let mut session = live_unfinished_handle::<P>(OplogIndex::from_u64(8), sink.clone());
         session.entity_admission = entity_admission;
         let accepted = AcceptedAccessStart::<P> {
-            result: Some((session.start_idx, PendingUpload::already_durable())),
+            result: Some((
+                session.recorded_request_ref().unwrap(),
+                PendingUpload::already_durable(),
+            )),
             call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(counter.clone())))),
             marker: Arc::new(AtomicBool::new(true)),
             sink: None,
@@ -925,7 +941,10 @@ async fn tool_trap_disposal_joins_accepted_metadata_before_cancellation_cleanup(
     let mut session =
         live_unfinished_handle::<NotCancellable>(OplogIndex::from_u64(8), sink.clone());
     let accepted = AcceptedAccessStart::<NotCancellable> {
-        result: Some((session.start_idx, PendingUpload::already_durable())),
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
         call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(counter.clone())))),
         marker: marker.clone(),
         sink: None,

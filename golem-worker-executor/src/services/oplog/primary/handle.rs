@@ -85,13 +85,20 @@ impl PrimaryOplog {
             while let Some(job) = job_rx.recv().await {
                 match job {
                     OplogJob::Close => break,
-                    OplogJob::Add { entry, done } => {
+                    OplogJob::Add {
+                        entry,
+                        assigned,
+                        done,
+                    } => {
                         record_oplog_call("add");
                         if let Err(error) = state.refuse_if_fenced() {
                             let _ = done.send(Err(error));
                             continue;
                         }
                         let idx = state.push(entry);
+                        if let Some(assigned) = assigned {
+                            let _ = assigned.send(idx);
+                        }
                         // A threshold commit failing must fail the `add` that triggered it: the
                         // caller would otherwise be told its entry landed when the batch it was
                         // folded into was refused.
@@ -469,9 +476,21 @@ impl Oplog for PrimaryOplog {
         Some(&self.tasks)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        if self.jobs.send(OplogJob::Add { entry, done }).is_err() {
+        if self
+            .jobs
+            .send(OplogJob::Add {
+                entry,
+                assigned,
+                done,
+            })
+            .is_err()
+        {
             panic!("Oplog actor for {} terminated unexpectedly", self.key);
         }
         let key = self.key.clone();

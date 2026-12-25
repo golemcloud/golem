@@ -124,8 +124,12 @@ impl Oplog for RetentionOplog {
         self.inner.task_owner()
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
-        self.inner.enqueue_add(entry)
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
+        self.inner.enqueue_add_with_assignment(entry, assigned)
     }
 
     async fn add_atomic_batch(

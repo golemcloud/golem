@@ -434,8 +434,15 @@ impl Oplog for RecordingOplog {
         Some(&self.tasks)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         self.record(format!("enqueue_add({entry:?})"));
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(idx(14));
+        }
         futures::future::ready(Ok(idx(14))).boxed()
     }
 

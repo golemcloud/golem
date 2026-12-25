@@ -200,6 +200,7 @@ enum OplogJob {
     Close,
     Add {
         entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {

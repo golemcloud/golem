@@ -91,6 +91,7 @@ enum EphemeralJob {
     },
     Add {
         entry: OplogEntry,
+        assigned: super::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {
@@ -218,9 +219,16 @@ impl EphemeralOplogState {
         }
     }
 
-    async fn add(&mut self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+    async fn add(
+        &mut self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> Result<OplogIndex, OplogError> {
         self.refuse_if_fenced()?;
         let idx = self.push(entry);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(idx);
+        }
         self.maybe_commit().await?;
         Ok(idx)
     }
@@ -385,8 +393,12 @@ impl EphemeralOplog {
                         let _ = done.send(());
                         break;
                     }
-                    EphemeralJob::Add { entry, done } => {
-                        let result = state.add(entry).await;
+                    EphemeralJob::Add {
+                        entry,
+                        assigned,
+                        done,
+                    } => {
+                        let result = state.add(entry, assigned).await;
                         let _ = done.send(result);
                     }
                     EphemeralJob::AddAtomicBatch { entries, done } => {
@@ -1105,10 +1117,22 @@ impl Oplog for EphemeralOplog {
         Some(&self.tasks)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> OplogAddReceipt {
         record_oplog_call("add");
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        if self.jobs.send(EphemeralJob::Add { entry, done }).is_err() {
+        if self
+            .jobs
+            .send(EphemeralJob::Add {
+                entry,
+                assigned,
+                done,
+            })
+            .is_err()
+        {
             panic!(
                 "Ephemeral oplog actor for {:?} terminated unexpectedly",
                 self.owned_agent_id
@@ -1191,6 +1215,7 @@ impl Oplog for EphemeralOplog {
         let index = self
             .run_job(|done| EphemeralJob::Add {
                 entry: entry.clone(),
+                assigned: None,
                 done,
             })
             .await?;

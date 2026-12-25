@@ -325,6 +325,7 @@ impl EntityInvocationDurability {
         call_mode: EntityCallMode,
         operation: EntityInvocationDescriptor,
         plan: EntityInvocationPlanReference,
+        parent_position: Option<ResolvedEntityInvocationPosition>,
         input: TypedSchemaValue,
         env_overlay: EnvOverlay,
         invocation_id: InvocationIdSource,
@@ -409,6 +410,7 @@ impl EntityInvocationDurability {
             metadata,
             started_input,
             Some(span_started),
+            parent_position,
         )
         .await?)
     }
@@ -465,7 +467,14 @@ impl EntityInvocationDurability {
             // parent's live admission. Reconstruct and validate that child here as well.
         }
         let start_index = handle.start_index();
-        match load_recorded_request(store, get_ctx, start_index).await? {
+        match load_recorded_request(
+            store,
+            get_ctx,
+            start_index,
+            handle.recorded_request_ref()?.payload()?,
+        )
+        .await?
+        {
             HostRequest::EntityInvocation(request) => {
                 let owner = store
                     .with(|mut access| get_ctx(access.data_mut()).state.owned_agent_id.agent_id);
@@ -483,6 +492,7 @@ impl EntityInvocationDurability {
                         metadata,
                         request.input,
                         None,
+                        None,
                     )
                     .await?,
                 )))
@@ -491,12 +501,9 @@ impl EntityInvocationDurability {
                 // This shared claim path can repair a rejection, not only an accepted body.
                 // A rejection must complete with its recorded error, never an entity cancellation.
                 handle.accept_entity_execution_ownership();
-                let span_started = handle
-                    .recorded_span_started_access(store, get_ctx)
-                    .await?
-                    .ok_or_else(|| {
-                        WorkerExecutorError::runtime("tool rejection Start has no span metadata")
-                    })?;
+                let span_started = handle.recorded_span_started().ok_or_else(|| {
+                    WorkerExecutorError::runtime("tool rejection Start has no span metadata")
+                })?;
                 let mut historical_reconstruction = handle
                     .take_historical_reconstruction()
                     .expect("replayed tool rejection claim must own a reconstruction claim");
@@ -549,6 +556,7 @@ impl EntityInvocationDurability {
         metadata: EntityInvocationRequest,
         input: TypedSchemaValue,
         span_started: Option<SpanStarted>,
+        parent_position: Option<ResolvedEntityInvocationPosition>,
     ) -> Result<Self, WorkerExecutorError>
     where
         T: 'static,
@@ -607,6 +615,7 @@ impl EntityInvocationDurability {
             handle.start_index(),
             &metadata.entity,
             metadata.plan,
+            parent_position,
         )
         .await?;
         let historical_reconstruction = if handle.is_live() {
@@ -633,12 +642,9 @@ impl EntityInvocationDurability {
         };
         let span_started = match span_started {
             Some(span_started) => span_started,
-            None => handle
-                .recorded_span_started_access(store, get_ctx)
-                .await?
-                .ok_or_else(|| {
-                    WorkerExecutorError::runtime("entity invocation Start has no span metadata")
-                })?,
+            None => handle.recorded_span_started().ok_or_else(|| {
+                WorkerExecutorError::runtime("entity invocation Start has no span metadata")
+            })?,
         };
         handle.close_span_on_cancellation(span_started.span_id.clone());
         let scope = EntityInvocationScope::new(
@@ -1476,18 +1482,38 @@ async fn resolve_recorded_plan<T, D, Ctx>(
     current_start_index: OplogIndex,
     entity: &AgentEntity,
     reference: EntityInvocationPlanReference,
+    parent_position: Option<ResolvedEntityInvocationPosition>,
 ) -> Result<ResolvedEntityInvocationPosition, WorkerExecutorError>
 where
     T: 'static,
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
+    if let Some(mut parent) = parent_position {
+        if parent.root_start_index >= current_start_index
+            || parent.next_reference().as_ref() != Some(&reference)
+        {
+            return Err(WorkerExecutorError::runtime(
+                "invalid descendant entity invocation plan reference",
+            ));
+        }
+        parent.position += 1;
+        if &parent.layer().activation().entity() != entity {
+            return Err(WorkerExecutorError::runtime(
+                "entity invocation selector does not match its recorded plan position",
+            ));
+        }
+        return Ok(parent);
+    }
     let root_metadata = match &reference {
         EntityInvocationPlanReference::Root { .. } => None,
         EntityInvocationPlanReference::Descendant {
             root_start_index, ..
         } => {
-            let request = load_recorded_request(store, get_ctx, *root_start_index).await?;
+            let replay =
+                store.with(|mut access| get_ctx(access.data_mut()).state.replay_state.clone());
+            let payload = replay.entity_root_request(*root_start_index).await?;
+            let request = load_recorded_request(store, get_ctx, *root_start_index, payload).await?;
             let HostRequest::EntityInvocation(request) = request else {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
                     *root_start_index,
@@ -1573,6 +1599,7 @@ async fn load_recorded_request<T, D, Ctx>(
     store: &impl DurableAccess<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     start_index: OplogIndex,
+    request: golem_common::model::oplog::OplogPayload<HostRequest>,
 ) -> Result<HostRequest, WorkerExecutorError>
 where
     T: 'static,
@@ -1580,18 +1607,6 @@ where
     Ctx: WorkerCtx,
 {
     let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
-    let entry = oplog.read(start_index).await?;
-    let OplogEntry::Start {
-        request: Some(request),
-        ..
-    } = entry
-    else {
-        return Err(WorkerExecutorError::unexpected_oplog_entry(
-            start_index,
-            format!("{entry:?}"),
-            format!("entity invocation Start with request at {start_index}"),
-        ));
-    };
     oplog.download_payload(request).await.map_err(|error| {
         WorkerExecutorError::runtime(format!(
             "failed to load entity invocation request at {start_index}: {error}"

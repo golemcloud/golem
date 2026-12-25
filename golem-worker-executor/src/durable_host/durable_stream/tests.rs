@@ -391,13 +391,20 @@ impl Oplog for TestOplog {
         Ok(index)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let mut state = self.state.lock().unwrap();
         let index = state
             .entries
             .last_key_value()
             .map_or(OplogIndex::INITIAL, |(index, _)| index.next());
         state.entries.insert(index, entry);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(index);
+        }
         Box::pin(async move { Ok(index) })
     }
 

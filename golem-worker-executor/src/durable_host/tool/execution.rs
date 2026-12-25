@@ -369,7 +369,7 @@ where
 {
     use crate::durable_host::concurrent::DeferredCallReplayOutcome;
     use crate::services::oplog::OplogOps;
-    use golem_common::model::oplog::{HostResponseGolemToolAwaitInvokeResults, OplogEntry};
+    use golem_common::model::oplog::HostResponseGolemToolAwaitInvokeResults;
 
     let Some(observer) = observer else {
         let responses = await_tool_invoke_plans(accessor, plans).await?;
@@ -383,13 +383,7 @@ where
         }
         let start = call.start_index();
         let oplog = accessor.with(|mut access| access.get().state.oplog.clone());
-        let OplogEntry::Start {
-            request: Some(recorded),
-            ..
-        } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
-        else {
-            return Err(anyhow!("tool result await has no recorded request"));
-        };
+        let recorded = call.recorded_request_ref()?.payload()?;
         let recorded = oplog
             .download_payload(recorded)
             .await

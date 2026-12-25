@@ -17,7 +17,8 @@ use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::websocket_target;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, LeaveIncompleteOnDrop,
-    NotCancellable, access_invocation_id, authorize_live_permissions_at_serialized_access,
+    NotCancellable, RecordedRequest, access_invocation_id,
+    authorize_live_permissions_at_serialized_access,
 };
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::websocket::client::{
@@ -39,7 +40,7 @@ use golem_common::model::oplog::{
     HostRequestWebsocketReceive, HostRequestWebsocketReceiveWithTimeout, HostRequestWebsocketSend,
     HostResponseWebsocketCloseResponse, HostResponseWebsocketConnectResponse,
     HostResponseWebsocketReceiveResponse, HostResponseWebsocketReceiveWithTimeoutResponse,
-    HostResponseWebsocketSendResponse, OplogIndex,
+    HostResponseWebsocketSendResponse,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -104,10 +105,10 @@ struct WebSocketConnection {
 
 /// The connect request of a connection. A repaired connect holds the substitution metadata that
 /// its `Start` recorded. A replayed connect does not read its `Start` request; it keeps the
-/// `Start` index and loads the metadata only when it reconnects.
+/// request reference and loads the metadata only when it reconnects.
 struct ConnectRequest {
     request: HostRequestWebsocketConnect,
-    recorded_start: Option<OplogIndex>,
+    recorded_start: Option<RecordedRequest>,
 }
 
 enum WebSocketConnectionState {
@@ -228,7 +229,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                     ).await?;
                     let mut denied = live_denial.lock().unwrap().take();
                     if !call.is_live() {
-                        let start_index = call.start_index();
+                        let start = call.recorded_request_ref()?;
                         match call.replay_access_deferred(accessor, accessor.getter()).await? {
                             DeferredCallReplayOutcome::Replayed(response, delivery) => {
                                 let response: HostResponseWebsocketConnectResponse = response;
@@ -237,7 +238,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                                 }).map_err(serializable_error_to_error);
                                 let request = ConnectRequest {
                                     request,
-                                    recorded_start: Some(start_index),
+                                    recorded_start: Some(start),
                                 };
                                 return Ok((result, request, delivery));
                             }
@@ -987,7 +988,7 @@ async fn ensure_websocket_connection_live_access<U: Send + 'static, Ctx: WorkerC
 
     let (info, recorded_start) = {
         let request = connection.0.request.lock().unwrap();
-        (request.request.clone(), request.recorded_start)
+        (request.request.clone(), request.recorded_start.clone())
     };
     if info.reconstruction_policy == SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
     {
@@ -999,11 +1000,11 @@ async fn ensure_websocket_connection_live_access<U: Send + 'static, Ctx: WorkerC
         return Ok(Err(Error::SessionLost));
     }
 
-    if let Some(start_index) = recorded_start {
+    if let Some(start) = recorded_start {
         let recorded = DurableCallSession::<
             host_functions::WebsocketClientConnect,
             NotCancellable,
-        >::recorded_request_at_access(start_index, accessor, accessor.getter())
+        >::recorded_request_at_access(start, accessor, accessor.getter())
         .await?;
         let mut request = connection.0.request.lock().unwrap();
         request.request.substitutions = recorded.substitutions;

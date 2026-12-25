@@ -657,8 +657,12 @@ impl Oplog for MultiLayerOplog {
         tasks_result.and(result).and(primary_result)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
-        self.primary.enqueue_add(entry)
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
+        self.primary.enqueue_add_with_assignment(entry, assigned)
     }
 
     async fn add_atomic_batch(

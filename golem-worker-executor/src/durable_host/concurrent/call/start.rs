@@ -536,6 +536,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let start_idx = prepared.oplog.current_oplog_index().await;
                 Ok(ExecutedAccessStart {
                     start_idx,
+                    start: None,
                     state: SessionState::executing(CallRecording::Unrecorded, live_call_permit),
                     replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
@@ -702,9 +703,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     }
                     .await;
                     let result =
-                        result.map(|(start_idx, request_upload)| AcceptedAccessStart::<P> {
+                        result.map(|(start, request_upload)| AcceptedAccessStart::<P> {
                             call: Some(DroppedCall {
-                                start_idx,
+                                start_idx: start.index,
+                                start_span_id: start.span().map(|span| span.span_id.clone()),
                                 function_type: initiation_type,
                                 request_upload: request_upload.clone(),
                                 cancellation_recorder: None,
@@ -715,12 +717,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 span_observer: None,
                                 trap_context: DurableCallTrapContext {
                                     retry_from: initiation_scope
-                                        .finish(start_idx)
+                                        .finish(start.index)
                                         .trap_retry_point(),
                                 },
                                 live_call_permit: initiation_permit,
                             }),
-                            result: Some((start_idx, request_upload)),
+                            result: Some((start, request_upload)),
                             marker,
                             sink,
                             cleanup_sink,
@@ -750,9 +752,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 if let Some(cleanup) = &mut cleanup {
                     cleanup.disarm();
                 }
-                let (start_idx, state) = accepted?.into_executing(live_call_permit);
+                let (start, state) = accepted?.into_executing(live_call_permit);
+                let start_idx = start.index;
                 Ok(ExecutedAccessStart {
                     start_idx,
+                    start: Some(start),
                     state,
                     replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
@@ -766,10 +770,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 })
             }
         } else {
-            let replay = replay.expect("a replaying accessor start must claim a recorded Start");
+            let (replay, start) =
+                replay.expect("a replaying accessor start must claim a recorded Start");
             let start_idx = replay.start_idx();
             Ok(ExecutedAccessStart {
                 start_idx,
+                start: Some(start),
                 state: SessionState::replaying(replay),
                 replay_drop: prepared.claim_options.replay_drop,
                 requires_agent_authority: prepared.requires_agent_authority,
@@ -795,6 +801,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
         let mut session = DurableCallSession {
             start_idx: executed.start_idx,
+            start: executed.start,
             state: executed.state,
             cancellation_span_id: None,
             span_observer: None,
@@ -1053,15 +1060,15 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         let snapshotting = self.retry.durable_execution_state().snapshotting_mode;
         // The parent is captured explicitly at initiation, never from temporally-open siblings.
         let parent_start_index = self.execution_scope.parent_start_index;
-        let (start_idx, recording) = if snapshotting {
+        let (start_idx, start, recording) = if snapshotting {
             // Snapshotting persists no durable call records, but the request builder still runs so
             // callers can derive the same in-memory identity shape as a persisted call.
             let oplog = ctx.state.oplog.clone();
             let start_idx = oplog.current_oplog_index().await;
             let _ = build_request(start_idx)?;
-            (start_idx, CallRecording::Unrecorded)
+            (start_idx, None, CallRecording::Unrecorded)
         } else {
-            let (idx, request_upload) = append_start(
+            let (start, request_upload) = append_start(
                 &ctx.state.oplog,
                 StartHeader {
                     parent_start_index,
@@ -1081,13 +1088,18 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                     .await?;
             }
-            (idx, CallRecording::Recorded { request_upload })
+            (
+                start.index,
+                Some(start),
+                CallRecording::Recorded { request_upload },
+            )
         };
         let permit = LiveCallPermit::new(ctx.state.live_host_call_counter());
         Ok(DurableCallSession::finish_access_start(
             ctx,
             ExecutedAccessStart {
                 start_idx,
+                start,
                 state: SessionState::executing(recording, permit),
                 replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
@@ -1143,13 +1155,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     fn finish_replay(
         self,
         ctx: &mut DurableWorkerCtx<Ctx>,
-        replay: ReplayCallHandle,
+        (replay, start): (ReplayCallHandle, RecordedRequest),
     ) -> DurableCallSession<Pair, P> {
         let start_idx = replay.start_idx();
         DurableCallSession::finish_access_start(
             ctx,
             ExecutedAccessStart {
                 start_idx,
+                start: Some(start),
                 state: SessionState::replaying(replay),
                 replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
@@ -1191,10 +1204,10 @@ pub(super) async fn append_start(
     > + Send
     + 'static,
     on_appended: impl FnOnce(OplogIndex, &OplogEntry) + Send + 'static,
-) -> Result<(OplogIndex, PendingUpload), WorkerExecutorError> {
+) -> Result<(RecordedRequest, PendingUpload), WorkerExecutorError> {
     let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None)));
     let span = built.clone();
-    oplog
+    let ordered = oplog
         .add_start_with_indexed_reserved_payload(
             move |start_index| {
                 let (request, span_started) =
@@ -1223,7 +1236,14 @@ pub(super) async fn append_start(
             },
         )
         .await
-        .map_err(start_write_error)
+        .map_err(start_write_error)?;
+    Ok((
+        RecordedRequest {
+            index: ordered.index,
+            entry: Arc::new(ordered.entry),
+        },
+        ordered.pending_upload,
+    ))
 }
 
 /// A durable call's `Start` that could not be written: a refusal keeps its type, so the call traps

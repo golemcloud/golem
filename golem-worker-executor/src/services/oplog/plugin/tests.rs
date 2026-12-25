@@ -711,7 +711,11 @@ impl Oplog for InMemoryOplog {
         .await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let gate = if matches!(entry, OplogEntry::OplogProcessorCheckpoint { .. }) {
             self.checkpoint_add_gate.lock().unwrap().take()
         } else {
@@ -722,6 +726,9 @@ impl Oplog for InMemoryOplog {
         *idx = idx.next();
         entries.push(entry);
         let result = *idx;
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(result);
+        }
         Box::pin(async move {
             if let Some((entered, release)) = gate {
                 entered.notify_one();

@@ -4109,6 +4109,38 @@ async fn a_failed_commit_report_keeps_the_explicit_commit_in_the_next_report(_tr
 }
 
 #[test]
+async fn assignment_survives_a_failed_threshold_commit_but_not_a_prior_fence(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = PrimaryOplogService::new(
+        storage.clone(),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog = create_append_reconciliation_oplog_with_epoch(
+        &service,
+        "threshold-assignment",
+        Some(ShardEpoch(5)),
+    )
+    .await;
+    let buffered = oplog.add(OplogEntry::suspend()).await.unwrap();
+    storage.inject_append_many_failure(InjectedAppendFailure::Fenced);
+
+    for expected in [Some(buffered.next()), None] {
+        let (assigned, index) = tokio::sync::oneshot::channel();
+        let result = oplog
+            .enqueue_add_with_assignment(OplogEntry::exited(), Some(assigned))
+            .await;
+        assert!(matches!(result, Err(OplogError::Fenced(_))));
+        assert_eq!(index.await.ok(), expected);
+    }
+}
+
+#[test]
 async fn report_only_returns_retained_threshold_commits_without_reading_storage(
     _tracing: &Tracing,
 ) {
