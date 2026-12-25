@@ -6958,6 +6958,15 @@ impl ResourceLimits for FixedInvocationLimitResourceLimits {
     }
 }
 
+/// Account limits for [`TestExecutorOverrides::resource_limits`] that bound only the HTTP and RPC
+/// calls of one invocation.
+pub fn fixed_invocation_limits(http_calls: u64, rpc_calls: u64) -> Arc<dyn ResourceLimits> {
+    Arc::new(FixedInvocationLimitResourceLimits {
+        per_invocation_http_call_limit: http_calls,
+        per_invocation_rpc_call_limit: rpc_calls,
+    })
+}
+
 /// Starts a worker executor that uses the production [`Context`] worker context,
 /// with specific per-invocation HTTP and RPC call limits enforced.
 ///

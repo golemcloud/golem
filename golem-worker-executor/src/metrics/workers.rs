@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_common::model::AgentStatus;
+use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_service_support::metrics::catalog;
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -60,6 +61,10 @@ lazy_static! {
         catalog::AGENT_SNAPSHOT_DECLINED_TOTAL.register();
     static ref RUNTIME_IMAGE_CAPTURE_TOTAL: CounterVec =
         catalog::RUNTIME_IMAGE_CAPTURE_TOTAL.register();
+    static ref RUNTIME_IMAGE_POSTPONED_TOTAL: CounterVec =
+        catalog::RUNTIME_IMAGE_POSTPONED_TOTAL.register();
+    static ref RUNTIME_IMAGE_PAUSE_SECONDS: Histogram =
+        catalog::RUNTIME_IMAGE_PAUSE_SECONDS.register();
     static ref RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL: Counter =
         catalog::RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL.register();
     static ref RUNTIME_IMAGE_RESTORE_TOTAL: CounterVec =
@@ -139,6 +144,23 @@ pub fn record_runtime_image_capture(outcome: &'static str) {
     RUNTIME_IMAGE_CAPTURE_TOTAL
         .with_label_values(&[outcome])
         .inc();
+}
+
+/// A runtime image that a waiting call of `function` postponed.
+pub fn record_runtime_image_postponed(function: &HostFunctionName) {
+    let function = match function {
+        // The guest chooses these names.
+        HostFunctionName::Custom(_) => "custom".to_string(),
+        function => function.to_string(),
+    };
+    RUNTIME_IMAGE_POSTPONED_TOTAL
+        .with_label_values(&[function.as_str()])
+        .inc();
+}
+
+/// The time that running invocations stood still for a runtime image.
+pub fn record_runtime_image_pause(duration: Duration) {
+    RUNTIME_IMAGE_PAUSE_SECONDS.observe(duration.as_secs_f64());
 }
 
 pub fn record_runtime_image_written_bytes(bytes: u64) {

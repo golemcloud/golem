@@ -63,6 +63,13 @@ pub(crate) fn takes_runtime_images<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) 
     })
 }
 
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// Whether the agent takes runtime images while its invocations run.
+    pub(crate) fn takes_images_in_flight(&self) -> bool {
+        self.runtime_images.is_some() && self.state.config.oplog.runtime_images_in_flight
+    }
+}
+
 /// What the images of the agent of `ctx` are bound to, inside the image.
 pub(crate) fn binding<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Option<ImageBinding> {
     let component = ctx.component_metadata()?;

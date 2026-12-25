@@ -657,7 +657,12 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         .collect::<Option<Vec<_>>>()
         .filter(|ids| ids.len() == guest.calls.len())
         .ok_or_else(|| Decline("a host call in flight has no durable identity".to_string()))?;
-    let trees = CallTrees::find(entries, &ids).map_err(Decline)?;
+    let trees = CallTrees::find(entries, &ids).map_err(|postponed| {
+        if let Some(function) = &postponed.by {
+            crate::metrics::workers::record_runtime_image_postponed(function);
+        }
+        Decline(postponed.reason)
+    })?;
     let mut tasks = Vec::with_capacity(guest.tasks.len());
     for (task, context) in guest.tasks.iter().zip(&locals.contexts) {
         let retry_scopes = match context {
@@ -762,13 +767,27 @@ struct CallTrees {
     entries: Vec<OplogIndex>,
 }
 
+/// Why the calls in flight cannot be in an image.
+#[derive(Debug)]
+struct Postponed {
+    /// The function of the call that cannot run again from an image.
+    by: Option<HostFunctionName>,
+    reason: String,
+}
+
+impl From<String> for Postponed {
+    fn from(reason: String) -> Self {
+        Self { by: None, reason }
+    }
+}
+
 impl CallTrees {
     /// Finds the calls `ids` in `entries`. Fails when one of them cannot run again from an image,
     /// or when another durable call is open.
     fn find(
         entries: &BTreeMap<OplogIndex, OplogEntry>,
         ids: &[DurableInvocationId],
-    ) -> Result<CallTrees, String> {
+    ) -> Result<CallTrees, Postponed> {
         let mut roots = vec![None; ids.len()];
         let mut members = BTreeSet::new();
         // The calls outside the trees that have no terminal yet.
@@ -790,12 +809,16 @@ impl CallTrees {
                                 .and_then(|id| ids.iter().position(|call| *call == id));
                             if let Some(position) = position {
                                 if !is_reissued(function_name) {
-                                    return Err(format!("a call of {function_name} is in flight"));
+                                    return Err(Postponed {
+                                        by: Some(function_name.clone()),
+                                        reason: format!("a call of {function_name} is in flight"),
+                                    });
                                 }
                                 if let Some(first) = roots[position].replace(*index) {
                                     return Err(format!(
                                         "the entries at {first} and {index} start the same call"
-                                    ));
+                                    )
+                                    .into());
                                 }
                             }
                             position.is_some()
@@ -807,7 +830,8 @@ impl CallTrees {
                     } else if observational_owner.is_some_and(|owner| members.contains(&owner)) {
                         return Err(format!(
                             "the call in flight at {index} belongs to a call of the guest"
-                        ));
+                        )
+                        .into());
                     } else {
                         others.insert(*index, function_name);
                     }
@@ -823,13 +847,16 @@ impl CallTrees {
             }
         }
         if let Some((index, function)) = others.first_key_value() {
-            return Err(format!("the call of {function} at {index} is in flight"));
+            return Err(Postponed {
+                by: Some((*function).clone()),
+                reason: format!("the call of {function} at {index} is in flight"),
+            });
         }
         let roots = roots
             .into_iter()
             .zip(ids)
             .map(|(root, id)| root.ok_or_else(|| format!("the call {id} has no Start")))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, String>>()?;
         Ok(CallTrees {
             roots,
             entries: found,

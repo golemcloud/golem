@@ -1,8 +1,13 @@
 //! Agents whose invocations keep state on the stack, on the heap and in the agent value while
 //! they wait, for the tests of runtime images that are taken while invocations run.
 
+use crate::snapshot_card_recovery::raw::{derive_scope_card, id};
 use futures_concurrency::prelude::*;
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::bindings::golem::agent::invocation_context::cancel_requested;
+use golem_rust::golem_schema::CardId;
+use golem_rust::{
+    PromiseId, agent_definition, agent_implementation, await_promise, create_promise,
+};
 use std::cell::{Cell, RefCell};
 use std::task::{Poll, Waker};
 
@@ -157,5 +162,146 @@ impl OverlappingWalkers for OverlappingWalkersImpl {
 
     fn log(&self) -> Vec<String> {
         self.log.borrow().clone()
+    }
+}
+
+/// A serial agent whose invocations wait for a promise, for another agent, and for a timer between
+/// other host calls.
+#[agent_definition(snapshotting = "enabled", snapshot_kind = "runtime-image")]
+pub trait SerialWaiter {
+    fn new(name: String) -> Self;
+    async fn create_gate(&mut self) -> PromiseId;
+    /// Fills a heap in `rounds` rounds, waits for `gate`, and sends a request.
+    async fn wait_for_gate(&mut self, gate: PromiseId, rounds: u64) -> String;
+    /// Fills a heap in `rounds` rounds, calls `walk` of the walkers `target` and waits for its
+    /// result in the call, then sends a request.
+    async fn call_walk(&mut self, target: String, rounds: u64, millis: u64, naps: u32) -> String;
+    /// As `call_walk`, but triggers `walk` and awaits its invocation.
+    async fn await_walk(&mut self, target: String, rounds: u64, millis: u64, naps: u32) -> String;
+    /// Fills a heap, derives a scope card, waits for a timer of `millis`, and derives another one.
+    /// Keeps the IDs of both cards. The methods below fill a heap too.
+    async fn derive_around_timer(&mut self, millis: u64) -> String;
+    /// Waits for the cancel request of the invocation, for a timer of `millis`, and for the cancel
+    /// request again.
+    async fn wait_for_cancel_around_timer(&mut self, millis: u64) -> String;
+    /// Waits for a timer of `millis`, and then for the cancel request of the invocation.
+    async fn wait_for_cancel_after_timer(&mut self, millis: u64) -> String;
+    /// Sends `before` requests, each with a call of the walkers `target`, then waits for a timer of
+    /// `millis` and sends `after` more.
+    async fn calls_around_timer(
+        &mut self,
+        target: String,
+        before: u32,
+        millis: u64,
+        after: u32,
+    ) -> String;
+    /// The results of the methods above so far.
+    fn finished(&self) -> Vec<String>;
+    /// The IDs of the scope cards that `derive_around_timer` derived.
+    fn derived_cards(&self) -> Vec<CardId>;
+}
+
+struct SerialWaiterImpl {
+    finished: Vec<String>,
+    derived_cards: Vec<CardId>,
+}
+
+impl SerialWaiterImpl {
+    fn finish(&mut self, result: String) -> String {
+        self.finished.push(result.clone());
+        result
+    }
+}
+
+#[agent_implementation]
+impl SerialWaiter for SerialWaiterImpl {
+    fn new(_name: String) -> Self {
+        Self {
+            finished: Vec::new(),
+            derived_cards: Vec::new(),
+        }
+    }
+
+    async fn create_gate(&mut self) -> PromiseId {
+        create_promise().await
+    }
+
+    async fn wait_for_gate(&mut self, gate: PromiseId, rounds: u64) -> String {
+        let heap = computed_heap(rounds);
+        let opened = String::from_utf8(await_promise(&gate).await).unwrap();
+        let answer = request("opened").await;
+        self.finish(format!("{:x} {opened} {answer}", checksum(&heap)))
+    }
+
+    async fn call_walk(&mut self, target: String, rounds: u64, millis: u64, naps: u32) -> String {
+        let heap = computed_heap(rounds);
+        let walkers = OverlappingWalkersClient::upsert(target).await;
+        let walk = walkers.walk("called".to_string(), 1, millis, naps).await;
+        let answer = request("returned").await;
+        self.finish(format!("{:x} {walk} {answer}", checksum(&heap)))
+    }
+
+    async fn await_walk(&mut self, target: String, rounds: u64, millis: u64, naps: u32) -> String {
+        let heap = computed_heap(rounds);
+        let walkers = OverlappingWalkersClient::upsert(target).await;
+        let invocation = walkers
+            .trigger_walk("called".to_string(), 1, millis, naps)
+            .await
+            .unwrap();
+        let walk = invocation.await_result().await.unwrap();
+        let answer = request("returned").await;
+        self.finish(format!("{:x} {walk} {answer}", checksum(&heap)))
+    }
+
+    async fn derive_around_timer(&mut self, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let before = id(&derive_scope_card().await).await;
+        nap(millis).await;
+        let after = id(&derive_scope_card().await).await;
+        self.derived_cards = vec![before, after];
+        self.finish(format!("{:x} derived", checksum(&heap)))
+    }
+
+    async fn wait_for_cancel_around_timer(&mut self, millis: u64) -> String {
+        let heap = computed_heap(1);
+        cancel_requested().await;
+        nap(millis).await;
+        cancel_requested().await;
+        self.finish(format!("{:x} cancelled around the timer", checksum(&heap)))
+    }
+
+    async fn wait_for_cancel_after_timer(&mut self, millis: u64) -> String {
+        let heap = computed_heap(1);
+        nap(millis).await;
+        cancel_requested().await;
+        self.finish(format!("{:x} cancelled after the timer", checksum(&heap)))
+    }
+
+    async fn calls_around_timer(
+        &mut self,
+        target: String,
+        before: u32,
+        millis: u64,
+        after: u32,
+    ) -> String {
+        let heap = computed_heap(1);
+        let walkers = OverlappingWalkersClient::upsert(target).await;
+        let mut answers = Vec::new();
+        for index in 0..before + after {
+            if index == before {
+                nap(millis).await;
+            }
+            assert!(walkers.log().await.is_empty());
+            answers.push(request(&format!("call-{index}")).await);
+        }
+        self.finish(format!("{:x} {}", checksum(&heap), answers.join(";")))
+    }
+
+    fn finished(&self) -> Vec<String> {
+        self.finished.clone()
+    }
+
+    fn derived_cards(&self) -> Vec<CardId> {
+        self.derived_cards.clone()
     }
 }

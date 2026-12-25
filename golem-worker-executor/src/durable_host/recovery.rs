@@ -203,7 +203,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// at its recorded `AgentInvocationStarted` and leaves its export running, and one run of
     /// the event loop drives every invocation in flight until one of them reaches its next
     /// phase, or the next recorded `AgentInvocationStarted` is at the cursor's head
-    /// ([`run_busy_period`]). The entries between belong to the work that consumes them.
+    /// ([`run_busy_period`]). The entries between belong to the work that consumes them. An
+    /// invocation of a serial agent that takes images while it runs replays in a busy period of
+    /// its own, so that the invocation loop continues it at the replay tail and takes them.
     pub(in crate::durable_host) async fn replay(
         store: &mut PrimaryRuntime<Ctx>,
         refresh_replay_target: bool,
@@ -341,6 +343,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             let at_head = replay_state
                                 .wait_for_agent_invocation_started_at_head()
                                 .await?;
+                            // The next invocation of a serial agent starts after the end of
+                            // the one in flight.
+                            if at_head && !overlapping {
+                                return std::future::pending().await;
+                            }
                             if at_head && let Some(runtime) = gate {
                                 runtime.next_guest_block().await;
                             }
@@ -484,9 +491,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         let stream_session = replay.uses_streams.then_some(replay.idempotency_key);
                         // The read of the start can consume a `SuccessfulUpdate` that changes
                         // the mode, so the invocation runs in the mode after its start.
-                        let overlapping = replay_state.invocation_overlap().await
-                            == InvocationOverlap::Overlapping;
-                        if overlapping && lowered.runs_in_busy_period(stream_session.as_ref()) {
+                        let overlap = replay_state.invocation_overlap().await;
+                        let in_busy_period = overlap == InvocationOverlap::Overlapping
+                            || store.with_data(|ctx| ctx.durable_ctx().takes_images_in_flight());
+                        if in_busy_period
+                            && lowered.runs_in_busy_period(stream_session.as_ref(), overlap)
+                        {
                             let stepped = match store {
                                 PrimaryRuntime::Wasm { instance, store } => {
                                     InFlightInvocation::start_replayed(
@@ -494,6 +504,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                         &mut store.as_context_mut(),
                                         instance,
                                         replay.uses_streams,
+                                        overlap,
                                     )
                                     .instrument(span)
                                     .await

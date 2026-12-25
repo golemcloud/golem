@@ -3,9 +3,9 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::durability::DurabilityHost;
 use crate::worker::MethodFailureSettlementError;
 use crate::worker::invocation::{
-    GuestCallSettlementError, InFlightInvocation, OverlappingStart, ReturnRecorded, ReturnRecorder,
+    BusyPeriodStart, GuestCallSettlementError, InFlightInvocation, ReturnRecorded, ReturnRecorder,
     Stepped, Waited, is_fenced_or_recovery_failure, record_invocation_outcome,
-    record_result_at_return, start_overlapping_invocation,
+    record_result_at_return, start_in_busy_period,
 };
 use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
 use std::future::Future;
@@ -111,9 +111,25 @@ pub(super) enum InvocationFailure {
 pub enum StartIn {
     /// The serial path: the loop runs the invocation to its end before it selects other work.
     Serial,
-    /// The busy period of an agent that is not serial. `others_in_flight` says whether other
-    /// invocations of the busy period are in flight.
-    BusyPeriod { others_in_flight: bool },
+    /// The busy period of the agent. `others_in_flight` says whether other invocations of the busy
+    /// period are in flight, `overlap` whether the agent type is serial.
+    BusyPeriod {
+        others_in_flight: bool,
+        overlap: InvocationOverlap,
+    },
+}
+
+impl StartIn {
+    /// Whether other invocations are in flight in the busy period.
+    pub fn others_in_flight(&self) -> bool {
+        matches!(
+            self,
+            Self::BusyPeriod {
+                others_in_flight: true,
+                ..
+            }
+        )
+    }
 }
 
 /// What the start of an agent invocation led to.
@@ -423,12 +439,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 | AgentInvocation::AgentMethod { .. }
                 | AgentInvocation::ExternalTool { .. }
         );
-        if runs_alone
-            && start_in
-                == (StartIn::BusyPeriod {
-                    others_in_flight: true,
-                })
-        {
+        if runs_alone && start_in.others_in_flight() {
             return AgentStart::WaitsForIdle;
         }
         let admission =
@@ -1028,31 +1039,32 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await
             .map(|result| result.map_or(Invoked::Declined, Invoked::Ended))
             .map_err(InvocationFailure::Execution),
-            (Ok(lowered), StartIn::BusyPeriod { .. }) => {
+            (Ok(lowered), StartIn::BusyPeriod { overlap, .. }) => {
                 let started = match self.store.wasm_mut() {
                     Ok((instance, store)) => {
-                        start_overlapping_invocation(
+                        start_in_busy_period(
                             lowered,
                             store,
                             instance,
                             invocation,
                             stream_session,
                             recorder,
+                            overlap,
                         )
                         .await
                     }
                     Err(error) => Err(error),
                 };
                 match started {
-                    Ok(OverlappingStart::InFlight(in_flight)) => {
+                    Ok(BusyPeriodStart::InFlight(in_flight)) => {
                         return Ok(Invoked::InFlight {
                             in_flight,
                             span_ids,
                         });
                     }
-                    Ok(OverlappingStart::Declined) => Ok(Invoked::Declined),
-                    Ok(OverlappingStart::Ended(Ok(result))) => Ok(Invoked::Ended(result)),
-                    Ok(OverlappingStart::Ended(Err(error))) | Err(error) => {
+                    Ok(BusyPeriodStart::Declined) => Ok(Invoked::Declined),
+                    Ok(BusyPeriodStart::Ended(Ok(result))) => Ok(Invoked::Ended(result)),
+                    Ok(BusyPeriodStart::Ended(Err(error))) | Err(error) => {
                         Err(InvocationFailure::Execution(error))
                     }
                 }

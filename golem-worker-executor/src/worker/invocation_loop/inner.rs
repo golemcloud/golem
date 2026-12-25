@@ -626,13 +626,15 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             pickup_span.record("idempotency_key", tracing::field::display(idempotency_key));
         }
 
-        let start_in = self.busy.start_in(&self.admission_policy);
+        let images_in_flight = self
+            .store
+            .lock()
+            .await
+            .with_data(|ctx| ctx.durable_ctx().takes_images_in_flight());
+        let start_in = self.busy.start_in(&self.admission_policy, images_in_flight);
         // With other invocations in flight, the start waits until the guest blocks, before its
         // `AgentInvocationStarted` is recorded; replay starts it at the same point.
-        if start_in
-            == (StartIn::BusyPeriod {
-                others_in_flight: true,
-            })
+        if start_in.others_in_flight()
             && let Some(outcome) = self.run_until_guest_blocks().await
         {
             return outcome;

@@ -115,13 +115,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let SnapshotPolicy::Periodic { period } = self.parent.snapshot_policy() else {
             return PeriodicSnapshotAction::NotNeeded;
         };
-        let enabled = self.parent.filesystem_snapshots_enabled();
-        let holding_state = self.parent.read_exclusions(|exclusions| {
-            crate::worker::snapshot_selection::periodic_snapshot_holding_state(
-                status, exclusions, enabled,
-            )
-        });
-        if !state_changed_since_snapshot(self.last_state_change, holding_state) {
+        if !state_changed_since_snapshot(self.last_state_change, self.holding_snapshot(status)) {
             return PeriodicSnapshotAction::NotNeeded;
         }
 
@@ -130,6 +124,16 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             *period,
             Timestamp::now_utc(),
         )
+    }
+
+    /// The index of the periodic snapshot record that the next start of the agent would select.
+    pub(super) fn holding_snapshot(&self, status: &AgentStatusRecord) -> Option<OplogIndex> {
+        let enabled = self.parent.filesystem_snapshots_enabled();
+        self.parent.read_exclusions(|exclusions| {
+            crate::worker::snapshot_selection::periodic_snapshot_holding_state(
+                status, exclusions, enabled,
+            )
+        })
     }
 
     /// The time that the period of the next periodic snapshot starts at.
@@ -545,10 +549,15 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             Err(error) => return (self.invocation_failure_recovery(&error), None),
         };
         if let Some(blocker) = blocker {
-            debug!("Postponing the runtime image: {blocker}");
-            return (CommandOutcome::Continue, None);
+            let decline = crate::durable_host::runtime_image::codec::Decline(blocker.to_string());
+            return (declined_runtime_image(&decline), None);
         }
-        self.take_periodic_snapshot(true).await
+        let started = std::time::Instant::now();
+        let taken = self.take_periodic_snapshot(true).await;
+        if taken.1.is_some() {
+            crate::metrics::workers::record_runtime_image_pause(started.elapsed());
+        }
+        taken
     }
 
     /// Takes the periodic snapshot and gives the index of its record, if it was written.

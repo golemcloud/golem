@@ -57,6 +57,7 @@ use golem_component_host::agent::decode_agent_error_rejecting_quota_with;
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{decode_value_with, encode_value_with, encode_value_with_streams};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
+use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use tracing::{Instrument, Level, debug, span};
@@ -618,9 +619,9 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
     result
 }
 
-/// How the start of a live invocation of an agent that is not serial ended
-/// ([`start_overlapping_invocation`]).
-pub enum OverlappingStart {
+/// How the start of a live invocation in the busy period of the agent ended
+/// ([`start_in_busy_period`]).
+pub enum BusyPeriodStart {
     /// Admission declined to start the invocation.
     Declined,
     /// The export of the invocation runs as a task of the Store, in the busy period of the agent.
@@ -630,26 +631,28 @@ pub enum OverlappingStart {
     Ended(Result<InvokeResult, WorkerExecutorError>),
 }
 
-/// Admits a pending invocation of an agent that is not serial, and starts it in the busy period
-/// of the agent: the constructor and an agent method, with or without streams, leave their
-/// export running as a task of the Store, and an external-tool invocation leaves the task that
-/// runs its tool's body there; the invocation loop drives them to their end with the other
-/// invocations of the busy period ([`run_busy_period`]). Any other invocation runs to its end
-/// alone; the loop starts it only when no other invocation is in flight.
-pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
+/// Admits a pending invocation, and starts it in the busy period of the agent: the constructor
+/// and an agent method leave their export running as a task of the Store, and an external-tool
+/// invocation leaves the task that runs its tool's body there; the invocation loop drives them to
+/// their end with the other invocations of the busy period ([`run_busy_period`]). Any other
+/// invocation ([`LoweredInvocation::runs_in_busy_period`]) runs to its end alone; the loop starts
+/// it only when no other invocation is in flight. `overlap` says whether the invocations of the
+/// agent may overlap.
+pub async fn start_in_busy_period<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     store: &mut impl AsContextMut<Data = Ctx>,
     instance: &wasmtime::component::Instance,
     invocation: crate::worker::HydratedInvocation,
     stream_session: Option<&InvocationId>,
     recorder: &mut dyn ReturnRecorder<Ctx>,
-) -> Result<OverlappingStart, WorkerExecutorError> {
+    overlap: InvocationOverlap,
+) -> Result<BusyPeriodStart, WorkerExecutorError> {
     let mut store = store.as_context_mut();
     let Some(lowered) = start_live_invocation(lowered, store.data_mut(), invocation).await? else {
-        return Ok(OverlappingStart::Declined);
+        return Ok(BusyPeriodStart::Declined);
     };
-    if !lowered.runs_in_busy_period(stream_session) {
-        return Ok(OverlappingStart::Ended(
+    if !lowered.runs_in_busy_period(stream_session, overlap) {
+        return Ok(BusyPeriodStart::Ended(
             invoke_observed_and_traced(
                 lowered,
                 &mut store,
@@ -665,15 +668,15 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
             lowered,
             &mut store,
             instance,
-            InvocationOverlap::Overlapping,
+            overlap,
             stream_session.is_some(),
         )
         .await
         {
-            Started::InFlight(in_flight) => OverlappingStart::InFlight(in_flight),
+            Started::InFlight(in_flight) => BusyPeriodStart::InFlight(in_flight),
             Started::Ended(result) => {
                 record_invocation_outcome(true, &result);
-                OverlappingStart::Ended(result)
+                BusyPeriodStart::Ended(result)
             }
         },
     )
@@ -1325,6 +1328,26 @@ pub enum Waited {
     Idle,
 }
 
+/// What a run of the event loop for one invocation of a serial agent stopped at
+/// ([`InFlightInvocation::wait_alone`]).
+enum WaitedAlone<W> {
+    /// What the invocation waited for completed.
+    Waited(Waited),
+    /// The wake of the run completed first.
+    Woken(W),
+}
+
+impl<W> WaitedAlone<W> {
+    /// Waits for the first of `waited` and `wake`; `waited` goes first when both completed.
+    async fn first(waited: impl Future<Output = Waited>, wake: impl Future<Output = W>) -> Self {
+        tokio::select! {
+            biased;
+            waited = waited => Self::Waited(waited),
+            woken = wake => Self::Woken(woken),
+        }
+    }
+}
+
 /// How an invocation in flight continued after a step ([`InFlightInvocation::step`]).
 pub enum Stepped {
     /// It waits for its next phase.
@@ -1387,25 +1410,18 @@ impl InFlightInvocation {
         }
     }
 
-    /// Starts a replayed invocation of an agent that is not serial in the busy period of the
-    /// agent: an invocation that records its result at the export's return, or a method that
-    /// uses streams (`uses_streams`). Its export runs as a task of the Store, and replay drives
-    /// it to its end with the other invocations of the busy period ([`run_busy_period`]).
+    /// Starts a replayed invocation in the busy period of the agent
+    /// ([`LoweredInvocation::runs_in_busy_period`]): its export runs as a task of the Store, and
+    /// replay drives it to its end with the other invocations of the busy period
+    /// ([`run_busy_period`]).
     pub async fn start_replayed<Ctx: WorkerCtx>(
         lowered: LoweredInvocation,
         store: &mut StoreContextMut<'_, Ctx>,
         instance: &wasmtime::component::Instance,
         uses_streams: bool,
+        overlap: InvocationOverlap,
     ) -> Stepped {
-        match Self::start(
-            lowered,
-            store,
-            instance,
-            InvocationOverlap::Overlapping,
-            uses_streams,
-        )
-        .await
-        {
+        match Self::start(lowered, store, instance, overlap, uses_streams).await {
             Started::InFlight(in_flight) => Stepped::Waiting(in_flight),
             Started::Ended(result) => Stepped::Ended(result),
         }
@@ -1420,7 +1436,13 @@ impl InFlightInvocation {
         recorder: &mut dyn ReturnRecorder<Ctx>,
     ) -> Result<InvokeResult, WorkerExecutorError> {
         loop {
-            let waited = self.wait_alone(store).await;
+            let waited = self
+                .wait_alone(store, std::future::pending::<Infallible>())
+                .await
+                .map(|stop| match stop {
+                    WaitedAlone::Waited(waited) => waited,
+                    WaitedAlone::Woken(never) => match never {},
+                });
             match self.step(store, waited, recorder).await {
                 Stepped::Waiting(next) => self = next,
                 Stepped::Ended(result) => return result,
@@ -1428,45 +1450,52 @@ impl InFlightInvocation {
         }
     }
 
-    /// Runs the Store's event loop until what the invocation waits for completes.
-    async fn wait_alone<Ctx: WorkerCtx>(
+    /// Runs the Store's event loop until what the invocation waits for completes, or until `wake`
+    /// completes.
+    async fn wait_alone<Ctx: WorkerCtx, W>(
         &mut self,
         store: &mut StoreContextMut<'_, Ctx>,
-    ) -> Result<Waited, GuestCallSettlementError> {
+        wake: impl Future<Output = W> + Send,
+    ) -> Result<WaitedAlone<W>, GuestCallSettlementError> {
         store
             .data_mut()
             .durable_ctx_mut()
             .focus_invocation(self.0.call.key);
         if self.can_settle_before_stop(store).await? {
-            return Ok(Waited::DrainedBeforeStop);
+            return Ok(WaitedAlone::Waited(Waited::DrainedBeforeStop));
         }
         match &mut self.0.phase {
-            InFlightPhase::Running(export) => run_until_export_returns(store, &mut export.returned)
+            InFlightPhase::Running(export) => {
+                let returned = &mut export.returned;
+                run_guest_call_until_return(store, async move |_accessor| {
+                    let waited =
+                        async { Waited::Returned(ReturnedExport::received(returned.await)) };
+                    WaitedAlone::first(waited, wake).await
+                })
                 .await
-                .map(Waited::Returned),
+            }
             InFlightPhase::ReadingTerminal { read, .. } => {
                 // A replayed call that the guest dropped resolves through its claim or a
                 // `ReplayCancelWaiter`, never through the dropped-call queue, so no drain has to
                 // record an entry before the recorded terminal is read.
-                run_guest_call_until_return(store, async |_accessor| read.as_mut().await)
-                    .await
-                    .map(Waited::TerminalRead)
+                run_guest_call_until_return(store, async move |_accessor| {
+                    WaitedAlone::first(read.as_mut().map(Waited::TerminalRead), wake).await
+                })
+                .await
             }
-            InFlightPhase::Draining { .. } => {
-                run_until_settled(store).await.map(|()| Waited::Drained)
-            }
+            InFlightPhase::Draining { .. } => run_until_settled(store, wake).await,
             InFlightPhase::Walking { walk, .. } => {
-                run_event_loop_until(store, async |_accessor| walk.as_mut().await, false)
-                    .await
-                    .map(Waited::Walked)
-            }
-            InFlightPhase::Materializing { .. } => {
-                unreachable!(
-                    "only a method whose declared result holds a stream materializes, in a busy period"
+                run_event_loop_until(
+                    store,
+                    async move |_accessor| {
+                        WaitedAlone::first(walk.as_mut().map(Waited::Walked), wake).await
+                    },
+                    false,
                 )
+                .await
             }
-            InFlightPhase::AwaitingIdle { .. } => {
-                run_until_idle(store).await.map(|()| Waited::Idle)
+            InFlightPhase::Materializing { .. } | InFlightPhase::AwaitingIdle { .. } => {
+                unreachable!("only an invocation of an agent that is not serial has this phase")
             }
         }
     }
@@ -2174,12 +2203,21 @@ pub enum BusyStop<W> {
 /// the run returns.
 ///
 /// The run detects no deadlock: an export that waits on in-guest state may be woken by an
-/// invocation that starts later.
+/// invocation that starts later. That cannot happen on a serial agent, so its only invocation
+/// waits as it does outside a busy period ([`InFlightInvocation::wait_alone`]).
 pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     store: &mut StoreContextMut<'_, Ctx>,
     invocations: &mut [&mut InFlightInvocation],
     wake: impl Future<Output = W> + Send,
 ) -> Result<BusyStop<W>, GuestCallSettlementError> {
+    if let [invocation] = invocations
+        && invocation.0.overlap == InvocationOverlap::Serial
+    {
+        return Ok(match invocation.wait_alone(store, wake).await? {
+            WaitedAlone::Waited(waited) => BusyStop::Waited(0, waited),
+            WaitedAlone::Woken(woken) => BusyStop::Woken(woken),
+        });
+    }
     for (index, invocation) in invocations.iter().enumerate() {
         if invocation.can_settle_before_stop(store).await? {
             return Ok(BusyStop::Waited(index, Waited::DrainedBeforeStop));
@@ -3323,16 +3361,20 @@ async fn run_guest_call_until_return<Ctx: WorkerCtx, R>(
 /// ([`run_until_idle`]). A guest task that waits only on in-guest state, such as a waiter that
 /// nothing wakes, keeps its task group, so its invocation settles at idle. A Store without a
 /// runtime observer drains every guest task instead.
-async fn run_until_settled<Ctx: WorkerCtx>(
+///
+/// The run also stops when `wake` completes, but not in a Store without a runtime observer.
+async fn run_until_settled<Ctx: WorkerCtx, W>(
     store: &mut StoreContextMut<'_, Ctx>,
-) -> Result<(), GuestCallSettlementError> {
+    wake: impl Future<Output = W> + Send,
+) -> Result<WaitedAlone<W>, GuestCallSettlementError> {
     let Some(runtime) = store.data().durable_ctx().runtime_suspension.clone() else {
         return run_guest_call_settled_at(
             store,
             async |_accessor| (),
             SettlementDeadline::AfterResult,
         )
-        .await;
+        .await
+        .map(|()| WaitedAlone::Waited(Waited::Drained));
     };
     let tracker = store.data().durable_ctx().tail_work_tracker();
     let own = tracker.clone();
@@ -3343,7 +3385,7 @@ async fn run_until_settled<Ctx: WorkerCtx>(
         store,
         async move |_accessor: &Accessor<Ctx>| {
             finalization.begin();
-            runtime
+            let drained = runtime
                 .idle_or(
                     move || tracker.counts().total() == 0,
                     move || {
@@ -3351,7 +3393,8 @@ async fn run_until_settled<Ctx: WorkerCtx>(
                             && own.counts().invocation() == 0
                     },
                 )
-                .await
+                .map(|()| Waited::Drained);
+            WaitedAlone::first(drained, wake).await
         },
         false,
     )
@@ -3719,19 +3762,6 @@ impl InFlightExport {
             ),
         }
     }
-}
-
-/// Runs the Store's event loop until the export whose result arrives on `returned` returns. The
-/// run's root only waits for the result; the export's task, and every other task of the Store,
-/// progresses meanwhile and stays in the Store when the run returns.
-async fn run_until_export_returns<Ctx: WorkerCtx>(
-    store: &mut StoreContextMut<'_, Ctx>,
-    returned: &mut ExportReturn,
-) -> Result<ReturnedExport, GuestCallSettlementError> {
-    run_guest_call_until_return(store, async |_accessor: &Accessor<Ctx>| {
-        ReturnedExport::received(returned.await)
-    })
-    .await
 }
 
 /// Records `result` at the export's return, and gives back the recorded result with the
@@ -4799,14 +4829,20 @@ pub struct LoweredInvocation {
 }
 
 impl LoweredInvocation {
-    /// Whether the invocation of an agent that is not serial runs in the busy period of the
-    /// agent, as an export that is a task of the Store: an invocation that records its result at
-    /// the export's return, an agent method in the durable streaming session `stream_session`,
-    /// or an external-tool invocation. Any other invocation runs alone.
-    pub fn runs_in_busy_period(&self, stream_session: Option<&InvocationId>) -> bool {
+    /// Whether the invocation runs in the busy period of the agent, as an export that is a task
+    /// of the Store: an invocation that records its result at the export's return, and on an
+    /// agent that is not serial also an agent method in the durable streaming session
+    /// `stream_session`, or an external-tool invocation. Any other invocation runs alone.
+    pub fn runs_in_busy_period(
+        &self,
+        stream_session: Option<&InvocationId>,
+        overlap: InvocationOverlap,
+    ) -> bool {
         self.records_result_at_return()
-            || matches!(&self.call, LoweredCall::ExternalTool { .. })
-            || (stream_session.is_some() && matches!(&self.call, LoweredCall::Invoke { .. }))
+            || (overlap == InvocationOverlap::Overlapping
+                && (matches!(&self.call, LoweredCall::ExternalTool { .. })
+                    || (stream_session.is_some()
+                        && matches!(&self.call, LoweredCall::Invoke { .. }))))
     }
 
     /// Whether the invocation records its result at the export's return, before its background
@@ -6789,7 +6825,7 @@ mod tests {
             },
         };
         assert!(!lowered.records_result_at_return());
-        assert!(lowered.runs_in_busy_period(None));
+        assert!(lowered.runs_in_busy_period(None, InvocationOverlap::Overlapping));
     }
 
     #[test]

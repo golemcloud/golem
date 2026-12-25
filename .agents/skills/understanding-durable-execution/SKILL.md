@@ -463,7 +463,7 @@ Rules that follow from it:
 | Attribution | `durable_host/attribution.rs` | `InvocationKey`, the task-group hook, Golem's scoped value, arming of export calls |
 | Per-invocation state | `durable_host/execution_state.rs` | `Invocations` entries keyed by `InvocationKey`, `InvocationAuthority`, the loop-key fallback |
 | Tail work | `durable_host/tail_work.rs` | Keeps store tasks running until no durable work is active before the invocation settles: before `AgentInvocationSettled` after a result recorded at the return, before `AgentInvocationFinished` on the settled path |
-| Settlement | `worker/invocation.rs` | `InFlightInvocation` (`step`, `continue_at_return`), `ReturnRecorder`, `run_until_settled`, `run_until_idle`, `run_busy_period`: the result at the export's return, the unbounded drain until the invocation's own work ended or the agent is idle (D8), `AgentInvocationSettled`, then the serial gate until idle on a serial agent; on an agent that is not serial, the busy period drives every invocation in flight in one event-loop run |
+| Settlement | `worker/invocation.rs` | `InFlightInvocation` (`step`, `continue_at_return`), `ReturnRecorder`, `run_until_settled`, `run_until_idle`, `run_busy_period`: the result at the export's return, the unbounded drain until the invocation's own work ended or the agent is idle (D8), `AgentInvocationSettled`, then the serial gate until idle on a serial agent; on an agent that is not serial, the busy period drives every invocation in flight in one event-loop run; a serial agent that takes images in flight runs each invocation in a busy period of its own, with the serial waits (`wait_alone`) |
 | RPC | `durable_host/rpc/mod.rs` | Key derivation, first dispatch vs `MayExist`, replay claims, ephemeral target identity |
 | Worker | `worker/{mod.rs,invocation_loop.rs,lifecycle.rs,instance/mod.rs,status.rs}` | Queue persistence, dedupe, interrupt/resume/update decisions, eviction, retry decisions |
 | Owner wallet | `worker/owner_wallet.rs`, `worker/instance/mod.rs` | Generation-bound live wallet, recorded replay baseline and shared cursor installation |
@@ -3467,7 +3467,7 @@ The call is split in two. `InFlightInvocation::start` prepares the call (`Invoca
 the primary body, the invocation deadline, read-only strictness, the operator flag, the caller)
 and spawns the export as a task of the Store (`spawn_export`), which runs only when the event loop
 runs. `InFlightInvocation::continue_at_return` runs the event loop until the guest calls
-`task.return` (`run_until_export_returns`); the export's task and its work stay in the Store, so
+`task.return` (`wait_alone`); the export's task and its work stay in the Store, so
 the drain, a later event-loop run, continues them, and `InvocationCall::end` removes what the
 start installed. A busy period of the agent is a series of such runs, with
 the result recording, the `Settled` commit and admission done between them. A new invocation
@@ -3912,8 +3912,8 @@ state in the payload with its size, a `base` (`Full`, or `Link` to an earlier im
 (component revision, Wasm hash, image format version), the BLAKE3 `digest` of the bytes and the
 `open_entries`: the indexes of the earlier entries that were still open, split into the
 `AgentInvocationStarted` entries of running invocations and the entries of calls in flight. They are
-in the record so that a start knows what to replay before it reads the image. Only idle agents are
-imaged, so both lists are empty. The payload holds a list of Stores (`codec::StoreImage`) with
+in the record so that a start knows what to replay before it reads the image. Both lists are empty
+in an image of an idle agent; "Images of invocations in flight" below describes the others. The payload holds a list of Stores (`codec::StoreImage`) with
 exactly one, the agent's own. The public oplog shows an image without its bytes. An agent type declares the kind of its periodic
 snapshots in `enabled-snapshotting.kind`. Every SDK writes a concrete kind: a declared one, or
 `Application` when the user wrote custom save and load hooks and `RuntimeImage` otherwise. `None`
@@ -3991,6 +3991,31 @@ failed load: the start rejects the record (`PeriodicSnapshotRejections`) and fal
 instance, to the previous usable record, the authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
 records, because it hands the record to the target's load hook. Both kinds are hints; a cut that
 keeps a link without its base is valid, and the image then counts as a miss.
+
+#### Images of invocations in flight
+
+With `oplog.runtime_images_in_flight` (off by default), the loop also takes images while
+invocations run (`invocation_loop/busy_period.rs`, `runtime_image/suspended.rs`). An image is due
+when the snapshot policy says so, and when the agent is ready to suspend
+(`RuntimeStore::before_suspension` holds that suspension until the loop took the image). It is due
+only when the oplog has work after the record that the next start would select, so an agent that
+only waits writes one image over many suspensions. The loop runs the Store until the guest blocks,
+then captures the guest tasks through the fork's `capture_suspended` together with the state above.
+
+Every durable call in flight must be one that a start can issue again from its recorded `Start`:
+timers, promise `get`, `invoke-and-await` and the `await` of an invocation handle (`is_reissued`).
+Any other open call, such as HTTP or a running tool, postpones the image until its retry time
+passed and the oplog has a new entry; `golem_runtime_image_postponed_total` counts these by
+function. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
+open invocation (`codec::InvocationImage`), and the record names their entries in `open_entries`.
+
+A start from such a record uncovers the open entries in the skipped prefix, so the cursor reads
+them, and only them, before it reads the entries after the record (`runtime_image/open_entries.rs`).
+The restore puts the guest tasks back, and each waiting call claims its retained `Start` as a full
+replay would: it takes a terminal that lies after the record, or runs again live. The `End` of such
+a call therefore can lie after a `Snapshot` that lies after its `Start`. HTTP and RPC call counts
+of an invocation start at zero after a restore, as in a full replay. A new kind of reissued call
+must keep its identity in its `Start`, and must not depend on host state outside the image.
 
 `decide_start` reads the head of the update queue and gives one `StartDecision`:
 

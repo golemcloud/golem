@@ -26,7 +26,7 @@ fn encode_parameters(values: Vec<SchemaValue>) -> golem_rust::schema::wit::wire:
 /// card id. These tests need both: a raw handle for the `golem:agent/host`
 /// invocation variants that the typed clients never offer, and card ids to
 /// report to the test harness.
-mod raw {
+pub(crate) mod raw {
     pub use crate::golem_host_api::gated_host_bindings::golem::permissions::{
         derive, inspect, revoke, types, wallet,
     };

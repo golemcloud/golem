@@ -1216,6 +1216,10 @@ pub(crate) struct RuntimeStore {
     idle_waiter: Mutex<Option<Arc<IdleWait>>>,
     /// Notified at a blocked poll that ends the wait of [`Self::idle_or`].
     idle_reached: tokio::sync::Notify,
+    /// Whether a root waits in [`Self::before_suspension`].
+    holds_suspension: std::sync::atomic::AtomicBool,
+    /// Notified when the owner would suspend, but a root holds the suspension.
+    suspension_held: tokio::sync::Notify,
 }
 
 /// The wait of a root in [`RuntimeStore::idle_or`]: the owner is idle and `quiet` holds, or
@@ -1268,7 +1272,28 @@ impl RuntimeStore {
             guest_blocked: tokio::sync::Notify::new(),
             idle_waiter: Mutex::new(None),
             idle_reached: tokio::sync::Notify::new(),
+            holds_suspension: Default::default(),
+            suspension_held: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Completes when the owner is ready to suspend, and holds the suspension while it waits. The
+    /// root that waits here ends its run, takes the image of the agent, and runs the Store again;
+    /// the policy of that run suspends the owner when nothing woke it meanwhile.
+    pub async fn before_suspension(&self) {
+        use std::sync::atomic::Ordering;
+        struct Released<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Released<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let held = self.suspension_held.notified();
+        tokio::pin!(held);
+        held.as_mut().enable();
+        self.holds_suspension.store(true, Ordering::Release);
+        let _released = Released(&self.holds_suspension);
+        held.await;
     }
 
     /// Completes at the first blocked poll of this Store's run that finds the owner idle (D8)
@@ -1833,6 +1858,13 @@ impl RuntimeStore {
                 let Some(attempt) = self.owner.prepare(Instant::now(), config.suspend_after) else {
                     continue;
                 };
+                if self
+                    .holds_suspension
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.suspension_held.notify_waiters();
+                    continue;
+                }
                 // Each eligible RPC wait registers with its target before the owner suspends, so
                 // that the target's wake, not a poll, resumes the owner; the attempt is then
                 // prepared again with the registrations' outcome.

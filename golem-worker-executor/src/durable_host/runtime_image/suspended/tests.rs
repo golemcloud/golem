@@ -78,7 +78,7 @@ fn find(
         .into_iter()
         .map(|(at, entry)| (index(at), entry))
         .collect::<BTreeMap<_, _>>();
-    CallTrees::find(&entries, ids)
+    CallTrees::find(&entries, ids).map_err(|postponed| postponed.reason)
 }
 
 fn custom() -> HostFunctionName {
