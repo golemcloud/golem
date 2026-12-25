@@ -709,10 +709,8 @@ fn exceptions_apply_before_containment() {
             &w,
         )
     };
-    assert!(matches!(
-        check(&a),
-        Err(ContainmentError::ExceptNotKept { .. })
-    ));
+    // The exception names agent 0, and the child serves agent 1 only.
+    assert!(check(&a).is_ok());
     assert!(matches!(
         check("?env"),
         Err(ContainmentError::ExceptNotKept { .. })
@@ -747,23 +745,25 @@ fn exceptions_apply_before_containment() {
             "filesystem({owner}) @ {recipient} : read : /data/secret/**"
         ))
     };
-    assert!(check("?agent", &a, &only_k, secret(&k, &a)).is_ok());
+    // A name never proves that an exception does not apply, so these children must keep it.
+    let named = "/acme/customer-1/-/shop/staging";
+    assert!(check("?agent", named, &only_k, secret(&k, named)).is_ok());
     assert!(
         check(
             "?env",
-            &staging,
+            named,
             &format!("filesystem({shop}) @ {k} : read : /data/**"),
-            secret(shop, &staging)
+            secret(shop, named)
         )
         .is_ok()
     );
-    let mut earlier = secret(&k, &a);
+    let mut earlier = secret(&k, named);
     earlier
         .agent_fingerprints
         .insert(w.agents[1].id, AgentFingerprint(Uuid::from_u128(999)));
-    for kept in [secret(&staging, &a), secret(&k, &k), earlier] {
+    for kept in [secret(&staging, named), secret(&k, &k), earlier] {
         assert!(matches!(
-            check("?agent", &a, &only_k, kept),
+            check("?agent", named, &only_k, kept),
             Err(ContainmentError::ExceptNotKept { .. })
         ));
     }
@@ -1030,6 +1030,141 @@ fn derive(
         },
         w,
     )
+}
+
+#[test]
+fn an_exception_that_never_admits_the_one_principal_of_the_child_needs_no_copy() {
+    let w = world();
+    let shop = "/acme/customer-1/-/shop/prod";
+    let (a, k, staging) = (w.id(0), w.id(1), w.id(2));
+    let pair = |pair: &Pair| {
+        PrincipalPattern::Pair(PairPattern {
+            issuer: PairPart::Text(pair.issuer.clone()),
+            subject: PairPart::Text(pair.subject.clone()),
+        })
+        .to_string()
+    };
+    // The source removes `/data/secret/**` for `except`. The child allows `/data/**` to
+    // `holder` only, and it has no exception of its own.
+    let source = |except: &str| {
+        w.card(
+            1,
+            &[&format!("filesystem({shop}) @ * : read : /data/**")],
+            &[&format!(
+                "filesystem({shop}) @ {except} : read : /data/secret/**"
+            )],
+        )
+    };
+    let derive_from = |source: &Card, holder: &str| {
+        source.contains(
+            &Card {
+                ancestors: vec![source.id.clone()],
+                ..w.card(
+                    2,
+                    &[&format!("filesystem({shop}) @ {holder} : read : /data/**")],
+                    &[],
+                )
+            },
+            &w,
+        )
+    };
+    let no_copy = |except: &str, holder: &str| derive_from(&source(except), holder).is_ok();
+    let copy = |except: &str, holder: &str| {
+        matches!(
+            derive_from(&source(except), holder),
+            Err(ContainmentError::ExceptNotKept { .. })
+        )
+    };
+
+    // An agent ID and a pair of another issuer never change, so they prove it.
+    let acme_person = r#"("https://login.acme.example",*)"#;
+    for except in [
+        a.clone(),
+        staging.clone(),
+        format!("[{a}, {staging}]"),
+        PERSON.to_string(),
+        acme_person.to_string(),
+    ] {
+        assert!(no_copy(&except, &k), "{except}");
+    }
+
+    // A pair of the Golem issuer never proves it, also when the directory does not know the
+    // agent, and also for another agent.
+    let unknown = Pair::new(
+        GOLEM,
+        GolemSubject::Agent {
+            agent_id: AgentId::from_parts(7, 88).as_uuid(),
+            fingerprint: AgentFingerprint(Uuid::from_u128(288)),
+        }
+        .to_string(),
+    );
+    for except in [
+        pair(&unknown),
+        pair(&w.agent_pair(0)),
+        format!("({GOLEM:?},*)"),
+    ] {
+        assert!(copy(&except, &k), "{except}");
+    }
+
+    // A name never proves it: an account, an environment, a tool and an agent type, none of
+    // which admits agent 1 today.
+    for except in [
+        "/acme/ci".to_string(),
+        "/acme/customer-1/-/shop/staging".to_string(),
+        format!("{shop}/git"),
+        format!("{shop}/Support(*)"),
+    ] {
+        assert!(copy(&except, &k), "{except}");
+    }
+
+    // A person of another issuer.
+    for except in [
+        PERSON,
+        acme_person,
+        r#"(*,"alice")"#,
+        "*",
+        &format!("({GOLEM:?},*)"),
+    ] {
+        assert!(copy(except, PERSON), "{except}");
+    }
+    for except in [
+        r#"("https://login.acme.example","bob")"#,
+        r#"("https://login.other.example","alice")"#,
+        r#"("https://login.other.example",*)"#,
+        &a,
+    ] {
+        assert!(no_copy(except, PERSON), "{except}");
+    }
+
+    // The same agent ID at another lifetime is not a proof: a keyed agent can be created
+    // again with the same ID.
+    let mut earlier = source(&k);
+    earlier.except[0]
+        .agent_fingerprints
+        .insert(w.agents[1].id, AgentFingerprint(Uuid::from_u128(999)));
+    assert!(matches!(
+        derive_from(&earlier, &k),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+
+    // Every pattern of the exception's recipient must be apart from the principal.
+    assert!(copy(&format!("[{a}, /acme/customer-1/-/shop/staging]"), &k));
+    assert!(copy(&format!("[{a}, {k}]"), &k));
+
+    // The proof is for a child with one principal only. A list, or a pair with a wildcard, can
+    // name more.
+    assert!(copy(&a, &format!("[{k}, {staging}]")));
+    let other_alice = r#"("https://login.other.example","alice")"#;
+    assert!(copy(other_alice, r#"(*,"alice")"#));
+    let other_bob = r#"("https://login.other.example","bob")"#;
+    assert!(copy(other_bob, r#"("https://login.other.example",*)"#));
+
+    // The child can name its agent as a pair of the Golem issuer. A Golem pair of an account
+    // or a tool proves nothing.
+    assert!(no_copy(&a, &pair(&w.agent_pair(1))));
+    assert!(copy(&k, &pair(&w.agent_pair(1))));
+    assert!(copy(&a, &pair(&w.account_pair(0))));
+    assert!(copy(&a, &pair(&w.tool_pair(SHOP_PROD, "git"))));
 }
 
 #[test]
@@ -2217,8 +2352,9 @@ mod generated {
             grant_spec(),
             prop_oneof![2 => Just("@0~"), 1 => Just("@0"), 1 => Just("@1")],
             any::<bool>(),
+            prop_oneof![3 => Just(0_u8), 1 => any::<u8>()],
         )
-            .prop_map(move |(mut source, except, holder, resolve)| {
+            .prop_map(move |(mut source, except, holder, resolve, dropped)| {
                 source.except.push(GrantSpec {
                     owner: position(OWNERS, "@0"),
                     ..except
@@ -2238,12 +2374,20 @@ mod generated {
                     },
                     ..*g
                 };
+                // Bit i of `dropped` leaves the child without a copy of exception i, as for an
+                // exception that never applies to the holder.
+                let kept = source
+                    .except
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| dropped & (1 << (i % 8)) == 0)
+                    .map(|(_, g)| g);
                 let child = CardSpec {
                     grants: source.grants.iter().map(only).collect(),
                     except: if resolve && holder != "@0~" {
-                        source.except.iter().map(resolved).collect()
+                        kept.map(resolved).collect()
                     } else {
-                        source.except.iter().map(only).collect()
+                        kept.map(only).collect()
                     },
                     ..source.clone()
                 };
