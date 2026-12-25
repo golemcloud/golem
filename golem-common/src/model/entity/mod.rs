@@ -23,7 +23,7 @@ use crate::model::tool::{
     CompiledToolBinding, HostToolId, SecretKeyScope, ToolFilesystemAccess, ToolName,
     ToolProvisionConfig,
 };
-use crate::model::{InvocationId, OwnedAgentId};
+use crate::model::{AgentFingerprint, InvocationId, OwnedAgentId};
 use crate::schema::TypedSchemaValue;
 use crate::schema::tool::Tool;
 use crate::schema::tool::compatibility::CompiledToolCompatibility;
@@ -37,85 +37,8 @@ use std::sync::Arc;
 #[cfg(test)]
 mod tests;
 
-#[derive(
-    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, BinaryCodec,
-)]
-#[serde(tag = "kind", content = "name", rename_all = "camelCase")]
-pub enum AgentEntity {
-    Tool(ToolName),
-    ToolMiddleware(ToolMiddlewareName),
-}
-
-impl AgentEntity {
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            Self::Tool(_) => "tool",
-            Self::ToolMiddleware(_) => "tool_middleware",
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Tool(name) => name.as_str(),
-            Self::ToolMiddleware(name) => name.as_str(),
-        }
-    }
-}
-
-impl Display for AgentEntity {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Tool(name) => write!(f, "tool:{name}"),
-            Self::ToolMiddleware(name) => write!(f, "tool-middleware:{name}"),
-        }
-    }
-}
-
-#[derive(
-    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, BinaryCodec,
-)]
-#[desert(transparent)]
-#[serde(try_from = "String", into = "String")]
-pub struct ToolMiddlewareName(String);
-
-impl ToolMiddlewareName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn into_inner(self) -> String {
-        self.0
-    }
-}
-
-impl TryFrom<&str> for ToolMiddlewareName {
-    type Error = String;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        crate::base_model::validate_lower_kebab_case_identifier("Tool middleware name", value)?;
-        Ok(Self(value.to_string()))
-    }
-}
-
-impl TryFrom<String> for ToolMiddlewareName {
-    type Error = String;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::try_from(value.as_str())
-    }
-}
-
-impl From<ToolMiddlewareName> for String {
-    fn from(value: ToolMiddlewareName) -> Self {
-        value.0
-    }
-}
-
-impl Display for ToolMiddlewareName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+pub use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
+pub use crate::base_model::tool_middleware::ToolMiddlewareName;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "entity", rename_all = "camelCase")]
@@ -188,6 +111,32 @@ impl EntityInvocationId {
 
     pub fn start_index(&self) -> OplogIndex {
         self.start_index
+    }
+
+    /// The card model's reference to this invocation. `fingerprint` is the owning agent's
+    /// current lifetime, which this ID does not hold.
+    pub fn card_ref(&self, fingerprint: AgentFingerprint) -> EntityInvocationRef {
+        let owner = self.owner_id();
+        EntityInvocationRef::new(
+            owner.environment_id,
+            owner.agent_id,
+            fingerprint,
+            self.entity().clone(),
+            self.start_index,
+        )
+        .expect("an entity invocation ID has a nonzero start index")
+    }
+}
+
+impl From<&EntityInvocationRef> for EntityInvocationId {
+    fn from(value: &EntityInvocationRef) -> Self {
+        Self {
+            entity_id: OwnedAgentEntityId {
+                owner: OwnedAgentId::new(value.environment_id(), &value.agent_id()),
+                entity: value.entity().clone(),
+            },
+            start_index: value.start_index(),
+        }
     }
 }
 

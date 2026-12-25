@@ -193,6 +193,34 @@ fn entity_invocation_id_protobuf_roundtrip_is_structured() {
     assert_eq!(decoded, invocation_id);
 }
 
+#[test]
+fn entity_invocation_id_converts_to_its_card_reference_and_back() {
+    let owner = owner();
+    let fingerprint = AgentFingerprint(Uuid::from_u128(37));
+    for entity in [
+        AgentEntity::Tool(ToolName::try_from("search").unwrap()),
+        AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("search").unwrap()),
+    ] {
+        let invocation_id = EntityInvocationId::new(
+            OwnedAgentEntityId {
+                owner: owner.clone(),
+                entity: entity.clone(),
+            },
+            OplogIndex::from_u64(59),
+        )
+        .unwrap();
+
+        let card_ref = invocation_id.card_ref(fingerprint);
+
+        assert_eq!(card_ref.environment_id(), owner.environment_id);
+        assert_eq!(card_ref.agent_id(), owner.agent_id);
+        assert_eq!(card_ref.fingerprint(), fingerprint);
+        assert_eq!(card_ref.entity(), &entity);
+        assert_eq!(card_ref.start_index(), OplogIndex::from_u64(59));
+        assert_eq!(EntityInvocationId::from(&card_ref), invocation_id);
+    }
+}
+
 fn owner_principal(owner: &OwnedAgentId) -> Principal {
     Principal::Agent(AgentPrincipal::of_agent(
         "https://golem.example".to_string(),

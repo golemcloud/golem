@@ -300,6 +300,11 @@ async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
 }
 
 #[test]
+async fn test_card_store_keeps_invocation_creation_tombstones(deps: &Deps) {
+    crate::repo::common::test_card_store_keeps_invocation_creation_tombstones(deps).await;
+}
+
+#[test]
 async fn test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps: &Deps) {
     crate::repo::common::test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps)
         .await;
