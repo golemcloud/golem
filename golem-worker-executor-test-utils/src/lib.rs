@@ -57,7 +57,7 @@ pub use golem_test_framework::dsl::invocation_session::{
     SessionTerminal, id_target, key_target, resume_attach, start_target_id, stream_reference,
 };
 pub use request_payload_outage::RequestPayloadOutage;
-pub use restart::Teardown;
+pub use restart::{Teardown, is_abandoned_checkpoint};
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use snapshot_recovery_events::{
     SNAPSHOT_RECOVERY_TIMEOUT, assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded,
