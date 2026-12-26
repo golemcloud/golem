@@ -1195,6 +1195,25 @@ const walk = (
                 type: taskUpdateType(),
                 pair: { toValue: taskUpdateToValue, fromValue: taskUpdateFromValue },
               }
+            case "websocket-message":
+              return {
+                type: t.variant([
+                  variantCase("text", t.string()),
+                  variantCase("binary", t.binary({})),
+                ]),
+                pair: {
+                  toValue: (message: string | Uint8Array) =>
+                    typeof message === "string"
+                      ? v.variant(0, v.string(message))
+                      : v.variant(1, v.binary(message)),
+                  fromValue: (value) => {
+                    const payload = value.tag === "variant" ? value.payload : undefined
+                    if (payload?.tag === "string") return payload.value
+                    if (payload?.tag === "binary") return payload.bytes
+                    throw new TypeError("Expected a WebSocket message")
+                  },
+                },
+              }
             case "datetime":
               return { type: t.datetime(), pair: primPair(v.datetime) }
             case "duration":

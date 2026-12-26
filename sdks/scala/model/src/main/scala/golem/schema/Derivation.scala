@@ -16,6 +16,7 @@
 
 package golem.schema
 
+import golem.websocket.WebsocketMessage
 import golem.{UByte, UInt, ULong, UShort}
 import zio.blocks.chunk.Chunk
 import zio.blocks.schema.{DynamicValue => DV, Modifier, PrimitiveType, PrimitiveValue, Reflect, Schema}
@@ -70,7 +71,8 @@ private[golem] object Derivation {
     Unstructured.TextFqn,
     Unstructured.BinaryFqn,
     StandardShapes.MultimodalFqn,
-    StandardShapes.TaskUpdateFqn
+    StandardShapes.TaskUpdateFqn,
+    WebsocketMessage.Fqn
   ) ++ List(ubyteTypeId, ushortTypeId, uintTypeId, ulongTypeId, instantTypeId, durationTypeId, uriTypeId, jsonTypeId)
     .map(id => TypeId.normalize(id).fullName)
 
@@ -245,6 +247,7 @@ private[golem] object Derivation {
     normalizedName(reflect) == Unstructured.BinaryFqn
   private def isMultimodal(reflect: Reflect.Bound[?]): Boolean                     = normalizedName(reflect) == StandardShapes.MultimodalFqn
   private def isTaskUpdate(reflect: Reflect.Bound[?]): Boolean                     = normalizedName(reflect) == StandardShapes.TaskUpdateFqn
+  private def isWebsocketMessage(reflect: Reflect.Bound[?]): Boolean               = normalizedName(reflect) == WebsocketMessage.Fqn
   private def unstructuredAllowed(reflect: Reflect.Bound[?]): Option[List[String]] =
     Unstructured.restrictionFromModifiers(reflect.modifiers)
 
@@ -378,6 +381,7 @@ private[golem] object Derivation {
     else if (isUnstructuredBinary(reflect)) Unstructured.binaryType(unstructuredAllowed(reflect))
     else if (isMultimodal(reflect)) StandardShapes.multimodalType
     else if (isTaskUpdate(reflect)) StandardShapes.taskUpdateType
+    else if (isWebsocketMessage(reflect)) WebsocketMessage.schemaType
     else reflectToSchemaNonUnstructured(reflect, ctx)
   }
 
@@ -508,6 +512,7 @@ private[golem] object Derivation {
       Unstructured.binaryToSchemaValue(Unstructured.binaryFromDynamic(d), unstructuredAllowed(reflect))
     else if (isMultimodal(reflect)) StandardShapes.fromDynamic(StandardShapes.multimodalType, d)
     else if (isTaskUpdate(reflect)) StandardShapes.fromDynamic(StandardShapes.taskUpdateType, d)
+    else if (isWebsocketMessage(reflect)) StandardShapes.fromDynamic(WebsocketMessage.schemaType, d)
     else dynamicToSchemaValueNonUnstructured(reflect, d)
   }
 
@@ -839,6 +844,11 @@ private[golem] object Derivation {
       StandardShapes.toDynamic(
         StandardShapes.taskUpdateType,
         StandardShapes.taskUpdateToValue(StandardShapes.taskUpdateFromValue(value))
+      )
+    else if (isWebsocketMessage(reflect))
+      StandardShapes.toDynamic(
+        WebsocketMessage.schemaType,
+        WebsocketMessage.toSchemaValue(WebsocketMessage.fromSchemaValue(value))
       )
     else schemaValueToDynamicNonUnstructured(reflect, value)
   }

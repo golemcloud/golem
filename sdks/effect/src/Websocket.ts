@@ -76,6 +76,26 @@ import * as Scope from "effect/Scope"
 import { Socket } from "effect/socket"
 import type * as WsClient from "golem:websocket/client@1.5.0"
 import { WebsocketClient } from "./host/WebsocketClient.js"
+import { WebSocketMessage } from "./WitTypes.js"
+
+/**
+ * A WebSocket message: a `string` is a text message and a `Uint8Array` is a
+ * binary message.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export type Message = string | Uint8Array
+
+/**
+ * The schema of a {@link Message}. On a `webSocket` route, each item of an
+ * `AgentStream(Websocket.Message)` is one text or binary message of the
+ * connection.
+ *
+ * @since 2.0.0
+ * @category schemas
+ */
+export const Message: typeof WebSocketMessage = WebSocketMessage
 
 // ---------------------------------------------------------------------------
 // Error mapping (golem:websocket error → Socket.SocketError)

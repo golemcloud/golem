@@ -43,7 +43,8 @@ const (
 
 var jsonRef = core.NewRef(core.SchemaGraph{Root: core.SchemaType{Body: core.JsonType{}}})
 
-// standardContent recognises the standard multimodal value and the task update.
+// standardContent recognises the standard multimodal value, the task update and
+// the WebSocket message.
 func (d *Engine) standardContent(c *Codec) bool {
 	switch c.Typ {
 	case reflect.TypeFor[values.Multimodal]():
@@ -51,6 +52,9 @@ func (d *Engine) standardContent(c *Codec) bool {
 		return true
 	case reflect.TypeFor[values.TaskUpdate]():
 		d.compileTaskUpdate(c)
+		return true
+	case reflect.TypeFor[values.WebSocketMessage]():
+		compileWebSocketMessage(c)
 		return true
 	}
 	return false

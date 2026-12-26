@@ -28,7 +28,7 @@ func TestMessageRoundTrip(t *testing.T) {
 	if !txt.IsText() || txt.IsBinary() {
 		t.Fatal("TextMessage should be text")
 	}
-	if got := messageFromWit(txt.toWit()); !got.IsText() || got.Text() != "hello" {
+	if got := messageFromWit(messageToWit(txt)); !got.IsText() || got.Text() != "hello" {
 		t.Fatalf("text round-trip = %+v", got)
 	}
 
@@ -36,7 +36,7 @@ func TestMessageRoundTrip(t *testing.T) {
 	if !bin.IsBinary() || bin.IsText() {
 		t.Fatal("BinaryMessage should be binary")
 	}
-	got := messageFromWit(bin.toWit())
+	got := messageFromWit(messageToWit(bin))
 	if !got.IsBinary() || len(got.Bytes()) != 3 || got.Bytes()[2] != 3 {
 		t.Fatalf("binary round-trip = %+v", got)
 	}

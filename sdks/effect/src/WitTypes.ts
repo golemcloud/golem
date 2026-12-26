@@ -349,6 +349,7 @@ export type WitSchemaNode =
   | { readonly tag: "json" }
   | { readonly tag: "standard-multimodal" }
   | { readonly tag: "task-update" }
+  | { readonly tag: "websocket-message" }
   | { readonly tag: "datetime" }
   | { readonly tag: "duration" }
   | { readonly tag: "quantity"; readonly spec: QuantitySpec }
@@ -512,6 +513,18 @@ export const StandardMultimodal = native(isStandardMultimodal, {
 export const TaskUpdate = native(isTaskUpdate, { tag: "task-update" }).pipe(
   metadata({ role: { tag: "task-update" } }),
 )
+
+/**
+ * A WebSocket message: a `string` is a text message and a `Uint8Array` is a
+ * binary message, as in Effect's `Socket`.
+ *
+ * @since 2.0.0
+ * @category schemas
+ */
+export const WebSocketMessage = native(
+  (u): u is string | Uint8Array => typeof u === "string" || u instanceof Uint8Array,
+  { tag: "websocket-message" },
+).pipe(metadata({ role: { tag: "other", val: "web-socket-message" } }))
 
 /** Native JSON with at most 127 nested arrays or objects. @since 2.0.0 @category schemas */
 export const Json = native(
