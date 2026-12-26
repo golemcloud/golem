@@ -1,0 +1,47 @@
+ruleDirs: [semantic-lint/rules]
+defaultPreset: policy-check
+run:
+  maxCalls: 20
+preparation:
+  maxChecks: 64
+  maxPacketBytes: 48000
+  maxSourceBytes: 1000000
+  maxContextFiles: 32
+defaults:
+  decision:
+    model: typesafe/jev
+  reasoning:
+    model: openai/gpt-6.1-sol
+    effort: high
+    maxTokens: 4096
+  routing:
+    skipCompliant: false
+    threshold: 0.70
+presets:
+  policy-check:
+    decision:
+      question: Does the candidate follow the supplied policy and exceptions?
+      choices:
+        compliant: The evidence establishes compliance or a stated exception.
+        violation: The evidence establishes an unjustified departure.
+        insufficient_context: Missing or conflicting evidence prevents a judgment.
+      outcomes:
+        compliant: compliant
+        violation: violation
+        insufficient_context: insufficient_context
+  shadow:
+    routing:
+      skipCompliant: false
+contextPresets:
+  rust-imports:
+    paths: ['$FILE']
+    selector: {kind: use_declaration}
+  rust-enclosing-function:
+    paths: ['$FILE']
+    selection: enclosing
+    selector: {kind: function_item}
+  rust-nearby-functions:
+    paths: ['$FILE']
+    selection: nearby
+    maxDistance: 100
+    selector: {kind: function_item}

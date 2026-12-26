@@ -1,0 +1,16 @@
+# Copy into rules/, choose a real SDK contract and supply its source evidence.
+# This file is deliberately not loaded by the default rules directory.
+id: ts-sdk-example
+language: TypeScript
+scope:
+  paths: ['sdks/ts/packages/**/*.ts']
+  exclude: ['**/generated/**', '**/node_modules/**', '**/dist/**', '**/*.test.ts']
+selector:
+  kind: function_declaration
+policy: Replace this text with one observable SDK consistency contract before enabling the rule.
+exceptions: []
+context:
+  - role: contract
+    paths: ['sdks/ts/packages/REPLACE-WITH-THE-CONTRACT.ts']
+    selector:
+      kind: interface_declaration
