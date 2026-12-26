@@ -1,0 +1,16 @@
+[package]
+name = "golem_it_tool_http_routes"
+version = "0.0.1"
+edition = "2024"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+golem-rust = { path = "../../sdks/rust/golem-rust", features = ["export_golem_agentic"] }
+
+[profile.release]
+opt-level = "s"
+lto = true

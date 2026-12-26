@@ -1,0 +1,19 @@
+manifestVersion: 2.0.0
+app: tool-http-routes
+
+includes:
+- ../golem-test-components-common.yaml
+
+components:
+  golem-it:tool-http-routes:
+    dir: "."
+    templates: rust, rust-test-component
+
+tools:
+  ledger:
+    component: golem-it:tool-http-routes
+
+environments:
+  local:
+    server: local
+    componentPresets: release

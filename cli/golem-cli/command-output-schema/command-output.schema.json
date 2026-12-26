@@ -4671,6 +4671,7 @@
         "domain",
         "hash",
         "agents",
+        "tools",
         "webhooksPrefix",
         "openapiEndpointPrefix",
         "scheme",
@@ -4701,6 +4702,10 @@
           "additionalProperties": {
             "$ref": "#/definitions/HttpApiDeploymentAgentOptions"
           }
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentToolOptions" }
         },
         "webhooksPrefix": {
           "type": "string"
@@ -4848,6 +4853,7 @@
         "domain",
         "hash",
         "agents",
+        "tools",
         "webhooksPrefix",
         "openapiEndpointPrefix",
         "scheme",
@@ -4876,6 +4882,10 @@
             "$ref": "#/definitions/HttpApiDeploymentAgentOptions"
           }
         },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentToolOptions" }
+        },
         "webhooksPrefix": {
           "type": "string"
         },
@@ -4887,6 +4897,20 @@
         },
         "createdAt": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HttpApiDeploymentToolOptions": {
+      "type": "object",
+      "required": ["securityScheme", "include", "exclude", "routes"],
+      "properties": {
+        "securityScheme": { "type": ["string", "null"] },
+        "include": { "type": ["array", "null"], "items": { "type": "string" } },
+        "exclude": { "type": ["array", "null"], "items": { "type": "string" } },
+        "routes": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "object", "additionalProperties": false }
         }
       },
       "additionalProperties": false
@@ -10073,7 +10097,27 @@
         "agentsChanges": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentAgentOptionsDiffPayload" }
+        },
+        "toolsChanges": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "enum": ["create", "delete"] },
+              { "$ref": "#/definitions/HttpApiDeploymentToolOptionsDiffPayload" }
+            ]
+          }
         }
+      },
+      "additionalProperties": false
+    },
+    "HttpApiDeploymentToolOptionsDiffPayload": {
+      "type": "object",
+      "required": ["securitySchemeChanged", "includeChanged", "excludeChanged", "routesChanged"],
+      "properties": {
+        "securitySchemeChanged": { "type": "boolean" },
+        "includeChanged": { "type": "boolean" },
+        "excludeChanged": { "type": "boolean" },
+        "routesChanged": { "type": "boolean" }
       },
       "additionalProperties": false
     },

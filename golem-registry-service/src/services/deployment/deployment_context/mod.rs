@@ -18,8 +18,8 @@ use super::http_parameter_conversion::build_http_agent_constructor_parameters;
 use super::ok_or_continue;
 use super::route_compilation::{
     add_agent_method_http_routes, add_cors_preflight_http_routes, add_openapi_spec_routes,
-    add_webhook_callback_routes, build_agent_http_api_deployment_details, compile_create_route,
-    compile_fallback_mount, make_invalid_agent_mount_error_maker,
+    add_tool_http_routes, add_webhook_callback_routes, build_agent_http_api_deployment_details,
+    compile_create_route, compile_fallback_mount, make_invalid_agent_mount_error_maker,
 };
 use crate::model::agent_secret::{
     DeploymentAgentSecretCreation, DeploymentAgentSecretReplacement, DeploymentAgentSecretUpdate,
@@ -800,6 +800,10 @@ impl DeploymentContext {
 
     pub fn compile_http_api_routes(
         &self,
+        tool_chains: &BTreeMap<
+            ToolName,
+            golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain,
+        >,
         security_schemes: &HashMap<SecuritySchemeName, SecuritySchemeDetails>,
         errors: &mut Vec<DeployValidationError>,
         warnings: &mut Vec<super::DeployValidationWarning>,
@@ -812,6 +816,30 @@ impl DeploymentContext {
         for deployment in self.http_api_deployments.values() {
             let first_route_id = current_route_id;
             let mut deployment_routes = Vec::new();
+
+            for (tool_name, options) in &deployment.tools {
+                let chain = ok_or_continue!(
+                    tool_chains.get(tool_name).ok_or_else(|| {
+                        DeployValidationError::HttpApiDeploymentInvalidTool {
+                            domain: deployment.domain.clone(),
+                            tool_name: tool_name.clone(),
+                            error: "tool declaration or compiled middleware chain is missing"
+                                .into(),
+                        }
+                    }),
+                    errors
+                );
+                add_tool_http_routes(
+                    &self.environment,
+                    deployment,
+                    tool_name,
+                    &chain.effective_definition,
+                    options,
+                    &mut current_route_id,
+                    &mut deployment_routes,
+                    errors,
+                );
+            }
 
             for (agent_type, agent_options) in &deployment.agents {
                 let registered_agent_type = ok_or_continue!(
@@ -1849,7 +1877,9 @@ pub(crate) fn validate_final_http_api_router_for_origin(
         };
         if matches!(
             compiled_route.behaviour,
-            RouteBehaviour::CallAgent(_) | RouteBehaviour::CreateAgent(_)
+            RouteBehaviour::CallAgent(_)
+                | RouteBehaviour::CallTool(_)
+                | RouteBehaviour::CreateAgent(_)
         ) && reserved.iter().any(|(route_match, path)| {
             let same_method = match (route_match, &compiled_route.route_match) {
                 (

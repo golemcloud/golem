@@ -52,6 +52,9 @@ pub fn handle_selected_preflight(
     };
     let mut allowed_headers =
         golem_service_base::custom_api::cors_allowed_request_headers(body, parameters, session);
+    if matches!(selected.route.behavior, RichRouteBehaviour::CallTool(_)) {
+        allowed_headers.insert("content-type".to_owned());
+    }
     if matches!(selected.route.behavior, RichRouteBehaviour::CallAgent(_)) {
         allowed_headers.insert("idempotency-key".to_owned());
     }

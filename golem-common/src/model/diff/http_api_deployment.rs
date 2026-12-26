@@ -20,6 +20,46 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HttpApiDeploymentToolOptions {
+    pub security_scheme: Option<String>,
+    pub include: Option<Vec<String>>,
+    pub exclude: Option<Vec<String>>,
+    pub routes: Option<
+        BTreeMap<String, crate::model::http_api_deployment::HttpApiDeploymentToolRouteOptions>,
+    >,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpApiDeploymentToolOptionsDiff {
+    pub security_scheme_changed: bool,
+    pub routes_changed: bool,
+    pub include_changed: bool,
+    pub exclude_changed: bool,
+}
+
+impl Diffable for HttpApiDeploymentToolOptions {
+    type DiffResult = HttpApiDeploymentToolOptionsDiff;
+
+    fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
+        let security_scheme_changed = new.security_scheme != current.security_scheme;
+        let routes_changed = new.routes != current.routes;
+        let include_changed = new.include != current.include;
+        let exclude_changed = new.exclude != current.exclude;
+        Ok(
+            (security_scheme_changed || routes_changed || include_changed || exclude_changed)
+                .then_some(Self::DiffResult {
+                    security_scheme_changed,
+                    routes_changed,
+                    include_changed,
+                    exclude_changed,
+                }),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HttpApiDeploymentAgentOptions {
     pub security_scheme: Option<String>,
     pub test_session_header: Option<String>,
@@ -57,6 +97,7 @@ pub struct HttpApiDeployment {
     pub webhooks_prefix: String,
     pub openapi_endpoint_prefix: String,
     pub agents: BTreeMap<String, HttpApiDeploymentAgentOptions>,
+    pub tools: BTreeMap<String, HttpApiDeploymentToolOptions>,
 }
 
 impl Hashable for HttpApiDeployment {
@@ -73,6 +114,8 @@ pub struct HttpApiDeploymentDiff {
     pub openapi_endpoint_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents_changes: BTreeMapDiff<String, HttpApiDeploymentAgentOptions>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools_changes: BTreeMapDiff<String, HttpApiDeploymentToolOptions>,
 }
 
 impl Diffable for HttpApiDeployment {
@@ -87,17 +130,23 @@ impl Diffable for HttpApiDeployment {
             .agents
             .diff_with_current(&current.agents)?
             .unwrap_or_default();
+        let tools_changes = new
+            .tools
+            .diff_with_current(&current.tools)?
+            .unwrap_or_default();
         Ok(
             if scheme_changed
                 || webhooks_url_changed
                 || openapi_endpoint_changed
                 || !agents_changes.is_empty()
+                || !tools_changes.is_empty()
             {
                 Some(Self::DiffResult {
                     scheme_changed,
                     webhooks_url_changed,
                     openapi_endpoint_changed,
                     agents_changes,
+                    tools_changes,
                 })
             } else {
                 None
@@ -112,12 +161,59 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn tool_policy_changes_affect_deployment_hash_and_diff() {
+        let current = HttpApiDeployment {
+            scheme: HttpApiDeploymentScheme::Https,
+            webhooks_prefix: "/webhooks/".into(),
+            openapi_endpoint_prefix: "/docs/".into(),
+            agents: BTreeMap::new(),
+            tools: BTreeMap::from([(
+                "ledger".into(),
+                HttpApiDeploymentToolOptions {
+                    security_scheme: None,
+                    include: None,
+                    exclude: None,
+                    routes: None,
+                },
+            )]),
+        };
+        for field in ["securityScheme", "include", "exclude", "routes"] {
+            let mut changed = current.clone();
+            let options = changed.tools.get_mut("ledger").unwrap();
+            match field {
+                "securityScheme" => options.security_scheme = Some("login".into()),
+                "include" => options.include = Some(vec!["post".into()]),
+                "exclude" => options.exclude = Some(vec!["close".into()]),
+                "routes" => {
+                    options.routes = Some(BTreeMap::from([(
+                        "post".into(),
+                        crate::model::http_api_deployment::HttpApiDeploymentToolRouteOptions {},
+                    )]))
+                }
+                _ => unreachable!(),
+            }
+            assert_ne!(current.hash().unwrap(), changed.hash().unwrap(), "{field}");
+            let diff = HttpApiDeployment::diff(&changed, &current)
+                .unwrap()
+                .unwrap();
+            assert_eq!(diff.tools_changes.len(), 1, "{field}");
+            assert!(diff.agents_changes.is_empty());
+            assert!(
+                HttpApiDeployment::diff(&changed, &changed)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn scheme_only_change_affects_deployment_hash_and_diff() {
         let https = HttpApiDeployment {
             scheme: HttpApiDeploymentScheme::Https,
             webhooks_prefix: "/webhooks/".into(),
             openapi_endpoint_prefix: "/docs/".into(),
             agents: BTreeMap::new(),
+            tools: BTreeMap::new(),
         };
         let http = HttpApiDeployment {
             scheme: HttpApiDeploymentScheme::Http,

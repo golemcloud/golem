@@ -1201,6 +1201,24 @@
           "type": "string",
           "description": "OpenApi endpoint URL prefix"
         },
+        "tools": {
+          "type": "object",
+          "description": "HTTP endpoints by declared tool name. Interim deployment contract; not release-ready until unified exports replaces it.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "securityScheme": { "type": "string" },
+              "include": { "type": "array", "items": { "type": "string" } },
+              "exclude": { "type": "array", "items": { "type": "string" } },
+              "routes": {
+                "type": "object",
+                "description": "Code-declared route policy entries. These entries do not select routes; use include/exclude for selection.",
+                "additionalProperties": { "type": "object", "additionalProperties": false }
+              }
+            }
+          }
+        },
         "agents": {
           "type": "object",
           "description": "HTTP API deployment options by agent type name",

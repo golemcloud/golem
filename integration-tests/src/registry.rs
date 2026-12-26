@@ -253,6 +253,7 @@ pub fn config_binding(path: &[&str], value: serde_json::Value) -> ConfigBindingD
 /// An HTTP API deployment of the agent types `agents` on `domain`, with the default options.
 pub fn http_api_deployment_creation(domain: Domain, agents: &[&str]) -> HttpApiDeploymentCreation {
     HttpApiDeploymentCreation {
+        tools: BTreeMap::new(),
         scheme: Default::default(),
         domain,
         agents: agents

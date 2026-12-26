@@ -22,11 +22,13 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{
     AgentFileContentHash, AgentMode, AgentTypeName, HttpMethod, ReadOnlyConfig,
 };
+use golem_common::model::application::ApplicationName;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::security_scheme::{Provider, SecuritySchemeId, SecuritySchemeName};
 use golem_common::model::security_scheme::{SecuritySchemeLogin, SecuritySchemeRevision};
+use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentFingerprint, AgentId, OplogIndex, PromiseId};
 use golem_common::schema::{InputSchema, MetadataEnvelope, OutputSchema, SchemaGraph, SchemaType};
 pub use golem_schema::http::HttpRouteMode as AgentRouteMode;
@@ -598,11 +600,24 @@ impl RouteMatch {
 #[desert(evolution())]
 pub enum RouteBehaviour {
     CallAgent(CallAgentBehaviour),
+    CallTool(CallToolBehaviour),
     CorsPreflight(CorsPreflightBehaviour),
     WebhookCallback(WebhookCallbackBehaviour),
     OpenApiSpec(OpenApiSpecBehaviour),
     Mount(MountBehaviour),
     CreateAgent(CreateAgentBehaviour),
+}
+
+#[derive(Debug, Clone, BinaryCodec)]
+pub struct CallToolBehaviour {
+    pub application_name: ApplicationName,
+    pub environment_name: EnvironmentName,
+    pub tool_name: ToolName,
+    pub command_path: Vec<String>,
+    pub input: CompiledSchema,
+    pub result: Option<CompiledSchema>,
+    pub stderr: bool,
+    pub response_headers: Vec<FileResponseHeader>,
 }
 
 #[derive(Debug, BinaryCodec)]

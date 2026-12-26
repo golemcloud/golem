@@ -698,6 +698,8 @@ pub struct DeploymentDisplayHttpApiDeployment {
     pub openapi_endpoint_prefix: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, DeploymentDisplayHttpApiAgentOptions>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, golem_common::model::diff::HttpApiDeploymentToolOptions>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1255,6 +1257,7 @@ fn display_http_api_deployments(
                         scheme: Some(deployment.scheme),
                         webhooks_prefix: deployment.webhooks_prefix.clone(),
                         openapi_endpoint_prefix: deployment.openapi_endpoint_prefix.clone(),
+                        tools: deployment.tools.clone(),
                         agents: deployment
                             .agents
                             .iter()
@@ -1281,6 +1284,7 @@ fn display_http_api_deployments(
                             webhooks_prefix: String::new(),
                             openapi_endpoint_prefix: String::new(),
                             agents: BTreeMap::new(),
+                            tools: BTreeMap::new(),
                         },
                     )
                 })
@@ -1771,6 +1775,12 @@ impl TextOutput for DeploymentDiff {
                             }
                             if diff.openapi_endpoint_changed {
                                 logln("    - openapi_endpoint");
+                            }
+                            for (tool, change) in &diff.tools_changes {
+                                logln(format!(
+                                    "    - tool {}: {change:?}",
+                                    tool.log_color_highlight()
+                                ));
                             }
                             if !diff.agents_changes.is_empty() {
                                 logln("    - agents");

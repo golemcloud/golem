@@ -323,6 +323,165 @@ pub fn compile_create_route(
     }))
 }
 
+pub fn add_tool_http_routes(
+    environment: &Environment,
+    deployment: &HttpApiDeployment,
+    tool_name: &golem_common::model::tool::ToolName,
+    definition: &golem_common::schema::tool::Tool,
+    options: &golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions,
+    current_route_id: &mut i32,
+    compiled_routes: &mut Vec<UnboundCompiledRoute>,
+    errors: &mut Vec<DeployValidationError>,
+) {
+    let invalid = |error: String| DeployValidationError::HttpApiDeploymentInvalidTool {
+        domain: deployment.domain.clone(),
+        tool_name: tool_name.clone(),
+        error,
+    };
+    let endpoints = match definition.http_endpoints() {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            errors.push(invalid(error.to_string()));
+            return;
+        }
+    };
+    let ids = endpoints
+        .iter()
+        .map(|route| route.route_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for id in options
+        .include
+        .iter()
+        .flatten()
+        .chain(options.exclude.iter().flatten())
+        .chain(options.routes.iter().flat_map(|routes| routes.keys()))
+    {
+        if !ids.contains(id.as_str()) {
+            errors.push(invalid(format!("unknown route ID `{id}`")));
+        }
+    }
+    for route in endpoints {
+        if options
+            .include
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&route.route_id))
+            || options
+                .exclude
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&route.route_id))
+        {
+            continue;
+        }
+        let invalid_route = |reason: &str| invalid(format!("route `{}`: {reason}", route.route_id));
+        let body = definition.commands.nodes[route.command_index]
+            .body
+            .as_ref()
+            .unwrap();
+        let input = ok_or_continue!(
+            definition
+                .canonical_input_record_schema(route.command_index)
+                .map_err(|error| invalid_route(&error.to_string())),
+            errors
+        );
+        let result = body.result.as_ref().map(|result| SchemaGraph {
+            defs: definition.schema.defs.clone(),
+            root: result.type_.clone(),
+        });
+        let implicit_query = matches!(
+            render_http_method(&HttpMethod::Method(route.endpoint.http_method.clone())).as_str(),
+            "GET" | "HEAD" | "DELETE"
+        ) && !definition
+            .canonical_input_fields(route.command_index)
+            .is_empty();
+        let typed_stream =
+            golem_common::schema::agent::contains_stream_in_graph(&input, &input.root)
+                || result.as_ref().is_some_and(|graph| {
+                    golem_common::schema::agent::contains_stream_in_graph(graph, &graph.root)
+                })
+                || body
+                    .errors
+                    .iter()
+                    .filter_map(|error| error.payload.as_ref())
+                    .any(|ty| {
+                        golem_common::schema::agent::contains_stream_in_graph(
+                            &definition.schema,
+                            ty,
+                        )
+                    });
+        if route.mode != schema_http::HttpRouteMode::Plain
+            || body.stdin.is_some()
+            || body.stdout.is_some()
+            || typed_stream
+            || implicit_query
+            || !route.endpoint.query_vars.is_empty()
+            || !route.endpoint.header_vars.is_empty()
+            || route
+                .path
+                .iter()
+                .any(|segment| !matches!(segment, schema_http::PathSegment::Literal(_)))
+        {
+            errors.push(invalid_route(
+                "non-plain modes, path/query/header inputs and streams are not yet supported",
+            ));
+            continue;
+        }
+        let path = route
+            .path
+            .iter()
+            .map(|segment| {
+                let schema_http::PathSegment::Literal(segment) = segment else {
+                    unreachable!()
+                };
+                PathSegment::Literal {
+                    value: segment.value.clone(),
+                }
+            })
+            .collect::<Vec<_>>();
+        ok_or_continue!(
+            validate_path_segments(&path, &deployment.domain).map_err(invalid_route),
+            errors
+        );
+        let route_id = *current_route_id;
+        *current_route_id = ok_or_continue!(
+            current_route_id
+                .checked_add(1)
+                .ok_or_else(|| invalid_route("HTTP route ID capacity exceeded")),
+            errors
+        );
+        compiled_routes.push(UnboundCompiledRoute {
+            domain: deployment.domain.clone(),
+            route_id,
+            route_match: HttpMethod::Method(route.endpoint.http_method.clone()).into(),
+            path,
+            behaviour: RouteBehaviour::CallTool(
+                golem_service_base::custom_api::CallToolBehaviour {
+                    application_name: environment.application_name.clone(),
+                    environment_name: environment.name.clone(),
+                    tool_name: tool_name.clone(),
+                    command_path: route.command_path,
+                    input: golem_service_base::custom_api::CompiledSchema { graph: input },
+                    result: result
+                        .map(|graph| golem_service_base::custom_api::CompiledSchema { graph }),
+                    stderr: body.stderr.is_some(),
+                    response_headers: route.endpoint.response_headers.clone(),
+                },
+            ),
+            security: options
+                .security_scheme
+                .as_ref()
+                .map(|name| {
+                    UnboundRouteSecurity::SecurityScheme(UnboundSecuritySchemeRouteSecurity {
+                        security_scheme: name.clone(),
+                    })
+                })
+                .unwrap_or(UnboundRouteSecurity::None),
+            cors: CorsOptions {
+                allowed_patterns: vec![],
+            },
+        });
+    }
+}
+
 pub fn add_agent_method_http_routes(
     environment: &Environment,
     deployment: &HttpApiDeployment,
@@ -1418,6 +1577,7 @@ mod tests {
 
     fn test_deployment(environment_id: EnvironmentId) -> HttpApiDeployment {
         HttpApiDeployment {
+            tools: BTreeMap::new(),
             scheme: Default::default(),
             id: HttpApiDeploymentId::new(),
             revision:
@@ -1956,6 +2116,7 @@ mod tests {
 
     fn test_deployment_with_openapi(openapi_endpoint: &str) -> HttpApiDeployment {
         HttpApiDeployment {
+            tools: BTreeMap::new(),
             scheme: Default::default(),
             id: HttpApiDeploymentId::new(),
             revision:

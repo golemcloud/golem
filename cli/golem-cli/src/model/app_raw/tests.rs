@@ -30,6 +30,40 @@ use test_r::test;
 use url::Url;
 
 #[test]
+fn http_tool_policy_matches_unified_export_http_contract() {
+    let http = serde_json::json!({
+        "securityScheme": "login",
+        "include": ["ledger.post", "ledger.close"],
+        "exclude": ["ledger.close"],
+        "routes": {"ledger.post": {}}
+    });
+    let mut manifest = serde_json::json!({
+        "httpApi": {"deployments": {"local": [{
+            "domain": "ledger.example.com", "tools": {"ledger": http.clone()}
+        }]}}
+    });
+    assert!(JSON_SCHEMA_VALIDATOR.is_valid(&manifest));
+    manifest["httpApi"]["deployments"]["local"][0]["tools"]["ledger"]["routes"]["ledger.post"]["securityScheme"] =
+        "other".into();
+    assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&manifest));
+    let deployment: HttpApiDeployment = serde_json::from_value(serde_json::json!({
+        "domain": "ledger.example.com",
+        "tools": {"ledger": http.clone()}
+    }))
+    .unwrap();
+    let policy = deployment
+        .tools
+        .get(&ToolName::try_from("ledger").unwrap())
+        .unwrap();
+    assert_eq!(serde_json::to_value(policy).unwrap(), http);
+    assert_eq!(policy.include.as_ref().unwrap().len(), 2);
+    assert_eq!(policy.routes.as_ref().unwrap().len(), 1);
+    let mut invalid = http;
+    invalid["routes"]["ledger.post"]["securityScheme"] = "other".into();
+    assert!(serde_json::from_value::<HttpApiDeploymentToolOptions>(invalid).is_err());
+}
+
+#[test]
 fn manifest_section_splitting_covers_the_raw_model() {
     // Keep this exhaustive so every new manifest field needs a splitting decision.
     let Application {
@@ -1291,6 +1325,7 @@ fn arb_http_api_deployment_model() -> BoxedStrategy<HttpApiDeployment> {
                 webhook_url,
                 openapi_endpoint,
                 agents,
+                tools: IndexMap::new(),
             },
         )
         .boxed()

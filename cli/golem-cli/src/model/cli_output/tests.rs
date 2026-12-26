@@ -7965,6 +7965,15 @@ fn arb_http_api_deployment() -> BoxedStrategy<golem_client::model::HttpApiDeploy
                 created_at,
             )| {
                 golem_client::model::HttpApiDeployment {
+                    tools: BTreeMap::from([(
+                        golem_common::model::tool::ToolName::try_from("ledger").unwrap(),
+                        golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions {
+                            security_scheme: Some(golem_common::model::security_scheme::SecuritySchemeName("login".into())),
+                            include: Some(vec!["ledger.post".into()]),
+                            exclude: None,
+                            routes: Some(BTreeMap::from([("ledger.post".into(), golem_common::model::http_api_deployment::HttpApiDeploymentToolRouteOptions {})])),
+                        },
+                    )]),
                     scheme: if use_http {
                         golem_common::model::http_api_deployment::HttpApiDeploymentScheme::Http
                     } else {
@@ -9259,6 +9268,12 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                     http_key.clone(),
                     golem_common::model::diff::HashOf::form_value(
                         golem_common::model::diff::HttpApiDeployment {
+                            tools: BTreeMap::from([("ledger".into(), golem_common::model::diff::HttpApiDeploymentToolOptions {
+                                security_scheme: Some("login".into()),
+                                include: Some(vec!["ledger.post".into()]),
+                                exclude: None,
+                                routes: Some(BTreeMap::new()),
+                            })]),
                             scheme: golem_common::model::http_api_deployment::HttpApiDeploymentScheme::Https,
                             webhooks_prefix: "new-webhooks".to_string(),
                             openapi_endpoint_prefix: "new-openapi".to_string(),
@@ -9276,6 +9291,12 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                     http_key,
                     golem_common::model::diff::HashOf::form_value(
                         golem_common::model::diff::HttpApiDeployment {
+                            tools: BTreeMap::from([("ledger".into(), golem_common::model::diff::HttpApiDeploymentToolOptions {
+                                security_scheme: None,
+                                include: None,
+                                exclude: Some(vec!["ledger.close".into()]),
+                                routes: None,
+                            })]),
                             scheme: golem_common::model::http_api_deployment::HttpApiDeploymentScheme::Http,
                             webhooks_prefix: "old-webhooks".to_string(),
                             openapi_endpoint_prefix: "old-openapi".to_string(),

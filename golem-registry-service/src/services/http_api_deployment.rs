@@ -245,6 +245,7 @@ impl HttpApiDeploymentService {
                 data.openapi_endpoint_prefix,
             ),
             data.agents,
+            data.tools,
             auth.actor_account_id(),
         )?;
 
@@ -318,6 +319,9 @@ impl HttpApiDeploymentService {
         if let Some(api_definitions) = update.agents {
             http_api_deployment.agents = api_definitions;
         };
+        if let Some(tools) = update.tools {
+            http_api_deployment.tools = tools;
+        }
 
         let record = HttpApiDeploymentRevisionRecord::from_model(
             http_api_deployment,
