@@ -904,22 +904,24 @@ operation must also be admitted by the effective permission card.
 
 Self metadata is read in these cases:
 
-| Operation                                                                  | Self-view required?                                  |
-| -------------------------------------------------------------------------- | ---------------------------------------------------- |
-| Pure initialization and methods without metadata or identity reads         | No                                                   |
-| `Agents.getSelfMetadata`                                                   | Yes                                                  |
-| `SelfAgentId.SelfAgentId`, including when used in `init`                   | Yes                                                  |
-| Restoration with an explicit snapshot strategy, including `Snapshot.ref()` | Yes, to populate the restoration context's `agentId` |
-| Plain schema-state restoration without a snapshot strategy                 | No implicit self-metadata read                       |
+| Operation                                                                       | Self-view required?            |
+| ------------------------------------------------------------------------------- | ------------------------------ |
+| Pure initialization and methods without metadata or identity reads              | No                             |
+| `Agents.getSelfMetadata`                                                        | Yes                            |
+| `SelfAgentId.SelfAgentId`, including when used in `init` or in a restore effect | Yes                            |
+| Restoration with an explicit snapshot strategy, including `Snapshot.ref()`      | No                             |
+| Plain schema-state restoration without a snapshot strategy                      | No implicit self-metadata read |
 
-Every snapshot load also reads `GOLEM_AGENT_TYPE` through the WASI environment API,
-including plain schema-state restoration. This requires environment-read permission
-for that variable independently of self-view; neither permission grants the other.
+A snapshot load takes the agent's ID and the name of its type from the caller of the load. Golem
+runs a load as a call of the agent by itself, so the agent is the caller, and reading the caller
+needs no permission. A load therefore needs neither self-view nor a grant to read
+`GOLEM_AGENT_TYPE`.
 
 `SelfAgentId.SelfAgentId` extracts the identity from the full metadata response; it is not an
 identity-only host operation. If self-view is needed for trusted code, the permission target is
 `agent(?agent) @ ?agent : view : *`. The effective card must admit that operation and the
-`initialCard` upper bound must permit it. Do not add this grant merely to initialize a pure evaluator.
+`initialCard` upper bound must permit it. Do not add this grant merely to initialize a pure evaluator
+or to restore an agent from a snapshot.
 
 Self metadata includes stored environment and configuration fields. The metadata host operation
 checks agent view permission, but does not apply the per-key env/config permission filters used by
@@ -929,7 +931,7 @@ must not read those fields; do not treat self-view as a harmless bootstrap permi
 
 `Agents.getSelfMetadata` returns an `AgentsHostError` in the Effect error channel and retains
 the host failure as its cause. `SelfAgentId.SelfAgentId` preserves its defect-based failure
-contract, including during restoration with an explicit snapshot strategy. Neither path changes
+contract, also in a restore effect that yields it. Neither path changes
 the card or retries with broader permissions. Sagas retain original failures when
 compensation fails.
 

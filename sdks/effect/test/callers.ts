@@ -31,15 +31,25 @@ export const accountPrincipal = (n: bigint = 1n): AgentCommon.Principal => ({
   },
 })
 
-export const agentPrincipal = (name: string = "caller-agent"): AgentCommon.Principal => ({
+export const agentPrincipal = (
+  name: string = "caller-agent",
+  agentType: string = "CallerAgent",
+): AgentCommon.Principal => ({
   tag: "agent",
   val: {
     pair: { issuer: "golem", subject: `agent:${name}` },
     agentId: hostAgentIdFor(name),
-    agentType: "CallerAgent",
+    agentType,
     environmentId: { uuid: uuid(3n) },
   },
 })
+
+/**
+ * The caller of a snapshot load of an agent of `agentType`: Golem runs the load as a call of the
+ * agent by itself, so the agent is the caller. `name` labels the agent's ID.
+ */
+export const selfPrincipal = (agentType: string, name: string = "self"): AgentCommon.Principal =>
+  agentPrincipal(name, agentType)
 
 export const toolPrincipal = (toolName: string = "caller-tool"): AgentCommon.Principal => ({
   tag: "tool",
