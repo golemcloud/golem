@@ -5145,6 +5145,7 @@ dependencies = [
  "base64 0.22.1",
  "bigdecimal",
  "bit-vec 0.10.2",
+ "blake3",
  "bytes",
  "desert_rust",
  "fred",

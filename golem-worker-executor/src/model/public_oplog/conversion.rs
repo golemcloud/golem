@@ -1167,27 +1167,44 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             )),
             OplogEntry::Snapshot {
                 timestamp,
-                data,
-                mime_type,
+                state,
                 filesystem_snapshot,
                 bootstrap,
                 ..
             } => {
-                let bytes: Vec<u8> = oplog_service
-                    .download_payload(owned_agent_id, agent_mode, data)
-                    .await
-                    .map_err(|error| {
-                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
-                    })?;
-
-                let snapshot_data = raw_snapshot_to_public(RawSnapshotData {
-                    data: bytes,
-                    mime_type,
-                });
+                let state = match state {
+                    SnapshotState::Application { data, mime_type } => {
+                        let bytes: Vec<u8> = oplog_service
+                            .download_payload(owned_agent_id, agent_mode, data)
+                            .await
+                            .map_err(|error| {
+                                PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                            })?;
+                        PublicSnapshotState::Application(PublicApplicationSnapshot {
+                            data: raw_snapshot_to_public(RawSnapshotData {
+                                data: bytes,
+                                mime_type,
+                            }),
+                        })
+                    }
+                    // An image is described, never downloaded.
+                    SnapshotState::RuntimeImage {
+                        size,
+                        base,
+                        binding,
+                        digest,
+                        ..
+                    } => PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+                        binding: *binding,
+                        base,
+                        size,
+                        digest: *digest,
+                    }),
+                };
 
                 Ok(PublicOplogEntry::Snapshot(SnapshotParams {
                     timestamp,
-                    data: snapshot_data,
+                    state,
                     filesystem_snapshot: filesystem_snapshot.map(String::from),
                     bootstrap,
                 }))

@@ -26,9 +26,11 @@ use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
 use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::public_oplog_entry::SnapshotParams;
 use golem_common::model::oplog::{
-    AgentError, DurableInvocationId, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicSnapshotData,
+    AgentError, DurableInvocationId, OplogEntry, OplogIndex, OplogPayload, PublicAgentInvocation,
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicRuntimeImage,
+    PublicSnapshotData, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding, SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
@@ -90,6 +92,9 @@ const CUSTOM_GATE_TIMEOUT: Duration = Duration::from_secs(20);
 const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
 const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
 const SNAPSHOT_TEST_INVOCATIONS: usize = 10;
+/// The value in the payload of the runtime image that the restart test records: no invocation
+/// of the probe reaches it.
+const RUNTIME_IMAGE_PROBE_VALUE: u64 = 99;
 /// The period of the periodic snapshot policy in the idle-period tests.
 const SHORT_SNAPSHOT_PERIOD: Duration = Duration::from_millis(500);
 /// A wait several snapshot periods long, after which no further periodic snapshot is due.
@@ -2441,7 +2446,10 @@ async fn oplog_returns_snapshots_larger_than_the_grpc_message_limit(
     let latest_snapshot = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(&params.data),
+            PublicOplogEntry::Snapshot(SnapshotParams {
+                state: PublicSnapshotState::Application(application),
+                ..
+            }) => Some(&application.data),
             _ => None,
         })
         .next_back()
@@ -2693,7 +2701,10 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     let latest_snapshot = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(&params.data),
+            PublicOplogEntry::Snapshot(SnapshotParams {
+                state: PublicSnapshotState::Application(application),
+                ..
+            }) => Some(&application.data),
             _ => None,
         })
         .next_back()
@@ -2955,6 +2966,203 @@ async fn snapshot_load_rejects_and_falls_back(
     assert_eq!(
         status.load_calls_now, 1,
         "{mode}: the failed load state was discarded, and the older snapshot loaded once"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A start that selects a runtime image treats it as a miss: this executor cannot restore an
+/// image, so the restart rejects it without running the guest's load hook, loads the older
+/// application snapshot and replays the suffix.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn restart_rejects_a_runtime_image_and_falls_back_to_the_application_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let SnapshotLoadProbeFixture {
+        executor,
+        component,
+        ..
+    } = start_snapshot_load_probe(deps, last_unique_id, agent_sdk_rust, EVERY_INVOCATION).await?;
+    let caller = callers::account(AccountId::new());
+    let agent_id = agent_key!("SnapshotLoadProbe", "read");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+
+    for expected in 1..=2 {
+        let result = executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &agent_id,
+                caller.clone(),
+                "increment",
+                data_value!(),
+            )
+            .await?;
+        assert_eq!(result.into_typed::<u64>()?, expected);
+    }
+    let last_finished = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .expect("the second increment has completed");
+    let application_snapshot = *executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the automatic snapshot of the second increment",
+            |oplog| {
+                oplog
+                    .snapshot_indexes()
+                    .last()
+                    .is_some_and(|index| *index > last_finished)
+            },
+        )
+        .await?
+        .snapshot_indexes()
+        .last()
+        .expect("the application snapshot exists");
+
+    // Nothing produces runtime images yet, so the test records one. Its payload is a valid
+    // snapshot of the probe with a value no invocation produced: a start that handed the image
+    // to the guest's load hook would restore that value. A start takes the wallet and the
+    // bootstrap block of the agent from the record it selects, so the image keeps those of the
+    // application snapshot.
+    let OplogEntry::Snapshot {
+        active_cards,
+        wallet_generation,
+        bootstrap,
+        ..
+    } = executor.stored_oplog(&worker_id.agent_id).await
+        [application_snapshot.as_u64() as usize - 1]
+        .clone()
+    else {
+        panic!("the entry at {application_snapshot} is the application snapshot");
+    };
+    let image_payload = RUNTIME_IMAGE_PROBE_VALUE.to_be_bytes().to_vec();
+    let digest = golem_common::model::diff::Hash::new(blake3::hash(&image_payload));
+    let binding = RuntimeImageBinding {
+        component_revision: component.revision,
+        wasm_hash: golem_common::model::diff::Hash::try_from("ab".repeat(32).as_str())?,
+        format_version: 1,
+    };
+    let runtime_image = executor
+        .add_and_commit_oplog_entry(
+            &worker_id.agent_id,
+            OplogEntry::snapshot(
+                SnapshotState::RuntimeImage {
+                    size: image_payload.len() as u64,
+                    digest: Box::new(digest),
+                    payload: OplogPayload::Inline(Box::new(image_payload)),
+                    base: RuntimeImageBase::Full(golem_schema::Empty {}),
+                    binding: Box::new(binding.clone()),
+                },
+                active_cards,
+                wallet_generation,
+                None,
+                bootstrap,
+            ),
+        )
+        .await?;
+    let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
+
+    // The restart rejects the runtime image and loads the application snapshot before it.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    let fallback = snapshot_recovery_fell_back(&mut events, "is a runtime image").await;
+    assert_eq!(
+        fallback,
+        SnapshotFallback {
+            rejected: runtime_image,
+            loaded: application_snapshot,
+        },
+        "the runtime image is a miss, and the start loads the application snapshot before it"
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the rejection of the runtime image",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > oplog_before_recovery
+                        && matches!(entry.entry, PublicOplogEntry::PeriodicSnapshotRejections(_))
+                })
+            },
+        )
+        .await?;
+    // No entry follows the application snapshot but the image, a hint, so the start is live
+    // when it loads the snapshot and records its memory size; that hint is accounting.
+    let recovery_entries: Vec<_> = oplog
+        .iter()
+        .filter(|entry| {
+            entry.oplog_index > oplog_before_recovery
+                && !matches!(entry.entry, PublicOplogEntry::MemorySizeReconciled(_))
+        })
+        .map(|entry| entry.entry.clone())
+        .collect();
+    assert!(
+        matches!(recovery_entries.as_slice(),
+            [PublicOplogEntry::ResumeRequested(_), PublicOplogEntry::PeriodicSnapshotRejections(params)]
+                if params.indexes == [runtime_image]),
+        "only the management resume and the rejected runtime image may write to the oplog: {recovery_entries:#?}"
+    );
+
+    // Queries describe the image without its bytes.
+    let image_entry = oplog
+        .iter()
+        .find(|entry| entry.oplog_index == runtime_image)
+        .expect("the oplog holds the runtime image");
+    let PublicOplogEntry::Snapshot(SnapshotParams {
+        state: PublicSnapshotState::RuntimeImage(image),
+        ..
+    }) = &image_entry.entry
+    else {
+        panic!("the runtime image renders as a runtime image: {image_entry:#?}");
+    };
+    assert_eq!(
+        image,
+        &PublicRuntimeImage {
+            binding,
+            base: RuntimeImageBase::Full(golem_schema::Empty {}),
+            size: 8,
+            digest,
+        }
+    );
+
+    // The application snapshot and the replay after it restore the state.
+    let status = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            caller.clone(),
+            "status",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    let status: SnapshotLoadProbeStatus = serde_json::from_str(&status)?;
+    assert_eq!(
+        status.value, 2,
+        "the application snapshot restores the state"
+    );
+    assert_eq!(
+        status.loaded_value,
+        Some(2),
+        "the application snapshot was loaded, not the runtime image's payload"
+    );
+    assert_eq!(status.origin, "restored");
+    assert_eq!(
+        status.load_calls_now, 1,
+        "the guest's load hook ran only for the application snapshot"
     );
 
     drop(executor);
@@ -3290,7 +3498,10 @@ fn assert_json_snapshot_counts(
     max: u32,
 ) {
     let snapshots = oplog.iter().filter_map(|entry| match &entry.entry {
-        PublicOplogEntry::Snapshot(params) => Some(params),
+        PublicOplogEntry::Snapshot(SnapshotParams {
+            state: PublicSnapshotState::Application(application),
+            ..
+        }) => Some(application),
         _ => None,
     });
     for (i, snapshot) in snapshots.enumerate() {
@@ -3520,7 +3731,10 @@ async fn ts_default_json_snapshot_recovery_restores_a_principal_ref(
         .iter()
         .rev()
         .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => match &params.data {
+            PublicOplogEntry::Snapshot(SnapshotParams {
+                state: PublicSnapshotState::Application(application),
+                ..
+            }) => match &application.data {
                 PublicSnapshotData::Json(json_data) => json_data.data.get("state").cloned(),
                 _ => None,
             },

@@ -2069,12 +2069,14 @@ pub(in crate::worker) fn resolve_snapshot_policy(
     default_config: &SnapshotPolicy,
     agent_snapshotting: Option<&Snapshotting>,
 ) -> SnapshotPolicy {
-    match agent_snapshotting {
-        None | Some(Snapshotting::Enabled(SnapshottingConfig::Default(_))) => {
-            default_config.clone()
-        }
-        Some(Snapshotting::Disabled(_)) => SnapshotPolicy::Disabled,
-        Some(Snapshotting::Enabled(SnapshottingConfig::Periodic(p))) => {
+    let trigger = match agent_snapshotting {
+        None => return default_config.clone(),
+        Some(Snapshotting::Disabled(_)) => return SnapshotPolicy::Disabled,
+        Some(Snapshotting::Enabled(enabled)) => &enabled.trigger,
+    };
+    match trigger {
+        SnapshottingConfig::Default(_) => default_config.clone(),
+        SnapshottingConfig::Periodic(p) => {
             let period = Duration::from_nanos(p.duration_nanos);
             if period.is_zero() {
                 warn!("Agent snapshot periodic duration is zero, disabling");
@@ -2083,13 +2085,35 @@ pub(in crate::worker) fn resolve_snapshot_policy(
                 SnapshotPolicy::Periodic { period }
             }
         }
-        Some(Snapshotting::Enabled(SnapshottingConfig::EveryNInvocation(n))) => {
+        SnapshottingConfig::EveryNInvocation(n) => {
             if n.count == 0 {
                 warn!("Agent snapshot every-n-invocation count is zero, disabling");
                 SnapshotPolicy::Disabled
             } else {
                 SnapshotPolicy::EveryNInvocation { count: n.count }
             }
+        }
+    }
+}
+
+/// What the periodic snapshots of an agent hold: the kind that its agent type declares, else
+/// `default_kind`, the server default. An oplog processor and a standalone tool have no agent
+/// type, and take application snapshots.
+pub(in crate::worker) fn resolve_snapshot_kind(
+    default_kind: SnapshotKind,
+    owner_context: &ResolvedOwnerContext,
+    metadata: &golem_common::model::component_metadata::ComponentMetadata,
+) -> SnapshotKind {
+    match owner_context {
+        ResolvedOwnerContext::Agent(agent_id) => metadata
+            .find_agent_type_by_name_ref(&agent_id.agent_type)
+            .and_then(|agent_type| match &agent_type.snapshotting {
+                Snapshotting::Enabled(enabled) => enabled.kind,
+                Snapshotting::Disabled(_) => None,
+            })
+            .unwrap_or(default_kind),
+        ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => {
+            SnapshotKind::Application
         }
     }
 }

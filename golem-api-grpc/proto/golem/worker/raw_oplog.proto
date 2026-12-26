@@ -4,6 +4,7 @@ package golem.worker;
 
 import "golem/common/account_id.proto";
 import "golem/common/environment.proto";
+import "golem/common/hash.proto";
 import "golem/common/uuid.proto";
 import "golem/component/agent.proto";
 import "golem/component/component_id.proto";
@@ -591,12 +592,27 @@ message RawRemoteTransactionParameters {
 }
 
 message RawSnapshotParameters {
-  RawOplogPayload data = 1;
-  string mime_type = 2;
+  oneof state {
+    RawApplicationSnapshot application = 1;
+    RawRuntimeImage runtime_image = 2;
+  }
   repeated bytes active_cards = 3;
   uint64 wallet_generation = 4;
   optional string filesystem_snapshot = 5;
   optional RawOplogRegion bootstrap = 6;
+}
+
+message RawApplicationSnapshot {
+  RawOplogPayload data = 1;
+  string mime_type = 2;
+}
+
+message RawRuntimeImage {
+  RawOplogPayload payload = 1;
+  uint64 size = 2;
+  RuntimeImageBase base = 3;
+  RuntimeImageBinding binding = 4;
+  golem.common.Hash digest = 5;
 }
 
 message RawSnapshotConfirmedParameters {

@@ -5,10 +5,11 @@ use super::{
 };
 use super::{
     AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding, AgentIdBindingDetails,
-    AgentInvocationMode, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions, HttpEndpointDetails,
-    HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, RegisteredAgentType,
-    RegisteredAgentTypeImplementer, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
-    SnapshottingPeriodic, SystemVariable, SystemVariableSegment,
+    AgentInvocationMode, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions, EnabledSnapshotting,
+    HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig,
+    RegisteredAgentType, RegisteredAgentTypeImplementer, SnapshotKind, Snapshotting,
+    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SystemVariable,
+    SystemVariableSegment,
 };
 use super::{AgentUpdateMode, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget};
 use crate::base_model::AgentFingerprint;
@@ -1111,7 +1112,51 @@ impl TryFrom<golem_api_grpc::proto::golem::component::Snapshotting> for Snapshot
             .ok_or_else(|| "Missing field: value".to_string())?
         {
             Value::Disabled(_) => Ok(Self::Disabled(Empty {})),
-            Value::Enabled(config) => Ok(Self::Enabled(config.try_into()?)),
+            Value::Enabled(enabled) => Ok(Self::Enabled(enabled.try_into()?)),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::EnabledSnapshotting> for EnabledSnapshotting {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::EnabledSnapshotting,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::component::SnapshotKind as GrpcSnapshotKind;
+
+        Ok(Self {
+            trigger: value
+                .trigger
+                .ok_or_else(|| "Missing field: trigger".to_string())?
+                .try_into()?,
+            kind: value
+                .kind
+                .map(|kind| match GrpcSnapshotKind::try_from(kind) {
+                    Ok(GrpcSnapshotKind::Application) => Ok(SnapshotKind::Application),
+                    Ok(GrpcSnapshotKind::RuntimeImage) => Ok(SnapshotKind::RuntimeImage),
+                    Ok(GrpcSnapshotKind::Unspecified) | Err(_) => {
+                        Err(format!("Invalid snapshot kind: {kind}"))
+                    }
+                })
+                .transpose()?,
+        })
+    }
+}
+
+impl From<EnabledSnapshotting> for golem_api_grpc::proto::golem::component::EnabledSnapshotting {
+    fn from(value: EnabledSnapshotting) -> Self {
+        use golem_api_grpc::proto::golem::component::SnapshotKind as GrpcSnapshotKind;
+
+        Self {
+            trigger: Some(value.trigger.into()),
+            kind: value.kind.map(|kind| {
+                match kind {
+                    SnapshotKind::Application => GrpcSnapshotKind::Application,
+                    SnapshotKind::RuntimeImage => GrpcSnapshotKind::RuntimeImage,
+                }
+                .into()
+            }),
         }
     }
 }
@@ -1125,7 +1170,7 @@ impl From<Snapshotting> for golem_api_grpc::proto::golem::component::Snapshottin
                 Snapshotting::Disabled(_) => {
                     Value::Disabled(golem_schema::proto::golem::common::Empty {})
                 }
-                Snapshotting::Enabled(config) => Value::Enabled(config.into()),
+                Snapshotting::Enabled(enabled) => Value::Enabled(enabled.into()),
             }),
         }
     }

@@ -73,8 +73,8 @@ where
                 copy_payload(payload, &mut copy).await?;
             }
         }
-        OplogEntry::Snapshot { data, .. }
-        | OplogEntry::PendingUpdate {
+        OplogEntry::Snapshot { state, .. } => copy_payload(state.payload_mut(), &mut copy).await?,
+        OplogEntry::PendingUpdate {
             description: UpdateDescription::SnapshotBased { payload: data, .. },
             ..
         } => copy_payload(data, &mut copy).await?,

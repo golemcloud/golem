@@ -352,8 +352,10 @@ fn raw_snapshot_wit_roundtrip_preserves_wallet_state() {
     let card = test_card(CardId::new());
     let entry = OplogEntry::Snapshot {
         timestamp: Timestamp::now_utc().rounded(),
-        data: OplogPayload::Inline(Box::new(vec![1, 2, 3])),
-        mime_type: "application/octet-stream".to_string(),
+        state: golem_common::model::oplog::SnapshotState::Application {
+            data: OplogPayload::Inline(Box::new(vec![1, 2, 3])),
+            mime_type: "application/octet-stream".to_string(),
+        },
         active_cards: vec![card.clone().into()],
         wallet_generation: 73,
         filesystem_snapshot: None,
@@ -374,6 +376,94 @@ fn raw_snapshot_wit_roundtrip_preserves_wallet_state() {
     assert_eq!(active_cards, vec![card.into()]);
     assert_eq!(wallet_generation, 73);
     assert_eq!(decoded_bootstrap, Some(bootstrap()));
+}
+
+#[test]
+fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
+    use golem_common::model::diff::Hash;
+    use golem_common::model::oplog::{
+        PublicRuntimeImage, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding,
+        RuntimeImageLink, SnapshotState,
+    };
+
+    let binding = RuntimeImageBinding {
+        component_revision: ComponentRevision::new(5).unwrap(),
+        wasm_hash: Hash::new(blake3::hash(b"component wasm")),
+        format_version: 2,
+    };
+    let digest = Hash::new(blake3::hash(b"image bytes"));
+    let base = RuntimeImageBase::Link(RuntimeImageLink {
+        base: OplogIndex::from_u64(17),
+    });
+    let payload = OplogPayload::External {
+        payload_id: golem_common::model::oplog::PayloadId::new(),
+        md5_hash: vec![5; 16],
+        cached: None,
+    };
+    let entry = OplogEntry::Snapshot {
+        timestamp: Timestamp::now_utc().rounded(),
+        state: SnapshotState::RuntimeImage {
+            payload: payload.clone(),
+            size: 11,
+            base: base.clone(),
+            binding: Box::new(binding.clone()),
+            digest: Box::new(digest),
+        },
+        active_cards: Vec::new(),
+        wallet_generation: 0,
+        filesystem_snapshot: None,
+        bootstrap: None,
+    };
+
+    let encoded = oplog::OplogEntry::try_from(entry).unwrap();
+    let decoded = golem_common::model::oplog::OplogEnrichmentEntry::try_from(encoded).unwrap();
+    let golem_common::model::oplog::OplogEnrichmentEntry::Other(OplogEntry::Snapshot {
+        state:
+            SnapshotState::RuntimeImage {
+                payload: decoded_payload,
+                size: decoded_size,
+                base: decoded_base,
+                binding: decoded_binding,
+                digest: decoded_digest,
+            },
+        ..
+    }) = decoded
+    else {
+        panic!("expected a runtime image snapshot")
+    };
+    assert_eq!(decoded_payload, payload);
+    assert_eq!(decoded_size, 11);
+    assert_eq!(decoded_base, base);
+    assert_eq!(*decoded_binding, binding);
+    assert_eq!(*decoded_digest, digest);
+
+    let public = PublicOplogEntry::Snapshot(SnapshotParams {
+        timestamp: Timestamp::now_utc().rounded(),
+        state: PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+            binding,
+            base: RuntimeImageBase::Full(golem_schema::Empty {}),
+            size: 11,
+            digest,
+        }),
+        filesystem_snapshot: None,
+        bootstrap: None,
+    });
+    let oplog::PublicOplogEntry::Snapshot(oplog::SnapshotParameters {
+        state: oplog::SnapshotState::RuntimeImage(image),
+        ..
+    }) = oplog::PublicOplogEntry::try_from(public).unwrap()
+    else {
+        panic!("expected a public runtime image")
+    };
+    assert_eq!(
+        image.digest,
+        blake3::hash(b"image bytes").as_bytes().to_vec()
+    );
+    assert_eq!(
+        image.binding.wasm_hash,
+        blake3::hash(b"component wasm").as_bytes().to_vec()
+    );
+    assert_eq!(image.size, 11);
 }
 
 fn bootstrap() -> OplogRegion {
@@ -470,10 +560,14 @@ fn public_wit_projection_preserves_bootstrap_ranges() {
     let timestamp = Timestamp::now_utc().rounded();
     let snapshot = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp,
-        data: PublicSnapshotData::Raw(RawSnapshotData {
-            data: vec![1, 2, 3],
-            mime_type: "application/octet-stream".to_string(),
-        }),
+        state: golem_common::model::oplog::PublicSnapshotState::Application(
+            golem_common::model::oplog::PublicApplicationSnapshot {
+                data: PublicSnapshotData::Raw(RawSnapshotData {
+                    data: vec![1, 2, 3],
+                    mime_type: "application/octet-stream".to_string(),
+                }),
+            },
+        ),
         filesystem_snapshot: None,
         bootstrap: Some(bootstrap()),
     });

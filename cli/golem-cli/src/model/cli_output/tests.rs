@@ -3994,6 +3994,14 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }
     }
 
+    fn runtime_image_binding() -> golem_common::model::oplog::RuntimeImageBinding {
+        golem_common::model::oplog::RuntimeImageBinding {
+            component_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
+            wasm_hash: golem_common::model::diff::Hash::new(blake3::hash(b"component wasm")),
+            format_version: 1,
+        }
+    }
+
     fn raw_snapshot() -> PublicSnapshotData {
         PublicSnapshotData::Raw(RawSnapshotData {
             data: vec![1, 2, 3],
@@ -4500,7 +4508,11 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: timestamp(),
-            data: raw_snapshot(),
+            state: golem_common::model::oplog::PublicSnapshotState::Application(
+                golem_common::model::oplog::PublicApplicationSnapshot {
+                    data: raw_snapshot(),
+                },
+            ),
             filesystem_snapshot: Some("p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9".to_string()),
             bootstrap: Some(OplogRegion {
                 start: OplogIndex::from_u64(3),
@@ -4509,13 +4521,53 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: timestamp(),
-            data: json_snapshot(),
+            state: golem_common::model::oplog::PublicSnapshotState::Application(
+                golem_common::model::oplog::PublicApplicationSnapshot {
+                    data: json_snapshot(),
+                },
+            ),
             filesystem_snapshot: None,
             bootstrap: None,
         }),
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: timestamp(),
-            data: multipart_snapshot(),
+            state: golem_common::model::oplog::PublicSnapshotState::Application(
+                golem_common::model::oplog::PublicApplicationSnapshot {
+                    data: multipart_snapshot(),
+                },
+            ),
+            filesystem_snapshot: None,
+            bootstrap: None,
+        }),
+        PublicOplogEntry::Snapshot(SnapshotParams {
+            timestamp: timestamp(),
+            state: golem_common::model::oplog::PublicSnapshotState::RuntimeImage(
+                golem_common::model::oplog::PublicRuntimeImage {
+                    binding: runtime_image_binding(),
+                    base: golem_common::model::oplog::RuntimeImageBase::Full(
+                        golem_schema::Empty {},
+                    ),
+                    size: 4096,
+                    digest: golem_common::model::diff::Hash::new(blake3::hash(b"full image")),
+                },
+            ),
+            filesystem_snapshot: Some("p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9".to_string()),
+            bootstrap: None,
+        }),
+        PublicOplogEntry::Snapshot(SnapshotParams {
+            timestamp: timestamp(),
+            state: golem_common::model::oplog::PublicSnapshotState::RuntimeImage(
+                golem_common::model::oplog::PublicRuntimeImage {
+                    binding: runtime_image_binding(),
+                    base: golem_common::model::oplog::RuntimeImageBase::Link(
+                        golem_common::model::oplog::RuntimeImageLink {
+                            base: OplogIndex::from_u64(9),
+                        },
+                    ),
+                    size: 512,
+                    digest: golem_common::model::diff::Hash::new(blake3::hash(b"link image")),
+                },
+            ),
             filesystem_snapshot: None,
             bootstrap: None,
         }),
@@ -5096,23 +5148,39 @@ fn arb_snapshotting() -> BoxedStrategy<golem_common::model::agent::Snapshotting>
         Just(golem_common::model::agent::Snapshotting::Disabled(
             golem_schema::Empty {}
         )),
-        Just(golem_common::model::agent::Snapshotting::Enabled(
-            golem_common::model::agent::SnapshottingConfig::Default(golem_schema::Empty {},)
+        (arb_snapshotting_config(), arb_snapshot_kind()).prop_map(|(trigger, kind)| {
+            golem_common::model::agent::Snapshotting::Enabled(
+                golem_common::model::agent::EnabledSnapshotting { trigger, kind },
+            )
+        }),
+    ]
+    .boxed()
+}
+
+fn arb_snapshotting_config() -> BoxedStrategy<golem_common::model::agent::SnapshottingConfig> {
+    prop_oneof![
+        Just(golem_common::model::agent::SnapshottingConfig::Default(
+            golem_schema::Empty {},
         )),
         arb_small_u64().prop_map(|duration_nanos| {
-            golem_common::model::agent::Snapshotting::Enabled(
-                golem_common::model::agent::SnapshottingConfig::Periodic(
-                    golem_common::model::agent::SnapshottingPeriodic { duration_nanos },
-                ),
+            golem_common::model::agent::SnapshottingConfig::Periodic(
+                golem_common::model::agent::SnapshottingPeriodic { duration_nanos },
             )
         }),
         any::<u16>().prop_map(|count| {
-            golem_common::model::agent::Snapshotting::Enabled(
-                golem_common::model::agent::SnapshottingConfig::EveryNInvocation(
-                    golem_common::model::agent::SnapshottingEveryNInvocation { count },
-                ),
+            golem_common::model::agent::SnapshottingConfig::EveryNInvocation(
+                golem_common::model::agent::SnapshottingEveryNInvocation { count },
             )
         }),
+    ]
+    .boxed()
+}
+
+fn arb_snapshot_kind() -> BoxedStrategy<Option<golem_common::model::agent::SnapshotKind>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(golem_common::model::agent::SnapshotKind::Application)),
+        Just(Some(golem_common::model::agent::SnapshotKind::RuntimeImage)),
     ]
     .boxed()
 }

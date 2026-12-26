@@ -18,7 +18,7 @@ package golem.runtime
 
 import golem.{BaseAgent, FutureInterop, PrincipalRef, Snapshotted}
 import golem.config.{AgentConfig, Config, ConfigHolder}
-import golem.host.js.JsSnapshot
+import golem.host.js.{JsSnapshot, JsSnapshottingEnabled}
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
 import golem.runtime.autowire.{AgentDefinition, AgentImplementation, SchemaPayload}
 import golem.runtime.guest.Guest
@@ -281,8 +281,13 @@ object SnapshottingSpec extends ZIOSpecDefault {
     ),
     suite("WIT metadata propagation")(
       test("enabled snapshotting agent has tag 'enabled' in agentType") {
-        val tag = customDefn.agentType.snapshotting.tag
-        assertTrue(tag == "enabled")
+        val snapshotting = customDefn.agentType.snapshotting
+        val enabled      = snapshotting.asInstanceOf[JsSnapshottingEnabled].value
+        assertTrue(
+          snapshotting.tag == "enabled",
+          enabled.trigger.tag == "default",
+          js.isUndefined(enabled.asInstanceOf[js.Dynamic].kind)
+        )
       },
       test("disabled snapshotting agent has tag 'disabled' in agentType") {
         val tag = noSnapDefn.agentType.snapshotting.tag

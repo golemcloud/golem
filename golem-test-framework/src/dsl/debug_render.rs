@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::base_model::oplog::PublicSnapshotData;
+use golem_common::base_model::oplog::{PublicSnapshotData, PublicSnapshotState};
 use golem_common::model::oplog::{
     PluginInstallationDescription, PublicAgentInvocation, PublicOplogEntry, PublicUpdateDescription,
 };
@@ -509,36 +509,44 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             if let Some(name) = &params.filesystem_snapshot {
                 let _ = writeln!(result, "{pad}filesystem:        {name}");
             }
-            match &params.data {
-                PublicSnapshotData::Raw(data) => {
-                    let _ = writeln!(result, "{pad}MIME type:         {}", data.mime_type);
-                    let _ = writeln!(result, "{pad}length:            {}", data.data.len());
+            match &params.state {
+                PublicSnapshotState::RuntimeImage(image) => {
+                    let _ = writeln!(result, "{pad}runtime image:     {:?}", image.base);
+                    let _ = writeln!(result, "{pad}binding:           {:?}", image.binding);
+                    let _ = writeln!(result, "{pad}size:              {}", image.size);
+                    let _ = writeln!(result, "{pad}digest:            {}", image.digest);
                 }
-                PublicSnapshotData::Json(data) => {
-                    let _ = writeln!(result, "{pad}MIME type:         application/json");
-                    let _ = writeln!(result, "{pad}JSON:              {}", data.data);
-                }
-                PublicSnapshotData::Multipart(data) => {
-                    use golem_common::base_model::oplog::MultipartPartData;
-
-                    let _ = writeln!(result, "{pad}MIME type:         {}", data.mime_type);
-                    for part in &data.parts {
-                        let data_summary = match &part.data {
-                            MultipartPartData::Json(json) => {
-                                serde_json::to_string_pretty(&json.data)
-                                    .unwrap_or_else(|_| format!("{:?}", json.data))
-                            }
-                            MultipartPartData::Raw(raw) => {
-                                format!("({} bytes)", raw.data.len())
-                            }
-                        };
-                        let _ = writeln!(
-                            result,
-                            "{pad}part:              {} [{}]: {}",
-                            part.name, part.content_type, data_summary
-                        );
+                PublicSnapshotState::Application(application) => match &application.data {
+                    PublicSnapshotData::Raw(data) => {
+                        let _ = writeln!(result, "{pad}MIME type:         {}", data.mime_type);
+                        let _ = writeln!(result, "{pad}length:            {}", data.data.len());
                     }
-                }
+                    PublicSnapshotData::Json(data) => {
+                        let _ = writeln!(result, "{pad}MIME type:         application/json");
+                        let _ = writeln!(result, "{pad}JSON:              {}", data.data);
+                    }
+                    PublicSnapshotData::Multipart(data) => {
+                        use golem_common::base_model::oplog::MultipartPartData;
+
+                        let _ = writeln!(result, "{pad}MIME type:         {}", data.mime_type);
+                        for part in &data.parts {
+                            let data_summary = match &part.data {
+                                MultipartPartData::Json(json) => {
+                                    serde_json::to_string_pretty(&json.data)
+                                        .unwrap_or_else(|_| format!("{:?}", json.data))
+                                }
+                                MultipartPartData::Raw(raw) => {
+                                    format!("({} bytes)", raw.data.len())
+                                }
+                            };
+                            let _ = writeln!(
+                                result,
+                                "{pad}part:              {} [{}]: {}",
+                                part.name, part.content_type, data_summary
+                            );
+                        }
+                    }
+                },
             }
         }
         PublicOplogEntry::SnapshotConfirmed(params) => {
