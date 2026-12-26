@@ -18,6 +18,8 @@ pub mod accounts;
 pub mod admin;
 pub mod agent_secrets;
 pub mod applications;
+#[cfg(test)]
+mod card_path_limit_tests;
 pub mod cards;
 pub mod components;
 #[cfg(test)]

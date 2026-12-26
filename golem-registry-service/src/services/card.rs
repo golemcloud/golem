@@ -47,6 +47,7 @@ pub(crate) fn prepare_initial_card_for_minting(
     delegation_surface: &golem_common::model::card::DelegationSurface,
 ) -> Result<PolymorphicCard, String> {
     let mut card = initial_permissions.to_polymorphic_card();
+    check_new_card_path_limit(&card)?;
     let envelope = golem_common::model::card::permission_card_envelope(
         &card.lower_positive,
         &card.lower_negative,
@@ -64,6 +65,21 @@ pub(crate) fn prepare_initial_card_for_minting(
             format!("card derivation is not allowed by the creator's cards: {error:?}")
         })?;
     Ok(card)
+}
+
+/// Refuses a new card with a filesystem path pattern that has more segments than a permission card
+/// allows.
+pub(crate) fn check_new_card_path_limit(card: &PolymorphicCard) -> Result<(), String> {
+    [
+        &card.lower_positive,
+        &card.lower_negative,
+        &card.upper_positive,
+        &card.upper_negative,
+    ]
+    .into_iter()
+    .flatten()
+    .try_for_each(|pattern| pattern.check_path_segment_limit())
+    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -64,6 +64,23 @@ impl DerivedGrantSets {
         .map_err(permissions_types::PermissionError::InvalidPattern)
     }
 
+    /// Refuses grants with a filesystem path pattern that has more segments than a new permission
+    /// card allows.
+    pub(super) fn check_path_segment_limit(
+        &self,
+    ) -> Result<(), permissions_types::PermissionError> {
+        [
+            &self.lower_positive,
+            &self.lower_negative,
+            &self.upper_positive,
+            &self.upper_negative,
+        ]
+        .into_iter()
+        .flatten()
+        .try_for_each(|pattern| pattern.check_path_segment_limit())
+        .map_err(permission_error_from_parse)
+    }
+
     pub(super) fn as_concrete(&self) -> Option<DerivedGrantSets<PermissionPattern>> {
         let convert = |grants: &[PolymorphicPermissionPattern]| {
             grants
@@ -204,6 +221,29 @@ pub(super) fn parse_derived_grant_sets(
         upper_positive: parse(upper_positive)?,
         upper_negative: parse(upper_negative)?,
     })
+}
+
+/// Refuses a request with a filesystem path pattern that has more segments than a new permission
+/// card allows. A grant that does not parse is left to the code that parses the request later, so
+/// that it gives the same error as before.
+pub(super) fn check_requested_path_lengths(
+    grant_sets: [&[permissions_types::PatternGrant]; 4],
+) -> Result<(), permissions_types::PermissionError> {
+    grant_sets
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            parse_polymorphic_permission_fields(
+                &g.class,
+                &g.owner,
+                &g.recipient,
+                &g.verb,
+                &g.resource_id,
+            )
+            .ok()
+        })
+        .try_for_each(|pattern| pattern.check_path_segment_limit())
+        .map_err(permission_error_from_parse)
 }
 
 pub(super) fn build_scope_card(
@@ -725,6 +765,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
                         {
                             return anyhow::Ok(Err(error));
                         }
+                        // The path limit is applied only inside the recorded decision, so a replay
+                        // of an older call returns the recorded answer.
+                        let path_limit = check_requested_path_lengths([
+                            &lower_positive_to_retain,
+                            &lower_negative_to_add,
+                            &upper_positive_to_retain,
+                            &upper_negative_to_add,
+                        ]);
                         // A template parent must be in the caller's wallet, so the decision records the
                         // wallet's copy of the parent card.
                         let parent_card_id = card.as_ref().ok().map(HandleCard::card_id);
@@ -752,6 +800,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
                                                 CardVerb::Derive,
                                                 CardResourcePattern::Any,
                                             )?;
+                                            path_limit.clone()?;
                                             Ok(parent_card_id.and_then(|card_id| {
                                                 ctx.agent_wallet_cards_snapshot()
                                                     .into_iter()
@@ -917,6 +966,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
                                                 CardVerb::Derive,
                                                 CardResourcePattern::Any,
                                             )?;
+                                            // Applied only inside the recorded decision, so a
+                                            // replay of an older call returns the recorded answer.
+                                            decision_grants.check_path_segment_limit()?;
                                             select_wallet_derivation_parent(
                                                 &ctx.agent_wallet_cards_snapshot(),
                                                 &caller_monomorphization_context(ctx)?,
@@ -1039,6 +1091,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
                         let handles = std::sync::Arc::new(handles);
                         let decision_handles = handles.clone();
                         let invocation_key = call.invocation_key;
+                        // The path limit is applied only inside the recorded decision, so a replay
+                        // of an older call returns the recorded answer.
+                        let path_limit = check_requested_path_lengths([
+                            &lower_positive,
+                            &lower_negative,
+                            &upper_positive,
+                            &upper_negative,
+                        ]);
                         delivery.settle()?;
                         let (decided, decision_delivery) = record_card_decision_access::<
                             _,
@@ -1069,6 +1129,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
                                                     .to_string(),
                                             )
                                         })?;
+                                            path_limit.clone()?;
                                             let wallet = ctx.agent_wallet_cards_snapshot();
                                             Ok(decision_handles
                                                 .iter()
