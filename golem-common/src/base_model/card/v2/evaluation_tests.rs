@@ -977,6 +977,36 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
 }
 
 #[test]
+fn an_exception_whose_owner_placeholder_has_no_value_removes_the_whole_class() {
+    let w = world();
+    let tool = w.tool_pair(SHOP_PROD, "git");
+    let staging = [w.invoke(2)];
+    let except = |owner: &str| {
+        w.card(
+            1,
+            &["agent(/acme/**) @ * : invoke : *"],
+            &[&format!("agent({owner}) @ * : invoke : *")],
+        )
+    };
+    // A tool has no `?agent`, so this exception removes every agent for it. `?env` is the
+    // tool's environment, and the agent lives in another one.
+    assert!(!allows(
+        &w,
+        Some(&tool),
+        &[wallet(&except("?agent"))],
+        &[],
+        &staging
+    ));
+    assert!(allows(
+        &w,
+        Some(&tool),
+        &[wallet(&except("?env"))],
+        &[],
+        &staging
+    ));
+}
+
+#[test]
 fn a_limit_grant_whose_placeholder_has_no_value_allows_nothing() {
     let w = world();
     let account = w.account_pair(0);
@@ -2224,6 +2254,45 @@ fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
         new(t9.clone(), None, vec![confined(card.clone(), &i7)], vec![]),
         Err(InvocationWalletError::ConfinedElsewhere)
     );
+}
+
+/// Containment relies on this rule: a network exception removes a child grant with the same host
+/// and ports, because the grant allows no lookup of that host. When the evaluator accepts a
+/// lookup, `removes_piece` must again ask the exception to block every port of the host.
+#[test]
+fn a_part_that_names_an_address_lookup_is_refused() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let facts = Facts::of(&w);
+    for name in ["connect", "prove-identity"] {
+        for grant in ["db.example.com", "db.example.com:443", "*"] {
+            let card = w.card(
+                1,
+                &[&format!("network(/acme/customer-1) @ * : {name} : {grant}")],
+                &[],
+            );
+            let lookup = Part {
+                verb: verb(Class::Network, name),
+                resource: ResourcePattern::Network(NetworkResourcePattern::lookup(
+                    "db.example.com",
+                )),
+                ..connect("93.184.216.34", 443)
+            };
+            assert_eq!(
+                run(
+                    &w,
+                    &facts,
+                    Some(&me),
+                    &[wallet(&card)],
+                    &[],
+                    &[lookup],
+                    request(None)
+                ),
+                Evaluation::Deny(Refusal::Error(EvaluationError::PartResource)),
+                "{name} {grant}"
+            );
+        }
+    }
 }
 
 #[test]

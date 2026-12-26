@@ -320,7 +320,7 @@ fn usable_lent<'a>(
 /// part's class, a `connect` or a `prove-identity` that names the IP address it resolved, in its
 /// canonical text form, with linked hostnames in lower case and without a trailing dot (D20,
 /// D28), a filesystem path without a `.` or `..` segment, and a domain in its one form.
-fn in_checked_form(part: &Part) -> bool {
+pub(super) fn in_checked_form(part: &Part) -> bool {
     let class = part.verb.class();
     if matches!(
         part.verb,
@@ -538,7 +538,7 @@ fn withheld_from_anonymous(verb: Verb) -> bool {
 
 /// The part as a grant for the principal alone, with its resource left out: the resource is a
 /// request, which only [`resource_allows`] and [`resource_may_match`] compare.
-fn request_grant(part: &Part, recipient: Recipient) -> Result<Grant, EvaluationError> {
+pub(super) fn request_grant(part: &Part, recipient: Recipient) -> Result<Grant, EvaluationError> {
     let owner = match &part.target {
         PartTarget::Account(path) => OwnerPattern::Account(AccountPattern::Exact(path.clone())),
         PartTarget::Environment(place) => OwnerPattern::Environment(exact_environment(place)),
@@ -605,7 +605,7 @@ fn allowed_by(
 
 /// Whether a grant's resource allows every value that the requested resource may take. A
 /// wildcard reaches a socket address only when the address is public.
-fn resource_allows(
+pub(super) fn resource_allows(
     grant: &ResourcePattern,
     part: &Part,
     observations: &dyn Observations,
@@ -629,7 +629,7 @@ fn resource_allows(
 }
 
 /// Whether an exception's resource matches some value that the requested resource may take.
-fn resource_may_match(
+pub(super) fn resource_may_match(
     except: &ResourcePattern,
     part: &Part,
     observations: &dyn Observations,

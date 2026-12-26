@@ -24,16 +24,18 @@ use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::application::ApplicationName;
-use crate::base_model::authority::{Class, EntityIdText};
+use crate::base_model::authority::{Class, EntityIdText, Verb};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::card::ResourcePattern as Subsumes;
 use crate::base_model::card::{
     FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern, PortPattern,
+    host_pattern_subsumes,
 };
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
 use std::collections::{BTreeMap, HashSet};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 /// Trusted facts that containment reads and that the grant text does not hold. The answers
@@ -326,13 +328,16 @@ impl Card {
     }
 
     /// Whether `child` narrows this card: each child grant is split into one grant per verb that
-    /// it covers, each piece that no child `except` grant contains is inside one grant of this
+    /// it covers, each piece that no child `except` grant removes is inside one grant of this
     /// card, the child's own `except` grants keep each exception of this card that may overlap
     /// such a piece, the child keeps every condition, bound, ancestor and the confinement, and it
     /// carries the token permission only where this card does. A child `except` grant removes a
-    /// piece only when it contains the whole piece. Resources and owners are compared as
-    /// written, so a child that is narrower only through an exception on part of a resource or
-    /// an owner is refused.
+    /// piece only when it removes every operation that the piece allows, and it keeps an
+    /// exception of this card only when it removes every operation with the piece's verb that
+    /// the exception removes. Exceptions are compared with the rules that remove an operation,
+    /// not with the rules of [`Grant::contains`] that allow one. Resources and owners are
+    /// compared as written, so a child that is narrower only through an exception on part of a
+    /// resource or an owner is refused.
     pub fn contains(
         &self,
         child: &Card,
@@ -343,7 +348,7 @@ impl Card {
                 if child
                     .except
                     .iter()
-                    .any(|except| except.contains(&piece, directory))
+                    .any(|except| removes_piece(except, &piece, directory))
                 {
                     continue;
                 }
@@ -839,14 +844,18 @@ fn host_other_than_star(resource: &ResourcePattern) -> bool {
 
 fn owner_contains(parent: &Grant, child: &Grant, directory: &dyn Directory) -> bool {
     let class = parent.class();
-    if scope_contains(
+    scope_contains(
         &scope(parent.owner(), class, &parent.agent_fingerprints),
         &scope(child.owner(), class, &child.agent_fingerprints),
         Position::Owner,
         directory,
-    ) {
-        return true;
-    }
+    ) || owner_contains_for_holder(parent, child, directory)
+}
+
+/// [`owner_contains`] for the one principal that `child`'s recipient admits, with each
+/// placeholder of both owners resolved for that principal.
+fn owner_contains_for_holder(parent: &Grant, child: &Grant, directory: &dyn Directory) -> bool {
+    let class = parent.class();
     let Some(holder) = single_holder(child, directory) else {
         return false;
     };
@@ -1245,18 +1254,17 @@ fn verb_pieces(grant: &Grant) -> Result<Vec<Grant>, ContainmentError> {
         .collect()
 }
 
-/// Whether two grants may allow a common operation. Every answer that the patterns cannot
-/// settle is `true`, so a source exception is never skipped by mistake.
-fn may_overlap(a: &Grant, b: &Grant, directory: &dyn Directory) -> bool {
-    a.class() == b.class()
-        && a.class()
-            .verbs()
-            .into_iter()
-            .any(|verb| a.covers_verb(verb) && b.covers_verb(verb))
-        && !resources_disjoint(a.resource(), b.resource())
+/// Whether the exception `except` may remove an operation that `piece` allows. The wildcard
+/// verb of an exception covers every verb of its class, also the verbs that a grant must name.
+/// Every answer that the patterns cannot settle is `true`, so a source exception is never
+/// skipped by mistake.
+fn may_overlap(except: &Grant, piece: &Grant, directory: &dyn Directory) -> bool {
+    except.class() == piece.class()
+        && except.verb().is_none_or(|verb| piece.covers_verb(verb))
+        && !resources_disjoint(except.resource(), piece.resource())
         && !owners_disjoint(
-            &scope(a.owner(), a.class(), &a.agent_fingerprints),
-            &scope(b.owner(), b.class(), &b.agent_fingerprints),
+            &scope(except.owner(), except.class(), &except.agent_fingerprints),
+            &scope(piece.owner(), piece.class(), &piece.agent_fingerprints),
             directory,
         )
 }
@@ -1386,11 +1394,11 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
     }
 }
 
-/// Whether the child's own exceptions remove the part of `child_grant` that the source
-/// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal: with the placeholders of its owner and recipient resolved for the
-/// principal, or, when the recipient admits the principal, with the recipient narrowed to the
-/// principal. The child grant admits only that principal, and a recipient placeholder takes
+/// Whether the child's own exceptions remove every operation with `child_grant`'s verb that
+/// the source exception removes. A child grant that serves one principal only needs the
+/// exception for that principal: with the placeholders of its owner and recipient resolved for
+/// the principal, or, when the recipient admits the principal, with the recipient narrowed to
+/// the principal. The child grant admits only that principal, and a recipient placeholder takes
 /// the requesting principal's value, so each form gives the principal the same answer.
 fn except_kept(
     except: &Grant,
@@ -1398,12 +1406,15 @@ fn except_kept(
     child_except: &[Grant],
     directory: &dyn Directory,
 ) -> bool {
-    // An identical exception removes exactly what `form` removes. `contains` alone refuses it
-    // when `form` names an agent without a recorded fingerprint.
+    // An identical exception removes exactly what `form` removes. `removes_all` alone refuses
+    // it when `form` names an agent without a recorded fingerprint.
+    let Some(verb) = child_grant.verb() else {
+        return false;
+    };
     let kept_in_child = |form: &Grant| {
         child_except
             .iter()
-            .any(|kept| kept == form || kept.contains(form, directory))
+            .any(|kept| kept == form || removes_all(kept, form, verb, directory))
     };
     if kept_in_child(except) {
         return true;
@@ -1418,6 +1429,167 @@ fn except_kept(
         ) || (recipient_admits(except, &holder, directory)
             && form_kept(narrow_for_holder(except, &holder)))
     })
+}
+
+/// Whether the exception `kept` removes every operation with `verb` that the exception
+/// `except` removes, for every caller. The rules that remove an operation differ from the rules
+/// of [`Grant::contains`] that allow one: the wildcard verb covers every verb of the class, an
+/// owner placeholder with no value for the caller removes every owner of the class, and a
+/// network host with a wildcard also matches an address that is not public. Every answer that
+/// the patterns cannot settle is `false`.
+pub(super) fn removes_all(
+    kept: &Grant,
+    except: &Grant,
+    verb: Verb,
+    directory: &dyn Directory,
+) -> bool {
+    kept.class() == except.class()
+        && kept.verb().is_none_or(|named| named == verb)
+        && recipient_covers(kept, except, directory)
+        && exception_owner_contains(kept, except, directory)
+        && lifetimes_kept(kept, except)
+        && exception_resource_contains(kept, except)
+}
+
+/// Whether the child exception `except` removes every operation that `piece` allows. The
+/// evaluator refuses a part that names an address lookup, so a network piece allows no lookup,
+/// and an exception with the same host and ports removes it.
+pub(super) fn removes_piece(except: &Grant, piece: &Grant, directory: &dyn Directory) -> bool {
+    piece
+        .verb()
+        .is_some_and(|verb| removes_all(except, piece, verb, directory))
+}
+
+/// The principals for which an owner placeholder has a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Valued {
+    /// `?account`, and an environment pattern under `?account`: an account, or a principal of
+    /// an account.
+    Account,
+    /// `?env` and `?app`: an agent or a tool.
+    Environment,
+    /// `?agent`.
+    Agent,
+    /// `{ self }`: a tool.
+    Tool,
+}
+
+/// The principals for which the owner's placeholder has a value, or `None` for an owner without
+/// a placeholder.
+fn placeholder_values(owner: &OwnerPattern) -> Option<Valued> {
+    let environment = |pattern: &EnvironmentPattern| match pattern {
+        EnvironmentPattern::Holder | EnvironmentPattern::HolderApplication => {
+            Some(Valued::Environment)
+        }
+        EnvironmentPattern::Path {
+            account: AccountPattern::Holder,
+            ..
+        } => Some(Valued::Account),
+        EnvironmentPattern::Path { .. } => None,
+    };
+    match owner {
+        OwnerPattern::Account(AccountPattern::Holder) => Some(Valued::Account),
+        OwnerPattern::Environment(pattern)
+        | OwnerPattern::AgentType {
+            environment: pattern,
+            ..
+        }
+        | OwnerPattern::Tool {
+            environment: pattern,
+            ..
+        } => environment(pattern),
+        OwnerPattern::HolderAgent => Some(Valued::Agent),
+        OwnerPattern::ToolSelf => Some(Valued::Tool),
+        OwnerPattern::Account(_)
+        | OwnerPattern::Agent(_)
+        | OwnerPattern::ToolField(_)
+        | OwnerPattern::Entity(_) => None,
+    }
+}
+
+/// Whether the exception `kept` removes every owner that the exception `except` removes, for
+/// every caller. An owner placeholder takes the caller's value, and a placeholder with no value
+/// for the caller removes every owner of the class. So the owners are compared as written only
+/// when `except`'s owner has no placeholder, or when both placeholders have a value for the
+/// same principals: as written, `?env` covers `?agent`, but for a tool `?agent` removes every
+/// agent and `?env` only the agents of the tool's environment. Otherwise they are compared for
+/// the one principal that `except`'s recipient admits.
+fn exception_owner_contains(kept: &Grant, except: &Grant, directory: &dyn Directory) -> bool {
+    let class = kept.class();
+    let as_written = match placeholder_values(except.owner()) {
+        None => true,
+        values => placeholder_values(kept.owner()) == values,
+    };
+    (as_written
+        && scope_contains(
+            &scope(kept.owner(), class, &kept.agent_fingerprints),
+            &scope(except.owner(), class, &except.agent_fingerprints),
+            Position::Owner,
+            directory,
+        ))
+        || owner_contains_for_holder(kept, except, directory)
+}
+
+/// Whether `kept` records each lifetime that it records with the same lifetime in `except`,
+/// when its recipient is `?agent`. One map holds the lifetimes of the owner and of the
+/// recipient, so `?agent` admits the caller's agent only at the lifetime that the map records
+/// for it. A recorded lifetime that `except` does not record would let a later lifetime of that
+/// agent through.
+fn lifetimes_kept(kept: &Grant, except: &Grant) -> bool {
+    let holder_agent = PrincipalPattern::Selector(OwnerPattern::HolderAgent);
+    !matches!(kept.recipient(), Recipient::Set(patterns) if patterns.contains(&holder_agent))
+        || kept
+            .agent_fingerprints
+            .iter()
+            .all(|(agent_id, fingerprint)| {
+                except.agent_fingerprints.get(agent_id) == Some(fingerprint)
+            })
+}
+
+/// Whether the resource of the exception `kept` matches every resource that the resource of
+/// the exception `except` matches. A network host with a wildcard in an exception matches every
+/// address, also one that is not public, so the network class compares the hosts as written,
+/// without the rules of [`resource_contains`] for the addresses that a grant reaches. A network
+/// exception blocks every port from its lowest to its highest port, so the ports are compared by
+/// these bounds: `0-65535` blocks what a pattern without ports blocks, and `443-443` blocks what
+/// `443` blocks.
+fn exception_resource_contains(kept: &Grant, except: &Grant) -> bool {
+    use ResourcePattern as R;
+    if kept.class() != Class::Network {
+        return resource_contains(kept.resource(), except.resource());
+    }
+    match (kept.resource(), except.resource()) {
+        (R::Any | R::Network(NetworkResourcePattern::Any), _) | (R::Empty, R::Empty) => true,
+        (kept, except) => match (host_and_ports(kept), host_and_ports(except)) {
+            (Some((kept_host, kept_ports)), Some((host, ports))) => {
+                host_pattern_subsumes(kept_host, host)
+                    && kept_ports.start() <= ports.start()
+                    && ports.end() <= kept_ports.end()
+            }
+            _ => false,
+        },
+    }
+}
+
+/// The host of a network exception and the inclusive bounds of the ports that it blocks. A
+/// pattern without ports, and `*`, block every port from 0 to 65535. Only a request holds a
+/// socket address or a lookup, so neither has bounds here.
+fn host_and_ports(resource: &ResourcePattern) -> Option<(&str, RangeInclusive<u16>)> {
+    let every_port = 0..=u16::MAX;
+    match resource {
+        ResourcePattern::Any | ResourcePattern::Network(NetworkResourcePattern::Any) => {
+            Some(("*", every_port))
+        }
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, ports }) => {
+            let ports = match ports {
+                PortPattern::Any => every_port,
+                PortPattern::Single(port) => *port..=*port,
+                PortPattern::Range { start, end } => *start..=*end,
+            };
+            Some((host.as_str(), ports))
+        }
+        _ => None,
+    }
 }
 
 fn condition_kept(condition: &Condition, kept: &[Condition]) -> bool {
