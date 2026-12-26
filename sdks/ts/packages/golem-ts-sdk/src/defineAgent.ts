@@ -293,8 +293,7 @@ export interface AgentDefinition<
 }
 
 /**
- * When the executor should snapshot, mapped to the trigger of the WIT `snapshotting` variant.
- * An enabled policy leaves the snapshot kind to the server default:
+ * When the executor should snapshot, mapped to the trigger of the WIT `snapshotting` variant:
  * - `'disabled'` → `disabled`
  * - `'default'` → `enabled({ trigger: default })`
  * - `{ periodicSeconds }` → `enabled({ trigger: periodic(duration) })`
@@ -307,19 +306,36 @@ export type SnapshotPolicy =
   | { everyNInvocations: number };
 
 /**
+ * What a periodic snapshot holds, mapped to the `kind` of the WIT `enabled-snapshotting` record.
+ * Without a kind, the server default applies.
+ * - `'application'`: the state that the agent's save hook returns.
+ * - `'runtime-image'`: an image of the agent's Wasm state. Periodic snapshots then call no
+ *   save or load hook. Snapshot-based manual updates still use them.
+ */
+export type SnapshotKind = 'application' | 'runtime-image';
+
+/**
  * Snapshotting configuration. Use `{ policy, state }` for automatic schema-driven
  * save and restoration. A bare {@link SnapshotPolicy} requires a custom
- * `snapshot: { save, load }` implementation when enabled. Explicit `{ multipart:
- * { state }, policy? }` always requires both hooks and keeps live state independent
- * of saved schema. Save returns schema input; load receives validated output.
+ * `snapshot: { save, load }` implementation when enabled. `{ policy, kind: 'runtime-image' }`
+ * needs no hooks, because periodic snapshots are images of the agent's Wasm state.
+ * Explicit `{ multipart: { state }, policy? }` always requires both hooks and keeps live
+ * state independent of saved schema. Save returns schema input; load receives validated output.
  * Schema-backed snapshots preserve bigint values through lossless JSON encoding.
  * Hooks run unpersisted and must tolerate retries. Whole-buffer copies amplify
  * memory use; the host inline/blob threshold is not a snapshot size cap.
  */
 export type SnapshottingSpec<StateSchema extends StandardSchemaV1 = StandardSchemaV1> =
-  | SnapshotPolicy
-  | { policy?: SnapshotPolicy; state: StateSchema; multipart?: never }
-  | { policy?: SnapshotPolicy; multipart: { state: StateSchema }; state?: never };
+  | Exclude<SnapshotPolicy, object>
+  | (Extract<SnapshotPolicy, object> & { kind?: never })
+  | { policy: SnapshotPolicy; kind: SnapshotKind; state?: never; multipart?: never }
+  | { policy?: SnapshotPolicy; kind?: SnapshotKind; state: StateSchema; multipart?: never }
+  | {
+      policy?: SnapshotPolicy;
+      kind?: SnapshotKind;
+      multipart: { state: StateSchema };
+      state?: never;
+    };
 
 interface AgentSpecBase<
   Id extends IdRecord,
@@ -427,7 +443,12 @@ export function defineAgent<
   Mode extends 'durable' | 'ephemeral' = 'durable',
 >(
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode> & {
-    snapshotting: { policy?: SnapshotPolicy; multipart: { state: StateSchema }; state?: never };
+    snapshotting: {
+      policy?: SnapshotPolicy;
+      kind?: SnapshotKind;
+      multipart: { state: StateSchema };
+      state?: never;
+    };
   },
 ): AgentDefinition<Id, Methods, Config, StateSchema, Mode, StateSchema>;
 export function defineAgent<
@@ -440,7 +461,7 @@ export function defineAgent<
   Mode extends 'durable' | 'ephemeral' = 'durable',
 >(
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode> & {
-    snapshotting: { policy?: SnapshotPolicy; state: StateSchema };
+    snapshotting: { policy?: SnapshotPolicy; kind?: SnapshotKind; state: StateSchema };
   },
 ): AgentDefinition<Id, Methods, Config, StateSchema, Mode, true>;
 export function defineAgent<
@@ -521,6 +542,13 @@ export function defineAgent<
           const policy = spec.snapshotting;
           const enabled = policy !== undefined && policy !== 'disabled';
           const hasStateSchema = typeof policy === 'object' && policy !== null && 'state' in policy;
+          // A periodic runtime image calls no hook, but the multipart form always needs both.
+          const runtimeImage =
+            typeof policy === 'object' &&
+            policy !== null &&
+            'kind' in policy &&
+            policy.kind === 'runtime-image' &&
+            !('multipart' in policy);
           const hasCustomSnapshot = impl.snapshot !== undefined;
           if (
             hasCustomSnapshot &&
@@ -533,6 +561,7 @@ export function defineAgent<
           if (
             enabled &&
             !hasStateSchema &&
+            !runtimeImage &&
             (!hasCustomSnapshot || typeof impl.snapshot?.save !== 'function')
           ) {
             throw new Error(

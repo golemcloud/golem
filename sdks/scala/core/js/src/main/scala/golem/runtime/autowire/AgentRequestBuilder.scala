@@ -283,14 +283,20 @@ private[golem] object AgentRequestBuilder {
     )
 
   private def encodeSnapshotting(snapshotting: Snapshotting): JsSnapshotting = snapshotting match {
-    case Snapshotting.Disabled        => JsSnapshotting.disabled
-    case Snapshotting.Enabled(config) =>
+    case Snapshotting.Disabled              => JsSnapshotting.disabled
+    case Snapshotting.Enabled(config, kind) =>
       val jsConfig = config match {
         case SnapshottingConfig.Default         => JsSnapshottingConfig.default
         case SnapshottingConfig.Periodic(nanos) => JsSnapshottingConfig.periodic(js.BigInt(nanos.toString))
         case SnapshottingConfig.EveryN(count)   => JsSnapshottingConfig.everyNInvocation(count)
       }
-      JsSnapshotting.enabled(jsConfig)
+      JsSnapshotting.enabled(
+        jsConfig,
+        kind.map {
+          case SnapshotKind.Application  => "application"
+          case SnapshotKind.RuntimeImage => "runtime-image"
+        }
+      )
   }
 
   private[golem] def encodeHttpMethod(method: HttpMethod): JsHttpMethod = method match {

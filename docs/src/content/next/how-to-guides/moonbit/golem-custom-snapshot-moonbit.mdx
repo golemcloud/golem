@@ -49,6 +49,16 @@ The `snapshotting` attribute accepts these values:
 
 Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
+### Snapshot Kind
+
+`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the JSON or custom state) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs enabled `snapshotting`.
+
+```moonbit
+#derive.agent(snapshotting="every_n(5)", snapshot_kind="runtime-image")
+```
+
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent needs neither `derive(ToJson, @json.FromJson)` nor a `Snapshottable` implementation; add one if the agent takes manual snapshot-based updates. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
+
 ## Custom Snapshotting
 
 For custom binary serialization or cross-version migration, implement the saving-only `Snapshottable` trait and define a separate static restoration factory:

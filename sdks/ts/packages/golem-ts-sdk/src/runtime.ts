@@ -28,6 +28,7 @@ import {
   InputSchema,
   OutputSchema,
   Snapshotting,
+  SnapshottingConfig,
 } from 'golem:agent/common@2.0.0';
 import { Result } from 'golem:agent/host@2.0.0';
 import { AgentError, SchemaValueTree } from 'golem:core/types@2.0.0';
@@ -79,6 +80,7 @@ import type {
   AgentMetadataSpec,
   IdRecord,
   MethodsRecord,
+  SnapshotKind,
   SnapshotPolicy,
   SnapshotRestoreContextView,
   SnapshottingSpec,
@@ -360,31 +362,48 @@ function compileNamedInputReader(
  * into one pool and encode each root into a shared `schema-graph` via
  * `GraphEncoder`. The decorator-SDK analog is `buildAgentType`.
  */
-/** Extract the WHEN-policy from a snapshotting spec (the `{ policy, state }` form defaults to `'default'`). */
-function snapshotPolicyOf(spec: SnapshottingSpec | undefined): SnapshotPolicy | undefined {
-  if (spec !== undefined && typeof spec === 'object' && ('state' in spec || 'multipart' in spec))
-    return spec.policy ?? 'default';
-  return spec;
+/** Extract the WHEN-policy and the snapshot kind from a snapshotting spec (the object forms default to `'default'`). */
+function snapshotPolicyOf(spec: SnapshottingSpec | undefined): {
+  policy: SnapshotPolicy | undefined;
+  kind: SnapshotKind | undefined;
+} {
+  if (spec !== undefined && typeof spec === 'object') {
+    if ('policy' in spec || 'state' in spec || 'multipart' in spec)
+      return { policy: spec.policy ?? 'default', kind: spec.kind };
+    if ('kind' in spec)
+      throw new SnapshotError(
+        "a snapshot kind needs a 'policy', 'state' or 'multipart' next to it, as in { policy, kind }",
+      );
+  }
+  return { policy: spec, kind: undefined };
 }
 
 /** Map the {@link SnapshottingSpec} to the WIT `snapshotting` variant. */
 function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
-  const policy = snapshotPolicyOf(spec);
-  if (policy === undefined || policy === 'disabled') return { tag: 'disabled' };
-  // No kind: the server default decides what a periodic snapshot holds.
-  if (policy === 'default') return { tag: 'enabled', val: { trigger: { tag: 'default' } } };
-  if ('periodicSeconds' in policy) {
-    // WIT `periodic` takes a `duration` (u64 nanoseconds).
-    const seconds = policy.periodicSeconds < 0 ? 0 : policy.periodicSeconds;
-    return {
-      tag: 'enabled',
-      val: { trigger: { tag: 'periodic', val: BigInt(Math.round(seconds * 1e9)) } },
-    };
+  const { policy, kind } = snapshotPolicyOf(spec);
+  if (kind !== undefined && kind !== 'application' && kind !== 'runtime-image')
+    throw new SnapshotError(
+      `unknown snapshot kind '${String(kind)}', expected 'application' or 'runtime-image'`,
+    );
+  if (policy === undefined || policy === 'disabled') {
+    if (kind !== undefined)
+      throw new SnapshotError(`snapshot kind '${kind}' needs an enabled snapshotting policy`);
+    return { tag: 'disabled' };
   }
-  return {
-    tag: 'enabled',
-    val: { trigger: { tag: 'every-n-invocation', val: policy.everyNInvocations } },
-  };
+  const trigger: SnapshottingConfig =
+    policy === 'default'
+      ? { tag: 'default' }
+      : 'periodicSeconds' in policy
+        ? // WIT `periodic` takes a `duration` (u64 nanoseconds).
+          {
+            tag: 'periodic',
+            val: BigInt(
+              Math.round((policy.periodicSeconds < 0 ? 0 : policy.periodicSeconds) * 1e9),
+            ),
+          }
+        : { tag: 'every-n-invocation', val: policy.everyNInvocations };
+  // Without a kind, the server default decides what a periodic snapshot holds.
+  return { tag: 'enabled', val: kind === undefined ? { trigger } : { trigger, kind } };
 }
 
 /**
@@ -1023,6 +1042,11 @@ class ResolvedAgentImpl {
       return { kind: 'binary', data, mimeType: 'application/octet-stream' };
     }
     if (!this.reg.snapshotStateSchema) {
+      const snapshotting = this.reg.agentType.snapshotting;
+      if (snapshotting.tag === 'enabled' && snapshotting.val.kind === 'runtime-image')
+        throw new SnapshotError(
+          `agent type "${this.reg.name}" has no snapshot hooks, so it can only have runtime image snapshots`,
+        );
       throw 'snapshot saving requires a declared state schema or custom save/load functions';
     }
 

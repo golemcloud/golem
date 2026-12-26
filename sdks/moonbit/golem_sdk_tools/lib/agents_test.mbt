@@ -257,6 +257,7 @@ test "generate_agent_registration for simple agent" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -317,6 +318,7 @@ test "generate_agent_registration with methods" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -577,6 +579,7 @@ test "generate_agent_registration with prompt_hints" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -831,6 +834,7 @@ test "build_raw_agent_impl for counter-like agent" {
     has_multipart_snapshottable: false,
     has_json_derives: false,
     snapshotting: Disabled,
+    snapshot_kind: None,
     fields: [],
     http_mount: None,
     config_type: None,
@@ -1059,6 +1063,7 @@ test "generate_agent_registration with cross-package types" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -1222,6 +1227,7 @@ test "generate_agent_registration with ephemeral mode" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -1585,6 +1591,79 @@ test "parse_agents with snapshotting disabled" {
 }
 
 ///|
+test "parse_agents passes a declared snapshot kind to the agent type" {
+  let content =
+    #|#derive.agent(snapshotting="every_n(4)", snapshot_kind="runtime-image")
+    #|pub(all) struct ImageAgent { value : Int }
+    #|pub fn ImageAgent::new() -> ImageAgent { { value: 0 } }
+    #|
+    #|#derive.agent(snapshot_kind="application", snapshotting="default")
+    #|pub(all) struct AppAgent { value : Int } derive(ToJson, FromJson)
+    #|pub fn AppAgent::new() -> AppAgent { { value: 0 } }
+    #|
+    #|#derive.agent(snapshotting="default")
+    #|pub(all) struct UnsetAgent { value : Int } derive(ToJson, FromJson)
+    #|pub fn UnsetAgent::new() -> UnsetAgent { { value: 0 } }
+  let agents = parse_agents([("agents.mbt", content)])
+  let by_name = name => {
+    agents.search_by(a => a.name == name).map(i => agents[i]).unwrap()
+  }
+  // The runtime image agent derives nothing and defines no snapshot hooks.
+  debug_inspect(
+    by_name("ImageAgent").snapshot_kind,
+    content="Some(RuntimeImage)",
+  )
+  debug_inspect(by_name("AppAgent").snapshot_kind, content="Some(Application)")
+  debug_inspect(by_name("UnsetAgent").snapshot_kind, content="None")
+  let image = @formatter.impls_to_string(
+    generate_agent_registration([by_name("ImageAgent")]),
+  )
+  assert_true(image.contains("kind: Some(@common.SnapshotKind::RUNTIME_IMAGE)"))
+  let app = @formatter.impls_to_string(
+    generate_agent_registration([by_name("AppAgent")]),
+  )
+  assert_true(app.contains("kind: Some(@common.SnapshotKind::APPLICATION)"))
+  let unset = @formatter.impls_to_string(
+    generate_agent_registration([by_name("UnsetAgent")]),
+  )
+  assert_true(
+    unset.contains(
+      "{ trigger: @common.SnapshottingConfig::Default, kind: None }",
+    ),
+  )
+}
+
+///|
+test "parse_agents rejects a snapshot kind without a trigger, with an unknown value or with a non-string value" {
+  for
+    case in [
+      (
+        "snapshot_kind=\"runtime-image\"", "Agent 'Counter' declares snapshot_kind, which needs enabled snapshotting; declare a snapshotting trigger too",
+      ),
+      (
+        "snapshotting=\"disabled\", snapshot_kind=\"application\"", "Agent 'Counter' declares snapshot_kind, which needs enabled snapshotting; declare a snapshotting trigger too",
+      ),
+      (
+        "snapshotting=\"default\", snapshot_kind=\"runtime_image\"", "Unknown snapshot_kind value 'runtime_image'. Expected: application or runtime-image",
+      ),
+      (
+        "snapshotting=\"default\", snapshot_kind=runtime_image", "snapshot_kind must be a string: \"application\" or \"runtime-image\"",
+      ),
+    ] {
+    let (props, expected) = case
+    let content =
+      $|#derive.agent(\{props})
+      $|pub(all) struct Counter { value : Int } derive(ToJson, FromJson)
+      $|pub fn Counter::new() -> Counter { { value: 0 } }
+    try parse_agents([("counter.mbt", content)]) catch {
+      AgentParseError(message) => assert_eq(message, expected)
+    } noraise {
+      _ => fail("expected \{props} to fail")
+    }
+  }
+}
+
+///|
 test "parse_agents rejects enabled snapshotting without restoration support" {
   for policy in ["default", "periodic(100)", "every_n(5)"] {
     for derives in ["", " derive(ToJson)", " derive(FromJson)"] {
@@ -1654,6 +1733,18 @@ test "parse_agents with snapshotting periodic" {
     #|}
   let agents = parse_agents([("agent.mbt", content)])
   debug_inspect(agents[0].snapshotting, content="Periodic(100)")
+}
+
+///|
+test "the longest periodic interval emits its nanoseconds without overflow" {
+  let content =
+    #|#derive.agent(snapshotting="periodic(18446744073)")
+    #|pub(all) struct MyAgent { value : String } derive(ToJson, FromJson)
+    #|pub fn MyAgent::new() -> MyAgent { { value: "" } }
+  let agents = parse_agents([("agent.mbt", content)])
+  debug_inspect(agents[0].snapshotting, content="Periodic(18446744073)")
+  let output = @formatter.impls_to_string(generate_agent_registration(agents))
+  assert_true(output.contains("Periodic(18446744073000000000UL)"))
 }
 
 ///|
@@ -1748,6 +1839,7 @@ test "generate_agent_registration with snapshotting periodic" {
       description: "A worker",
       mode: Durable,
       snapshotting: Periodic(100),
+      snapshot_kind: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1767,7 +1859,8 @@ test "generate_agent_registration with snapshotting periodic" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      { trigger: @common.SnapshottingConfig::Periodic(100UL), kind: None }\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      {\n        trigger: @common.SnapshottingConfig::Periodic(100000000000UL),\n        kind: None,\n      },\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
+
 
 
     ),
@@ -1782,6 +1875,7 @@ test "generate_agent_registration with snapshotting default" {
       description: "A worker",
       mode: Durable,
       snapshotting: Default,
+      snapshot_kind: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1816,6 +1910,7 @@ test "generate_agent_registration with snapshotting every_n" {
       description: "A worker",
       mode: Durable,
       snapshotting: EveryNInvocation(5),
+      snapshot_kind: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1955,6 +2050,7 @@ test "generate_agent_registration restores complete JSON-deserialized agent" {
       has_multipart_snapshottable: false,
       has_json_derives: true,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
@@ -1995,6 +2091,7 @@ test "generate_agent_registration delegates custom loading to static factory" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
@@ -2026,6 +2123,33 @@ test "parse_duration_seconds compound" {
     content="95415",
   )
   debug_inspect(parse_duration_seconds("2 hours 0 seconds"), content="7200")
+}
+
+///|
+test "parse_duration_seconds rejects a duration that does not fit in a UInt64" {
+  debug_inspect(
+    parse_duration_seconds("18446744073709551615"),
+    content="18446744073709551615",
+  )
+  debug_inspect(
+    parse_duration_seconds("18446744073709551613 seconds 2 seconds"),
+    content="18446744073709551615",
+  )
+  for
+    duration in [
+      "18446744073709551616", "18446744073709551617", "18446744073709551617 seconds",
+      "18446744073709551615 seconds 2 seconds", "213503982334602 days", "1 second 18446744073709551615 s",
+    ] {
+    try parse_duration_seconds(duration) catch {
+      AgentParseError(message) =>
+        assert_eq(
+          message,
+          "Invalid duration '\{duration}': it does not fit in a UInt64 number of seconds",
+        )
+    } noraise {
+      n => fail("expected '\{duration}' to be rejected, got \{n}")
+    }
+  }
 }
 
 ///|
@@ -2082,6 +2206,7 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: Some({
         path: "/api/{city}/weather",
@@ -2178,6 +2303,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: Some({
         path: "/files",

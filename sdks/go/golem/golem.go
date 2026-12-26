@@ -99,52 +99,100 @@ func (m Mode) toWit() common.AgentMode {
 }
 
 // SnapshotPolicy declares whether and how often the platform snapshots an
-// agent's state. The zero value is [SnapshotDisabled]. Build one with
-// [SnapshotDefault], [SnapshotPeriodic], or [SnapshotEveryN].
+// agent's state, and what a periodic snapshot holds. The zero value is
+// [SnapshotDisabled]. Build one with [SnapshotDefault], [SnapshotPeriodic], or
+// [SnapshotEveryN], and choose its [SnapshotKind] with
+// [SnapshotPolicy.WithKind].
 //
-// A snapshot serializes the agent's state: if the state implements
-// [MultipartSnapshotter] or [Snapshotter], that is used; otherwise the exported
-// fields are JSON-encoded (see [Snapshotter] for the caveat).
+// An [SnapshotApplication] snapshot serializes the agent's state: if the state
+// implements [MultipartSnapshotter] or [Snapshotter], that is used; otherwise
+// the exported fields are JSON-encoded (see [Snapshotter] for the caveat).
 type SnapshotPolicy struct {
-	kind   snapshotKind
-	amount uint64 // periodic: nanoseconds; every-n: count
+	trigger snapshotTrigger
+	amount  uint64 // periodic: nanoseconds; every-n: count
+	kind    SnapshotKind
 	// invalid explains why the policy cannot be used; the agent definition
 	// reports it.
 	invalid string
 }
 
-type snapshotKind uint8
+type snapshotTrigger uint8
 
 const (
-	snapDisabled snapshotKind = iota
+	snapDisabled snapshotTrigger = iota
 	snapDefault
 	snapPeriodic
 	snapEveryN
 )
 
+// SnapshotKind is what a periodic snapshot of an agent holds. The zero value
+// leaves the choice to the server default.
+type SnapshotKind uint8
+
+const (
+	// SnapshotServerDefault leaves the snapshot kind to the server default.
+	SnapshotServerDefault SnapshotKind = iota
+	// SnapshotApplication makes a periodic snapshot the state that the agent
+	// saves (see [SnapshotPolicy]).
+	SnapshotApplication
+	// SnapshotRuntimeImage makes a periodic snapshot an image of the agent's
+	// Wasm state, so periodic snapshots do not save or load the agent's state.
+	// Snapshot-based manual updates still do, and need a state that implements
+	// [Snapshotter] or [MultipartSnapshotter]: without one, the save returns
+	// an error instead of the JSON default.
+	SnapshotRuntimeImage
+)
+
 // SnapshotDisabled is the zero-value policy: the platform never snapshots.
-var SnapshotDisabled = SnapshotPolicy{kind: snapDisabled}
+var SnapshotDisabled = SnapshotPolicy{trigger: snapDisabled}
 
 // SnapshotDefault enables snapshotting at the platform's default cadence.
-var SnapshotDefault = SnapshotPolicy{kind: snapDefault}
+var SnapshotDefault = SnapshotPolicy{trigger: snapDefault}
 
 // SnapshotPeriodic snapshots on a fixed time interval. d must be positive; a
 // zero or negative interval is a definition error.
 func SnapshotPeriodic(d time.Duration) SnapshotPolicy {
 	if d <= 0 {
-		return SnapshotPolicy{kind: snapPeriodic, invalid: fmt.Sprintf("SnapshotPeriodic(%v): the interval must be positive", d)}
+		return SnapshotPolicy{trigger: snapPeriodic, invalid: fmt.Sprintf("SnapshotPeriodic(%v): the interval must be positive", d)}
 	}
-	return SnapshotPolicy{kind: snapPeriodic, amount: uint64(d.Nanoseconds())}
+	return SnapshotPolicy{trigger: snapPeriodic, amount: uint64(d.Nanoseconds())}
 }
 
 // SnapshotEveryN snapshots every n invocations.
 func SnapshotEveryN(n uint16) SnapshotPolicy {
-	return SnapshotPolicy{kind: snapEveryN, amount: uint64(n)}
+	return SnapshotPolicy{trigger: snapEveryN, amount: uint64(n)}
+}
+
+// WithKind returns the policy with its periodic snapshots of the given kind.
+// A kind on [SnapshotDisabled] is a definition error.
+func (p SnapshotPolicy) WithKind(kind SnapshotKind) SnapshotPolicy {
+	p.kind = kind
+	if p.invalid != "" {
+		return p
+	}
+	switch {
+	case kind > SnapshotRuntimeImage:
+		p.invalid = fmt.Sprintf("WithKind(%d): unknown snapshot kind", kind)
+	case p.trigger == snapDisabled && kind != SnapshotServerDefault:
+		p.invalid = "SnapshotDisabled.WithKind: a snapshot kind needs an enabled snapshot policy"
+	}
+	return p
+}
+
+func (k SnapshotKind) toWit() witTypes.Option[common.SnapshotKind] {
+	switch k {
+	case SnapshotApplication:
+		return witTypes.Some(common.SnapshotKindApplication)
+	case SnapshotRuntimeImage:
+		return witTypes.Some(common.SnapshotKindRuntimeImage)
+	default:
+		return witTypes.None[common.SnapshotKind]()
+	}
 }
 
 func (p SnapshotPolicy) toWit() common.Snapshotting {
 	var trigger common.SnapshottingConfig
-	switch p.kind {
+	switch p.trigger {
 	case snapDefault:
 		trigger = common.MakeSnapshottingConfigDefault()
 	case snapPeriodic:
@@ -156,7 +204,7 @@ func (p SnapshotPolicy) toWit() common.Snapshotting {
 	}
 	return common.MakeSnapshottingEnabled(common.EnabledSnapshotting{
 		Trigger: trigger,
-		Kind:    witTypes.None[common.SnapshotKind](),
+		Kind:    p.kind.toWit(),
 	})
 }
 

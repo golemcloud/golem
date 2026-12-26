@@ -155,6 +155,16 @@ pub(all) enum AgentSnapshotting {
 }
 
 ///|
+/// What a periodic snapshot of an agent holds, parsed from the `snapshot_kind`
+/// prop of `#derive.agent`. An agent without the prop leaves the kind to the
+/// server default.
+#derive(Debug, Eq)
+pub(all) enum AgentSnapshotKind {
+  Application
+  RuntimeImage
+}
+
+///|
 /// Complete parsed information about an agent, including its constructor, methods, and mode.
 #derive(Debug)
 pub(all) struct AgentInfo {
@@ -162,6 +172,7 @@ pub(all) struct AgentInfo {
   description : String
   mode : AgentMode
   snapshotting : AgentSnapshotting
+  snapshot_kind : AgentSnapshotKind?
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
   constructor_prompt_hint : String?
@@ -340,6 +351,40 @@ fn extract_agent_snapshotting(
 }
 
 ///|
+/// Extracts the snapshot kind from `#derive.agent` attributes.
+/// Recognized labeled prop: `snapshot_kind="application"` or
+/// `snapshot_kind="runtime-image"`.
+fn extract_agent_snapshot_kind(
+  attrs : @list.List[@attribute.Attribute],
+) -> AgentSnapshotKind? raise AgentParseError {
+  let mut result : AgentSnapshotKind? = None
+  for attr in attrs {
+    match attr.parsed {
+      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+        for prop in props {
+          match prop {
+            Labeled("snapshot_kind", String("application")) =>
+              result = Some(Application)
+            Labeled("snapshot_kind", String("runtime-image")) =>
+              result = Some(RuntimeImage)
+            Labeled("snapshot_kind", String(s)) =>
+              raise AgentParseError(
+                "Unknown snapshot_kind value '\{s}'. Expected: application or runtime-image",
+              )
+            Labeled("snapshot_kind", _) =>
+              raise AgentParseError(
+                "snapshot_kind must be a string: \"application\" or \"runtime-image\"",
+              )
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  result
+}
+
+///|
 /// Parses a snapshotting value string like "disabled", "default",
 /// "periodic(100)", "periodic(10 minutes)", "every_n(5)".
 fn parse_snapshotting_value(
@@ -356,6 +401,12 @@ fn parse_snapshotting_value(
     )
     let seconds = parse_duration_seconds(inner) catch {
       e => raise AgentParseError(@debug.to_string(e))
+    }
+    // The WIT trigger holds the interval in nanoseconds, as a UInt64.
+    if seconds > 18_446_744_073UL {
+      raise AgentParseError(
+        "Periodic snapshotting interval '\{inner}' is too long: at most 18446744073 seconds",
+      )
     }
     Periodic(seconds)
   } else if s.has_prefix("every_n(") && s.has_suffix(")") {
@@ -392,9 +443,13 @@ fn parse_snapshotting_value(
 /// `d`, `day`, `days`.
 pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
   let trimmed = s.trim().to_owned()
+  let too_long = AgentParseError(
+    "Invalid duration '\{trimmed}': it does not fit in a UInt64 number of seconds",
+  )
   // Try plain number first
   match parse_uint64(trimmed) {
-    Some(n) => return n
+    Some(Some(n)) => return n
+    Some(None) => raise too_long
     None => ()
   }
   // Parse as "<number> <unit> [<number> <unit> ...]"
@@ -413,7 +468,8 @@ pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
     let num_str = tokens[i]
     let unit_str = tokens[i + 1]
     let num = match parse_uint64(num_str) {
-      Some(n) => n
+      Some(Some(n)) => n
+      Some(None) => raise too_long
       None =>
         raise AgentParseError(
           "Invalid duration: '\{num_str}' is not a valid number",
@@ -421,6 +477,10 @@ pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
     }
     let multiplier = duration_unit_to_seconds(unit_str) catch {
       e => raise AgentParseError(@debug.to_string(e))
+    }
+    let max = 18_446_744_073_709_551_615UL
+    if num > max / multiplier || total > max - num * multiplier {
+      raise too_long
     }
     total = total + num * multiplier
     i = i + 2
@@ -480,15 +540,21 @@ fn split_whitespace(s : String) -> Array[String] {
 }
 
 ///|
-/// Parses a decimal string as a UInt64. Returns None if the string is empty or contains non-digits.
-fn parse_uint64(s : String) -> UInt64? {
+/// Parses a decimal string as a UInt64. Returns None if the string is empty or
+/// contains non-digits, and Some(None) if the number does not fit in a UInt64.
+fn parse_uint64(s : String) -> UInt64?? {
   if s.length() == 0 {
     return None
   }
-  let mut result : UInt64 = 0
+  let max = 18_446_744_073_709_551_615UL
+  let mut result : UInt64? = Some(0)
   for ch in s {
     if ch >= '0' && ch <= '9' {
-      result = result * 10 + (ch.to_int() - '0'.to_int()).to_uint64()
+      let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      result = match result {
+        Some(r) if r <= (max - digit) / 10 => Some(r * 10 + digit)
+        _ => None
+      }
     } else {
       return None
     }
@@ -1496,6 +1562,7 @@ pub fn parse_agents(
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
+  let agent_snapshot_kinds : Map[String, AgentSnapshotKind] = Map([])
   let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
     String,
@@ -1557,6 +1624,14 @@ pub fn parse_agents(
           agent_names[name] = desc
           agent_modes[name] = mode
           agent_snapshotting[name] = snapshotting
+          if extract_agent_snapshot_kind(type_decl.attrs) is Some(kind) {
+            if snapshotting is Disabled {
+              raise AgentParseError(
+                "Agent '\{name}' declares snapshot_kind, which needs enabled snapshotting; declare a snapshotting trigger too",
+              )
+            }
+            agent_snapshot_kinds[name] = kind
+          }
           if router {
             if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
               raise AgentParseError(
@@ -1884,7 +1959,10 @@ pub fn parse_agents(
       )
     }
     let has_json_derives = agent_json_derives.get(name).unwrap_or(false)
+    let snapshot_kind = agent_snapshot_kinds.get(name)
+    // Runtime image snapshots call no snapshot hook, so they need none.
     if !(snapshotting is Disabled) &&
+      !(snapshot_kind is Some(RuntimeImage)) &&
       !has_json_derives &&
       !has_snapshot_saver &&
       !has_multipart {
@@ -1903,6 +1981,7 @@ pub fn parse_agents(
           description,
           mode: agent_modes.get(name).unwrap_or(Durable),
           snapshotting,
+          snapshot_kind,
           constructor_params: params,
           constructor_description: ctor_desc,
           constructor_prompt_hint: ctor_hint,

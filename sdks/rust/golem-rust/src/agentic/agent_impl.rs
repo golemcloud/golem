@@ -273,14 +273,11 @@ impl LoadSnapshotGuest for AgentRuntime {
 impl SaveSnapshotGuest for AgentRuntime {
     async fn save()
     -> Result<crate::save_snapshot::exports::golem::api::save_snapshot::Snapshot, String> {
-        Ok(with_agent_instance_async(|resolved_agent| async move {
-            let snapshot_data = resolved_agent
-                .agent
-                .save_snapshot_base()
-                .await
-                .expect("Failed to save agent snapshot");
+        // A save error declines the snapshot through the WIT result instead of trapping.
+        with_agent_instance_async(|resolved_agent| async move {
+            let snapshot_data = resolved_agent.agent.save_snapshot_base().await?;
 
-            match snapshot_data {
+            Ok(match snapshot_data {
                 super::SnapshotData::Multipart { state, parts } => {
                     let (payload, mime_type) = super::snapshot_parts::encode(&state, &parts)
                         .expect("Failed to encode multipart snapshot");
@@ -306,9 +303,9 @@ impl SaveSnapshotGuest for AgentRuntime {
                         mime_type: "application/octet-stream".to_string(),
                     }
                 }
-            }
+            })
         })
-        .await)
+        .await
     }
 }
 

@@ -110,6 +110,49 @@ const policyToWit = (
   }
 }
 
+/**
+ * What a periodic snapshot of the agent holds, mirroring the WIT
+ * `golem:agent/common.snapshot-kind` enum. Without a kind, the server default
+ * applies.
+ *
+ * - `"application"`: the state that the agent's snapshot strategy saves.
+ * - `"runtime-image"`: an image of the agent's Wasm state. Periodic snapshots
+ *   then run no save or restore strategy; snapshot-based manual updates still
+ *   use them.
+ *
+ * @since 1.6.0
+ * @category models
+ */
+export type SnapshotKind = "application" | "runtime-image"
+
+/** Every WIT `snapshot-kind` case has a {@link SnapshotKind}. */
+void ({ application: true, "runtime-image": true } satisfies Record<AgentCommon.SnapshotKind, true>)
+
+/**
+ * Produce the WIT-side `enabled-snapshotting` of a snapshot definition: its
+ * trigger and its declared kind.
+ *
+ * @since 1.6.0
+ * @category metadata
+ */
+export const snapshottingToWit = (
+  agentName: string,
+  def: SnapshotDef,
+): Effect.Effect<AgentCommon.EnabledSnapshotting, InvalidSnapshotError> => {
+  const kind: unknown = def.kind
+  if (kind !== undefined && kind !== "application" && kind !== "runtime-image") {
+    return Effect.fail(
+      new InvalidSnapshotError(
+        `agent '${agentName}' snapshot: unknown snapshot kind '${String(kind)}', expected 'application' or 'runtime-image'`,
+      ),
+    )
+  }
+  return Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) =>
+    // Without a kind, the server default decides what a periodic snapshot holds.
+    def.kind === undefined ? { trigger } : { trigger, kind: def.kind },
+  )
+}
+
 // ---------------------------------------------------------------------------
 // Typed errors
 // ---------------------------------------------------------------------------
@@ -284,6 +327,7 @@ export interface AutoSnapshotDef<S extends Schema.Top, DBs extends ReadonlyArray
   readonly _tag: "AutoSnapshotDef"
   readonly schema: S
   readonly policy: SnapshotPolicy
+  readonly kind?: SnapshotKind
   readonly databases?: DBs
   /** Phantom marker preserving the schema's decoded state type. */
   readonly [snapshotDefBrand]?: S["Type"]
@@ -344,6 +388,21 @@ export const requirePart = (
 export interface CustomSnapshotDef {
   readonly _tag: "CustomSnapshotDef"
   readonly policy: SnapshotPolicy
+  readonly kind?: SnapshotKind
+}
+
+/**
+ * Snapshot definition whose periodic snapshots are runtime images. Produced by
+ * {@link Snapshot.runtimeImage}. The agent supplies no snapshot strategy, so
+ * it cannot take a snapshot-based manual update.
+ *
+ * @since 1.6.0
+ * @category models
+ */
+export interface RuntimeImageSnapshotDef {
+  readonly _tag: "RuntimeImageSnapshotDef"
+  readonly policy: SnapshotPolicy
+  readonly kind: "runtime-image"
 }
 
 /**
@@ -357,6 +416,7 @@ export type SnapshotDef =
   | AutoSnapshotDef<Schema.Top, ReadonlyArray<string>>
   | MultipartSnapshotDef<Schema.Top, ReadonlyArray<string>>
   | CustomSnapshotDef
+  | RuntimeImageSnapshotDef
 
 /**
  * SQLite database handle accepted from a snapshot strategy.
@@ -460,20 +520,15 @@ export const ref = <Saved>(): Strategy<Ref.Ref<Saved>, Saved> => ({
 export const define = <S extends Schema.Top, const DBs extends ReadonlyArray<string> = []>(spec: {
   readonly schema: S
   readonly policy: SnapshotPolicy
+  readonly kind?: SnapshotKind
   readonly databases?: DBs
-}): AutoSnapshotDef<S, DBs> =>
-  spec.databases !== undefined
-    ? {
-        _tag: "AutoSnapshotDef",
-        schema: spec.schema,
-        policy: spec.policy,
-        databases: spec.databases,
-      }
-    : {
-        _tag: "AutoSnapshotDef",
-        schema: spec.schema,
-        policy: spec.policy,
-      }
+}): AutoSnapshotDef<S, DBs> => ({
+  _tag: "AutoSnapshotDef",
+  schema: spec.schema,
+  policy: spec.policy,
+  ...(spec.kind !== undefined ? { kind: spec.kind } : {}),
+  ...(spec.databases !== undefined ? { databases: spec.databases } : {}),
+})
 
 /**
  * Binary snapshot definition for a strategy that directly saves and restores
@@ -482,9 +537,30 @@ export const define = <S extends Schema.Top, const DBs extends ReadonlyArray<str
  * @since 1.5.0
  * @category constructors
  */
-export const custom = (spec: { readonly policy: SnapshotPolicy }): CustomSnapshotDef => ({
+export const custom = (spec: {
+  readonly policy: SnapshotPolicy
+  readonly kind?: SnapshotKind
+}): CustomSnapshotDef => ({
   _tag: "CustomSnapshotDef",
   policy: spec.policy,
+  ...(spec.kind !== undefined ? { kind: spec.kind } : {}),
+})
+
+/**
+ * Runtime image snapshot definition: periodic snapshots are images of the
+ * agent's Wasm state, so the implementation supplies no snapshot strategy.
+ * Without a strategy the agent cannot take a snapshot-based manual update;
+ * use {@link define} or {@link custom} with `kind: "runtime-image"` for that.
+ *
+ * @since 1.6.0
+ * @category constructors
+ */
+export const runtimeImage = (spec: {
+  readonly policy: SnapshotPolicy
+}): RuntimeImageSnapshotDef => ({
+  _tag: "RuntimeImageSnapshotDef",
+  policy: spec.policy,
+  kind: "runtime-image",
 })
 
 /**
@@ -504,6 +580,7 @@ export const multipart = <
 >(spec: {
   readonly schema: S
   readonly policy: SnapshotPolicy
+  readonly kind?: SnapshotKind
   readonly databases?: DBs
 }): MultipartSnapshotDef<S, DBs> => ({ _tag: "MultipartSnapshotDef", ...spec })
 
@@ -521,7 +598,6 @@ export type CompiledSnapshot =
   | {
       readonly kind: "auto" | "multipart"
       readonly policy: SnapshotPolicy
-      readonly witConfig: AgentCommon.SnapshottingConfig
       readonly schema: Schema.Top
       /**
        * The database names declared by the user (deduplicated), in the
@@ -534,23 +610,21 @@ export type CompiledSnapshot =
   | {
       readonly kind: "custom"
       readonly policy: SnapshotPolicy
-      readonly witConfig: AgentCommon.SnapshottingConfig
     }
 
 /**
  * Compile a {@link SnapshotDef} produced by `Snapshot.define` /
- * `Snapshot.custom`. Walks the schema (auto path), validates the
- * policy, and produces the WIT-side `snapshotting-config`.
+ * `Snapshot.custom`. Walks the schema (auto path) and validates the
+ * declared databases; {@link snapshottingToWit} validates the policy.
  *
  * @since 1.5.0
  * @category metadata
  */
 export const compileSnapshot = (
   agentName: string,
-  def: SnapshotDef,
+  def: Exclude<SnapshotDef, RuntimeImageSnapshotDef>,
 ): Effect.Effect<CompiledSnapshot, InvalidSnapshotError> =>
   Effect.gen(function* () {
-    const witConfig = yield* policyToWit(def.policy, `agent '${agentName}' snapshot`)
     if (def._tag === "AutoSnapshotDef" || def._tag === "MultipartSnapshotDef") {
       const rawDbs = def.databases ?? []
       const seenNames = new Set<string>()
@@ -574,12 +648,11 @@ export const compileSnapshot = (
       return {
         kind: def._tag === "AutoSnapshotDef" ? "auto" : "multipart",
         policy: def.policy,
-        witConfig,
         schema: def.schema,
         declaredDatabases: [...rawDbs],
       }
     }
-    return { kind: "custom", policy: def.policy, witConfig }
+    return { kind: "custom", policy: def.policy }
   })
 
 // ---------------------------------------------------------------------------

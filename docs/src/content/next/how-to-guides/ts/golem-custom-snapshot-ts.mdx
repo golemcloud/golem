@@ -44,6 +44,16 @@ The policy controls **when** a snapshot is taken. It can be given directly (`sna
 
 Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
+### Snapshot Kind
+
+`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, the server default applies, which is `'application'`. Set it in the object form, next to `policy`, `state` or `multipart`; a kind alone, a kind inside a policy object such as `{ periodicSeconds: 30, kind }`, or a kind with a `'disabled'` policy is a definition error. The `multipart` form needs both hooks, also with `'runtime-image'`.
+
+```typescript
+snapshotting: { policy: { periodicSeconds: 30 }, kind: 'runtime-image' },
+```
+
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block; without one, the agent cannot take a manual snapshot-based update. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
+
 ## Typed State Snapshotting (recommended)
 
 Give `snapshotting` a `state` schema that describes every ordinary field needed to restore the complete state. Saving rejects undeclared ordinary fields rather than silently dropping them; SDK helpers and configuration are attached separately and are not part of the snapshot. On recovery the executor restores the validated state from the last snapshot and replays the oplog tail. This is the declarative replacement for a custom `snapshot.save`/`snapshot.load` pair.
