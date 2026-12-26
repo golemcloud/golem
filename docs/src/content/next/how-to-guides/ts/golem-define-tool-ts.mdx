@@ -22,6 +22,29 @@ option, flag, tail, stdin/stdout/stderr, result, and declared-error metadata; us
 such as Zod schemas for typed data. Provider handlers return `ok(result)` or a declared `err(...)`.
 Call `.implement(...)` only once per definition.
 
+## Reuse the results of a read-only command
+
+Declare a time-to-live (TTL) on a read-only command to let Golem reuse its result:
+
+```typescript
+body
+  .positional('currency', z.string())
+  .returns(z.string())
+  .annotations({ readOnly: { cache: { ttlNanos: 30_000_000_000n } } });
+```
+
+A later call on the same actor gets the stored result, and the command does not run again, when the
+input, the caller, the caller's permissions and the call's environment variables are the same. A
+change to the actor's files or permission cards drops the result, and so does a restart of the actor.
+
+- Golem trusts the declaration. Use a TTL only if a result of that age is correct, also when it comes
+  from the network or another actor.
+- Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, inputs or
+  results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
+- Middleware that wraps the function still runs on each call, unless it declares that a reused result
+  may skip it.
+- Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
+
 ## Prompt hints and environment defaults
 
 Set `.promptHint('Use this command to report status.')` on the command's body builder. The hint belongs only to that body: it does not inherit from a parent or apply to sibling commands. Bodyless groups cannot carry a hint. Omission and an explicitly empty string are distinct metadata values. This is discovery metadata, not MCP prompt serving.

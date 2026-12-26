@@ -277,7 +277,8 @@ fn canonical_inputs_restore_exact_json_property_names() {
             read_only: true,
             destructive: false,
             idempotent: true,
-            open_world: false
+            open_world: false,
+            cache_ttl_nanos: None,
         })
     );
     assert_eq!(
@@ -444,7 +445,8 @@ fn object_contracts_optional_docs_and_read_only_defaults() {
             read_only: true,
             destructive: false,
             idempotent: false,
-            open_world: true
+            open_world: true,
+            cache_ttl_nanos: None,
         })
     );
     for value in [json!(null), json!("string"), json!([1])] {

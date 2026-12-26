@@ -2482,6 +2482,7 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         caller: sample_caller(),
         scope_card: Some(scope_card.clone()),
         ancestors: Default::default(),
+        authority: None,
     };
     let (_, payload, _, _) = invocation.into_parts();
     let encoded = serialize(&payload).unwrap();

@@ -23,6 +23,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/tool"
@@ -203,7 +204,7 @@ var Status = render.Command[StatusArgs, RenderStatus]("status", func(a *StatusAr
 	s.ResultDoc("Current status")
 	s.Formatter("json", "JSON status")
 	s.DefaultFormatter("json")
-	s.ReadOnly()
+	s.ReadOnly(golem.CacheFor(30 * time.Second))
 	s.Idempotent()
 })
 

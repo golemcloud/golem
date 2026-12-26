@@ -382,3 +382,59 @@ mod authorizer {
         authorizer
     }
 }
+
+#[test]
+fn request_authority_follows_the_effective_surface_of_every_context_with_cards() {
+    let account_id = AccountId::new();
+    let recipient = RecipientPattern::Account {
+        account: account_email(account_id),
+    };
+    let surfaces = [
+        effective_surface_for_account(
+            account_id,
+            vec![account_grant(account_id, recipient.clone())],
+        ),
+        effective_surface_for_account(account_id, vec![account_token_grant(account_id, recipient)]),
+    ];
+    let contexts: [fn(AccountId, EffectiveSurface) -> AuthCtx; 3] = [
+        |account_id, effective_surface| {
+            AuthCtx::User(UserAuthCtx {
+                account_id,
+                account_email: account_email(account_id),
+                account_plan_id: PlanId::new(),
+                account_roles: BTreeSet::new(),
+                effective_surface,
+                delegation_surface: None,
+                authenticated_by: None,
+            })
+        },
+        |account_id, effective_surface| {
+            AuthCtx::agent_with_effective_surface(
+                account_id,
+                account_email(account_id),
+                effective_surface,
+            )
+        },
+        |account_id, effective_surface| {
+            AuthCtx::AdminImpersonation(AdminImpersonationAuthCtx {
+                admin_account_id: AccountId::new(),
+                target_account_id: account_id,
+                target_account_email: account_email(account_id),
+                target_account_roles: BTreeSet::new(),
+                target_account_plan_id: PlanId::new(),
+                effective_surface,
+                delegation_surface: None,
+                authenticated_by: None,
+            })
+        },
+    ];
+
+    for context in contexts {
+        let [first, second] = surfaces.clone().map(|surface| context(account_id, surface));
+        assert!(first.request_authority() != second.request_authority());
+
+        let encoded: golem_api_grpc::proto::golem::auth::AuthCtx = first.clone().into();
+        let decoded = AuthCtx::try_from(encoded).unwrap();
+        assert!(decoded.request_authority() == first.request_authority());
+    }
+}

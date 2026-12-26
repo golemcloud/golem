@@ -735,6 +735,14 @@ pub(crate) struct TreeMark {
     saved_times: bool,
 }
 
+/// The tree of one generation while no call that can change it runs. Two equal values say that the
+/// tree did not change from the first to the second.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct SettledTree {
+    generation: u64,
+    changes: u64,
+}
+
 /// The source of the generation numbers of [`TreeMark`].
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -744,6 +752,8 @@ struct RegistryState {
     /// Outstanding leases, including replay calls and internal cleanup. Sealing or invalidating
     /// admission does not release them; they must drain before the generation is deleted.
     calls: usize,
+    /// The outstanding leases of calls that can change the tree.
+    changing_calls: usize,
     nodes: usize,
     /// The number of the generation, unique in the process.
     generation: u64,
@@ -752,6 +762,7 @@ struct RegistryState {
 
 struct CallLease {
     registry: Arc<GenerationRegistry>,
+    can_change: bool,
     invocation: Option<InvocationLease>,
 }
 

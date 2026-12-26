@@ -3274,6 +3274,7 @@ bridge:
                 presented: tool("presented"),
                 expected: None,
             })),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
         }
     }
@@ -4013,6 +4014,7 @@ agents:
                 presented: tool("presented"),
                 expected: None,
             })),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
         };
 

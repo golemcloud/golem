@@ -461,6 +461,7 @@ pub(all) struct ToolCommandInfo {
   destructive : Bool?
   idempotent : Bool?
   open_world : Bool?
+  cache_ttl_nanos : UInt64?
   params : Array[(String, ToolParamType)]
   args : Array[ToolArgInfo]
   success_type : ParamType?
@@ -564,6 +565,7 @@ pub(all) struct ToolMiddlewareInfo {
   aliases : Array[String]
   description : String
   parameter_type : ParamType?
+  skip_on_cache_hit : Bool
   scope : ToolMiddlewareScopeInfo
 }
 

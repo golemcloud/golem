@@ -16,6 +16,7 @@
 
 package golem.runtime.macros
 
+import golem.runtime.CachePolicy
 import golem.schema.{PathDirection, PathKind}
 import golem.tool.*
 
@@ -281,10 +282,10 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
     Doc(summary, description, examplesOf(sym))
   }
 
-  def toolMiddlewareMetadata(sym: Symbol): (String, String, List[String], Doc) =
+  def toolMiddlewareMetadata(sym: Symbol): (String, String, List[String], Doc, Boolean) =
     middlewareMetadata(sym, ToolMiddlewareFQN, "tool middleware", "@toolMiddleware")
 
-  def universalToolMiddlewareMetadata(sym: Symbol): (String, String, List[String], Doc) =
+  def universalToolMiddlewareMetadata(sym: Symbol): (String, String, List[String], Doc, Boolean) =
     middlewareMetadata(
       sym,
       UniversalToolMiddlewareFQN,
@@ -297,7 +298,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
     annotationFqn: String,
     label: String,
     annotationLabel: String
-  ): (String, String, List[String], Doc) = {
+  ): (String, String, List[String], Doc, Boolean) = {
     val annotations = annotationsOf(sym, annotationFqn)
     if (annotations.size != 1)
       report.errorAndAbort(
@@ -305,7 +306,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
         sym.pos.getOrElse(Position.ofMacroExpansion)
       )
     val annotation = annotations.head
-    val values     = annotationValues(annotation, List("name", "version", "aliases"))
+    val values     = annotationValues(annotation, List("name", "version", "aliases", "skipOnCacheHit"))
     val name       = values
       .get("name")
       .map(constString(_, s"$label name", annotation.pos))
@@ -319,12 +320,16 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
       .get("aliases")
       .map(stringArray(_, s"$label aliases", annotation.pos))
       .getOrElse(Nil)
+    val skipOnCacheHit = values
+      .get("skipOnCacheHit")
+      .map(constBoolean(_, s"$label skipOnCacheHit", annotation.pos))
+      .getOrElse(false)
     val baseDoc     = docOf(sym)
     val description = annotationsOf(sym, DescriptionFQN).headOption
       .flatMap(annotationValues(_, List("value")).get("value"))
       .map(constString(_, s"$label description", annotation.pos))
       .getOrElse(baseDoc.description)
-    (name, version, aliases, baseDoc.copy(description = description))
+    (name, version, aliases, baseDoc.copy(description = description), skipOnCacheHit)
   }
 
   def toolMiddlewareFieldMetadata(sym: Symbol): Option[(String, Boolean)] =
@@ -938,12 +943,25 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
     // @annotations
     val annAnns     = annotationsOf(sym, AnnotationsFQN)
     val annotations = annAnns.headOption.map { ann =>
-      val values = annotationValues(ann, List("readOnly", "destructive", "idempotent", "openWorld"))
+      val values        = annotationValues(ann, List("readOnly", "destructive", "idempotent", "openWorld", "cache"))
+      val readOnly      = values.get("readOnly").map(constBoolean(_, "readOnly", ann.pos)).getOrElse(false)
+      val cacheTtlNanos = values.get("cache").map(constString(_, "cache", ann.pos)).filter(_.nonEmpty).map { cache =>
+        if (!readOnly)
+          report.errorAndAbort(
+            s"@annotations on command ${sym.name}: cache needs readOnly = true; only the result of a read-only command can be reused",
+            ann.pos
+          )
+        CachePolicy.parseToolCommandTtl(cache) match {
+          case Right(nanos) => nanos
+          case Left(err)    => report.errorAndAbort(s"@annotations on command ${sym.name}: $err", ann.pos)
+        }
+      }
       CommandAnnotations(
-        readOnly = values.get("readOnly").map(constBoolean(_, "readOnly", ann.pos)).getOrElse(false),
+        readOnly = readOnly,
         destructive = values.get("destructive").map(constBoolean(_, "destructive", ann.pos)).getOrElse(true),
         idempotent = values.get("idempotent").map(constBoolean(_, "idempotent", ann.pos)).getOrElse(false),
-        openWorld = values.get("openWorld").map(constBoolean(_, "openWorld", ann.pos)).getOrElse(true)
+        openWorld = values.get("openWorld").map(constBoolean(_, "openWorld", ann.pos)).getOrElse(true),
+        cacheTtlNanos = cacheTtlNanos
       )
     }
 

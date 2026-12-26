@@ -8837,6 +8837,7 @@ async fn mcp_description_and_canonicalization_apply_declaration_middleware() {
             version: "1.0.0".into(),
             aliases: vec![],
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
                 presented: presented.clone(),

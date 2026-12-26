@@ -107,11 +107,11 @@ private[macros] final class ToolMiddlewareAssembler(val core: ToolMacroCore) {
     else
       validateDirectParent(TypeRepr.of[UniversalToolMiddleware.WithParameters[Parameters]], implSym)
 
-    val constructor                   = implSym.primaryConstructor
-    val (name, version, aliases, doc) = core.universalToolMiddlewareMetadata(implSym)
-    val instance                      = Apply(Select(New(TypeTree.of[Impl]), constructor), Nil).asExprOf[Impl]
-    val parameterSchema               = parameterSchemaExpr[Parameters]
-    val decodeParameters              = parameterDecoderExpr[Parameters]
+    val constructor                                   = implSym.primaryConstructor
+    val (name, version, aliases, doc, skipOnCacheHit) = core.universalToolMiddlewareMetadata(implSym)
+    val instance                                      = Apply(Select(New(TypeTree.of[Impl]), constructor), Nil).asExprOf[Impl]
+    val parameterSchema                               = parameterSchemaExpr[Parameters]
+    val decodeParameters                              = parameterDecoderExpr[Parameters]
 
     '{
       UniversalToolMiddlewareHandle(
@@ -121,7 +121,8 @@ private[macros] final class ToolMiddlewareAssembler(val core: ToolMacroCore) {
           ${ Expr(doc) },
           ToolMiddlewareScope.Universal,
           $parameterSchema,
-          ${ Expr(version) }
+          ${ Expr(version) },
+          ${ Expr(skipOnCacheHit) }
         ),
         $decodeParameters,
         () => $instance.asInstanceOf[UniversalToolMiddleware.Internal]
@@ -157,12 +158,12 @@ private[macros] final class ToolMiddlewareAssembler(val core: ToolMacroCore) {
       !(TypeRepr.of[Parameters] =:= TypeRepr.of[ToolMiddleware.NoParameters])
     )
 
-    val constructor                   = implSym.primaryConstructor
-    val (name, version, aliases, doc) = core.toolMiddlewareMetadata(implSym)
-    val presentedDescriptor           = new ToolDefinitionAssembler(core).descriptorExprOf[Presented]
-    val expectedDescriptor            = new ToolDefinitionAssembler(core).descriptorExprOf[Expected]
-    val leaves                        = flatten(presentedRepr, Nil, Set.empty)
-    val bindings                      = Expr.ofList(leaves.map { leaf =>
+    val constructor                                   = implSym.primaryConstructor
+    val (name, version, aliases, doc, skipOnCacheHit) = core.toolMiddlewareMetadata(implSym)
+    val presentedDescriptor                           = new ToolDefinitionAssembler(core).descriptorExprOf[Presented]
+    val expectedDescriptor                            = new ToolDefinitionAssembler(core).descriptorExprOf[Expected]
+    val leaves                                        = flatten(presentedRepr, Nil, Set.empty)
+    val bindings                                      = Expr.ofList(leaves.map { leaf =>
       bindingExpr[Underlying, Surface](leaf, surfaceRepr, underlyingFactory)
     })
 
@@ -183,7 +184,8 @@ private[macros] final class ToolMiddlewareAssembler(val core: ToolMacroCore) {
             ${ Expr(doc) },
             ToolMiddlewareScope.Monomorphic(presentedWire, Some(expectedWire)),
             $parameterSchema,
-            ${ Expr(version) }
+            ${ Expr(version) },
+            ${ Expr(skipOnCacheHit) }
           ),
         presented = $presentedDescriptor,
         expected = $expectedDescriptor,

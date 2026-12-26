@@ -571,6 +571,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             None,
             caller,
             None,
+            None,
         )
         .await;
         endpoints.disarm();

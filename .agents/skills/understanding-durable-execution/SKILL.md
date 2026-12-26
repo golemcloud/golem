@@ -88,7 +88,7 @@ For tool clients, distinguish native async nested `invoke-and-await` from indepe
 |---|---|
 | Oplog entries and their payloads (`golem-common/src/base_model/oplog/mod.rs`) | Wasmtime `Store`, instance, linear memory |
 | `PendingAgentInvocation` / `AgentInvocationStarted` / `AgentInvocationFinished` / `AgentInvocationSettled` | `Worker.queue: VecDeque<QueuedWorkerInvocation>`, event subscriptions |
-| Idempotency keys and recorded invocation results | `hydrated_invocation_results` cache, read-only cache |
+| Idempotency keys and recorded invocation results | `hydrated_invocation_results` cache, read-only cache, tool result cache |
 | Durable-call `Start`/`End`/`Cancelled` and `CompletionDelivered`/`CompletionDiscarded` markers | `DurableCallSession`, `ReplayableOneshot`, spawned store tasks |
 | `PendingUpdate` / `SuccessfulUpdate` / `FailedUpdate`, `Snapshot` hints, snapshot blobs | In-flight update decision, loaded snapshot bytes |
 | Validated operator revert/fork cuts and retained history | Replay cursor and runtime handles |

@@ -21122,6 +21122,10 @@ components:
           type: boolean
         open_world:
           type: boolean
+        cache_ttl_nanos:
+          nullable: true
+          type: integer
+          format: uint64
       required:
       - read_only
       - destructive
@@ -36186,6 +36190,8 @@ components:
           $ref: '#/components/schemas/Doc'
         scope:
           $ref: '#/components/schemas/ToolMiddlewareScope'
+        skip_on_cache_hit:
+          type: boolean
         parameter_schema:
           $ref: '#/components/schemas/SchemaGraph'
       required:
@@ -36194,6 +36200,7 @@ components:
       - aliases
       - doc
       - scope
+      - skip_on_cache_hit
       - parameter_schema
     ToolMiddlewareDeploymentMetadata:
       title: ToolMiddlewareDeploymentMetadata

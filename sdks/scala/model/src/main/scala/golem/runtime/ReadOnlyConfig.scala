@@ -52,6 +52,8 @@ object CachePolicy {
         } catch {
           case _: NumberFormatException =>
             Left(s"invalid duration in ttl('$inner'). Use formats like '5 seconds', '500 millis', '1 minute'")
+          case _: IllegalArgumentException =>
+            Left(s"ttl duration is too long, got: $inner")
         }
       case other =>
         Left(
@@ -59,6 +61,17 @@ object CachePolicy {
         )
     }
   }
+
+  /**
+   * Parse the `cache` value of a tool command's `@annotations` into a
+   * time-to-live in nanoseconds. Only "ttl(<duration>)" is valid.
+   */
+  def parseToolCommandTtl(value: String): Either[String, Long] =
+    parse(value).flatMap {
+      case Ttl(nanos)           => Right(nanos)
+      case NoCache | UntilWrite =>
+        Left(s"cache policy '${value.trim}' is not valid for a tool command; only ttl(<duration>) is valid")
+    }
 }
 
 /**

@@ -259,6 +259,7 @@ fn strict_equality_does_not_ignore_other_descriptor_fields() {
         destructive: false,
         idempotent: false,
         open_world: false,
+        cache_ttl_nanos: None,
     });
     assert!(!strictly_equal(&expected, &inner));
 }

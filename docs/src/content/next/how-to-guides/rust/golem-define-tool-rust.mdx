@@ -26,6 +26,27 @@ declared command error in `Result<T, E>`, derive `golem_rust::ToolError` on `E` 
 variants with `#[tool_error(...)]`. Keep the definition and implementation in provider source;
 never edit macro-generated bindings. A function component can provide functions without defining an actor.
 
+## Reuse the results of a read-only command
+
+Declare a time-to-live (TTL) on a read-only command to let Golem reuse its result:
+
+```rust
+#[command(annotations(read_only = true, ttl = "30s"))]
+async fn exchange_rate(&self, currency: String) -> String;
+```
+
+A later call on the same actor gets the stored result, and the command does not run again, when the
+input, the caller, the caller's permissions and the call's environment variables are the same. A
+change to the actor's files or permission cards drops the result, and so does a restart of the actor.
+
+- Golem trusts the declaration. Use a TTL only if a result of that age is correct, also when it comes
+  from the network or another actor.
+- Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, inputs or
+  results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
+- Middleware that wraps the function still runs on each call, unless it declares that a reused result
+  may skip it.
+- Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
+
 ## Prompt hints and environment defaults
 
 Put `#[prompt("Use this command to report status.")]` on the function trait method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless subtree methods cannot carry a hint. Omission differs from `#[prompt("")]`. This is discovery metadata, not MCP prompt serving.

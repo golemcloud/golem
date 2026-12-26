@@ -43,6 +43,7 @@
 //!     list-typed and repeatable names).
 //!   * A body's `default-formatter` resolves to one of its `formatters`.
 //!   * Every declared error case has a non-zero exit code.
+//!   * A cache TTL is not zero and is declared only on a read-only command.
 //!   * A `tail-positional` with `verbatim = true` declares a `separator`.
 //!   * `variant` types never appear in (or are reachable from) an input
 //!     position; input-side discrimination uses `union` instead.
@@ -131,6 +132,10 @@ pub enum ToolValidationError {
     UnresolvedDefaultFormatter { command: String, formatter: String },
     /// A declared error case has exit code 0, which means success.
     ZeroErrorExitCode { command: String, error: String },
+    /// A command declares a cache TTL without `read-only`.
+    CacheTtlWithoutReadOnly { command: String },
+    /// A command declares a cache TTL of zero.
+    ZeroCacheTtl { command: String },
     /// A `tail-positional` declares `verbatim = true` without a `separator`.
     VerbatimWithoutSeparator { command: String, positional: String },
     /// A `variant` type is reachable from an input position; input-side
@@ -246,6 +251,18 @@ impl Display for ToolValidationError {
                 write!(
                     f,
                     "error case {error:?} in command {command:?} has exit code 0, which means success; a declared error needs an exit code from 1 to 255"
+                )
+            }
+            ToolValidationError::CacheTtlWithoutReadOnly { command } => {
+                write!(
+                    f,
+                    "command {command:?} declares a cache TTL but is not read-only"
+                )
+            }
+            ToolValidationError::ZeroCacheTtl { command } => {
+                write!(
+                    f,
+                    "command {command:?} declares a cache TTL of zero; leave the TTL out to run every call"
                 )
             }
             ToolValidationError::VerbatimWithoutSeparator {
@@ -1158,6 +1175,22 @@ impl<'a> Validator<'a> {
                     });
             }
             self.check_type_well_formed(command, "result", &result.type_);
+        }
+
+        if let Some(annotations) = &body.annotations
+            && let Some(ttl) = annotations.cache_ttl_nanos
+        {
+            if !annotations.read_only {
+                self.errors
+                    .push(ToolValidationError::CacheTtlWithoutReadOnly {
+                        command: command.to_string(),
+                    });
+            }
+            if ttl == 0 {
+                self.errors.push(ToolValidationError::ZeroCacheTtl {
+                    command: command.to_string(),
+                });
+            }
         }
 
         for error_case in &body.errors {

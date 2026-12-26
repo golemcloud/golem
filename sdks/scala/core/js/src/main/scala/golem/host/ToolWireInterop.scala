@@ -67,6 +67,7 @@ object ToolWireInterop {
           )
         case ToolMiddlewareScope.Universal => JsToolMiddlewareScope.universal
       },
+      middleware.skipOnCacheHit,
       SchemaWireInterop.graphToJs(golem.schema.wire.SchemaWire.schemaGraphToWit(middleware.parameterSchema))
     )
 
@@ -86,7 +87,8 @@ object ToolWireInterop {
         case other       => throw new IllegalArgumentException(s"unknown tool middleware scope tag: $other")
       },
       golem.schema.wire.SchemaWire.schemaGraphFromWit(SchemaWireInterop.graphFromJs(middleware.parameterSchema)),
-      middleware.version
+      middleware.version,
+      middleware.skipOnCacheHit
     )
 
   def toolToJs(t: WitTool): JsTool =
@@ -173,10 +175,23 @@ object ToolWireInterop {
     Doc(j.summary, j.description, j.examples.toList.map(exampleFromJs))
 
   private def annotationsToJs(a: CommandAnnotations): JsCommandAnnotations =
-    JsCommandAnnotations(a.readOnly, a.destructive, a.idempotent, a.openWorld)
+    JsCommandAnnotations(
+      a.readOnly,
+      a.destructive,
+      a.idempotent,
+      a.openWorld,
+      a.cacheTtlNanos.map(nanos => js.BigInt(nanos.toString)).orUndefined
+    )
 
   private def annotationsFromJs(j: JsCommandAnnotations): CommandAnnotations =
-    CommandAnnotations(j.readOnly, j.destructive, j.idempotent, j.openWorld)
+    CommandAnnotations(
+      j.readOnly,
+      j.destructive,
+      j.idempotent,
+      j.openWorld,
+      // The wire value is a u64; a `Long` already holds 292 years.
+      j.cacheTtlNanos.toOption.map(nanos => BigInt(nanos.toString).min(BigInt(Long.MaxValue)).toLong)
+    )
 
   // ===========================================================================
   // String enums, chars

@@ -45,6 +45,40 @@ Use `Middleware.typed({ name, parameters: Middleware.NoParameters, presented, ha
 
 The default world supports ordinary, standalone-middleware, and combined components. Standalone middleware can be attached and deployed independently; unused actor and function discovery returns empty lists.
 
+## Reuse the results of a read-only command
+
+Declare a time-to-live (TTL) on a read-only command to let Golem reuse its result:
+
+```typescript
+body
+  .positional('currency', Schema.String)
+  .returns(Schema.String)
+  .annotate({ readOnly: { cache: { ttlNanos: 30_000_000_000n } } });
+```
+
+A later call on the same actor gets the stored result, and the command does not run again, when the
+input, the caller, the caller's permissions and the call's environment variables are the same. A
+change to the actor's files or permission cards drops the result, and so does a restart of the actor.
+
+- Golem trusts the declaration. Use a TTL only if a result of that age is correct, also when it comes
+  from the network or another actor.
+- Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, inputs or
+  results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
+- Middleware that wraps the function still runs on each call, unless it declares that a reused result
+  may skip it.
+- Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
+
+## Run on each call, or let a reused result skip the middleware
+
+Golem can reuse the result of a read-only command that declares a TTL. Middleware still runs on each
+call by default, also when the result of the function is reused, so audits, approvals and rate limits
+see every call. Set `skipOnCacheHit: true` in the options of `Middleware.typed(...)` or `Middleware.universal(...)`
+only if nobody depends on the middleware running, for example when it only reformats a result.
+
+Golem then stores the result of the middleware too, if each call that the middleware made to the
+underlying function had a reusable result, and the stored result expires with the first of them. A
+later call skips this middleware only if every middleware between it and the function also allows it.
+
 ## Prompt hints and environment defaults
 
 Set `.promptHint('Use this command to report status.')` on the command body builder. The hint belongs only to that body; it does not inherit from a parent or apply to siblings. Bodyless groups cannot carry a hint. Omission differs from an explicitly empty string. This is discovery metadata, not MCP prompt serving.

@@ -26,6 +26,7 @@ components:
       - golem-it:tool-streaming-rust-provider/clock-race
       - golem-it:tool-streaming-rust-provider/environment-probe
       - golem-it:tool-streaming-rust-provider/env-overlay-probe
+      - golem-it:tool-streaming-rust-provider/cache-probe
       - golem-it:tool-streaming-rust-provider/matrix-core
       - golem-it:tool-streaming-rust-provider/matrix-resource
       - golem-it:tool-streaming-rust-provider/matrix-permission-issuer
@@ -48,6 +49,7 @@ tools:
   clock-race: {}
   environment-probe: {}
   env-overlay-probe: {}
+  cache-probe: {}
   matrix-core:
     component: golem-it:tool-streaming-rust-provider
   matrix-resource:
@@ -90,6 +92,8 @@ agents:
     tools: [env-overlay-probe]
   OverlappingEnvOverlayCaller:
     tools: [env-overlay-probe]
+  ToolCacheCaller:
+    tools: [cache-probe]
   WalletRecoveryProbe:
     tools: [wallet-mutation]
 
@@ -104,6 +108,7 @@ bridge:
       - clock-race
       - environment-probe
       - env-overlay-probe
+      - cache-probe
       - matrix-core
       - matrix-resource
       - matrix-permission-issuer

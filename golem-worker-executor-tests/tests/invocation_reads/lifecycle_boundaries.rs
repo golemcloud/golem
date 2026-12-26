@@ -117,6 +117,7 @@ async fn complete_cancel_and_evict(
             target.environment_id,
         ),
         scope_card: None,
+        authority: None,
     };
     let completed = InvocationId(uuid::Uuid::new_v4());
     worker
@@ -294,6 +295,7 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
                 target.environment_id,
             ),
             scope_card: None,
+            authority: None,
         })
         .await?;
     drop(worker);
@@ -411,6 +413,7 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
                 target.environment_id,
             ),
             scope_card: None,
+            authority: None,
         };
         worker
             .clone()
@@ -605,6 +608,7 @@ async fn fail_and_evict(
             target.environment_id,
         ),
         scope_card: None,
+        authority: None,
     };
     let worker = executor.active_agent(target).await.unwrap().primary();
     let later = [
@@ -1235,6 +1239,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
         invocation_context: InvocationContextStack::fresh(),
         caller: caller.clone(),
         scope_card: None,
+        authority: None,
     };
     let worker = executor.active_agent(&target).await.unwrap().primary();
     let finished = InvocationId(uuid::Uuid::new_v4());

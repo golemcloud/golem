@@ -330,7 +330,7 @@ func TestUniversalMiddlewareWrapsAnyTool(t *testing.T) {
 
 func TestMiddlewareMetadata(t *testing.T) {
 	v, r, d := newVcs(t)
-	policy := v.tool.Middleware[PolicyParams]("policy", MiddlewareSpec{Version: "2.0.0", Summary: "Caps", Aliases: []string{"p"}})
+	policy := v.tool.Middleware[PolicyParams]("policy", MiddlewareSpec{Version: "2.0.0", Summary: "Caps", Aliases: []string{"p"}, SkipOnCacheHit: true})
 	_ = policy.Handle(v.commit, func(ctx *MiddlewareContext[PolicyParams], a CommitArgs) (CommitResult, error) {
 		return policy.Underlying(ctx, v.commit).Forward(a)
 	})
@@ -338,17 +338,24 @@ func TestMiddlewareMetadata(t *testing.T) {
 	_ = audit.Handle(func(ctx *UniversalMiddlewareContext[AuditParams]) (golem.Option[golem.TypedValue], error) {
 		return ctx.Next(ctx.Input())
 	})
+	trace := defineUniversalToolMiddlewareInto[golem.Unit](r, d, "trace", MiddlewareSpec{SkipOnCacheHit: true})
+	_ = trace.Handle(func(ctx *UniversalMiddlewareContext[golem.Unit]) (golem.Option[golem.TypedValue], error) {
+		return ctx.Next(ctx.Input())
+	})
 	found, ok := r.discoverMiddlewares(d)
-	if !ok || len(found) != 2 {
+	if !ok || len(found) != 3 {
 		t.Fatalf("discovery: %v %s", ok, engine.AllErrors(d.Errs))
 	}
 	typed, universal := found[0], found[1]
 	if typed.Name != "policy" || typed.Version != "2.0.0" || typed.Doc.Summary != "Caps" ||
-		typed.Scope.Tag() != toolCommon.ToolMiddlewareScopeMonomorphic {
+		typed.Scope.Tag() != toolCommon.ToolMiddlewareScopeMonomorphic || !typed.SkipOnCacheHit {
 		t.Errorf("typed middleware: %+v", typed)
 	}
-	if universal.Scope.Tag() != toolCommon.ToolMiddlewareScopeUniversal {
-		t.Errorf("universal scope tag %d", universal.Scope.Tag())
+	if universal.Scope.Tag() != toolCommon.ToolMiddlewareScopeUniversal || universal.SkipOnCacheHit {
+		t.Errorf("universal: scope tag %d skip-on-cache-hit %v", universal.Scope.Tag(), universal.SkipOnCacheHit)
+	}
+	if !found[2].SkipOnCacheHit {
+		t.Error("trace does not skip on a cache hit")
 	}
 	root := universal.ParameterSchema.TypeNodes[universal.ParameterSchema.Root]
 	if root.Body.Tag() != types.SchemaTypeBodyRecordType {

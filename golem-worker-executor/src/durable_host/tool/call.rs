@@ -15,26 +15,27 @@
 use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, AccountEmail, AgentEntity, ApplicationName, Arc, AtomicBool,
-    ClassifiedHostError, DurableWorkerCtx, EntityCallMode, EntityInvocationDescriptor,
-    EntityInvocationDurability, EntityInvocationKeyContext, EntityInvocationPlanReference,
-    EnvOverlay, EnvironmentName, GolemSpecificWasmTrap, GuestCallSettlementError, HasSelf,
-    HostFailureKind, HostRequestGolemToolInvocationRejected, ModelTypedSchemaValue,
-    NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall, Resource, SchemaType,
-    SerializableToolError, SerializableToolRpcError, StoreContextMut, Tool, ToolActivationOutcome,
-    ToolActivationSnapshot, ToolBindingOwner, ToolCallDispatch, ToolCallPreparation, ToolCallStdin,
-    ToolCallTarget, ToolDiscoveryError, ToolInputDecodeFailure, ToolInvocationAttempt,
-    ToolInvocationDescriptor, ToolInvocationReplayOutcome, ToolInvokeResponse, ToolName,
-    ToolOutputContract, ToolOutputEntry, ToolOwnerPattern, ToolRpcEntry, ToolRpcOwnerContext,
-    ToolStdinEntry, TypedSchemaValue, UnderlyingToolEntry, WorkerCtx, WorkerExecutorError,
-    admit_tool_response_secret_holds, anyhow, authorize_live_permissions_at_serialized_access,
-    classify_tool_discovery_error, cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal,
-    decode_typed_tool_value, durability, join_or_park_at_runtime_shutdown, mcp, oneshot, operation,
+    AuthorizedToolCall, ClassifiedHostError, DurableWorkerCtx, EntityCallMode,
+    EntityInvocationDescriptor, EntityInvocationDurability, EntityInvocationKeyContext,
+    EntityInvocationPlanReference, EnvOverlay, EnvironmentName, GolemSpecificWasmTrap,
+    GuestCallSettlementError, HasSelf, HostFailureKind, HostRequestGolemToolInvocationRejected,
+    ModelTypedSchemaValue, NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall,
+    Resource, SchemaType, SerializableToolError, SerializableToolRpcError, StoreContextMut, Tool,
+    ToolActivationOutcome, ToolActivationSnapshot, ToolBindingOwner, ToolCallAuthority,
+    ToolCallCaching, ToolCallDispatch, ToolCallPreparation, ToolCallStdin, ToolCallTarget,
+    ToolDiscoveryError, ToolInputDecodeFailure, ToolInvocationAttempt, ToolInvocationDescriptor,
+    ToolInvocationReplayOutcome, ToolInvokeResponse, ToolName, ToolOutputContract, ToolOutputEntry,
+    ToolOwnerPattern, ToolRpcEntry, ToolRpcOwnerContext, ToolStdinEntry, TypedSchemaValue,
+    UnderlyingToolEntry, WorkerCtx, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
+    authorize_live_permissions_at_serialized_access, classify_tool_discovery_error,
+    cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal, decode_typed_tool_value,
+    durability, join_or_park_at_runtime_shutdown, mcp, oneshot, operation,
     record_tool_rejection_access, reject_output, resolve_tool_command, run_guest_call_settled,
     tool_target, validate_stream_attachments,
 };
 use crate::durable_host::attribution::with_import_access;
 use golem_common::model::caller::Caller;
-use golem_common::model::card::{ToolArgPattern, ToolInvocationValue};
+use golem_common::model::card::{RequestAuthority, ToolArgPattern, ToolInvocationValue};
 
 impl UnderlyingToolEntry {
     pub(crate) fn new(
@@ -433,6 +434,8 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
     caller: Caller,
+    env_overlay: &EnvOverlay,
+    client_authority: Option<RequestAuthority>,
 ) -> anyhow::Result<ToolCallPreparation> {
     crate::durable_host::call_coordinator::process_pending_replay_events_access(
         accessor,
@@ -452,6 +455,16 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
     let externally_admitted =
         pinned_activation.is_some() && matches!(&target, ToolCallTarget::Ambient(_));
     let tool_name = target.tool_name()?;
+    let call_authority = match &target {
+        ToolCallTarget::Underlying(_) => {
+            let layer = accessor.with_tool(|mut access| access.get().entity_tool_operation());
+            ToolCallAuthority::NextLayer(ToolCallCaching::start_next_layer_call(layer.as_ref()))
+        }
+        ToolCallTarget::Ambient(_) if externally_admitted => {
+            ToolCallAuthority::Client(client_authority)
+        }
+        ToolCallTarget::Ambient(_) => ToolCallAuthority::CallingCode,
+    };
     let input = match input {
         Ok(input) => input,
         Err(error) => {
@@ -721,9 +734,34 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
         ));
     }
 
-    let descriptor = EntityInvocationDescriptor::Tool(descriptor);
+    let (layers, position) = match (&plan, &target) {
+        (EntityInvocationPlanReference::Root { plan }, _) => (plan, 0),
+        (_, ToolCallTarget::Underlying(underlying)) => (
+            underlying.position.plan().as_ref(),
+            underlying.position.position() + 1,
+        ),
+        _ => {
+            return Err(anyhow!(
+                "an ambient tool call starts at the root of its plan"
+            ));
+        }
+    };
     let operation = accessor.with_tool(|mut access| {
         let ctx = access.get();
+        let caching = Arc::new(ToolCallCaching::of_call(
+            ctx,
+            AuthorizedToolCall {
+                plan: layers,
+                position,
+                definition: &effective_definition,
+                tool_name: &tool_name,
+                descriptor: &descriptor,
+                input: &input,
+                env_overlay,
+                caller: &caller,
+            },
+            call_authority,
+        ));
         ctx.owner_execution
             .tool_operations()
             .create(operation::OwnerToolOperationContext {
@@ -731,8 +769,9 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
                 call_mode,
                 activation,
                 caller,
-                descriptor,
+                descriptor: EntityInvocationDescriptor::Tool(descriptor),
                 input,
+                caching,
             })
     });
     if operation.is_rejected() {
@@ -760,6 +799,7 @@ pub async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
     caller: Caller,
     env_overlay: Option<EnvOverlay>,
+    client_authority: Option<RequestAuthority>,
 ) -> anyhow::Result<ToolCallDispatch> {
     let input = super::endpoints::ToolAdmissionInput::new(accessor, attempt.input.as_ref().ok());
     let result = dispatch_tool_attempt_inner(
@@ -773,6 +813,7 @@ pub async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
         pinned_activation,
         caller,
         env_overlay,
+        client_authority,
     )
     .await;
     if matches!(&result, Ok(ToolCallDispatch::Accepted(_))) {
@@ -792,6 +833,7 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
     caller: Caller,
     env_overlay: Option<EnvOverlay>,
+    client_authority: Option<RequestAuthority>,
 ) -> anyhow::Result<ToolCallDispatch> {
     let invocation_id = attempt.invocation_id;
     if accessor.with_tool(|mut access| !access.get().state.durable_call_is_live()) {
@@ -826,6 +868,7 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
                             caller: durability.caller().clone(),
                             descriptor,
                             input,
+                            caching: Arc::default(),
                         },
                     )
                 });
@@ -848,6 +891,18 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
 
     let parent = attempt.parent.clone();
     let key_context = attempt.key_context.clone();
+    // A call from an entity Store passes that Store's overlay on, so every level of a nested call
+    // sees the overlay of the invocation that started the chain. The primary Store has no entity
+    // scope and passes none.
+    let env_overlay = env_overlay.unwrap_or_else(|| {
+        accessor.with_tool(|mut access| {
+            access
+                .get()
+                .entity_invocation_scope()
+                .map(|scope| scope.env_overlay().clone())
+                .unwrap_or_default()
+        })
+    });
     match prepare_tool_call(
         accessor,
         attempt,
@@ -858,6 +913,8 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
         call_mode,
         pinned_activation,
         caller,
+        &env_overlay,
+        client_authority,
     )
     .await?
     {
@@ -877,18 +934,6 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
             })
         }
         ToolCallPreparation::Ready(prepared) => {
-            // A call from an entity Store passes that Store's overlay on, so every level of a
-            // nested call sees the overlay of the invocation that started the chain. The
-            // primary Store has no entity scope and passes none.
-            let env_overlay = env_overlay.unwrap_or_else(|| {
-                accessor.with_tool(|mut access| {
-                    access
-                        .get()
-                        .entity_invocation_scope()
-                        .map(|scope| scope.env_overlay().clone())
-                        .unwrap_or_default()
-                })
-            });
             let context = prepared.operation.context();
             let durability = EntityInvocationDurability::start_live_access(
                 accessor,
@@ -954,6 +999,7 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
     stderr: bool,
     caller: Caller,
     env_overlay: EnvOverlay,
+    authority: Option<RequestAuthority>,
 ) -> Result<anyhow::Result<ToolInvokeResponse>, GuestCallSettlementError> {
     let call = ExternalToolCall {
         activation,
@@ -965,6 +1011,7 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
     };
     run_guest_call_settled(store, async move |accessor| call.run(accessor).await).await
 }
@@ -981,6 +1028,8 @@ pub(crate) struct ExternalToolCall {
     pub stderr: bool,
     pub caller: Caller,
     pub env_overlay: EnvOverlay,
+    /// The authority of the client's request.
+    pub authority: Option<RequestAuthority>,
 }
 
 impl ExternalToolCall {
@@ -1029,6 +1078,7 @@ impl ExternalToolCall {
             stderr: self.stderr,
             caller: self.caller,
             env_overlay: self.env_overlay,
+            authority: self.authority,
             result,
         };
         (task, receiver)
@@ -1160,6 +1210,7 @@ where
                     EntityCallMode::Synchronous,
                     None,
                     caller,
+                    None,
                     None,
                 )
                 .await;

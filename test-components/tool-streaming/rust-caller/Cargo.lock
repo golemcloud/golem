@@ -64,6 +64,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cache-probe-tool-guest-client"
+version = "0.0.1"
+dependencies = [
+ "golem-rust",
+ "jiff",
+ "serde",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "capable-streaming-tool-guest-client"
 version = "0.0.1"
 dependencies = [
@@ -509,6 +520,7 @@ dependencies = [
 name = "golem_it_tool_streaming_rust_caller"
 version = "0.0.1"
 dependencies = [
+ "cache-probe-tool-guest-client",
  "capable-streaming-tool-guest-client",
  "clock-race-tool-guest-client",
  "ctor",

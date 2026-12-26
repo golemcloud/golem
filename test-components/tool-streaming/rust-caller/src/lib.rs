@@ -33,6 +33,7 @@ use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
 mod call_tree;
 mod nested_call;
+mod result_cache;
 mod wallet_recovery;
 use nested_call::{NestedCall, NestedRpc, Rpc as ToolRpc};
 

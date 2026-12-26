@@ -14044,6 +14044,7 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                 version: "1.0.0".to_string(),
                 aliases: Vec::new(),
                 doc: Doc::default(),
+                skip_on_cache_hit: false,
                 parameter_schema: SchemaGraph::empty(),
                 scope: ToolMiddlewareScope::Universal,
             },
@@ -14922,6 +14923,7 @@ pub async fn test_tool_middleware_release_and_grant_repository_contracts(deps: &
         version: "1.0.0".to_string(),
         aliases: vec!["audit".to_string()],
         doc: Doc::default(),
+        skip_on_cache_hit: false,
         parameter_schema: SchemaGraph::empty(),
         scope: ToolMiddlewareScope::Universal,
     };
@@ -15452,6 +15454,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             version: "1.0.0".to_string(),
             aliases: vec![format!("{name}-alias")],
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Universal,
         };
@@ -16997,6 +17000,7 @@ pub async fn test_tool_declaration_revisions(deps: &Deps) {
             version: "1.0.0".into(),
             aliases: vec!["middleware-alias".into()],
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Monomorphic(Box::new(
                 golem_common::schema::tool::MonomorphicToolMiddlewareScope {

@@ -27,6 +27,7 @@ use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 #[path = "../../rust-caller/src/nested_call.rs"]
 mod nested_call;
+mod result_cache;
 mod wallet_recovery;
 use nested_call::{NestedRpc, Rpc as ToolRpc};
 

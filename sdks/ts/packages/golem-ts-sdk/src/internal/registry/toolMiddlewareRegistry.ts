@@ -42,6 +42,7 @@ interface ToolMiddlewareSourceBase {
   readonly version: string;
   readonly aliases: readonly string[];
   readonly doc: Doc;
+  readonly skipOnCacheHit: boolean;
   readonly parameterCodec: SchemaCodec;
 }
 
@@ -175,6 +176,7 @@ function encodeMiddleware(source: ToolMiddlewareSource): ToolMiddleware {
             },
           }
         : { tag: 'universal' },
+    skipOnCacheHit: source.skipOnCacheHit,
   };
 }
 

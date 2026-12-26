@@ -64,6 +64,7 @@ fn register(name: &str, aliases: &[&str]) {
             aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
             doc: Default::default(),
             scope: ToolMiddlewareScope::Universal,
+            skip_on_cache_hit: false,
             parameter_schema: golem_rust::schema::try_into_schema_graph::<()>().unwrap(),
         },
         invoke,

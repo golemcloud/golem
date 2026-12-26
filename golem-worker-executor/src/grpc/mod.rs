@@ -277,23 +277,19 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await
     }
 
-    /// Validate that the request carries a well-formed `auth_ctx` field.
+    /// The `auth_ctx` of the request. Fails when the field is missing or malformed.
     ///
-    /// TODO: Now that `account_id` is resolved from the component owner
-    /// (golemcloud/golem#3099), should we still require callers to send a
-    /// valid `auth_ctx`? The value is no longer used for worker creation or
-    /// resource attribution — but rejecting malformed requests early may
-    /// still be desirable for protocol correctness?
+    /// It is not used for worker creation or resource attribution. A read-only invocation uses
+    /// its permissions in the key of its cached result.
     fn validate_auth_ctx(
         auth_ctx: &Option<golem_api_grpc::proto::golem::auth::AuthCtx>,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> Result<AuthCtx, WorkerExecutorError> {
         let proto = auth_ctx
             .clone()
             .ok_or(WorkerExecutorError::invalid_request("auth_ctx not found"))?;
-        let _: AuthCtx = proto.try_into().map_err(|e| {
+        proto.try_into().map_err(|e| {
             WorkerExecutorError::invalid_request(format!("failed converting auth_ctx: {e}"))
-        })?;
-        Ok(())
+        })
     }
 }
 

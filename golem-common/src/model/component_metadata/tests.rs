@@ -887,6 +887,7 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
         version: "1.0.0".to_string(),
         aliases: Vec::new(),
         doc: Doc::default(),
+        skip_on_cache_hit: false,
         parameter_schema: SchemaGraph::empty(),
         scope: ToolMiddlewareScope::Universal,
     };

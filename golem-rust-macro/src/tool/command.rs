@@ -101,6 +101,14 @@ fn parse_annotations(call: &syn::ExprCall) -> Result<CommandAnnotationsIr, Error
     let mut ann = CommandAnnotationsIr::default();
     let mut seen = SeenKeys::default();
     for arg in call.args.iter() {
+        if let Expr::Assign(assign) = arg {
+            let key = assign_left_ident(&assign.left)?;
+            if key == "ttl" {
+                seen.insert(&key)?;
+                ann.cache_ttl_nanos = Some(parse_ttl(&assign.right)?);
+                continue;
+            }
+        }
         // Accept both `key = bool` and a bare `key` (meaning `key = true`).
         let (key, value) = match arg {
             Expr::Assign(assign) => (
@@ -113,12 +121,18 @@ fn parse_annotations(call: &syn::ExprCall) -> Result<CommandAnnotationsIr, Error
                     .get_ident()
                     .cloned()
                     .ok_or_else(|| Error::new(p.span(), "expected an annotation name"))?;
+                if ident == "ttl" {
+                    return Err(Error::new(
+                        ident.span(),
+                        "`ttl` needs a duration, for example `ttl = \"30s\"`",
+                    ));
+                }
                 (ident, true)
             }
             other => {
                 return Err(Error::new(
                     other.span(),
-                    "annotations entries must be `key` or `key = bool`",
+                    "annotations entries must be `key`, `key = bool` or `ttl = \"<duration>\"`",
                 ));
             }
         };
@@ -132,13 +146,37 @@ fn parse_annotations(call: &syn::ExprCall) -> Result<CommandAnnotationsIr, Error
                 return Err(Error::new(
                     key.span(),
                     format!(
-                        "unknown annotation `{other}`; expected: read_only, destructive, idempotent, open_world"
+                        "unknown annotation `{other}`; expected: read_only, destructive, idempotent, open_world, ttl"
                     ),
                 ));
             }
         }
     }
+    if ann.cache_ttl_nanos.is_some() && ann.read_only != Some(true) {
+        return Err(Error::new(
+            call.span(),
+            "`ttl` needs `read_only = true`: only the result of a read-only command can be reused",
+        ));
+    }
     Ok(ann)
+}
+
+fn parse_ttl(value: &Expr) -> Result<u64, Error> {
+    let text = expr_str(value, "ttl")?;
+    let duration = text.parse::<humantime::Duration>().map_err(|error| {
+        Error::new(
+            value.span(),
+            format!("invalid ttl duration `{text}`: {error}"),
+        )
+    })?;
+    match u64::try_from(duration.as_nanos()) {
+        Ok(0) => Err(Error::new(
+            value.span(),
+            "`ttl` must not be zero; leave it out to run every call",
+        )),
+        Ok(nanos) => Ok(nanos),
+        Err(_) => Err(Error::new(value.span(), "`ttl` is too long")),
+    }
 }
 
 fn func_ident(func: &Expr) -> Result<syn::Ident, Error> {
@@ -225,6 +263,41 @@ mod tests {
     fn unknown_key_is_error() {
         let err = command(r#"#[command(bogus = 1)]"#).unwrap_err();
         assert!(err.to_string().contains("unknown #[command] key"));
+    }
+
+    #[test]
+    fn ttl_annotation() {
+        let c = command(r#"#[command(annotations(read_only, ttl = "1m 30s"))]"#).unwrap();
+        assert_eq!(c.annotations.unwrap().cache_ttl_nanos, Some(90_000_000_000));
+        for (attribute, expected) in [
+            (
+                r#"#[command(annotations(ttl = "30s"))]"#,
+                "needs `read_only",
+            ),
+            (
+                r#"#[command(annotations(read_only = false, idempotent, ttl = "30s"))]"#,
+                "needs `read_only",
+            ),
+            (
+                r#"#[command(annotations(read_only, ttl = "0s"))]"#,
+                "must not be zero",
+            ),
+            (
+                r#"#[command(annotations(read_only, ttl = "soon"))]"#,
+                "invalid ttl duration",
+            ),
+            (
+                r#"#[command(annotations(read_only, ttl))]"#,
+                "needs a duration",
+            ),
+            (
+                r#"#[command(annotations(read_only, ttl = "1000y"))]"#,
+                "too long",
+            ),
+        ] {
+            let error = command(attribute).unwrap_err().to_string();
+            assert!(error.contains(expected), "{attribute}: {error}");
+        }
     }
 
     #[test]

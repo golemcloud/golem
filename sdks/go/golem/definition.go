@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
@@ -88,6 +89,10 @@ func init() {
 	}
 	link.RemoteCallError = rpcErrorToGo
 	link.ReleaseCard = releaseCard
+	link.CachePolicyTTL = func(policy any) (time.Duration, bool) {
+		p := policy.(CachePolicy)
+		return p.ttl, p.kind == cacheTTL
+	}
 	link.ScopeCardHandle = func(card any) witTypes.Option[*types.PermissionCard] {
 		if card == nil {
 			return scopeCardHandle(ScopeCard{})

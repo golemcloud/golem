@@ -11,6 +11,13 @@ toolDefinition("positional-env-types").body((body) => {
   body.tail("values", Schema.String, { env: "VALUES" })
   // @ts-expect-error tails cannot read environment variables
   body.tail("values", Schema.String, { envVar: "VALUES" })
+  body.annotate({ readOnly: { cache: { ttlNanos: 30_000_000_000n } } })
+  // @ts-expect-error a tool command cache policy is only a time-to-live
+  body.annotate({ readOnly: { cache: "no-cache" } })
+  // @ts-expect-error a tool command cache policy is only a time-to-live
+  body.annotate({ readOnly: { cache: "until-write" } })
+  // @ts-expect-error the time-to-live is declared through readOnly
+  body.annotate({ cacheTtlNanos: 1n })
   return body.promptHint("Guidance")
 })
 // @ts-expect-error prompt hints belong to command bodies, not bodyless groups

@@ -52,6 +52,7 @@ fn increment(idempotency_key: InvocationId) -> AgentInvocation {
         invocation_context: InvocationContextStack::fresh(),
         caller: callers::anonymous(),
         scope_card: None,
+        authority: None,
     }
 }
 

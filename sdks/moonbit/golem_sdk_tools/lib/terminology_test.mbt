@@ -62,10 +62,10 @@ test "mixed function middleware types use the existing projection and universal 
     #|#derive.function("presented")
     #|struct Presented {}
     #|pub fn Presented::run(input : @asyncCore.Stream[Byte], ctx : @function.InvocationContext) -> Unit { ... }
-    #|#derive.function_middleware("policy", presented="Presented", function_alias="safe")
+    #|#derive.function_middleware("policy", presented="Presented", function_alias="safe", skip_on_cache_hit=true)
     #|struct Policy {}
     #|pub async fn Policy::run(underlying : PresentedUnderlying, input : @functionMiddleware.MiddlewareStdin, ctx : @tool.InvocationContext) -> Result[Unit, @functionMiddleware.FunctionInvokeError[@function.NoFunctionError]] { ... }
-    #|#derive.universal_function_middleware("universal", function_alias="any")
+    #|#derive.universal_function_middleware("universal", function_alias="any", skip_on_cache_hit=true)
     #|pub async fn universal(invocation : @functionMiddleware.RawFunctionInvocation, underlying : @toolMiddleware.UnderlyingFunction) -> Result[@functionMiddleware.RawInvocationResult, @functionMiddleware.FunctionInvokeError[@functionMiddleware.RawTypedSchemaValue]] { ... }
   let middlewares : Array[@lib.FunctionMiddlewareInfo] = @lib.parse_function_middlewares([
       ("middleware.mbt", source),
@@ -76,12 +76,16 @@ test "mixed function middleware types use the existing projection and universal 
   assert_eq(middlewares.length(), 2)
   assert_true(
     middlewares.any(middleware => {
-      middleware.name == "policy" && middleware.aliases == ["safe"]
+      middleware.name == "policy" &&
+      middleware.aliases == ["safe"] &&
+      middleware.skip_on_cache_hit
     }),
   )
   assert_true(
     middlewares.any(middleware => {
-      middleware.name == "universal" && middleware.aliases == ["any"]
+      middleware.name == "universal" &&
+      middleware.aliases == ["any"] &&
+      middleware.skip_on_cache_hit
     }),
   )
   let functions = @lib.parse_functions([("middleware.mbt", source)])

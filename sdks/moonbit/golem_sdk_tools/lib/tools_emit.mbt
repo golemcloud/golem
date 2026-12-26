@@ -1440,6 +1440,11 @@ fn emit_body(
     command.idempotent.unwrap_or(false).to_string() +
     ", open_world: " +
     command.open_world.unwrap_or(true).to_string() +
+    ", cache_ttl_nanos: " +
+    (match command.cache_ttl_nanos {
+      Some(nanos) => "Some(" + nanos.to_string() + "UL)"
+      None => "None"
+    }) +
     " })"
   "Some({ positionals: { fixed: [" +
   fixed.join(", ") +

@@ -88,6 +88,52 @@ object ToolMacroCompileErrorsSpec extends ZIOSpecDefault {
           )
         )
       },
+      test("an invalid command cache declaration is rejected") {
+        val notReadOnly = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(cache = "ttl(30 seconds)") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val idempotentOnly = errorsOf(prelude + """
+          @toolDefinition trait T {
+            @annotations(readOnly = false, idempotent = true, cache = "ttl(30 seconds)") def run(): Unit
+          }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val zero = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(readOnly = true, cache = "ttl(0 seconds)") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val negative = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(readOnly = true, cache = "ttl(-5 seconds)") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val tooLong = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(readOnly = true, cache = "ttl(200000 days)") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val malformed = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(readOnly = true, cache = "ttl(soon)") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val untilWrite = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(readOnly = true, cache = "until-write") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        val noCache = errorsOf(prelude + """
+          @toolDefinition trait T { @annotations(readOnly = true, cache = "no-cache") def run(): Unit }
+          ToolDefinitionMacro.metadata[T]
+          """)
+        assertTrue(
+          notReadOnly.exists(_.contains("cache needs readOnly = true")),
+          idempotentOnly.exists(_.contains("cache needs readOnly = true")),
+          zero.exists(_.contains("ttl duration must be positive")),
+          negative.exists(_.contains("ttl duration must be positive")),
+          tooLong.exists(_.contains("ttl duration is too long")),
+          malformed.exists(_.contains("invalid duration in ttl")),
+          untilWrite.exists(_.contains("only ttl(<duration>) is valid")),
+          noCache.exists(_.contains("only ttl(<duration>) is valid"))
+        )
+      },
       test("implicit-body method name divergence") {
         val errors = errorsOf(
           prelude + """

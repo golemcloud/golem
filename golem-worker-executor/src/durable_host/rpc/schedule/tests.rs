@@ -300,6 +300,7 @@ async fn remote_schedule(
                 tokens: Vec::new(),
             },
             scope_card: None,
+            authority: None,
         },
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
         &scheduler,

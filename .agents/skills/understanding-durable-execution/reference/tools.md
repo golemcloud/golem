@@ -539,6 +539,43 @@ a handler is not operation cancellation (`tool/operation/mod.rs`). The entity `E
 completion, not full descendant settlement. A forward-only parent may record its `End` first to
 release nested filesystem work; its resources and admitted children remain retained.
 
+### Reuse of tool results
+
+`durable_host/tool/caching.rs` reuses the result of a tool call on the same executor; the entries
+live in `worker/tool_result_cache.rs`. A command takes part if it is `read-only` and declares a
+`cache-ttl-nanos`; `idempotent` alone is not enough. A call with stdin, stdout or stderr, a typed stream, a
+host-managed value (secret, quota token, card) in its input or result, or a scope card runs its body
+every time. Only a successful result is stored.
+
+- **The key** is `ResultCacheKey::tool` (`worker/read_only_cache/mod.rs`): environment, agent whose
+  files the tool uses (none for a standalone tool), tool, digest of the called layer and every layer
+  inside it, command path, input, env overlay, request authority and caller.
+- **The freshness** (`ToolResultFreshness`) is the state that a body can read without the host seeing
+  it in the call: the filesystem generation with its count of changes, and the generation of the
+  owner's wallet. A finished agent method does not drop a tool result, but a changed file does.
+  `settled_tree` returns nothing while a call that can change the tree runs, and the wallet returns
+  nothing while the card event connection is lost. The body then runs and its result is not stored.
+  Every reconstruction makes a new filesystem generation, so no entry outlives its Store history.
+- **Lookup** is in `execute_accepted_tool_call_inner`, after authorization and after `Start`, just
+  before the body would start. Thus a refused caller never reaches it, and a cancel that already won
+  the operation keeps its cancelled terminal. A hit records an `End` with `body_execution: Skipped`
+  and the reused result. Replay returns that terminal and never reads the cache.
+- **Store** is after the `End` of the body is recorded and before the caller sees the result, and only
+  if the freshness is the same as at the lookup. Concurrent misses both run.
+
+Each middleware layer is its own tool call and looks up its own result. A layer has a key only if it
+and all layers inside it declare `skip-on-cache-hit`; the recorded plan keeps the flag. The result of
+a layer is stored only if the layer called the next one, and every such call had a reusable result
+(`NextLayerCalls`). It expires with the first of them. The tool decides whether results are reusable;
+a TTL on the command that an adapter presents can only shorten the life of the result. Skipping a
+layer also skips the authorization of its call to the next one, which is safe because each change of
+the wallet, an expired card included, changes the freshness.
+
+The authority of a hosted call is recorded in its `ExternalTool` payload, because the call can start
+after a restart; it is not part of the comparison of requests with the same idempotency key.
+Middleware passes the authority of its own call on in memory only. A body that resumes after a
+restart has none, so its next-layer calls do not use the cache.
+
 ### Owned operation state and settlement
 
 The owner state is `Open`, `Unloading`, or `Failed { winner, cleanup }`. `Unloading` fences physical admission without selecting a logical failure. An independent failure can still win during unload, but a tool's `select_trap` refuses closed admission. The first selected owner failure remains authoritative. These transitions use the existing owner state lock and notifications; there is no new coordinator or lock.
@@ -663,7 +700,7 @@ Replay chooses one of three `InvocationExecutionMode`s (`golem-common/src/model/
   test oracle is "no repeated external effect", not "no second guest call". One exception:
   `execute_accepted_tool_call_inner` first checks `recorded_terminal_owned`; a terminal whose
   `body_execution` is `Skipped` (admission was rejected before the body ran, e.g. an attachment
-  upgrade hitting `ResourceExhausted`) is returned by `execute_recorded_skipped_tool_call` with no
+  upgrade hitting `ResourceExhausted`, or the call reused an earlier result) is returned by `execute_recorded_skipped_tool_call` with no
   guest call at all (`tests/tool_streaming.rs::incomplete_tool_replay_persists_attachment_upgrade_rejection`).
 - `ReplayingIncomplete` — a `Start` without terminal switches the body to live and completes it
   under the *original* `Start` index; `enter_incomplete_live_repair_before_body_owned` avoids
@@ -892,3 +929,5 @@ capable_terminal_lane_return_and_delayed_publication_survive_crash}` and
 (`CrashCheckpointServer` from `golem-worker-executor-test-utils`), so they stay within the no-external-process rule.
 Middleware tests in `tests/tool_streaming.rs` additionally cover pinned multilayer traversal,
 overlapping calls, detached observers, typed input/output projections and restart between items.
+`tests/tool_streaming/result_cache.rs` covers the reuse of tool results; its fixtures put a random
+number into every result, so equal results prove that a body did not run again.

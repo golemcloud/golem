@@ -206,6 +206,7 @@ pub(crate) struct OwnerToolOperationContext {
     pub caller: Caller,
     pub descriptor: EntityInvocationDescriptor,
     pub input: TypedSchemaValue,
+    pub caching: Arc<super::caching::ToolCallCaching>,
 }
 
 struct RegisteredOperation {

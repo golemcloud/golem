@@ -162,6 +162,8 @@ pub struct ToolMiddleware {
     pub aliases: Vec<String>,
     pub doc: Doc,
     pub scope: ToolMiddlewareScope,
+    /// Whether a reused tool result may skip this middleware.
+    pub skip_on_cache_hit: bool,
     pub parameter_schema: SchemaGraph,
 }
 
@@ -321,6 +323,9 @@ pub struct CommandAnnotations {
     pub destructive: bool,
     pub idempotent: bool,
     pub open_world: bool,
+    /// How long a successful result may be reused for the same call. `None` means that every call
+    /// runs. It needs `read_only` and must not be zero.
+    pub cache_ttl_nanos: Option<u64>,
 }
 
 #[derive(

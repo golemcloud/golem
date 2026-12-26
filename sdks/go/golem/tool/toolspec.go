@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	"io"
 	"reflect"
 	"slices"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Tool argument specs.
@@ -407,8 +409,35 @@ func (s *CommandSpec) annotations() *toolCommon.CommandAnnotations {
 	return s.settings.annotations
 }
 
-// ReadOnly marks the command as not changing anything.
-func (s *CommandSpec) ReadOnly() { s.annotations().ReadOnly = true }
+// ReadOnly marks the command as not changing anything. A [golem.CacheFor]
+// policy lets the host reuse a successful result of the same call for that
+// long; without one every call runs. Only CacheFor with a positive duration is
+// accepted, at most once.
+//
+//	s.ReadOnly(golem.CacheFor(30 * time.Second))
+func (s *CommandSpec) ReadOnly(cache ...golem.CachePolicy) {
+	ann := s.annotations()
+	ann.ReadOnly = true
+	switch {
+	case len(cache) == 0:
+		return
+	case len(cache) > 1:
+		s.state.fail("ReadOnly accepts at most one cache policy, got %d", len(cache))
+		return
+	case ann.CacheTtlNanos.IsSome():
+		s.state.fail("ReadOnly declares a cache policy more than once")
+		return
+	}
+	ttl, isTTL := link.CachePolicyTTL(cache[0])
+	switch {
+	case !isTTL:
+		s.state.fail("ReadOnly on a command accepts only golem.CacheFor; leave the policy out to run every call")
+	case ttl <= 0:
+		s.state.fail("ReadOnly: CacheFor requires a positive ttl, got %v; leave the policy out to run every call", ttl)
+	default:
+		ann.CacheTtlNanos = witTypes.Some(uint64(ttl.Nanoseconds()))
+	}
+}
 
 // Destructive marks the command as possibly destroying data.
 func (s *CommandSpec) Destructive() { s.annotations().Destructive = true }

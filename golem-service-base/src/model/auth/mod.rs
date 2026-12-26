@@ -36,7 +36,7 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::{AccountRole, TokenId, TokenSecret};
 use golem_common::model::authority::{AuthorizationRequest, Decision, Scope, Target};
 use golem_common::model::card::{
-    CardAlgebraError, DelegationSurface, EffectiveSurface, PermissionTarget,
+    CardAlgebraError, DelegationSurface, EffectiveSurface, PermissionTarget, RequestAuthority,
 };
 use golem_common::model::plan::PlanId;
 use headers::Cookie as HCookie;
@@ -357,6 +357,16 @@ impl AuthCtx {
                 IdempotencyScope::admin_impersonation(ctx.admin_account_id, caller)
             }
             Self::System | Self::User(_) | Self::Agent(_) => IdempotencyScope::of(caller),
+        }
+    }
+
+    /// The digest of the permissions of this request, for the keys of cached results.
+    pub fn request_authority(&self) -> RequestAuthority {
+        match self {
+            Self::System => RequestAuthority::system(),
+            Self::User(ctx) => ctx.effective_surface.request_authority(),
+            Self::Agent(ctx) => ctx.effective_surface.request_authority(),
+            Self::AdminImpersonation(ctx) => ctx.effective_surface.request_authority(),
         }
     }
 

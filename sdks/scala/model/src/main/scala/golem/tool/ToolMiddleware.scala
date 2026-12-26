@@ -31,7 +31,8 @@ final case class ToolMiddlewareDescriptor(
   doc: Doc,
   scope: ToolMiddlewareScope,
   parameterSchema: SchemaGraph,
-  version: String = "0.0.0"
+  version: String = "0.0.0",
+  skipOnCacheHit: Boolean = false
 )
 
 final case class ToolMiddlewareMethodBinding(

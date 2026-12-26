@@ -117,7 +117,7 @@ object ToolDefinitionMacroSpec extends ZIOSpecDefault {
   trait Grep {
 
     /** Search for a pattern. */
-    @annotations(readOnly = true, destructive = false)
+    @annotations(readOnly = true, destructive = false, cache = "ttl(30 seconds)")
     @arg("pattern", doc = "the regex pattern")
     @arg("case-sensitive", kind = "flag")
     @arg("max-count", scope = "option", short = 'm')
@@ -608,7 +608,13 @@ object ToolDefinitionMacroSpec extends ZIOSpecDefault {
         },
         test("command annotations") {
           val ann = grep.commands(0).body.get.annotations.get
-          assertTrue(ann.readOnly, !ann.destructive, !ann.idempotent, ann.openWorld)
+          assertTrue(
+            ann.readOnly,
+            !ann.destructive,
+            !ann.idempotent,
+            ann.openWorld,
+            ann.cacheTtlNanos == Some(30000000000L)
+          )
         },
         test("constraints in declaration order with resolved value-is literal") {
           val constraints = grep.commands(0).body.get.constraints
@@ -815,7 +821,7 @@ object ToolDefinitionMacroSpec extends ZIOSpecDefault {
             },
             remote.aliases == List("rmt"),
             remote.body.isEmpty,
-            log.body.flatMap(_.annotations).exists(a => a.readOnly && a.idempotent),
+            log.body.flatMap(_.annotations).exists(a => a.readOnly && a.idempotent && a.cacheTtlNanos.isEmpty),
             body.options
               .find(_.long == "message")
               .exists(o => o.short == Some('m') && o.required && o.aliases == List("msg")),

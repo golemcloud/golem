@@ -391,6 +391,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .map(TryInto::try_into)
                 .transpose()
                 .map_err(WorkerExecutorError::permission_denied)?,
+            authority: None,
         };
         let acceptance = super::capture_session_acceptance(
             &request,

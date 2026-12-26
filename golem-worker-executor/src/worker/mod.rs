@@ -98,6 +98,7 @@ pub mod status_flusher;
 pub(crate) mod suspension;
 pub mod target;
 pub(crate) mod tasks;
+pub(crate) mod tool_result_cache;
 
 pub use invocation_loop::RecoveredInvocation;
 #[cfg(test)]
@@ -436,12 +437,10 @@ impl WorkerCreationMode {
 /// cache key and entry.
 #[derive(Clone)]
 struct ReadOnlyContext {
-    method_name: String,
-    input: golem_common::schema::SchemaValue,
-    caller: Caller,
     cfg: golem_common::base_model::agent::ReadOnlyConfig,
     component_revision: ComponentRevision,
-    cacheable: bool,
+    /// `None` when the invocation neither uses nor fills the result cache.
+    cache_key: Option<read_only_cache::ResultCacheKey>,
 }
 
 /// Fully resolved durable streaming invocation admitted by the executor service.
@@ -761,6 +760,8 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
         Arc<read_only_cache::ReadOnlyCacheEntry>,
         WorkerExecutorError,
     >,
+
+    tool_results: tool_result_cache::ToolResultCache,
 
     /// Participates in the read-only cache key. Bumped before any mutating
     /// invocation's pending oplog entry becomes visible, so stale entries
@@ -1672,7 +1673,7 @@ use interrupt::register_interrupt_request;
 use lifecycle::retirement::owned_shard_epoch;
 pub(crate) use lifecycle::retirement::retired_by_assignment;
 use lifecycle::stop::{invocation_keys_failed_on_giving_up, invocation_keys_to_fail};
-use read_only_cache::{build_read_only_cache_entry, is_no_cache, populate_read_only_cache};
+use read_only_cache::{build_read_only_cache_entry, populate_read_only_cache};
 use runtime::shared_linear_memory_error;
 pub use state_actor::{SendOutcome, SendRefusal};
 use streaming::sessions::{

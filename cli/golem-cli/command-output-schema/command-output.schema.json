@@ -7515,13 +7515,14 @@
     },
     "ToolMiddleware": {
       "type": "object",
-      "required": ["name", "version", "aliases", "doc", "scope", "parameter_schema"],
+      "required": ["name", "version", "aliases", "doc", "scope", "skip_on_cache_hit", "parameter_schema"],
       "properties": {
         "name": { "type": "string" },
         "version": { "type": "string" },
         "aliases": { "type": "array", "items": { "type": "string" } },
         "doc": { "$ref": "#/definitions/ToolDoc" },
         "scope": { "$ref": "#/definitions/ToolMiddlewareScope" },
+        "skip_on_cache_hit": { "type": "boolean" },
         "parameter_schema": { "$ref": "#/definitions/SchemaGraph" }
       },
       "additionalProperties": false
@@ -7712,12 +7713,13 @@
     },
     "CommandAnnotations": {
       "type": "object",
-      "required": ["read_only", "destructive", "idempotent", "open_world"],
+      "required": ["read_only", "destructive", "idempotent", "open_world", "cache_ttl_nanos"],
       "properties": {
         "read_only": { "type": "boolean" },
         "destructive": { "type": "boolean" },
         "idempotent": { "type": "boolean" },
-        "open_world": { "type": "boolean" }
+        "open_world": { "type": "boolean" },
+        "cache_ttl_nanos": { "type": ["integer", "null"], "minimum": 1 }
       },
       "additionalProperties": false
     },

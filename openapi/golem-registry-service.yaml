@@ -16760,6 +16760,10 @@ components:
           type: boolean
         open_world:
           type: boolean
+        cache_ttl_nanos:
+          type: integer
+          format: uint64
+          nullable: true
     CommandBody:
       type: object
       required:
@@ -24934,6 +24938,7 @@ components:
       - aliases
       - doc
       - scope
+      - skip_on_cache_hit
       - parameter_schema
       properties:
         name:
@@ -24948,6 +24953,8 @@ components:
           $ref: '#/components/schemas/Doc'
         scope:
           $ref: '#/components/schemas/ToolMiddlewareScope'
+        skip_on_cache_hit:
+          type: boolean
         parameter_schema:
           $ref: '#/components/schemas/SchemaGraph'
     ToolMiddlewareDeploymentMetadata:

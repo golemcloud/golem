@@ -144,6 +144,7 @@ pub(super) async fn agent_invocation_to_public(
             caller,
             scope_card: _,
             allow_streams: _,
+            authority: _,
         } => {
             let function_input = input.to_public_value()?;
 

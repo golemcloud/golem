@@ -2044,6 +2044,8 @@ test "GOL-40 artifact fixture preserves rich metadata and client call shape" {
   assert_eq(status.aliases, ["show"])
   assert_eq(status.read_only, Some(true))
   assert_eq(status.idempotent, Some(true))
+  assert_eq(status.cache_ttl_nanos, Some(30000000000UL))
+  assert_eq(render.cache_ttl_nanos, None)
   assert_eq(status.args[0].source_param, "artifactId")
   assert_eq(status.args[0].name, Some("artifact-id"))
   assert_eq(status.result.unwrap().doc, Some("Current status"))
@@ -2091,6 +2093,16 @@ test "GOL-40 artifact fixture preserves rich metadata and client call shape" {
   assert_true(compact_registration.contains("summary:\"Currentstatus\""))
   assert_true(compact_registration.contains("summary:\"JSONstatus\""))
   assert_true(compact_registration.contains("ToolLiteral::List([])"))
+  assert_true(
+    compact_registration.contains(
+      "read_only:true,destructive:false,idempotent:true,open_world:false,cache_ttl_nanos:Some(30000000000UL)",
+    ),
+  )
+  assert_true(
+    compact_registration.contains(
+      "read_only:false,destructive:false,idempotent:true,open_world:false,cache_ttl_nanos:None",
+    ),
+  )
   assert_true(compact_registration.contains("ToolLiteral::Map([])"))
   assert_true(registration.contains("context : @tool.InvocationContext"))
   let value_impls = @formatter.impls_to_string(
