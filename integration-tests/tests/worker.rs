@@ -17,7 +17,7 @@ use anyhow::{Context, anyhow};
 use axum::Router;
 use axum::extract::Query;
 use axum::http::HeaderMap;
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use bytes::Bytes;
 use futures_concurrency::future::Join;
 use golem_api_grpc::proto::golem::worker::{LogEvent, log_event};
@@ -35,7 +35,9 @@ use golem_common::model::caller::{
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, ComponentDto};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
-use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
@@ -53,15 +55,15 @@ use golem_test_framework::components::TEST_GOLEM_ISSUER;
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{
-    SETTLE_TIMEOUT, TestDsl, TestDslExtended, UpdateCounts, WorkerLogEventStream, poll_until,
-    schema_value, within,
+    AgentResult, SETTLE_TIMEOUT, TestDsl, TestDslExtended, UpdateCounts, WorkerLogEventStream,
+    poll_until, schema_value, within,
 };
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::model::IFSEntry;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use integration_tests::agents::{
     agent_type_id, create_agent_with, cross_executor_agents, invoke_agent_by_id,
-    invoke_and_await_agent_by_id, keyed_agent_id, try_create_agent,
+    invoke_and_await_agent_by_id, keyed_agent_id, lookup_keyed_agent, try_create_agent,
 };
 use pretty_assertions::assert_eq;
 use rand::seq::IteratorRandom;
@@ -75,6 +77,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, tag, test, timeout};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{Instrument, info};
 use uuid::Uuid;
@@ -3023,6 +3026,291 @@ async fn agent_promise_await(
         result.into_return_value(),
         Some(SchemaValue::String("hello".to_string()))
     );
+
+    Ok(())
+}
+
+/// The agent type of `golem-it:startup-http-ts`, whose module initialization awaits a request
+/// to the URL in its `STARTUP_URL` environment variable.
+const STARTUP_AGENT: &str = "StartupHttpAgent";
+/// The host function that records an outgoing WASI Preview 3 HTTP request.
+const HTTP_SEND: &str = "http::client::send";
+/// How long a test waits for a request to reach the stub or an invocation to be queued.
+const STARTUP_REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+/// How often a test checks the stub and the oplog while a response is held.
+const STARTUP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a test keeps the startup response held after the second invocation is queued.
+const HELD_STARTUP_WINDOW: Duration = Duration::from_secs(2);
+
+/// The HTTP stub that `golem-it:startup-http-ts` calls. Request `n` to `/marker` answers
+/// `startup-marker-n`, and request `n` to `/hold` answers `hold-n`, each after its release
+/// sender sends `true`.
+struct StartupMarkerStub {
+    marker_requests: Arc<AtomicU64>,
+    release_marker: watch::Sender<bool>,
+    hold_requests: Arc<AtomicU64>,
+    release_hold: watch::Sender<bool>,
+    server: LocalHttpServer,
+}
+
+/// A route that counts its requests and answers `{prefix}-{n}` once `released` holds `true`.
+fn held_route(
+    prefix: &'static str,
+    requests: Arc<AtomicU64>,
+    released: watch::Receiver<bool>,
+) -> MethodRouter {
+    get(move || {
+        let number = requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut released = released.clone();
+        async move {
+            let _ = released.wait_for(|released| *released).await;
+            format!("{prefix}-{number}")
+        }
+    })
+}
+
+async fn serve_startup_marker_stub(marker_released: bool) -> anyhow::Result<StartupMarkerStub> {
+    let marker_requests = Arc::new(AtomicU64::new(0));
+    let hold_requests = Arc::new(AtomicU64::new(0));
+    let (release_marker, marker_released) = watch::channel(marker_released);
+    let (release_hold, hold_released) = watch::channel(false);
+    let router = Router::new()
+        .route(
+            "/marker",
+            held_route("startup-marker", marker_requests.clone(), marker_released),
+        )
+        .route(
+            "/hold",
+            held_route("hold", hold_requests.clone(), hold_released),
+        );
+    let server = LocalHttpServer::serve_on_all_interfaces(router).await?;
+    Ok(StartupMarkerStub {
+        marker_requests,
+        release_marker,
+        hold_requests,
+        release_hold,
+        server,
+    })
+}
+
+/// Waits until `requests` reaches `expected`.
+async fn wait_for_requests(requests: &AtomicU64, expected: u64, what: &str) -> anyhow::Result<()> {
+    poll_until(
+        STARTUP_REQUEST_DEADLINE,
+        STARTUP_CHECK_INTERVAL,
+        what,
+        || async move {
+            let seen = requests.load(Ordering::SeqCst);
+            Ok(if seen >= expected {
+                Ok(())
+            } else {
+                Err(format!("{seen}/{expected} requests"))
+            })
+        },
+    )
+    .await
+}
+
+/// Stores the quick-built `golem-it:startup-http-ts`, whose agents call `stub` while their
+/// module initializes. Metadata discovery runs without the environment variable, so it does no
+/// host work.
+async fn store_startup_http_component(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    environment_id: &EnvironmentId,
+    stub: &StartupMarkerStub,
+) -> anyhow::Result<ComponentDto> {
+    user.component(environment_id, "golem_it_startup_http_ts")
+        .name("golem-it:startup-http-ts")
+        .unique()
+        .with_env(
+            STARTUP_AGENT,
+            vec![("STARTUP_URL".to_string(), stub.server.url("/marker"))],
+        )
+        .store()
+        .await
+}
+
+fn spawn_invocation(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    component: &ComponentDto,
+    key: &ParsedAgentKey,
+    method: &'static str,
+) -> JoinHandle<anyhow::Result<AgentResult>> {
+    let user = user.clone();
+    let component = component.clone();
+    let key = key.clone();
+    tokio::spawn(
+        async move {
+            user.invoke_and_await_agent(&component, &key, method, data_value!())
+                .await
+        }
+        .in_current_span(),
+    )
+}
+
+fn string_result(text: &str) -> Option<SchemaValue> {
+    Some(SchemaValue::String(text.to_string()))
+}
+
+/// The number of queued `marker` invocations in the oplog.
+fn queued_markers(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(pending)
+                if matches!(&pending.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.method_name == "marker"))
+        })
+        .count()
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn quick_module_startup_http_replays_after_crash(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let stub = serve_startup_marker_stub(true).await?;
+    let component = store_startup_http_component(&user, &env.id, &stub).await?;
+    let key = agent_key!(STARTUP_AGENT, "replay");
+
+    let first = user
+        .invoke_and_await_agent(&component, &key, "marker", data_value!())
+        .await?;
+    let agent_id = first.agent_id().clone();
+    assert_eq!(first.into_return_value(), string_result("startup-marker-1"));
+
+    // Crash the agent while it runs `hold`, so recovery rebuilds the instance from the oplog.
+    let hold = spawn_invocation(&user, &component, &key, "hold");
+    wait_for_requests(&stub.hold_requests, 1, "the held request").await?;
+    user.wait_for_status(&agent_id, AgentStatus::Running, STATUS_TIMEOUT)
+        .await?;
+    user.simulated_crash(&agent_id).await?;
+    // The rebuilt instance sends the interrupted request again.
+    wait_for_requests(&stub.hold_requests, 2, "the retried held request").await?;
+    stub.release_hold.send(true)?;
+    let hold = hold.await??;
+    let second = user
+        .invoke_and_await_agent(&component, &key, "marker", data_value!())
+        .await?;
+
+    // Recovery replays the recorded startup response instead of sending the request again.
+    assert_eq!(hold.into_return_value(), string_result("hold-2"));
+    assert_eq!(
+        second.into_return_value(),
+        string_result("startup-marker-1")
+    );
+    assert_eq!(stub.marker_requests.load(Ordering::SeqCst), 1);
+
+    // The module initialization recorded its one request before the first method started.
+    let oplog = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let first_method = oplog
+        .invocation_starts()
+        .into_iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(started.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
+        })
+        .map(|entry| entry.oplog_index)
+        .ok_or_else(|| anyhow!("no method invocation: {}", oplog.describe()))?;
+    let startup_sends = oplog
+        .starts_of(HTTP_SEND)
+        .into_iter()
+        .filter(|entry| entry.oplog_index < first_method)
+        .count();
+    assert_eq!(
+        startup_sends,
+        1,
+        "one startup request: {}",
+        oplog.describe()
+    );
+    // The recovered instance completes the interrupted call under its original `Start`.
+    OplogShape::of(&oplog).assert_settled();
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn quick_module_startup_holds_invocations_until_it_settles(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let stub = serve_startup_marker_stub(false).await?;
+    let component = store_startup_http_component(&user, &env.id, &stub).await?;
+    let key = agent_key!(STARTUP_AGENT, "held");
+
+    let first = spawn_invocation(&user, &component, &key, "marker");
+    wait_for_requests(
+        &stub.marker_requests,
+        1,
+        "the module initialization request",
+    )
+    .await?;
+    let agent_id = lookup_keyed_agent(&user, &component, &key).await?;
+    let wait_for_queued = |expected: usize| {
+        let user = &user;
+        let agent_id = &agent_id;
+        poll_until(
+            STARTUP_REQUEST_DEADLINE,
+            STARTUP_CHECK_INTERVAL,
+            format!("{expected} queued marker invocations"),
+            move || async move {
+                let oplog = user.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+                let queued = queued_markers(&oplog);
+                if queued > expected {
+                    anyhow::bail!(
+                        "{queued} queued, more than {expected}: {}",
+                        oplog.describe()
+                    );
+                }
+                Ok(if queued == expected {
+                    Ok(())
+                } else {
+                    Err(format!("{queued} queued"))
+                })
+            },
+        )
+    };
+    wait_for_queued(1).await?;
+    let second = spawn_invocation(&user, &component, &key, "marker");
+    wait_for_queued(2).await?;
+    sleep(HELD_STARTUP_WINDOW).await;
+
+    // Neither invocation runs while the module initialization awaits its response.
+    assert!(
+        !first.is_finished(),
+        "the first invocation waits for startup"
+    );
+    assert!(
+        !second.is_finished(),
+        "the second invocation waits for startup"
+    );
+    let oplog = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(
+        oplog.method_starts("marker").is_empty(),
+        "no method starts before startup settles: {}",
+        oplog.describe()
+    );
+
+    stub.release_marker.send(true)?;
+    let first = first.await??;
+    let second = second.await??;
+
+    // Both invocations observe the one startup response.
+    assert_eq!(first.into_return_value(), string_result("startup-marker-1"));
+    assert_eq!(
+        second.into_return_value(),
+        string_result("startup-marker-1")
+    );
+    assert_eq!(stub.marker_requests.load(Ordering::SeqCst), 1);
 
     Ok(())
 }

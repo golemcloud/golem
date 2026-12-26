@@ -7978,6 +7978,175 @@ async fn build_selects_preset_wasm_metadata_optimized_quick_optimized(_tracing: 
 }
 
 #[test]
+#[timeout("20 minutes")]
+async fn optimized_builds_snapshot_module_level_http(_tracing: &Tracing) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Requests 1 and 2 receive distinct markers. Later connections close without a response,
+    // so module initialization fails.
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (served, accepted) = (requests.clone(), connections.clone());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = peer.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                match socket.read_u8().await {
+                    Ok(byte) => request.push(byte),
+                    Err(_) => break,
+                }
+            }
+            if !request.starts_with(b"GET /marker HTTP/1.1\r\n") {
+                continue;
+            }
+            let count = served.fetch_add(1, Ordering::SeqCst) + 1;
+            if count <= 2 {
+                let body = format!("remote-marker-{count}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        }
+    });
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let output = ctx
+        .cli([flag::YES, cmd::NEW, "http-snapshot", flag::TEMPLATE, "ts"])
+        .await;
+    assert!(output.success_or_dump());
+    ctx.cd("http-snapshot");
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            manifestVersion: {version}
+            app: http-snapshot
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+            environments:
+              local:
+                server: local
+                componentPresets: optimized
+            components:
+              http-snapshot:agent:
+                templates: ts
+        "#,
+            version = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
+        },
+    )
+    .unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("src/counter-agent.ts"),
+        formatdoc! {r#"
+            import {{ z }} from 'zod';
+            import {{ defineAgent, method }} from '@golemcloud/golem-ts-sdk';
+
+            const marker = await (await fetch('http://{address}/marker')).text();
+
+            const SnapshotAgent = defineAgent({{
+              name: 'SnapshotAgent',
+              id: {{ name: z.string() }},
+              methods: {{ marker: method({{ input: {{}}, returns: z.string() }}) }},
+            }});
+
+            SnapshotAgent.implement({{
+              init: () => ({{}}),
+              methods: {{ async marker() {{ return marker; }} }},
+            }});
+        "#},
+    )
+    .unwrap();
+    let wasm = ctx.cwd_path_join("golem-temp/agents/http_snapshot_agent.preinitialized.wasm");
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let contains = |marker: &str| {
+        let bytes = std::fs::read(&wasm).unwrap();
+        bytes
+            .windows(marker.len())
+            .any(|window| window == marker.as_bytes())
+    };
+
+    // The build initializes the module once and keeps the response in the snapshot.
+    let output = ctx.cli([flag::YES, cmd::BUILD]).await;
+    assert!(output.success_or_dump());
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(contains("remote-marker-1"));
+
+    // Unchanged inputs keep the snapshot up to date and send no request.
+    let snapshot = modified(&wasm);
+    let output = ctx.cli([flag::YES, cmd::BUILD]).await;
+    assert!(output.success_or_dump());
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(modified(&wasm), snapshot);
+
+    // A forced build initializes again, snapshots the new response and reuses native code.
+    let output = ctx.cli([flag::YES, cmd::BUILD, flag::FORCE_BUILD]).await;
+    assert!(output.success_or_dump());
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert!(contains("remote-marker-2"));
+    assert!(!contains("remote-marker-1"));
+    let hits = output
+        .stdout()
+        .find_map(|line| {
+            line.trim_start()
+                .strip_prefix("Compilation cache ")?
+                .split_once(" hits")?
+                .0
+                .parse::<u64>()
+                .ok()
+        })
+        .expect("missing compilation cache statistics");
+    assert!(hits > 0);
+
+    // Discovery and the worker use the snapshot without requests.
+    let output = ctx.cli([flag::YES, cmd::DEPLOY]).await;
+    assert!(output.success_or_dump());
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let invoke = [
+        flag::YES,
+        cmd::AGENT,
+        cmd::INVOKE,
+        "SnapshotAgent(\"a\")",
+        "marker",
+    ];
+    let output = ctx.cli(invoke).await;
+    assert!(output.success_or_dump());
+    assert!(output.stdout_contains("remote-marker-2"));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // A failed request fails the build and does not change the deployed agent.
+    let output = ctx.cli([flag::YES, cmd::BUILD, flag::FORCE_BUILD]).await;
+    assert!(!output.success());
+    assert!(output.stdout_contains("Failed to pre-initialize component http-snapshot:agent"));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    let output = ctx.cli(invoke).await;
+    assert!(output.success_or_dump());
+    assert!(output.stdout_contains("remote-marker-2"));
+
+    // Without Wizer, synchronous discovery cannot wait for host work and never sends the request.
+    let output = ctx.cli([flag::YES, cmd::DEPLOY, "-P", "quick"]).await;
+    assert!(!output.success());
+    assert!(output.stdout_contains("http_snapshot_agent.dynamic.wasm"));
+    assert!(output.stderr_contains("Module initialization is pending in a synchronous export"));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    let output = ctx.cli(invoke).await;
+    assert!(output.success_or_dump());
+    assert!(output.stdout_contains("remote-marker-2"));
+    server.abort();
+}
+
+#[test]
 async fn app_build_with_rust_component(_tracing: &Tracing) {
     let app_name = "test-app-name";
 
