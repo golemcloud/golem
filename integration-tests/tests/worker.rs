@@ -957,7 +957,9 @@ async fn get_workers(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
         .store()
         .await?;
 
-    let workers_count = 150;
+    // Each precise listing below reads the oplog of every agent, and the test makes one listing per
+    // checked agent, so its run time grows with the square of this count.
+    let workers_count = 50;
     let repository = AgentTypeName("Repository".to_string());
     let mut agent_ids = HashSet::new();
     let mut agent_map: Vec<(AgentId, ParsedAgentKey)> = Vec::new();
