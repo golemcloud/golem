@@ -30,6 +30,7 @@
 use super::codec::Decline;
 use super::codec::{HostResourceRecord, ImageMiss};
 use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use futures::future::BoxFuture;
@@ -156,20 +157,7 @@ impl CaptureScope {
 /// Every recipe the executor has.
 pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
     let mut recipes = Vec::new();
-    crate::durable_host::blobstore::recipe::add(&mut recipes);
-    crate::durable_host::cli::recipe::add(&mut recipes);
-    crate::durable_host::durability::recipe::add(&mut recipes);
-    crate::durable_host::golem::recipe::add(&mut recipes);
-    crate::durable_host::io::recipe::add(&mut recipes);
-    crate::durable_host::keyvalue::recipe::add(&mut recipes);
-    crate::durable_host::sockets::recipe::add(&mut recipes);
-    crate::durable_host::p3::sockets::recipe::add(&mut recipes);
-    crate::durable_host::permissions::recipe::add(&mut recipes);
-    crate::durable_host::quota::recipe::add(&mut recipes);
-    crate::durable_host::rdbms::recipe::add(&mut recipes);
-    crate::durable_host::rpc::recipe::add(&mut recipes);
-    crate::durable_host::secrets::recipe::add(&mut recipes);
-    crate::wasi_filesystem::recipe::add(&mut recipes);
+    crate::durable_host::runtime_image::resources::register(&mut recipes);
     recipes
 }
 
@@ -585,7 +573,7 @@ pub(crate) struct Plain<Ctx: WorkerCtx, T: 'static, R> {
 impl<Ctx, T, R> Recipe<Ctx> for Plain<Ctx, T, R>
 where
     Ctx: WorkerCtx,
-    T: Send + 'static,
+    T: crate::durable_host::runtime_image::resources::HostResource,
     R: BinarySerializer + BinaryDeserializer + Send + Sync + 'static,
 {
     fn name(&self) -> &'static str {
@@ -622,7 +610,7 @@ where
         Box::pin(async move {
             let resource = (self.recreate)(ctx, decode(payload)?)?;
             ctx.table()
-                .push(resource)
+                .push_resource(resource)
                 .map(|resource| resource.rep())
                 .map_err(|error| error.to_string())
         })

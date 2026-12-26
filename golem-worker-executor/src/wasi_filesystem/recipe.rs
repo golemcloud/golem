@@ -28,6 +28,7 @@
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, delete};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, Follow, ObjectKind, OpenNode, OpenOptions, PathTarget,
 };
@@ -311,7 +312,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             ctx.table()
-                .push(ReaddirIterator::new(entries.into_iter().map(Ok)))
+                .push_resource(ReaddirIterator::new(entries.into_iter().map(Ok)))
                 .map(|stream| stream.rep())
                 .map_err(|error| error.to_string())
         })

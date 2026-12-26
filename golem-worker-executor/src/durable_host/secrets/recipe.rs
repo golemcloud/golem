@@ -16,8 +16,9 @@
 //!
 //! A secret handle holds only the identity and the resolution metadata of the secret, and each
 //! operation on it selects and records its own revision. A handle enters the table only from the
-//! snapshot form in a schema value, and replay decodes the same recorded value again, so the
-//! record is that form.
+//! snapshot form in a schema value, so the record is that form. Replay decodes a recorded value
+//! again, but a config resolution that replay repeats stamps `resolved_at` with the time of the
+//! resolution. The restore keeps the `resolved_at` of the capture, which the guest already read.
 
 use super::types::SecretEntry;
 use crate::durable_host::runtime_image::codec::Decline;

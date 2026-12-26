@@ -46,6 +46,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, access_invocation_id,
 };
 use crate::durable_host::golem::v1x::retained_access;
+use crate::durable_host::runtime_image::resources::PushResource;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{AgentId, InvocationId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -144,7 +145,7 @@ fn push_wallet_handles<Ctx: WorkerCtx>(
         .into_iter()
         .map(|card| {
             let template = matches!(card, StoredCard::Polymorphic(_));
-            let handle = ctx.table().push(PermissionCardHandleRep::new(
+            let handle = ctx.table().push_resource(PermissionCardHandleRep::new(
                 PermissionCardEntry::from_card(card),
             ))?;
             Ok(if template {
@@ -173,7 +174,9 @@ fn push_wallet_handles<Ctx: WorkerCtx>(
         if !bound {
             entry.retire();
         }
-        let handle = ctx.table().push(PermissionCardHandleRep::new(entry))?;
+        let handle = ctx
+            .table()
+            .push_resource(PermissionCardHandleRep::new(entry))?;
         if bound {
             ctx.state
                 .authority_mut()

@@ -36,6 +36,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     Plain, Recipe, Recorded, declined, decode, delete,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::RdbmsType;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
@@ -131,7 +132,10 @@ where
             if let Some(code) = record.terminal {
                 let _ = entry.terminal.set(terminal_of(code)?);
             }
-            let resource = ctx.table().push(entry).map_err(|error| error.to_string())?;
+            let resource = ctx
+                .table()
+                .push_resource(entry)
+                .map_err(|error| error.to_string())?;
             ctx.table()
                 .get_mut(&resource)
                 .map_err(|error| error.to_string())?
@@ -242,7 +246,7 @@ where
                 T::ENGINE,
             );
             ctx.table()
-                .push(entry)
+                .push_resource(entry)
                 .map(|resource| resource.rep())
                 .map_err(|error| error.to_string())
         })

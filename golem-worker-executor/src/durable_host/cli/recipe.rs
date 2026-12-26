@@ -17,6 +17,7 @@
 
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::recipes::{Recipe, Stateless};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use wasmtime_wasi::p2::bindings::cli::{terminal_input, terminal_output};
 
@@ -24,14 +25,14 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Stateless::<Ctx, terminal_input::TerminalInput> {
         name: "wasi:cli@0.2/terminal-input",
         make: |ctx: &mut DurableWorkerCtx<Ctx>| {
-            Ok(ctx.table().push(terminal_input::TerminalInput)?)
+            Ok(ctx.table().push_resource(terminal_input::TerminalInput)?)
         },
     }));
     recipes.push(Box::new(
         Stateless::<Ctx, terminal_output::TerminalOutput> {
             name: "wasi:cli@0.2/terminal-output",
             make: |ctx: &mut DurableWorkerCtx<Ctx>| {
-                Ok(ctx.table().push(terminal_output::TerminalOutput)?)
+                Ok(ctx.table().push_resource(terminal_output::TerminalOutput)?)
             },
         },
     ));
@@ -41,7 +42,9 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     > {
         name: "wasi:cli@0.3/terminal-input",
         make: |ctx: &mut DurableWorkerCtx<Ctx>| {
-            Ok(ctx.table().push(wasmtime_wasi::p3::cli::TerminalInput)?)
+            Ok(ctx
+                .table()
+                .push_resource(wasmtime_wasi::p3::cli::TerminalInput)?)
         },
     }));
     recipes.push(Box::new(Stateless::<
@@ -50,7 +53,9 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     > {
         name: "wasi:cli@0.3/terminal-output",
         make: |ctx: &mut DurableWorkerCtx<Ctx>| {
-            Ok(ctx.table().push(wasmtime_wasi::p3::cli::TerminalOutput)?)
+            Ok(ctx
+                .table()
+                .push_resource(wasmtime_wasi::p3::cli::TerminalOutput)?)
         },
     }));
 }

@@ -16,6 +16,7 @@ use super::serialization::{deserialize_error_code, serialize_error_code, seriali
 use super::*;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::tail_work::TailActivity;
 use crate::services::oplog::Oplog;
 use crate::workerctx::WorkerCtx;
@@ -67,6 +68,10 @@ pub(super) struct ReplayedRequestBodyDrainProgress {
     waiting_for_guest_body: AtomicBool,
     changed: Notify,
     recording: std::sync::Mutex<Option<Result<(), WorkerExecutorError>>>,
+    /// Whether the recorded frames passed the length and trailer proof against the guest's body.
+    /// `recording` is the repair readiness, which is `Ok` for a recording that failed the proof
+    /// too, because the HTTP owner then completes the guest body with typed loss.
+    proved: AtomicBool,
     recording_finished: Notify,
     handoff_requested: AtomicBool,
     handoff_changed: Notify,
@@ -91,6 +96,14 @@ impl ReplayedRequestBodyDrainProgress {
             }
             finished.await;
         }
+    }
+
+    /// Whether the drain proved the recording against the guest's body, ended without an error,
+    /// and keeps no live continuation.
+    pub(super) fn ended_cleanly(&self) -> bool {
+        self.proved.load(Ordering::Acquire)
+            && matches!(*self.recording.lock().unwrap(), Some(Ok(())))
+            && self.continuation.lock().unwrap().is_none()
     }
 
     pub(super) fn take_continuation(&self) -> Option<ReplayedRequestBodyContinuation> {
@@ -441,6 +454,9 @@ where
                 scan.validate_reproduction(Some(proof), has_live_continuation)?;
                 Ok(proof)
             }));
+            if matches!(recording_result, Some(Ok(_))) {
+                progress.proved.store(true, Ordering::Release);
+            }
         }
         if matches!(
             &recording_result,
@@ -764,7 +780,7 @@ pub(super) fn response_from_recorded_headers<Ctx: WorkerCtx, U: Send>(
         let view = access.get();
         let (response, _io) = wasmtime_wasi_http::p3::Response::from_http(view.hooks, response);
         view.table
-            .push(response)
+            .push_resource(response)
             .context("failed to push replayed p3 HTTP response to table")
             .map_err(wasmtime::Error::from_anyhow)
             .map_err(HttpError::trap)
@@ -977,7 +993,7 @@ mod tests {
         let drop_handle = drop_store
             .data_mut()
             .table
-            .push(drop_request)
+            .push_resource(drop_request)
             .expect("request should be pushed to the resource table");
         let drop_access =
             Access::<TestHttpCtx, WasiHttp>::new(drop_store.as_context_mut(), TestHttpCtx::http);

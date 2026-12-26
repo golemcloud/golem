@@ -27,6 +27,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, Cancellable, DurableCallSession,
     reserve_invocation_id_before_await,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
@@ -326,7 +327,7 @@ fn accepted<U: Send + 'static, Ctx: WorkerCtx>(
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
     Ok(match response.result {
         Ok(id) => Ok(with_import_access(accessor, |mut access| {
-            access.get().table().push(InvocationEntry { id })
+            access.get().table().push_resource(InvocationEntry { id })
         })?),
         Err(error) => Err(with_import_access(accessor, |mut access| {
             InternalRpcError::from(error).into_wit(access.get())

@@ -116,12 +116,19 @@ pub trait AuthenticatedDurableStreams {
     async fn read_open_reader(&mut self) -> Result<Vec<String>, String>;
     fn open_reader_url(&self) -> Option<String>;
     fn snapshot_load_observations(&self) -> Vec<String>;
+    /// Keeps a writer of `url` with the bearer secret.
+    async fn open_writer(&mut self, url: String);
+    /// Appends `item` with the kept writer, at the next sequence of the writer, and gives the
+    /// next offset.
+    async fn append_open_writer(&mut self, item: String) -> Result<Option<String>, String>;
 }
 
 struct AuthenticatedDurableStreamsImpl {
     auth: Arc<golem_rust::schema::wit::wire::Secret>,
     reader_url: Option<String>,
     reader: Option<wire::DurableStreamReader>,
+    /// The kept writer and the sequence of its next append.
+    writer: Option<(wire::DurableStreamWriter, u64)>,
     load_observations: Vec<String>,
 }
 
@@ -142,6 +149,7 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
             ),
             reader_url: None,
             reader: None,
+            writer: None,
             load_observations: Vec::new(),
         }
     }
@@ -221,6 +229,24 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
         self.load_observations.clone()
     }
 
+    async fn open_writer(&mut self, url: String) {
+        self.writer = Some((writer_of(url, "held", self.auth.as_ref()).await, 0));
+    }
+
+    async fn append_open_writer(&mut self, item: String) -> Result<Option<String>, String> {
+        let (writer, sequence) = self.writer.as_mut().ok_or("writer is not open")?;
+        let receipt = writer
+            .append(wire::DurableStreamAppendRequest {
+                payload: wire::DurableStreamAppendPayload::Json(vec![item]),
+                sequence: *sequence,
+                close: false,
+            })
+            .await
+            .map_err(|error| format!("{:?}: {}", error.kind, error.message))?;
+        *sequence += 1;
+        Ok(receipt.next_offset)
+    }
+
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(&self.reader_url).map_err(|error| error.to_string())
     }
@@ -235,17 +261,8 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
         if let Some(url) = url {
             restored.open_reader(url.clone()).await;
             if url.contains("load_writer=true") {
-                let writer = wire::DurableStreamWriter::open(
-                    wire::DurableStreamWriterOptions {
-                        url: url.clone(),
-                        content_type: "application/json".into(),
-                        producer_id: "snapshot-load".into(),
-                        producer_epoch: 0,
-                        timeout_ms: 30_000,
-                    },
-                    Some(restored.auth.as_ref()),
-                )
-                .await;
+                let writer =
+                    writer_of(url.clone(), "snapshot-load", restored.auth.as_ref()).await;
                 restored
                     .load_observations
                     .push("reader and writer constructed".into());
@@ -263,10 +280,32 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
                         .load_observations
                         .push(format!("append: {append:?}"));
                 }
+                if url.contains("keep_writer=true") {
+                    restored.writer = Some((writer, 0));
+                }
             }
         }
         Ok(restored)
     }
+}
+
+/// A JSON writer of `url` with `auth`, as `producer` at epoch 0.
+async fn writer_of(
+    url: String,
+    producer: &str,
+    auth: &golem_rust::schema::wit::wire::Secret,
+) -> wire::DurableStreamWriter {
+    wire::DurableStreamWriter::open(
+        wire::DurableStreamWriterOptions {
+            url,
+            content_type: "application/json".into(),
+            producer_id: producer.into(),
+            producer_epoch: 0,
+            timeout_ms: 30_000,
+        },
+        Some(auth),
+    )
+    .await
 }
 
 fn options(offset: String, transport: String) -> Result<ReadOptions, String> {
@@ -386,7 +425,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
             ..options("-1".into(), "catch-up".into())
                 .map_err(|details| ReadFailure::Other { details })?
         };
-        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options);
+        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options).await;
         let mut values = Vec::new();
         loop {
             match stream.next().await {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::runtime_image::resources::PushResource;
 use golem_common::schema::schema_value::SecretValuePayload;
 use test_r::test;
 use wasmtime::component::ResourceTable;
@@ -54,10 +55,12 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
     assert_eq!(restored.auth.as_ref().unwrap().selected(), Some(auth()));
 
     let mut before = ResourceTable::new();
-    let first = before.push(guest).unwrap();
+    let first = before.push_resource(guest).unwrap();
     let mut after = ResourceTable::new();
+    // A fake entry that no guest can hold, so it bypasses the recipe guard.
+    #[allow(clippy::disallowed_methods)]
     after.push("unrelated resource").unwrap();
-    let resource = after.push(restored.clone()).unwrap();
+    let resource = after.push_resource(restored.clone()).unwrap();
     assert_ne!(first.rep(), resource.rep());
     assert_eq!(
         before.get(&first).unwrap().resource_id,
@@ -128,11 +131,11 @@ fn writer_keeps_immutable_descriptor_and_caller_owned_sequence_after_resource_dr
     let entry = DurableStreamWriterEntry::from_request(request).unwrap();
     let mut table = ResourceTable::new();
     let secret = table
-        .push(SecretHandleRep::from(
+        .push_resource(SecretHandleRep::from(
             SecretEntry::from_snapshot(&entry.auth.as_ref().unwrap().secret).unwrap(),
         ))
         .unwrap();
-    let resource = table.push(entry).unwrap();
+    let resource = table.push_resource(entry).unwrap();
     table.delete(secret).unwrap();
     let pending = table.get(&resource).unwrap().clone();
     table.delete(resource).unwrap();

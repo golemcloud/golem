@@ -3,6 +3,7 @@
 //! them; the test records and recreates them on the host.
 
 use crate::golem_host_api::gated_host_bindings::golem::permissions::{derive, types, wallet};
+use golem_rust::bindings::golem::agent::durable_streams;
 use golem_rust::bindings::golem::agent::host::WasmRpc;
 use golem_rust::bindings::golem::api::context::{
     InvocationContext, Span, current_context, start_span,
@@ -13,6 +14,7 @@ use golem_rust::bindings::golem::rdbms::postgres::{
     DbTransaction as PgTransaction, DbValue as PgValue, LazyDbColumnType as PgLazyColumnType,
     LazyDbValue as PgLazyValue,
 };
+use golem_rust::bindings::golem::tool::host::ToolRpc;
 use golem_rust::bindings::wasi::blobstore::blobstore;
 use golem_rust::bindings::wasi::blobstore::container::Container;
 use golem_rust::bindings::wasi::blobstore::types::{
@@ -30,6 +32,9 @@ use golem_rust::retry::{
 use golem_rust::schema::wit::wire::PermissionCard;
 use golem_rust::wasip3::filesystem::preopens as p3_preopens;
 use golem_rust::wasip3::filesystem::types as p3_types;
+use golem_rust::wasip3::http::{client as http_client, types as http_types};
+use golem_rust::wasip3::wit_future;
+use golem_rust::websocket::{WebSocketMessage, WebSocketReconstructionPolicy, WebsocketConnection};
 use golem_rust::{SchemaValue, agent_definition, agent_implementation};
 use std::cell::{Cell, RefCell};
 use wasi::filesystem::types::{
@@ -126,6 +131,18 @@ enum Held {
     Container(Container),
     /// A cache vacancy and its key.
     Vacancy(String, cache::Vacancy),
+    HttpFields(http_types::Fields),
+    /// The headers of the kept response, which the guest cannot change.
+    HttpHeaders(http_types::Fields),
+    HttpOptions(http_types::RequestOptions),
+    HttpResponse(http_types::Response),
+    /// A websocket that reports a lost connection after a restart.
+    WebsocketReport(WebsocketConnection),
+    /// A websocket that reconnects after a restart.
+    WebsocketReconnect(WebsocketConnection),
+    StreamReader(durable_streams::DurableStreamReader),
+    StreamWriter(durable_streams::DurableStreamWriter),
+    ToolRpc(ToolRpc),
 }
 
 /// What `hold_golem` saw of the open span and the invocation context it keeps.
@@ -226,6 +243,19 @@ pub trait HeldResources {
     fn share_lazy_child(&self) -> Result<(), String>;
     /// Drops the second of the two lazy arrays that `share_lazy_child` keeps.
     fn release_shared_lazy_child(&self) -> Result<(), String>;
+    /// Keeps mutable fields, request options, and the response of a POST with a body to
+    /// `authority` with its headers, without reading the response body.
+    async fn hold_http(&self, authority: String) -> Result<(), String>;
+    /// Uses what `hold_http` keeps. Gives the entries of the mutable fields after an append,
+    /// whether the response headers refuse an append, the connect timeout of the options, and the
+    /// status and body of the response.
+    async fn use_held_http(&self) -> Result<(Vec<String>, bool, Option<u64>, u16, String), String>;
+    /// Keeps two websockets to `url`: one that reports a lost connection and one that reconnects.
+    async fn hold_websockets(&self, url: String) -> Result<(), String>;
+    /// Sends `text` on each kept websocket and gives each outcome.
+    async fn use_held_websockets(&self, text: String) -> (String, String);
+    /// Keeps a durable stream reader and writer of `url`, and a tool RPC of `tool`.
+    async fn hold_streams_and_tools(&self, url: String, tool: String) -> Result<(), String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -949,6 +979,169 @@ impl HeldResources for HeldResourcesImpl {
         Ok(())
     }
 
+    async fn hold_http(&self, authority: String) -> Result<(), String> {
+        let fields = http_types::Fields::from_list(&[("x-kept".to_string(), b"first".to_vec())])
+            .map_err(error)?;
+        let options = http_types::RequestOptions::new();
+        options
+            .set_connect_timeout(Some(7_000_000_000))
+            .map_err(error)?;
+        let headers = http_types::Fields::from_list(&[]).map_err(error)?;
+        let (mut body_writer, body_reader) = golem_rust::wasip3::wit_stream::new::<u8>();
+        let (trailers_writer, trailers_reader) = wit_future::new::<
+            Result<Option<http_types::Fields>, http_types::ErrorCode>,
+        >(|| Ok(None));
+        let (request, transmitted) =
+            http_types::Request::new(headers, Some(body_reader), trailers_reader, None);
+        request
+            .set_method(&http_types::Method::Post)
+            .map_err(error)?;
+        request.set_path_with_query(Some("/held")).map_err(error)?;
+        request
+            .set_scheme(Some(&http_types::Scheme::Http))
+            .map_err(error)?;
+        request.set_authority(Some(&authority)).map_err(error)?;
+        // The body ends and the trailers resolve during the send, so the host records the whole
+        // request body before the invocation returns.
+        let write_body = async move {
+            let leftover = body_writer.write_all(b"held request".to_vec()).await;
+            drop(body_writer);
+            let _ = trailers_writer.write(Ok(None)).await;
+            leftover.is_empty()
+        };
+        let (response, transmitted, written) = futures_concurrency::future::Join::join((
+            http_client::send(request),
+            transmitted,
+            write_body,
+        ))
+        .await;
+        if !written {
+            return Err("the host did not take the whole request body".to_string());
+        }
+        let response = response.map_err(error)?;
+        transmitted.map_err(error)?;
+        self.keep(Held::HttpHeaders(response.get_headers()));
+        self.keep(Held::HttpResponse(response));
+        self.keep(Held::HttpOptions(options));
+        self.keep(Held::HttpFields(fields));
+        Ok(())
+    }
+
+    async fn use_held_http(&self) -> Result<(Vec<String>, bool, Option<u64>, u16, String), String> {
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .position(|held| matches!(held, Held::HttpResponse(_)))
+            .ok_or("the agent keeps no response")?;
+        let Held::HttpResponse(response) = self.held.borrow_mut().remove(index) else {
+            unreachable!("the position is of a response")
+        };
+        let status = response.get_status_code();
+        let body = crate::raw_wasi_http::read_body(response).await;
+        let held = self.held.borrow();
+        let fields = held
+            .iter()
+            .find_map(|held| match held {
+                Held::HttpFields(fields) => Some(fields),
+                _ => None,
+            })
+            .ok_or("the agent keeps no fields")?;
+        fields.append("x-kept", b"second").map_err(error)?;
+        let entries = fields
+            .copy_all()
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", String::from_utf8_lossy(&value)))
+            .collect();
+        let headers_refuse = held
+            .iter()
+            .find_map(|held| match held {
+                Held::HttpHeaders(headers) => Some(headers),
+                _ => None,
+            })
+            .ok_or("the agent keeps no response headers")?
+            .append("x-added", b"no")
+            .is_err();
+        let connect_timeout = held
+            .iter()
+            .find_map(|held| match held {
+                Held::HttpOptions(options) => Some(options),
+                _ => None,
+            })
+            .ok_or("the agent keeps no request options")?
+            .get_connect_timeout();
+        Ok((
+            entries,
+            headers_refuse,
+            connect_timeout,
+            status,
+            String::from_utf8(body).map_err(error)?,
+        ))
+    }
+
+    async fn hold_websockets(&self, url: String) -> Result<(), String> {
+        let report = WebsocketConnection::connect(
+            &url,
+            None,
+            Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
+        )
+        .await
+        .map_err(error)?;
+        let reconnect = WebsocketConnection::connect(
+            &url,
+            None,
+            Some(WebSocketReconstructionPolicy::ReconnectAutomatically),
+        )
+        .await
+        .map_err(error)?;
+        self.keep(Held::WebsocketReport(report));
+        self.keep(Held::WebsocketReconnect(reconnect));
+        Ok(())
+    }
+
+    async fn use_held_websockets(&self, text: String) -> (String, String) {
+        let held = self.held.borrow();
+        let report = held.iter().find_map(|held| match held {
+            Held::WebsocketReport(connection) => Some(connection),
+            _ => None,
+        });
+        let reconnect = held.iter().find_map(|held| match held {
+            Held::WebsocketReconnect(connection) => Some(connection),
+            _ => None,
+        });
+        (
+            send_text(report, &text).await,
+            send_text(reconnect, &text).await,
+        )
+    }
+
+    async fn hold_streams_and_tools(&self, url: String, tool: String) -> Result<(), String> {
+        let reader = durable_streams::DurableStreamReader::open(
+            durable_streams::DurableStreamReaderOptions {
+                url: url.clone(),
+                mode: durable_streams::DurableStreamMode::Json,
+                timeout_ms: 30_000,
+            },
+            None,
+        )
+        .await;
+        let writer = durable_streams::DurableStreamWriter::open(
+            durable_streams::DurableStreamWriterOptions {
+                url,
+                content_type: "application/json".to_string(),
+                producer_id: "held".to_string(),
+                producer_epoch: 3,
+                timeout_ms: 30_000,
+            },
+            None,
+        )
+        .await;
+        self.keep(Held::StreamReader(reader));
+        self.keep(Held::StreamWriter(writer));
+        self.keep(Held::ToolRpc(ToolRpc::new(&tool)));
+        Ok(())
+    }
+
     fn held(&self) -> u32 {
         self.held.borrow().len() as u32
     }
@@ -1041,5 +1234,19 @@ fn render_column_type(column_type: PgColumnType) -> String {
         PgColumnType::Text => "text".to_string(),
         PgColumnType::Array(child) => format!("array({})", render_column_type(child.get())),
         other => format!("{other:?}"),
+    }
+}
+
+/// Sends `text` on `connection`, and gives the outcome.
+async fn send_text(connection: Option<&WebsocketConnection>, text: &str) -> String {
+    match connection {
+        None => "not kept".to_string(),
+        Some(connection) => match connection
+            .send(&WebSocketMessage::Text(text.to_string()))
+            .await
+        {
+            Ok(()) => "sent".to_string(),
+            Err(failure) => error(failure),
+        },
     }
 }

@@ -16,6 +16,7 @@ use crate::durable_host::rdbms::{
     FromRdbmsValue, RdbmsConnection, RdbmsDurabilityPairs, RdbmsResultStreamEntry,
     RdbmsTransactionEntry, db_connection_drop, db_result_stream_drop, open_db_connection, ops,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::rdbms::postgres::{
     Composite, CompositeType, Datebound, Daterange, DbColumn, DbColumnType, DbResult, DbRow,
@@ -53,7 +54,7 @@ impl RdbmsDurabilityPairs for PostgresType {
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 
-pub(super) mod recipe;
+pub(crate) mod recipe;
 
 pub type PostgresDbConnection = RdbmsConnection<PostgresType>;
 
@@ -244,7 +245,7 @@ impl<Ctx: WorkerCtx> HostLazyDbColumnType for DurableWorkerCtx<Ctx> {
         let result = self
             .as_wasi_view()
             .table()
-            .push(LazyDbColumnTypeEntry::new(value))?;
+            .push_resource(LazyDbColumnTypeEntry::new(value))?;
         Ok(result)
     }
 
@@ -299,7 +300,7 @@ impl<Ctx: WorkerCtx> HostLazyDbValue for DurableWorkerCtx<Ctx> {
         let result = self
             .as_wasi_view()
             .table()
-            .push(LazyDbValueEntry::new(value))?;
+            .push_resource(LazyDbValueEntry::new(value))?;
         Ok(result)
     }
 
@@ -1324,7 +1325,7 @@ fn get_db_value_resource(
         Ok(Resource::new_own(r))
     } else {
         resource_table
-            .push(LazyDbValueEntry::new(
+            .push_resource(LazyDbValueEntry::new(
                 DbValueWithResourceRep::new_resource_none(value),
             ))
             .map_err(|e| e.to_string())
@@ -1584,7 +1585,7 @@ fn get_db_column_type_resource(
         Ok(Resource::new_own(r))
     } else {
         resource_table
-            .push(LazyDbColumnTypeEntry::new(
+            .push_resource(LazyDbColumnTypeEntry::new(
                 DbColumnTypeWithResourceRep::new_resource_none(value),
             ))
             .map_err(|e| e.to_string())

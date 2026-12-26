@@ -16,6 +16,7 @@ mod host_types;
 pub mod native;
 mod owned;
 mod rebuild;
+pub(crate) mod recipe;
 mod replay;
 mod request_body;
 mod request_write;

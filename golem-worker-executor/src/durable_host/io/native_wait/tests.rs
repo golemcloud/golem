@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::io::streams::interruptible_tcp_input;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::model::ExecutionStatus;
 use golem_common::model::Timestamp;
@@ -156,7 +157,7 @@ async fn check_input(source: Source, order: Order) {
         let (reader, peer) = tokio::io::duplex(8);
         let mut table = ResourceTable::new();
         let input: InputStream = Box::new(AsyncReadStream::new(reader));
-        let input = table.push(input).unwrap();
+        let input = table.push_resource(input).unwrap();
         let borrowed = sources.borrow();
         let mut expected = None;
         if matches!(order, Order::BeforeSubscription) {
@@ -236,8 +237,8 @@ async fn check_splice(source: Source, order: Order) {
     let output_pipe = MemoryOutputPipe::new(8);
     let output: OutputStream = Box::new(output_pipe.clone());
     let mut table = ResourceTable::new();
-    let input = table.push(input).unwrap();
-    let output = table.push(output).unwrap();
+    let input = table.push_resource(input).unwrap();
+    let output = table.push_resource(output).unwrap();
     assert_ne!(input.rep(), output.rep());
     assert!(
         HostOutputStream::check_write(&mut table, Resource::new_borrow(output.rep()))
@@ -362,7 +363,7 @@ async fn native_raw_input_completion_precedes_later_cancellation() {
             let sources = Sources::running();
             let mut table = ResourceTable::new();
             let input: InputStream = Box::new(MemoryInputPipe::new("abc"));
-            let input = table.push(input).unwrap();
+            let input = table.push_resource(input).unwrap();
             let result = observe_input(
                 &mut table,
                 input.rep(),

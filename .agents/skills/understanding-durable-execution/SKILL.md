@@ -4284,6 +4284,26 @@ reconstruction of its type and adds no behaviour of its own:
   handle that the core initializer holds; the Postgres recipes check that the initializer's tree
   names no dropped child, because the discard of that tree would delete an entry whose slot a
   recreated resource took. A failed check is a miss.
+- HTTP fields keep their entries and whether they are mutable; request options keep their
+  timeouts. A response from `client.send` comes back as the replay of the send makes it: the
+  recorded head with a placeholder body and the open response state (span, request head, send
+  `Start`), so the first body read resends the recorded request. Its send span goes back into the
+  invocation context through the span chain helpers of the Golem API recipes. A request, which
+  always holds the guest's body stream, declines.
+- A websocket comes back as the replay placeholder registered with its connect request and the
+  connect's `Start` (kept for live connects too), so its first use follows the reconstruction
+  policy; a terminal connection keeps its error. A durable stream reader or writer is its
+  recorded request with the selected revision, checked against its resource identity. A tool RPC
+  is remade for the current owner and checked against the recorded owner.
+- Tool attachment endpoints, a running tool call, the entity-store-only underlying tool
+  resources and schema value stream handles decline.
+- Every host resource enters the table through `PushResource::push_resource` (or
+  `push_child_resource`), which takes only a `HostResource`; an entry that no guest holds a handle
+  of goes through `push_internal`, which takes only an `InternalResource`. The markers are
+  sealed: the one `resource_list!` in `runtime_image/resources.rs` implements them for the listed
+  types and registers the recipe modules, a unit test checks the listed host types one to one
+  against `recipes()`, and `clippy.toml` forbids `ResourceTable::push` and `push_child`. A new
+  resource type therefore needs a recipe before it can be pushed.
 
 A payload holds no representation. A record names the resources it refers to (the socket of a
 stream, the stream of a pollable) only in `depends`, by their capture-time representations, and

@@ -28,6 +28,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     Recipe, Recorded, declined, decode, delete, parent,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use futures::future::BoxFuture;
@@ -177,7 +178,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ReservationRecipe {
                 .cloned()
                 .ok_or("the token of the reservation holds another payload")?;
             ctx.table()
-                .push(ReservationEntry {
+                .push_resource(ReservationEntry {
                     reservation: record.reservation,
                     reserve_start: record.reserve_start,
                     token_id: record.token_id,

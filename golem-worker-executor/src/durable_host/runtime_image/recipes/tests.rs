@@ -189,3 +189,39 @@ fn a_record_with_more_dependencies_than_its_recipe_expects_is_a_miss() {
 
     assert!(is_miss(check_identities(&records, &types, &handles)));
 }
+
+#[test]
+fn every_host_resource_type_has_exactly_one_recipe() {
+    let declared = crate::durable_host::runtime_image::resources::host_resource_types();
+    let recipes = super::recipes::<crate::workerctx::default::Context>();
+
+    let mut problems = Vec::new();
+    for (index, (ty, name)) in declared.iter().enumerate() {
+        if declared[..index].iter().any(|(other, _)| other == ty) {
+            problems.push(format!("{name} is declared twice"));
+        }
+        let count = recipes
+            .iter()
+            .filter(|recipe| recipe.resource_type() == *ty)
+            .count();
+        if count != 1 {
+            problems.push(format!("{name} has {count} recipes"));
+        }
+    }
+    for recipe in &recipes {
+        if !declared.iter().any(|(ty, _)| *ty == recipe.resource_type()) {
+            problems.push(format!(
+                "the recipe {} is for a type that the resource list does not name",
+                recipe.name()
+            ));
+        }
+    }
+    let mut names: Vec<_> = recipes.iter().map(|recipe| recipe.name()).collect();
+    names.sort_unstable();
+    for pair in names.windows(2) {
+        if pair[0] == pair[1] {
+            problems.push(format!("two recipes are named {}", pair[0]));
+        }
+    }
+    assert_eq!(problems, Vec::<String>::new());
+}

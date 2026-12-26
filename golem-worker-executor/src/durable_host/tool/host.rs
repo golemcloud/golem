@@ -17,6 +17,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, access_invocation_id,
 };
 use crate::durable_host::golem::v1x::retained_access;
+use crate::durable_host::runtime_image::resources::PushResource;
 use wasmtime::component::Access;
 
 use super::{
@@ -198,15 +199,17 @@ pub(super) fn allocate_stdin<Ctx: WorkerCtx>(
             .replay_state
             .register_tool_attachment(identity, &consumer.controller())?;
     }
-    let writer = ctx.table().push(ToolStdinWriterEntry { producer })?;
-    let source = match ctx.table().push(ToolStdinEntry { consumer }) {
+    let writer = ctx
+        .table()
+        .push_resource(ToolStdinWriterEntry { producer })?;
+    let source = match ctx.table().push_resource(ToolStdinEntry { consumer }) {
         Ok(source) => source,
         Err(error) => {
             ctx.table().delete(writer)?;
             return Err(error.into());
         }
     };
-    let closed = match ctx.table().push(ToolStdinClosedEntry {
+    let closed = match ctx.table().push_resource(ToolStdinClosedEntry {
         observer: observer.into_guest_watcher(),
         next_operation_ordinal: 0,
     }) {
@@ -240,7 +243,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         );
         let (producer, consumer, observer) =
             attachment_pair(ctx.state.config.limits.max_tool_attachment_bytes, memory);
-        let stdin = ctx.table().push(ToolStdinEntry { consumer })?;
+        let stdin = ctx.table().push_resource(ToolStdinEntry { consumer })?;
         let (items, received) = mpsc::unbounded_channel();
         if let Err(error) = source.pipe(&mut access, ToolStdinStreamConsumer::new(items, observer))
         {
@@ -373,7 +376,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                 ctx.state
                     .replay_state
                     .register_tool_attachment(created.attachment, &consumer.controller())?;
-                let target = ctx.table().push(ToolOutputEntry {
+                let target = ctx.table().push_resource(ToolOutputEntry {
                     producer: Some(producer),
                     completion_only: false,
                 })?;
@@ -592,10 +595,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
         };
         drop(admission_activity);
         let result = accessor.with(|mut access| {
-            access.get().table().push(UnderlyingInvokeResultEntry {
-                state,
-                response_edge,
-            })
+            access
+                .get()
+                .table()
+                .push_resource(UnderlyingInvokeResultEntry {
+                    state,
+                    response_edge,
+                })
         })?;
         let stdout = stdout_consumer
             .map(|consumer| {
@@ -834,7 +840,7 @@ impl<Ctx: WorkerCtx> HostToolRpc for DurableWorkerCtx<Ctx> {
         self.observe_function_call("golem::tool::host::tool-rpc", "new");
         let tool_name = ToolName::try_from(tool_name).map_err(anyhow::Error::msg)?;
         let rpc = tool_rpc_for_current_owner(self, tool_name)?;
-        Ok(self.table().push(rpc)?)
+        Ok(self.table().push_resource(rpc)?)
     }
 
     async fn create(
@@ -850,7 +856,7 @@ impl<Ctx: WorkerCtx> HostToolRpc for DurableWorkerCtx<Ctx> {
             Ok(rpc) => rpc,
             Err(error) => return Ok(Err(WitRpcError::ProtocolError(error.to_string()))),
         };
-        Ok(Ok(self.table().push(rpc)?))
+        Ok(Ok(self.table().push_resource(rpc)?))
     }
 
     async fn drop(&mut self, rep: Resource<ToolRpcEntry>) -> anyhow::Result<()> {
