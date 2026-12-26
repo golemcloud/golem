@@ -3,18 +3,22 @@ import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import { pathToFileURL } from "node:url";
 
-// Guest dispatch reads the invocation caller. Other streams and ambient host
-// APIs must still fail if a fixture unexpectedly calls one.
+// Guest dispatch reads the invocation caller and waits for a cancel request, which
+// no fixture receives. Other streams and ambient host APIs must still fail if a
+// fixture unexpectedly calls one. Agent bundles link the environment to restore a
+// snapshot, but no fixture gets that far.
 const hostModules = [
   "golem:core/types@2.0.0",
   "golem:agent/host@2.0.0",
   "golem:api/host@1.5.0",
+  "wasi:cli/environment@0.2.6",
 ].map((specifier) => [
   specifier,
   `
         const unavailable = () => { throw new Error("Unexpected host call: ${specifier}"); };
         export const SchemaValueStream = { wrap: unavailable, unwrap: unavailable };
         export const getSelfMetadata = unavailable;
+        export const getEnvironment = unavailable;
       `,
 ]);
 hostModules.push([
@@ -22,6 +26,7 @@ hostModules.push([
   `
         const anonymous = { tag: "anonymous" };
         export const caller = () => ({ original: anonymous, immediate: anonymous });
+        export const cancelRequested = () => ({ weak: () => new Promise(() => {}) });
         export const invocationId = () => {
           throw new Error("Unexpected host call: golem:agent/invocation-context@2.0.0");
         };
@@ -140,6 +145,7 @@ export async function checkFixture(path, capabilities) {
   if (!agents) {
     assert(!source.includes('from "golem:agent/host@'));
     assert(!source.includes('from "golem:api/host@'));
+    assert(!source.includes('from "wasi:cli/environment@'));
     await assert.rejects(
       agent.initialize("counter", record("string-value", "three")),
       errorTag("invalid-type"),

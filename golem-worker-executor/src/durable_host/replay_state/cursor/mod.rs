@@ -34,7 +34,7 @@ use super::{
     ReplayTransitionPhase, Resolution, RetainedStart, RetainedStartCounts, ScannedRecoveryMetadata,
     SettledAt, StartClaimAttempt, StartsByInvocationId, StreamObservationOwner,
     StreamObservationPositions, TerminalRead, ToolAttachmentReconstruction, TransactionMarkers,
-    VecDeque, WorkerExecutorError, debug, warn,
+    VecDeque, WalkPark, WorkerExecutorError, debug, warn,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use super::{CardId, StoredCard};

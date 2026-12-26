@@ -409,6 +409,11 @@ observation, replay checks retained Starts before it in the consuming invocation
 Every such Start must be claimed, including host-internal descendants that share the import's
 invocation id, or adopted as replay-inert by a cancelled parent's claim. Reserving an import's
 ordinal is not enough: live host-internal calls run eagerly before the guest can observe the read.
+The exception is an import that starts with `HostInternalCalls::ClaimedAfterResolution` (P3
+`wait-for` and RPC to an ephemeral target) and is claimed but has no result at the read. It claims its
+host-internal calls only after it resolves, and its terminal lies behind the read or was never
+recorded, so waiting for those calls would block replay forever. The tool-result observer claims
+its host-internal calls before it resolves, so they still hold the read.
 The waiter releases the cursor transaction and advance gate while blocked. Existing retained
 claims and ready host results remain accessible under a delivery barrier.
 

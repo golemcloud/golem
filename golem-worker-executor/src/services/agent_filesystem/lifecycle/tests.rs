@@ -6011,7 +6011,7 @@ async fn apfs_conservative_coordination_covers_both_edit_observation_orders() {
     let first_observe = coordinator
         .coordinate(NamespaceCoordinationKind::Observe, vec![composed.clone()])
         .await;
-    let mut alias_observe = Box::pin(
+    let mut alias_observe = std::pin::pin!(
         coordinator.coordinate(NamespaceCoordinationKind::Observe, vec![decomposed.clone()]),
     );
     let second_observe = match futures::poll!(alias_observe.as_mut()) {
@@ -6029,7 +6029,7 @@ async fn apfs_conservative_coordination_covers_both_edit_observation_orders() {
     let mut blocked_observe =
         Box::pin(coordinator.coordinate(NamespaceCoordinationKind::Observe, vec![composed]));
     assert!(futures::poll!(blocked_observe.as_mut()).is_pending());
-    let mut other_parent_edit = Box::pin(coordinator.coordinate(
+    let mut other_parent_edit = std::pin::pin!(coordinator.coordinate(
         NamespaceCoordinationKind::Edit,
         vec![SandboxNameComparisonKey::scripted_conservative(
             2,

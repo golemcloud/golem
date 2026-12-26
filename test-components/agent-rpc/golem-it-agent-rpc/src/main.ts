@@ -530,8 +530,8 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
   init: ({ id }) => ({ name: id.name }),
   methods: {
     async readCancellingStream({ blockerName, outcome }) {
-      const source = await TsBlockingAgent.client.upsert({ name: blockerName })
-        .produceOnCancellation({ outcome });
+      const blocker = await TsBlockingAgent.client.upsert({ name: blockerName });
+      const source = await blocker.produceOnCancellation({ outcome });
       const values: number[] = [];
       try {
         for await (const value of source) values.push(value);
@@ -713,8 +713,8 @@ export const TsCancelCallerAgentImpl = TsCancelCallerAgent.implement({
     abortPromise: undefined as PromiseId | undefined,
   }),
   methods: {
-    prepareAbort() {
-      const id = createPromise();
+    async prepareAbort() {
+      const id = await createPromise();
       this.abortPromise = id;
       return id;
     },

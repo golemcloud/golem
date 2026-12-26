@@ -268,6 +268,9 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         .context_mut()
         .shared
         .with_ctx(|ctx| ctx.state.replay_state.clone());
+    // A body that fails keeps its writers until the failure has reserved their terminals.
+    let mut outputs = [invocation.stdout, invocation.stderr];
+    let body_outputs = &mut outputs;
     let completed = async move {
         let result = await_native_entity_body(
             &runner_abort,
@@ -324,7 +327,25 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
             return (Ok(EntityBodyOutcome::Cancelled), Some(Box::new(retained) as Box<dyn RetainedEntityStore>));
         }
         let parent_end = if result.is_ok() {
-            retained.prepare_parent_end().await
+            // An output that the returned body left open ends as abandoned. The disposal records
+            // that terminal, which its reader needs, as the disposal of a guest writer does.
+            let disposed = retained.context_mut().shared.with_ctx(|ctx| {
+                body_outputs
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .try_for_each(|output| {
+                        durability::dispose_producer(
+                            ctx,
+                            output.producer,
+                            ByteStreamFailure::Abandoned,
+                            false,
+                        )
+                    })
+            });
+            match disposed {
+                Ok(()) => retained.prepare_parent_end().await,
+                Err(error) => Err(error.into()),
+            }
         } else {
             Ok(())
         };
@@ -365,10 +386,7 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         .as_ref()
         .is_err_and(crate::durable_host::is_tool_attachment_live_admission_rejection)
     {
-        for output in [invocation.stdout.as_ref(), invocation.stderr.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for output in outputs.iter().flatten() {
             output
                 .controller()
                 .reserve_owner_terminal(ByteStreamFailure::ResourceExhausted);

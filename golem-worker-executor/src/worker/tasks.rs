@@ -184,19 +184,23 @@ impl WorkerTasks {
         for stop in live.iter().flatten() {
             stop.request_stop();
         }
-        let mut result = Ok(());
+        let mut failures = Vec::new();
         for (owner, stop) in owners.iter().zip(live) {
             let completed = match stop {
                 Some(stop) => stop.stop_and_wait().await,
                 // Dropping the handle requested the stop.
                 None => owner.completion.clone().await,
             };
-            result = result.and(completed);
+            failures.extend(completed.err());
         }
         // Every actor has exited and its failure is in this result. A retried stop reports
         // nothing again, and no actor registers after the close.
         self.0.actors.lock().unwrap().owners.clear();
-        result
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
 
     /// Describes the tasks that still keep [`Self::stop_and_wait`] pending, if any.

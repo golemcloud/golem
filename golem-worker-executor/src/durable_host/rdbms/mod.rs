@@ -239,10 +239,10 @@ async fn resolve_connection_database(
 /// environment owner, read in the guest import's first poll.
 async fn sql_admission<T>(
     owner: EnvironmentOwnerPattern,
-    pool_key: &RdbmsPoolKey,
-    database_identity: &OnceCell<String>,
-    statement: &str,
-    params: &[T::DbValue],
+    pool_key: RdbmsPoolKey,
+    database_identity: Arc<OnceCell<String>>,
+    statement: String,
+    params: Vec<T::DbValue>,
 ) -> access::Admission
 where
     T: RdbmsType + RdbmsDurabilityPairs + 'static,
@@ -251,7 +251,7 @@ where
         targets: Err(denial),
         describe_denial: Box::new(|denial| denial),
     };
-    let database = match connection_database(T::ENGINE, pool_key, database_identity).await {
+    let database = match connection_database(T::ENGINE, &pool_key, &database_identity).await {
         Ok(database) => database.clone(),
         Err(error) => {
             return worded(format!(
@@ -264,9 +264,9 @@ where
         RdbmsEngine::Postgres => "public",
         RdbmsEngine::Ignite => "PUBLIC",
     };
-    match rdbms_sql_analysis(owner.clone(), T::ENGINE, &database, schema, statement).and_then(
+    match rdbms_sql_analysis(owner.clone(), T::ENGINE, &database, schema, &statement).and_then(
         |analysis| {
-            analysis.validate_parameters(|index| is_builtin_text_parameter::<T>(params, index))?;
+            analysis.validate_parameters(|index| is_builtin_text_parameter::<T>(&params, index))?;
             Ok(analysis.targets)
         },
     ) {
@@ -299,13 +299,13 @@ where
 /// The permission check of a new transaction: query and mutate on the whole database.
 async fn transaction_admission<T>(
     owner: EnvironmentOwnerPattern,
-    pool_key: &RdbmsPoolKey,
-    database_identity: &OnceCell<String>,
+    pool_key: RdbmsPoolKey,
+    database_identity: Arc<OnceCell<String>>,
 ) -> access::Admission
 where
     T: RdbmsType + RdbmsDurabilityPairs + 'static,
 {
-    let targets = match connection_database(T::ENGINE, pool_key, database_identity).await {
+    let targets = match connection_database(T::ENGINE, &pool_key, &database_identity).await {
         Err(error) => Err(format!(
             "{RDBMS_PERMISSION_DENIED}: cannot determine connection database: {error}"
         )),

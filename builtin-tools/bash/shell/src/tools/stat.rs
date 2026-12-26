@@ -296,7 +296,7 @@ fn render_format(info: &StatInfo, format: &str, escapes: bool, auto_newline: boo
             'x' => (human_time(info.accessed), false),
             'w' => (human_time(info.created), false),
             // Epoch seconds take a precision as digits of the fraction.
-            'Y' | 'X' | 'W' => {
+            'W'..='Y' => {
                 let time = match directive {
                     'Y' => info.modified,
                     'X' => info.accessed,

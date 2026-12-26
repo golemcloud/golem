@@ -404,16 +404,16 @@ fn write_go(ctx: &TestContext) {
             		}}
             		remote := golem.Must(rust.UpsertRustQuantityTarget(rust.RustQuantityTargetID{{Name: ctx.State.name}}))
             		for _, value := range all {{
-            			echoed := golem.Must(remote.Echo(value))
+            			echoed := golem.Must(remote.Echo(ctx, value))
             			check(echoed == value, "echo %+v returned %+v", value, echoed)
             		}}
             		for _, maybe := range []values.Option[length]{{values.Some(all[2]), values.None[length]()}} {{
-            			back := golem.Must(remote.Nested(rust.QuantityHolder{{Primary: all[0], Maybe: maybe, All: all}}))
+            			back := golem.Must(remote.Nested(ctx, rust.QuantityHolder{{Primary: all[0], Maybe: maybe, All: all}}))
             			check(back.Primary == all[0], "nested primary %+v", back.Primary)
             			check(back.Maybe == maybe, "nested maybe %+v", back.Maybe)
             			check(slices.Equal(back.All, all), "nested all %+v", back.All)
             		}}
-            		_, err := remote.Echo(length{{Mantissa: 1, Unit: "mi"}})
+            		_, err := remote.Echo(ctx, length{{Mantissa: 1, Unit: "mi"}})
             		var rejection *golem.RemoteCallError
             		check(errors.As(err, &rejection) && rejection.Kind == golem.RemoteProtocolError && strings.Contains(err.Error(), `unit "mi"`), "disallowed unit: %v", err)
             		return "quantities-ok"

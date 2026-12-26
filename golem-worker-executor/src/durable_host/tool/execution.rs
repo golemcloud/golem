@@ -135,9 +135,9 @@ impl ToolExecution {
 
     pub(super) fn cancel_body(&self) -> bool {
         if !self.cancellable {
-            // Reproduce the caller's transient stdin closure without selecting a new
-            // outcome or interrupting a completed historical body. Its recorded calls
-            // after that closure still have to replay before the terminal can resolve.
+            // Reproduce the transient stdin closure of a structural cancellation without
+            // selecting a new outcome or interrupting a completed historical body. Its recorded
+            // calls after that closure still have to replay before the terminal can resolve.
             self.operation.cancel_unrecorded_stdin();
             return false;
         }
@@ -303,6 +303,7 @@ where
     Ctx: WorkerCtx,
 {
     use crate::durable_host::concurrent::{AccessClaimOptions, Cancellable, DurableCallSession};
+    use crate::durable_host::replay_state::HostInternalCalls;
     use golem_common::model::oplog::host_functions::GolemToolAwaitInvokeResults;
     use golem_common::model::oplog::{
         DurableFunctionType, HostRequest, HostRequestGolemToolAwaitInvokeResults,
@@ -328,7 +329,7 @@ where
             accessor.getter(),
             DurableFunctionType::ReadLocal,
             AccessClaimOptions {
-                host_internal_calls: true,
+                host_internal_calls: HostInternalCalls::ClaimedBeforeResolution,
                 invocation_id,
                 ..Default::default()
             },
@@ -589,7 +590,10 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
     match drained {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => errors.push(error),
-        Err(error) => errors.push(error.into()),
+        Err(error) => {
+            stop_guest(store.data());
+            errors.push(error.into());
+        }
     }
 
     drive_tool_finalization(
@@ -597,6 +601,7 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
         async { Ok(()) },
         errors,
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
 }
@@ -621,7 +626,10 @@ pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
     match drained {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => errors.push(error),
-        Err(error) => errors.push(error.into()),
+        Err(error) => {
+            stop_guest(store.data());
+            errors.push(error.into());
+        }
     }
 
     let execution = store.data().durable_ctx().owner_execution.clone();
@@ -636,6 +644,7 @@ pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
         },
         errors,
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
 }
@@ -665,8 +674,17 @@ pub(crate) async fn settle_tool_children<Ctx: WorkerCtx>(
         settlement,
         Vec::new(),
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
+}
+
+/// Records that a run of the Store's event loop failed (see
+/// [`crate::worker::suspension::RuntimeStore::guest_stopped`]).
+pub(super) fn stop_guest<Ctx: WorkerCtx>(ctx: &Ctx) {
+    if let Some(runtime) = &ctx.durable_ctx().runtime_suspension {
+        runtime.stop_guest();
+    }
 }
 
 fn classify_driver_failure<Ctx: WorkerCtx>(
@@ -684,6 +702,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
     finalization: impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
     mut errors: Vec<anyhow::Error>,
     mut classify: impl FnMut(&T, &anyhow::Error) -> futures::future::BoxFuture<'static, ()> + Send,
+    run_failed: impl Fn(&T) + Send,
 ) -> Vec<anyhow::Error> {
     use futures::FutureExt;
 
@@ -719,6 +738,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
             // Cancelling an entity interrupts its guest; its accepted children still have to
             // resolve their own cancellation inside this Store before the parent settles.
             Err(error) => {
+                run_failed(store.data());
                 let error = error.into();
                 classifications.push(classify(store.data(), &error).shared());
                 errors.push(error);
@@ -741,9 +761,9 @@ pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
 ///
 /// Dropping the import requests cancellation of the running body; it never stops the body
 /// (1.2 Rule 10). The owner's state actor checks that the body is still open, deduplicates the
-/// request and publishes it, so a replayed drop delivers it once. A body that cannot take a
-/// request, because completed replay reproduces it or it has no cancellation scope, keeps the
-/// host cancellation.
+/// request and publishes it, so a replayed drop delivers it once. Completed replay delivers the
+/// recorded request at its marker, so its drop changes nothing: the live drop did not close the
+/// body's stdin either. A body without a cancellation scope keeps the host cancellation.
 pub(super) struct SynchronousToolExecution {
     execution: Option<Arc<ToolExecution>>,
     teardown: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -766,7 +786,8 @@ impl Drop for SynchronousToolExecution {
         };
         match execution.cancel_scope {
             Some(scope) if execution.cancellable => (self.request_cancel)(scope),
-            _ => execution.cancel(),
+            Some(_) => {}
+            None => execution.cancel(),
         }
     }
 }
@@ -1045,6 +1066,7 @@ mod finalization_tests {
                             classified.await;
                         })
                     },
+                    |_| {},
                 )
                 .await;
                 assert_eq!(errors.len(), 3);
@@ -1241,6 +1263,7 @@ mod finalization_tests {
                         }
                     })
                 },
+                |_| {},
             )
             .await;
             assert_eq!(
@@ -1304,6 +1327,7 @@ mod finalization_tests {
             ),
             DurableCallTrapContext { retry_from: child },
         );
+        let failed_runs = std::sync::atomic::AtomicUsize::new(0);
         let errors = drive_tool_finalization(
             &mut store.as_context_mut(),
             async move {
@@ -1333,9 +1357,17 @@ mod finalization_tests {
                     classified.await;
                 })
             },
+            |_| {
+                failed_runs.fetch_add(1, Ordering::Relaxed);
+            },
         )
         .await;
         assert_eq!(errors.len(), 2);
+        assert_eq!(
+            failed_runs.load(Ordering::Relaxed),
+            1,
+            "only the Store task failed a run; the drain error came from before"
+        );
         assert!(matches!(
             errors[0].root_cause().downcast_ref::<WorkerExecutorError>(),
             Some(WorkerExecutorError::UnexpectedOplogEntry { .. })

@@ -711,7 +711,9 @@ exec --fail-on-error docker/check-images.sh
 
 [tasks.main-validation-apfs]
 description = "Build and run the same-source native APFS coverage on macOS"
-env = { RUST_MIN_STACK = "33554432" }
+# The symbol table pushes the arm64 test image past 2 GiB, into the dyld shared region
+# above it, and dyld then cannot map the shared cache.
+env = { RUST_MIN_STACK = "33554432", CARGO_PROFILE_DEV_CI_STRIP = "symbols" }
 script_runner = "@duckscript"
 script = '''
 mkdir ${MAIN_VALIDATION_REPORT_DIR}

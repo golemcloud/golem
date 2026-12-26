@@ -35,8 +35,9 @@ use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor_test_utils::agent_deployments_service::DisabledEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     HeldCancels, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, remove_cached_status_and_result_index,
-    start, start_with_overrides, take_agent_oplog_over_at_epoch,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, is_abandoned_checkpoint,
+    remove_cached_status_and_result_index, start, start_with_overrides,
+    take_agent_oplog_over_at_epoch,
 };
 use pretty_assertions::assert_eq;
 use prost::Message;
@@ -2110,6 +2111,11 @@ async fn a_replay_opening_dropped_before_session_construction_commits_its_intent
         );
         terminal.abort();
         drop(executor);
+        // The refused commit ends the state actor of the lost executor with a panic. Only the
+        // first drain of that executor reports it: this one, or the one of its own shutdown.
+        if let Err(failure) = context.wait_for_shut_down_executors().await {
+            assert!(is_abandoned_checkpoint(&failure), "{failure:#}");
+        }
 
         let held = HeldCancels::default();
         let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;

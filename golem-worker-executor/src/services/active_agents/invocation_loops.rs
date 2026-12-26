@@ -193,25 +193,27 @@ impl InvocationLoops {
         self.set_exit_stage("executor tasks");
         self.tracker.wait().await;
         let owner_oplogs = self.owner_oplogs.lock().unwrap().clone();
-        let mut result = Ok(());
+        let mut failures = Vec::new();
         for registration in &owner_oplogs {
             if let Some(tasks) = &registration.tasks {
                 self.set_exit_stage(format!("worker tasks of {}", registration.label));
-                result = result.and(tasks.stop_and_wait().await);
+                failures.extend(tasks.stop_and_wait().await.err());
             }
             self.set_exit_stage(format!("oplog close of {}", registration.label));
-            result = result.and(registration.shutdown.close_and_wait().await);
+            failures.extend(registration.shutdown.close_and_wait().await.err());
         }
         self.set_exit_stage("exited");
-        if result.is_ok() {
+        if failures.is_empty() {
             let mut registered = self.owner_oplogs.lock().unwrap();
             registered.retain(|oplog| {
                 !owner_oplogs
                     .iter()
                     .any(|drained| Weak::ptr_eq(&oplog.oplog, &drained.oplog))
             });
+            Ok(())
+        } else {
+            Err(failures.join("; "))
         }
-        result
     }
 
     fn set_exit_stage(&self, stage: impl Into<String>) {

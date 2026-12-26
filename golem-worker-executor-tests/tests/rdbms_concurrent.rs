@@ -439,12 +439,14 @@ impl Database {
                 .fetch_one(pool)
                 .await?
             }
+            // MySQL refreshes `INNODB_TRX` only after a pause in its reads, so the polls of two
+            // tests can keep it stale. `data_locks` is live.
             Self::Mysql(pool) => {
                 sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
-                     WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE ?",
+                    "SELECT COUNT(*) FROM performance_schema.data_locks \
+                     WHERE lock_status = 'WAITING' AND object_name = ?",
                 )
-                .bind(marker)
+                .bind(format!("{table}_lock"))
                 .fetch_one(pool)
                 .await?
             }

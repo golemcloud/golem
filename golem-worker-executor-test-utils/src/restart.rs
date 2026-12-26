@@ -21,6 +21,30 @@ use crate::{
 use anyhow::anyhow;
 use tokio::task::JoinHandle;
 
+/// The failure of an append or commit that a test gate refused.
+pub(crate) const ABANDONED_CHECKPOINT: &str = "test checkpoint abandoned at executor shutdown";
+
+/// Whether a shutdown failed only because a test gate refused a commit or an append. The refusal
+/// ends the status actor of one agent with a panic. The lifecycle actor of that agent then fails
+/// if it sends a request to the status actor or waits for a reply. Any other failure, which the
+/// executor joins with "; ", is not part of the refusal.
+pub fn is_abandoned_checkpoint(failure: &anyhow::Error) -> bool {
+    let failure = format!("{failure:#}");
+    let status = match failure.strip_prefix("Worker lifecycle actor failed: ") {
+        Some(failures) => failures
+            .split_once("; worker status actor failed: ")
+            .filter(|(lifecycle, _)| {
+                lifecycle.contains("Worker state actor for ")
+                    && (lifecycle.contains(" dropped a request without replying")
+                        || lifecycle.contains(" terminated unexpectedly"))
+                    && !lifecycle.contains("; ")
+            })
+            .map(|(_, status)| status),
+        None => failure.strip_prefix("Worker status actor failed: "),
+    };
+    status.is_some_and(|status| status.contains(ABANDONED_CHECKPOINT) && !status.contains("; "))
+}
+
 /// How [`TestWorkerExecutor::restart`] tears the old executor down before it starts the new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Teardown {
@@ -132,12 +156,21 @@ impl TestWorkerExecutor {
     /// shuts the executor down (which fences the oplog, so the refusal takes effect), drops the
     /// gate, and starts the new executor. The gate is dropped before the new executor starts, so
     /// the new executor never meets it.
+    ///
+    /// A refused commit, or a refused append that the status actor makes, ends that actor with a
+    /// panic, which the shutdown can report. That failure is the crash itself; any other shutdown
+    /// failure is returned.
     pub async fn crash_at_gate(
         self,
         gate: AgentInitializationEnqueueGateHandle,
     ) -> anyhow::Result<Self> {
+        // The first backtrace of a process reads the symbols of the whole test binary. Doing it
+        // here keeps that out of the timed shutdown, in which tasks panic.
+        let _ = std::backtrace::Backtrace::force_capture().to_string();
         gate.abort();
-        self.shutdown_and_wait_for_invocation_loops().await?;
+        if let Err(error) = self.shutdown_and_wait_for_invocation_loops().await {
+            anyhow::ensure!(is_abandoned_checkpoint(&error), error);
+        }
         drop(gate);
         self.restart(Teardown::Drop).await
     }
@@ -152,5 +185,45 @@ impl TestWorkerExecutor {
             Teardown::Release => self.release().await?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ABANDONED_CHECKPOINT, is_abandoned_checkpoint};
+    use anyhow::anyhow;
+    use test_r::test;
+
+    #[test]
+    fn only_the_refused_checkpoint_of_one_agent_is_an_abandoned_checkpoint() {
+        let refused = format!("Worker status actor failed: {ABANDONED_CHECKPOINT}");
+        assert!(is_abandoned_checkpoint(&anyhow!(refused.clone())));
+        let lost_reply = "Worker state actor for agent dropped a request without replying";
+        let lost_actor = "Worker state actor for agent terminated unexpectedly";
+        let [with_lost_reply, with_lost_actor] = [lost_reply, lost_actor].map(|lifecycle| {
+            format!(
+                "Worker lifecycle actor failed: {lifecycle}; \
+                 worker status actor failed: {ABANDONED_CHECKPOINT}"
+            )
+        });
+        assert!(is_abandoned_checkpoint(&anyhow!(with_lost_reply.clone())));
+        assert!(is_abandoned_checkpoint(&anyhow!(with_lost_actor)));
+
+        for failure in [
+            "Worker status actor failed: index out of bounds".to_string(),
+            format!("Worker lifecycle actor failed: {ABANDONED_CHECKPOINT}"),
+            format!(
+                "Worker lifecycle actor failed: unrelated; \
+                 worker status actor failed: {ABANDONED_CHECKPOINT}"
+            ),
+            format!("Worker lifecycle actor failed: {lost_reply}"),
+            format!("{with_lost_reply}; {refused}"),
+            format!("{refused}; Forwarding oplog actor panicked"),
+        ] {
+            assert!(
+                !is_abandoned_checkpoint(&anyhow!(failure.clone())),
+                "{failure}"
+            );
+        }
     }
 }

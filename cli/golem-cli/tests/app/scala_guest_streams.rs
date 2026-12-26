@@ -234,14 +234,14 @@ async fn deployed_scala_streams_context() -> TestContext {
                 Future.successful(Some(Item("cancel", Nil)))
               }
             })
-            val result = provider.cooperativeHold(input, signal = controller.signal)
+            val result = provider.flatMap(_.cooperativeHold(input, signal = controller.signal))
             for {
               _ <- pulled.future
               _ = controller.abort()
               cancelled <- result.map(_ => false).recover {
                 case error if error eq controller.signal.reason => true
               }
-              ready <- provider.status()
+              ready <- provider.flatMap(_.status())
             } yield {
               require(cancelled && ready == "ready")
               "scala-cancel-ok"

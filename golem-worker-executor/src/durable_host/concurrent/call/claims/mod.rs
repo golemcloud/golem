@@ -385,6 +385,10 @@ async fn prepare_replay_continuation<Pair: HostPayloadPair, Ctx: WorkerCtx>(
     if live_call_permit.is_none() {
         *live_call_permit = Some(LiveCallPermit::new(counter));
     }
+    // The replay of a never-live agent ends here. It starts no call, so it needs no readiness.
+    if replay_state.is_never_live() {
+        return Ok(());
+    }
     let readiness = recovery.await_new_call_readiness::<Pair>().await;
     if let Err(error) = readiness {
         replay_state.abandon_replay_for_failure().await?;
@@ -878,7 +882,17 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         access: &mut impl DurableContext<Ctx>,
         pending_call: ResolvingReplay<P>,
     ) -> Result<(), WorkerExecutorError> {
-        let counter = access.with_ctx(|ctx| ctx.state.live_host_call_counter());
+        let (counter, never_live) = access.with_ctx(|ctx| {
+            (
+                ctx.state.live_host_call_counter(),
+                ctx.state.replay_state.is_never_live(),
+            )
+        });
+        if never_live {
+            // A never-live agent repairs nothing: its replay ends at this call. The readiness of
+            // a repair can wait for the guest, which itself waits for this call.
+            *self.scope_replay_recovery.get_mut().unwrap() = ScopeReplayRecovery::Default;
+        }
         if let Err(error) = self
             .prepare_incomplete_live_repair(pending_call, || counter)
             .await

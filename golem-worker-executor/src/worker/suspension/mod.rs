@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -1216,6 +1217,8 @@ pub(crate) struct RuntimeStore {
     idle_waiter: Mutex<Option<Arc<IdleWait>>>,
     /// Notified at a blocked poll that ends the wait of [`Self::idle_or`].
     idle_reached: tokio::sync::Notify,
+    /// See [`Self::guest_stopped`].
+    guest_stopped: AtomicBool,
 }
 
 /// The wait of a root in [`RuntimeStore::idle_or`]: the owner is idle and `quiet` holds, or
@@ -1268,7 +1271,20 @@ impl RuntimeStore {
             guest_blocked: tokio::sync::Notify::new(),
             idle_waiter: Mutex::new(None),
             idle_reached: tokio::sync::Notify::new(),
+            guest_stopped: AtomicBool::new(false),
         })
+    }
+
+    /// Records that a run of the Store's event loop failed, which stops its guest for good.
+    pub(crate) fn stop_guest(&self) {
+        self.guest_stopped.store(true, Ordering::Release);
+    }
+
+    /// Whether a run of the Store's event loop failed, for example because the guest trapped.
+    /// Wasmtime then refuses new calls into the guest. The Store is still polled to settle its
+    /// tool children, and a host future could still lower a value through the guest's `realloc`.
+    pub(crate) fn guest_stopped(&self) -> bool {
+        self.guest_stopped.load(Ordering::Acquire)
     }
 
     /// Completes at the first blocked poll of this Store's run that finds the owner idle (D8)
@@ -1820,6 +1836,12 @@ impl RuntimeStore {
                 return result;
             }
         }));
+
+        let driver = driver.inspect(|result| {
+            if result.is_err() {
+                self.stop_guest();
+            }
+        });
 
         // Keep policy in the same task as the Wasmtime driver: dropping this future drops both.
         let Some((scheduler, config)) = policy else {

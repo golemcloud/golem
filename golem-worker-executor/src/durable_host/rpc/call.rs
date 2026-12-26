@@ -31,6 +31,7 @@ use crate::durable_host::concurrent::{
     reserve_invocation_id_before_await,
 };
 use crate::durable_host::permissions::LentScopeHandle;
+use crate::durable_host::replay_state::HostInternalCalls;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
@@ -206,7 +207,11 @@ where
             AccessClaimOptions {
                 replay_drop,
                 permission_check: Some(permission_check),
-                host_internal_calls: prepared.is_ephemeral(),
+                host_internal_calls: if prepared.is_ephemeral() {
+                    HostInternalCalls::ClaimedAfterResolution
+                } else {
+                    HostInternalCalls::None
+                },
                 abandon_incomplete_host_internal_calls: parks_incomplete_replay,
                 ..Default::default()
             },

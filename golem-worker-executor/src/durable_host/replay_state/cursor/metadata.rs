@@ -837,6 +837,17 @@ impl ReplayState {
         }
     }
 
+    /// Whether the oplog records that the guest consumed or discarded the successful completion of
+    /// the durable call at `start_index`. Such a call has an `End`.
+    pub(in crate::durable_host) fn has_completion_marker(&self, start_index: OplogIndex) -> bool {
+        self.cursor
+            .completion_markers
+            .lock()
+            .unwrap()
+            .get(&start_index)
+            .is_some()
+    }
+
     pub fn record_discarded_completion(&self, start_index: OplogIndex, marker_index: OplogIndex) {
         self.record_completion_marker(start_index, CompletionMarker::Discarded(marker_index));
     }

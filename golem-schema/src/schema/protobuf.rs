@@ -981,7 +981,20 @@ impl TryFrom<proto::SchemaTypeDef> for SchemaTypeDef {
 
 // --- SchemaValue / TypedSchemaValue ------------------------------------------
 
+/// Converts one level of a value. Each level of a deep value can need many KiB of stack in a debug
+/// build, so each level can move to a new stack segment.
+pub fn with_value_level_stack<R>(convert: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 << 10, 2 << 20, convert)
+}
+
 fn schema_value_to_proto(
+    value: SchemaValue,
+    stream_resolver: &mut impl FnMut(SchemaValueStream) -> Result<u64, String>,
+) -> Result<proto::SchemaValue, String> {
+    with_value_level_stack(|| schema_value_node_to_proto(value, stream_resolver))
+}
+
+fn schema_value_node_to_proto(
     value: SchemaValue,
     stream_resolver: &mut impl FnMut(SchemaValueStream) -> Result<u64, String>,
 ) -> Result<proto::SchemaValue, String> {

@@ -241,7 +241,9 @@ mod tests {
 
     fn is_test_file(relative: &str) -> bool {
         let name = relative.rsplit('/').next().unwrap();
-        relative.split('/').any(|part| part == "tests")
+        relative
+            .split('/')
+            .any(|part| part == "tests" || part.ends_with("_tests"))
             || name == "tests.rs"
             || name.ends_with("_tests.rs")
             || name.starts_with("test_")

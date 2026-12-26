@@ -1736,10 +1736,11 @@ async fn suspended_rpc_caller_is_woken_by_a_target_on_another_executor(
 /// it: the target receives the cancel request once, honours it and stops before its second
 /// addition.
 #[test]
+#[tag(db_postgres)]
 #[timeout("4 minutes")]
 #[tracing::instrument]
 async fn a_dropped_call_cancels_its_running_target_on_another_executor(
-    deps: &EnvBasedTestDependencies,
+    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
     let (_, environment) = user.app_and_env().await?;

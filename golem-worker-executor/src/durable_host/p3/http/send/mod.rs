@@ -101,9 +101,38 @@ impl<U: Send + 'static, Ctx: WorkerCtx> client::HostWithStore<U> for DurableP3<C
     }
 }
 
+/// The body transmission wiring of a request until its send starts the transmission task.
+///
+/// A guest that drops a send without a result resolves the transmission future with the error
+/// that the built-in `WasiHttp` reports for a dropped send. No oplog entry is written: the guest
+/// dropped the send, so replay resolves the future at the same point.
+///
+/// Once the oplog can hold the `End` of the send, replay starts the transmission task even if the
+/// guest dropped the send. A drop then closes the future without a value, which traps.
+///
+/// A send that returns before it starts the transmission task closes the future without a value,
+/// and so does a drop after teardown began. After a trap the Store is still polled to settle its
+/// tool children, and a value would be lowered into the trapped guest.
+struct SendTransmission {
+    pending: Option<PendingHttpRequestBodyTransmission>,
+    has_result: bool,
+    teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Drop for SendTransmission {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take()
+            && !self.has_result
+            && !(self.teardown)()
+        {
+            pending.resolve_dropped_send();
+        }
+    }
+}
+
 pub async fn send_with_durability<Ctx, U, P, A>(
     store: &A,
-    mut req: A::Request,
+    req: A::Request,
     function_type: DurableFunctionType,
 ) -> HttpResult<A::Response>
 where
@@ -112,7 +141,32 @@ where
     P: DropPolicy,
     A: HttpSendAccess<Ctx, U>,
 {
+    let mut transmission = None;
+    let result =
+        send_with_transmission::<Ctx, U, P, A>(store, req, function_type, &mut transmission).await;
+    // The send returned, so this is not a guest drop. A send with a result already gave the wiring
+    // to the transmission task.
+    if let Some(transmission) = &mut transmission {
+        transmission.pending = None;
+    }
+    result
+}
+
+async fn send_with_transmission<Ctx, U, P, A>(
+    store: &A,
+    mut req: A::Request,
+    function_type: DurableFunctionType,
+    transmission: &mut Option<SendTransmission>,
+) -> HttpResult<A::Response>
+where
+    Ctx: WorkerCtx,
+    U: Send + 'static,
+    P: DropPolicy,
+    A: HttpSendAccess<Ctx, U>,
+{
     // The body transmission recorded after the send carries the same invocation id.
+    // Reserve it before `prepare_request`: that call can identify a pending body write, and an
+    // import cannot reserve its id after a later guest operation has one.
     let custom_scope = store.custom_invocation_scope().map_err(HttpError::trap)?;
     let invocation_id = InvocationIdSource::Reserved(
         store
@@ -127,14 +181,20 @@ where
     // send resolves would let a concurrently created request clobber it. The
     // wiring is held locally through the arms below; the durable recording of
     // the transmission result starts after the send terminal is recorded (see
-    // `start_transmission_recording`). On the trap paths it is simply dropped —
-    // the invocation is torn down and the guest future is never polled again.
+    // `start_transmission_recording`). A guest that drops this send can still read
+    // its transmission future, which `SendTransmission` then resolves.
     //
     // `None` here means the request resource was not created through the durable
     // `request::new` wrapper (e.g. a forwarded incoming request); such a request
     // has no guest-held transmission future wired through us, so there is
     // nothing to record — deterministically on both live and replay paths.
-    let mut pending_transmission = store.prepare_request(&req)?;
+    let pending_transmission = transmission.insert(SendTransmission {
+        pending: store.prepare_request(&req)?,
+        has_result: false,
+        teardown: store.with(|mut access| {
+            durable_worker_ctx::<Ctx, U>(access.data_mut()).stream_runtime_teardown_probe()
+        }),
+    });
     // A never-live owner refuses a send that executes now before the read-only check, so that a
     // send in its load hook is not replayable rather than a read-only violation.
     if let Err(error) = store.with(|mut access| {
@@ -402,6 +462,12 @@ where
     let mut restored_body = None;
     let mut restored_transmission = None;
     if !handle.is_live() {
+        pending_transmission.has_result = store.with(|mut access| {
+            durable_worker_ctx::<Ctx, U>(access.data_mut())
+                .state
+                .replay_state
+                .has_completion_marker(send_start_index)
+        });
         // Intake cannot wait for send resolution: the guest writer can issue another durable
         // call after its last write, whose retained completion must advance the replay cursor
         // before this send can be classified as incomplete.
@@ -482,7 +548,7 @@ where
                         // at the same point as the live path, so a demanded
                         // recording's `Start` is claimed where it was appended.
                         if let Err(error) = store.start_transmission(
-                            pending_transmission,
+                            pending_transmission.pending.take(),
                             observational_owner,
                             invocation_id,
                         ) {
@@ -519,7 +585,7 @@ where
                         // at the same point as the live path, so a demanded
                         // recording's `Start` is claimed where it was appended.
                         if let Err(error) = store.start_transmission(
-                            pending_transmission,
+                            pending_transmission.pending.take(),
                             observational_owner,
                             invocation_id,
                         ) {
@@ -584,6 +650,7 @@ where
                         )));
                     }
                     let error_code = ErrorCode::HttpResponseIncomplete;
+                    pending_transmission.has_result = true;
                     let (_, delivery) = handle
                         .complete_access_deferred_with_span(
                             store,
@@ -605,7 +672,7 @@ where
                         return Err(HttpError::trap(error));
                     }
                     if let Err(error) = store.start_transmission(
-                        pending_transmission,
+                        pending_transmission.pending.take(),
                         observational_owner,
                         invocation_id,
                     ) {
@@ -674,6 +741,7 @@ where
 
     if let Some(denied) = denied {
         let _ = store.consume_request(req, None).await?;
+        pending_transmission.has_result = true;
         let (response, delivery) = handle
             .complete_access_deferred_with_span(
                 store,
@@ -693,9 +761,11 @@ where
                 .await
                 .map_err(HttpError::trap)?;
         }
-        if let Err(error) =
-            store.start_transmission(pending_transmission, observational_owner, invocation_id)
-        {
+        if let Err(error) = store.start_transmission(
+            pending_transmission.pending.take(),
+            observational_owner,
+            invocation_id,
+        ) {
             delivery.suppress();
             return Err(HttpError::trap(error));
         }
@@ -770,6 +840,7 @@ where
             // The guest-visible error return below is the real delivery boundary: record
             // the terminal through the deferred API so a future torn between the `End` and
             // the return records the discard instead of replay redelivering the error.
+            pending_transmission.has_result = true;
             let (_, delivery) = handle
                 .complete_access_deferred_with_span(
                     store,
@@ -789,7 +860,7 @@ where
                     return Err(HttpError::trap(error));
                 }
                 if let Err(error) = store.start_transmission(
-                    pending_transmission,
+                    pending_transmission.pending.take(),
                     observational_owner,
                     invocation_id,
                 ) {
@@ -811,7 +882,7 @@ where
                     .await
                     .map_err(HttpError::trap)?;
                 if let Err(error) = store.start_transmission(
-                    pending_transmission,
+                    pending_transmission.pending.take(),
                     observational_owner,
                     invocation_id,
                 ) {
@@ -824,7 +895,7 @@ where
         }
     };
     let PhysicalSend::Replayable(physical) = converted;
-    if let Some(pending) = pending_transmission.as_mut() {
+    if let Some(pending) = pending_transmission.pending.as_mut() {
         pending.recovery = physical.body.recovery.clone();
     }
     let mut retry_state = InFunctionRetryState::new();
@@ -1179,6 +1250,7 @@ where
             // record the terminal through the deferred API so a future torn between the `End`
             // and the return records the discard instead of replay redelivering the response.
             // The span stays open with the response, so there is no post-`End` entry.
+            pending_transmission.has_result = true;
             let (_, delivery) = handle
                 .complete_access_deferred(
                     store,
@@ -1213,9 +1285,11 @@ where
             // deterministic point (right after the send `End`, mirrored by the
             // replay arm above): if the guest reads the transmission future,
             // the result is recorded here; otherwise no entries are written.
-            if let Err(error) =
-                store.start_transmission(pending_transmission, observational_owner, invocation_id)
-            {
+            if let Err(error) = store.start_transmission(
+                pending_transmission.pending.take(),
+                observational_owner,
+                invocation_id,
+            ) {
                 delivery.suppress();
                 return Err(HttpError::trap(error));
             }
@@ -1284,6 +1358,7 @@ where
             // The guest-visible error return below is the real delivery boundary: record the
             // terminal through the deferred API so a future torn between the `End` and the
             // return records the discard instead of replay redelivering the error.
+            pending_transmission.has_result = true;
             let (_, delivery) = handle
                 .complete_access_deferred_with_span(
                     store,
@@ -1314,9 +1389,11 @@ where
             // send consumed the request even on failure, so a demanded
             // transmission result — `Ok(())` from the dropped I/O wiring,
             // or a deterministic body-validation error — still resolves.
-            if let Err(error) =
-                store.start_transmission(pending_transmission, observational_owner, invocation_id)
-            {
+            if let Err(error) = store.start_transmission(
+                pending_transmission.pending.take(),
+                observational_owner,
+                invocation_id,
+            ) {
                 delivery.suppress();
                 return Err(HttpError::trap(error));
             }

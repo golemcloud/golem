@@ -1181,14 +1181,21 @@ where
                                     accessor, *accepted, stdout, stderr,
                                 )
                                 .await?;
-                            let observer = super::execution::open_tool_result_observer(
+                            let observer = match super::execution::open_tool_result_observer(
                                 accessor,
                                 &[execution.get_plan()],
                                 invocation_id,
                                 Some(attribution),
                             )
-                            .await?
-                            .map(Box::new);
+                            .await
+                            {
+                                Ok(observer) => observer.map(Box::new),
+                                Err(error) => {
+                                    // The host failed; the guest did not drop the import.
+                                    cancellation.disarm();
+                                    return Err(error);
+                                }
+                            };
                             Ok(SynchronousToolAdmission::Accepted {
                                 execution,
                                 cancellation,
@@ -1249,9 +1256,11 @@ where
                     Ok((response, start))
                 },
             )
-            .await?;
+            .await;
+            // Only a guest that drops the import cancels the body. A failure of the host does
+            // not: recovery runs the body again, and a recorded request would cancel it.
             cancellation.disarm();
-            return Ok(response);
+            return response;
         }
     };
     admit_tool_response_secret_holds(

@@ -1273,15 +1273,25 @@ fn prepare_tool(ctx: &TestContext, sdk: Sdk) -> anyhow::Result<()> {
                     ),
             )?;
             golem_cli::fs::copy(source.join("Cargo.lock"), component.join("Cargo.lock"))?;
-            let bindings = component.join("src/wallet_recovery.rs");
-            let contents = std::fs::read_to_string(&bindings)?;
-            std::fs::write(
-                bindings,
-                contents.replace(
-                    "../../../sdks/rust/golem-rust/wit",
-                    &root.join("sdks/rust/golem-rust/wit").display().to_string(),
+            for (file, relative, shared) in [
+                (
+                    "src/lib.rs",
+                    "../../rust-caller",
+                    "test-components/tool-streaming/rust-caller",
                 ),
-            )?;
+                (
+                    "src/wallet_recovery.rs",
+                    "../../../sdks/rust/golem-rust/wit",
+                    "sdks/rust/golem-rust/wit",
+                ),
+            ] {
+                let file = component.join(file);
+                let contents = std::fs::read_to_string(&file)?;
+                std::fs::write(
+                    file,
+                    contents.replace(relative, &root.join(shared).display().to_string()),
+                )?;
+            }
         }
         Sdk::Ts | Sdk::Effect => {
             let application = if sdk == Sdk::Ts {

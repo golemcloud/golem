@@ -1442,7 +1442,7 @@ impl ComponentCommandHandler {
         let mut pending_remote_initial_files = Vec::new();
 
         for (tool_name, sources) in &implementations {
-            let Some(source) = sources.as_slice().first() else {
+            let Some(source) = sources.first() else {
                 continue;
             };
             if sources.len() != 1 || !tool_declarations.contains_key(tool_name) {

@@ -794,8 +794,14 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         }
         let copied_deleted =
             crate::worker::status::deleted_regions(Default::default(), &copied_entries);
-        crate::worker::cut_point::validate_forked_awaited_calls(&copied_entries, &copied_deleted)
+        // A never-live fork settles its incomplete calls without repairing them.
+        if !never_live {
+            crate::worker::cut_point::validate_forked_awaited_calls(
+                &copied_entries,
+                &copied_deleted,
+            )
             .map_err(WorkerExecutorError::invalid_request)?;
+        }
         let source_skipped_regions = crate::worker::status::skipped_regions_at(
             self,
             &owned_source_agent_id,

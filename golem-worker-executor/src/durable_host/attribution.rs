@@ -788,7 +788,7 @@ mod tests {
     fn the_return_signal_is_set_by_the_wake_of_the_result_before_the_next_poll() {
         let returned = ExportReturned::default();
         let (sender, receiver) = futures::channel::oneshot::channel::<u32>();
-        let mut call = Box::pin(returned.observe(receiver));
+        let mut call = std::pin::pin!(returned.observe(receiver));
         let (counter, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -810,7 +810,7 @@ mod tests {
     fn the_return_signal_is_set_when_the_result_sender_is_dropped() {
         let returned = ExportReturned::default();
         let (sender, receiver) = futures::channel::oneshot::channel::<u32>();
-        let mut call = Box::pin(returned.observe(receiver));
+        let mut call = std::pin::pin!(returned.observe(receiver));
         let (counter, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -828,7 +828,7 @@ mod tests {
     fn the_return_signal_forwards_the_wake_to_the_latest_poller() {
         let returned = ExportReturned::default();
         let (sender, receiver) = futures::channel::oneshot::channel::<u32>();
-        let mut call = Box::pin(returned.observe(receiver));
+        let mut call = std::pin::pin!(returned.observe(receiver));
         let (first, first_waker) = counting_waker();
         let (second, second_waker) = counting_waker();
 

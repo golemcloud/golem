@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -55,10 +56,10 @@ pub enum AuthenticatedPrincipalKind {
     Tool,
 }
 
-impl TryFrom<&str> for AuthenticatedPrincipalKind {
-    type Error = ();
+impl FromStr for AuthenticatedPrincipalKind {
+    type Err = ();
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "anonymous" => Ok(Self::Anonymous),
             "user" => Ok(Self::User),
@@ -431,7 +432,7 @@ async fn register_request(
             "invalid request token".to_string(),
         ));
     }
-    AuthenticatedPrincipalKind::try_from(request.principal.as_str()).map_err(|_| {
+    AuthenticatedPrincipalKind::from_str(&request.principal).map_err(|_| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
             "principal must be one of anonymous, user, account, agent, or tool".to_string(),

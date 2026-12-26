@@ -57,7 +57,7 @@ pub use golem_test_framework::dsl::invocation_session::{
     SessionTerminal, id_target, key_target, resume_attach, start_target_id, stream_reference,
 };
 pub use request_payload_outage::RequestPayloadOutage;
-pub use restart::Teardown;
+pub use restart::{Teardown, is_abandoned_checkpoint};
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use snapshot_recovery_events::{
     SNAPSHOT_RECOVERY_TIMEOUT, assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded,
@@ -138,7 +138,7 @@ use golem_test_framework::components::redis::spawned::SpawnedRedis;
 use golem_test_framework::components::redis_monitor::RedisMonitor;
 use golem_test_framework::components::redis_monitor::spawned::SpawnedRedisMonitor;
 pub use golem_test_framework::dsl::PrecompiledComponent;
-use golem_test_framework::dsl::default_test_agent_initial_permissions;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, default_test_agent_initial_permissions};
 use golem_worker_executor::durable_host::{
     DurableResourceLimiter, DurableWorkerCtx, DurableWorkerCtxView, PublicDurableWorkerState,
     SnapshotBoundaryBlocker,
@@ -797,14 +797,21 @@ impl TestWorkerExecutor {
             .await
     }
 
+    /// Waits for every executor task to exit. The first panic of a test process reads the symbols
+    /// of the whole test binary for its backtrace, so a task that panics can exit late.
     pub async fn shutdown_and_wait_for_invocation_loops(&self) -> anyhow::Result<()> {
         self._run_details.shutdown.cancel();
         tokio::time::timeout(
-            Duration::from_secs(10),
+            SETTLE_TIMEOUT,
             self._run_details.invocation_loops.wait_for_exit(),
         )
         .await
-        .map_err(|_| anyhow!("executor tasks did not retire within 10s"))?
+        .map_err(|_| {
+            anyhow!(
+                "executor tasks did not retire within {SETTLE_TIMEOUT:?}: {}",
+                self._run_details.invocation_loops.describe_pending_exit()
+            )
+        })?
         .map_err(anyhow::Error::msg)?;
         let grace = golem_worker_executor::services::shutdown::SHUTDOWN_GRACE;
         anyhow::ensure!(
@@ -3828,18 +3835,6 @@ pub async fn force_oplog_retained_start(
         .map_err(|err| anyhow!(err))?;
     let retention = OplogRetention::at_boundary(index, ComponentRevision::INITIAL);
     let encoded = golem_common::serialization::serialize(&retention).map_err(|err| anyhow!(err))?;
-    let initial = stored_primary_oplog_entries(
-        deps,
-        context,
-        owned_agent_id,
-        OplogIndex::INITIAL,
-        OplogIndex::INITIAL,
-    )
-    .await?;
-    let Some((_, OplogEntry::Create { parameters, .. })) = initial.first() else {
-        anyhow::bail!("missing primary Create for {owned_agent_id}");
-    };
-    let field = format!("Durable:{}", parameters.instance_id);
     storage
         .set(
             "oplog",
@@ -3848,7 +3843,7 @@ pub async fn force_oplog_retained_start(
             KeyValueStorageNamespace::AgentOplogRetention {
                 owned_agent_id: owned_agent_id.clone(),
             },
-            &field,
+            "Durable",
             &encoded,
         )
         .await?;
@@ -7305,7 +7300,7 @@ impl TestOplog {
         if gate.abort_append.load(Ordering::SeqCst) {
             gate.shutdown.cancelled().await;
             return Err(golem_worker_executor::services::oplog::OplogError::Payload(
-                "test checkpoint abandoned at executor shutdown".into(),
+                restart::ABANDONED_CHECKPOINT.into(),
             ));
         }
         Ok(())
@@ -7481,17 +7476,8 @@ impl TestOplog {
     }
 
     async fn check_oplog_add(&self, entry: &OplogEntry) -> Result<(), String> {
-        if let OplogEntry::Start { function_name, .. } = entry {
-            let mut failures = self
-                .additional_test_deps
-                .oplog_start_failures
-                .lock()
-                .unwrap();
-            if failures.get(&self.owned_agent_id.agent_id) == Some(function_name) {
-                failures.remove(&self.owned_agent_id.agent_id);
-                return Err(format!("injected Start append failure for {function_name}"));
-            }
-        }
+        self.additional_test_deps
+            .take_oplog_start_failure(&self.owned_agent_id.agent_id, entry)?;
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(entry) {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
@@ -8263,8 +8249,15 @@ impl Oplog for TestOplog {
         let build_request: IndexedReservedStartBuilder = {
             let gate = gate.clone();
             let intercepted = intercepted.clone();
+            let test_deps = self.additional_test_deps.clone();
+            let agent_id = self.owned_agent_id.agent_id;
             Box::new(move |start_index| {
                 let (serialized_request, build_start) = build_request(start_index)?;
+                let build_start: ReservedRawStartBuilder = Box::new(move |raw| {
+                    let entry = build_start(raw)?;
+                    test_deps.take_oplog_start_failure(&agent_id, &entry)?;
+                    Ok(entry)
+                });
                 Ok((
                     serialized_request,
                     Self::intercept_consume_body_scope_start(gate, intercepted, build_start),
@@ -9419,6 +9412,22 @@ impl AdditionalTestDeps {
             .lock()
             .unwrap()
             .insert(agent_id);
+    }
+
+    /// Refuses `entry` when it is the `Start` that the test failed for `agent_id`.
+    fn take_oplog_start_failure(
+        &self,
+        agent_id: &AgentId,
+        entry: &OplogEntry,
+    ) -> Result<(), String> {
+        if let OplogEntry::Start { function_name, .. } = entry {
+            let mut failures = self.oplog_start_failures.lock().unwrap();
+            if failures.get(agent_id) == Some(function_name) {
+                failures.remove(agent_id);
+                return Err(format!("injected Start append failure for {function_name}"));
+            }
+        }
+        Ok(())
     }
 
     fn take_oplog_download_failure(&self, agent_id: &AgentId) -> bool {

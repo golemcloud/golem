@@ -9,7 +9,8 @@ use golem_component_host::javascript::{JS_COMPILATION_CACHE_MAX_BYTES, preinitia
 use std::path::{Path, PathBuf};
 use test_r::{test, timeout};
 use wasmtime::component::{
-    Component, ComponentType, Lift, Linker, Resource, ResourceTable, ResourceType, Val,
+    Component, ComponentType, FutureReader, Lift, Linker, Resource, ResourceTable, ResourceType,
+    Val,
 };
 use wasmtime::{Engine, Store};
 use wasmtime_wasi::{IoCtx, IoData, IoView, WasiCtx, WasiCtxView, WasiView};
@@ -93,18 +94,22 @@ async fn snapshot_rejections(component: &Path, rejections: &[&str]) -> anyhow::R
         "[method]invocation-context.trace-context-headers",
         |_, (_context,): (Resource<()>,)| Ok((Vec::<(String, String)>::new(),)),
     )?;
-    // The TypeScript SDK reads the caller to build the context of `initialize`.
-    linker
-        .instance("golem:agent/invocation-context@2.0.0")?
-        .func_new("caller", |_, _, _, results| {
-            let anonymous = || Val::Variant("anonymous".into(), None);
-            results[0] = Val::Record(vec![
-                ("original".into(), anonymous()),
-                ("immediate".into(), anonymous()),
-                ("tokens".into(), Val::List(vec![])),
-            ]);
-            Ok(())
-        })?;
+    // The SDKs build the context of `initialize` from the caller and the cancel request.
+    let mut invocation = linker.instance("golem:agent/invocation-context@2.0.0")?;
+    invocation.func_new("caller", |_, _, _, results| {
+        let anonymous = || Val::Variant("anonymous".into(), None);
+        results[0] = Val::Record(vec![
+            ("original".into(), anonymous()),
+            ("immediate".into(), anonymous()),
+            ("tokens".into(), Val::List(vec![])),
+        ]);
+        Ok(())
+    })?;
+    // No test requests a cancellation, so the future never resolves.
+    invocation.func_wrap("cancel-requested", |mut store, (): ()| {
+        let requested = std::future::pending::<wasmtime::Result<()>>();
+        Ok((FutureReader::new(&mut store, requested)?,))
+    })?;
     linker.define_unknown_imports_as_traps(&component)?;
     let (wasi, io) = WasiCtx::builder()
         .env("GOLEM_AGENT_TYPE", "JsGuestSmoke")
@@ -333,11 +338,10 @@ export default getConfigValue(['greeting'], graph);"#,
     Ok(())
 }
 
-/// A top-level `await` of host work cannot settle during preinitialization. The guest
-/// reports `WouldBlock` without the import, as for a promise that never settles.
+/// A top-level `await` suspends on async host work; an unavailable import names itself.
 #[test]
 #[timeout("120s")]
-async fn module_level_await_fails_without_import_name() -> anyhow::Result<()> {
+async fn module_level_await_names_async_import_and_component() -> anyhow::Result<()> {
     let text = preinitialization_failure(
         "js-guest:await-async-import",
         r#"import { beginCustomDurableInvocationAsync } from 'golem:durability/durability@1.6.0';
@@ -349,9 +353,9 @@ export default await beginCustomDurableInvocationAsync('f', { graph, value }, { 
     .await?;
     assert_eq!(
         text,
-        "Failed to pre-initialize component js-guest:await-async-import:\n\
-         Failed to finish module initialization:\n\
-         Host error: WouldBlock"
+        "Failed to pre-initialize component js-guest:await-async-import: wizer pre-initialization \
+         called unknown import `golem:durability/durability@1.6.0#begin-custom-durable-invocation-async` \
+         — this import is not available during pre-initialization"
     );
     Ok(())
 }

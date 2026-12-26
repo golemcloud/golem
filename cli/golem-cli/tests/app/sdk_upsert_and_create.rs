@@ -271,8 +271,8 @@ async fn go_native_json_roundtrips_over_rpc() {
             func init() {
               owner := counter.JsonAgent.Implement(func(counter.JsonID) *state { return &state{} })
               owner.Handle(counter.EchoJson, func(_ *golem.Context[state], in counter.JsonInput) json.RawMessage { return in.Value })
-              owner.Handle(counter.RpcJson, func(_ *golem.Context[state], in counter.JsonInput) json.RawMessage {
-                return counter.EchoJson.MustCall(counter.JsonAgent.Upsert(counter.JsonID{Name: "target"}), in)
+              owner.Handle(counter.RpcJson, func(ctx *golem.Context[state], in counter.JsonInput) json.RawMessage {
+                return counter.EchoJson.MustCall(ctx, counter.JsonAgent.Upsert(counter.JsonID{Name: "target"}), in)
               })
             }
         "#}).unwrap();

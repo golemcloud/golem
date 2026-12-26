@@ -116,6 +116,7 @@ use golem_registry_service::repo::environment::{
 };
 use golem_registry_service::repo::environment_tool_grant::EnvironmentToolGrantRepoError;
 use golem_registry_service::repo::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantRepoError;
+use golem_registry_service::repo::installation::InstallationRepo;
 use golem_registry_service::repo::limit::{DbLimitRepo, LimitRepo, LimitRepoError};
 use golem_registry_service::repo::model::account::{
     AccountDeletionHoldRecord, AccountExtRevisionRecord, AccountRepoError, AccountRevisionRecord,
@@ -850,11 +851,11 @@ pub async fn test_runtime_card_creation_rejects_system_cards(deps: &Deps) {
     ));
 }
 
-pub async fn test_installation_golem_issuer_is_stored_once(deps: &Deps) {
-    assert_eq!(deps.installation_repo.get().await.unwrap(), None);
+/// The table has one row, so `repo` needs a database or schema that no other test uses.
+pub async fn test_installation_golem_issuer_is_stored_once(repo: &dyn InstallationRepo) {
+    assert_eq!(repo.get().await.unwrap(), None);
 
-    let stored = deps
-        .installation_repo
+    let stored = repo
         .store_golem_issuer_if_absent("urn:golem:issuer:2f0d5c3e-6a41-4f6b-9d7e-8c1a3b5e7f90")
         .await
         .unwrap();
@@ -864,13 +865,12 @@ pub async fn test_installation_golem_issuer_is_stored_once(deps: &Deps) {
     );
 
     // A second value does not replace the first one, and the caller gets the stored value.
-    let second = deps
-        .installation_repo
+    let second = repo
         .store_golem_issuer_if_absent("https://id.acme.example")
         .await
         .unwrap();
     assert_eq!(second, stored);
-    assert_eq!(deps.installation_repo.get().await.unwrap(), Some(stored));
+    assert_eq!(repo.get().await.unwrap(), Some(stored));
 }
 
 /// One request makes one decision and writes one audit record: the revoke of an API token.
@@ -18608,13 +18608,17 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
         let now = tokio::time::Instant::now();
         assert!(now < deadline, "timed out waiting for event id {}", id3.0);
 
-        let next = tokio::time::timeout(deadline - now, rx.recv())
+        match tokio::time::timeout(deadline - now, rx.recv())
             .await
             .expect("timeout while waiting for broadcast event")
-            .expect("broadcast channel closed");
-
-        if next.event_id() == id3 {
-            break next;
+        {
+            Ok(next) if next.event_id() == id3 => break next,
+            // The notifier replays the events of all tests on this database, and the channel
+            // keeps the newest ones.
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                panic!("broadcast channel closed")
+            }
         }
     };
     assert!(matches!(

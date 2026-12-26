@@ -519,9 +519,20 @@ async fn wait_for_rpc_peer_invocations(
     .await?
 }
 
+/// The database of the tests that commit a transaction, with the table their agents write to. The
+/// tests share it and run in parallel, and concurrent `CREATE TABLE IF NOT EXISTS` statements can
+/// fail in Postgres, so the table is created here.
 #[test_r::test_dep(scope = Shared)]
 async fn never_live_postgres() -> DockerPostgresRdb {
-    DockerPostgresRdb::new(&uuid::Uuid::new_v4().to_string(), false).await
+    let postgres = DockerPostgresRdb::new(&uuid::Uuid::new_v4().to_string(), false).await;
+    let pool = sqlx::PgPool::connect(&postgres.public_connection_string())
+        .await
+        .expect("the database accepts connections");
+    sqlx::query("CREATE TABLE completion_effects (label TEXT)")
+        .execute(&pool)
+        .await
+        .expect("the table is created");
+    postgres
 }
 
 /// Every call that reaches the PostgreSQL service, by operation and agent. A call here is an
@@ -808,10 +819,6 @@ impl HeldCommit {
         touch: bool,
     ) -> anyhow::Result<Self> {
         let address = postgres.public_connection_string();
-        let pool = sqlx::PgPool::connect(&address).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS completion_effects (label TEXT)")
-            .execute(&pool)
-            .await?;
         let name = format!("never-live-rdbms-{}", uuid::Uuid::new_v4());
         let source = agent_key!(agent_type, name.clone());
         let source_id = fixture

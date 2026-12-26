@@ -805,8 +805,9 @@ async fn raw_rpc_suspension_case(
                 lookups: recorded_type_lookups.clone(),
             })
         })),
-        configure: Some(Arc::new(|config| {
-            config.suspend.rpc_suspend_after = Duration::from_secs(2);
+        configure: Some(Arc::new(move |config| {
+            // A slow call must not suspend a caller that is expected to stay loaded.
+            config.suspend.rpc_suspend_after = Duration::from_secs(if suspend { 2 } else { 600 });
             config.suspend.rpc_poll_after = Duration::from_secs(1);
         })),
         wrap_rpc: Some(
@@ -1215,12 +1216,14 @@ async fn memory_growth_before_rpc_activation(
         .await;
     let triggered = executor.rpc_memory_failure_triggered(&worker.agent_id);
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let boundary_matches = oplog.windows(3).any(|entries| {
+    let boundary_matches = oplog.windows(4).any(|entries| {
         matches!(&entries[0].entry, PublicOplogEntry::Start(start)
             if start.function_name == "golem::rpc::wasm-rpc::upsert")
             && matches!(&entries[1].entry, PublicOplogEntry::End(end)
                 if end.start_index == entries[0].oplog_index)
-            && matches!(&entries[2].entry, PublicOplogEntry::Error(error)
+            && matches!(&entries[2].entry, PublicOplogEntry::CompletionDelivered(delivered)
+                if delivered.start_index == entries[0].oplog_index)
+            && matches!(&entries[3].entry, PublicOplogEntry::Error(error)
                 if error.error == "Out of memory")
     });
     eprintln!("Before restart: result={result:?}, injected={triggered}");

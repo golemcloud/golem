@@ -95,6 +95,8 @@ enum ClaimTerminal {
 struct PendingClaim {
     tx: ReplayableOneshot<ResolutionOutcome>,
     parent_start_index: Option<OplogIndex>,
+    /// The call claims its host-internal calls only after it resolves.
+    resolves_before_host_internal_calls: bool,
 }
 
 impl ReplayStarts {
@@ -165,10 +167,35 @@ impl ReplayStarts {
                 terminal: ClaimTerminal::Waiting(PendingClaim {
                     tx,
                     parent_start_index,
+                    resolves_before_host_internal_calls: false,
                 }),
             },
         );
         Ok(rx)
+    }
+
+    pub(super) fn defer_host_internal_calls(&mut self, start_idx: OplogIndex) {
+        if let Some(ReplayStart::Claimed {
+            terminal: ClaimTerminal::Waiting(claim),
+            ..
+        }) = self.entries.get_mut(&start_idx)
+        {
+            claim.resolves_before_host_internal_calls = true;
+        }
+    }
+
+    /// Whether the retained `Start` belongs to a claimed call that has no result yet and that
+    /// claims its host-internal calls only after it resolves.
+    pub(super) fn awaits_owner_resolution(&self, retained: &RetainedStart) -> bool {
+        let OplogEntry::Start {
+            parent_start_index: Some(owner),
+            ..
+        } = &retained.entry
+        else {
+            return false;
+        };
+        self.waiting(*owner)
+            .is_some_and(|claim| claim.resolves_before_host_internal_calls)
     }
 
     fn waiting(&self, start_idx: OplogIndex) -> Option<&PendingClaim> {

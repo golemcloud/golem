@@ -575,7 +575,7 @@ fn receive_guard_covers_post_receive_work() {
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
 
     let (guard, live_calls) = receive_guard_counts();
-    let mut failed = Box::pin(async move {
+    let mut failed = std::pin::pin!(async move {
         let _guard = guard;
         Err::<(), _>("journal commit failed")
     });
@@ -867,7 +867,8 @@ async fn durable_read_wait_explicit_interrupt_wins_committed_suspension() {
         recheck: Duration::from_secs(30),
         interrupt: Box::pin(async move { rx.await.unwrap() }),
     };
-    let mut future = Box::pin(wait.wait(SourceWaitWake::Recheck, std::future::pending::<()>()));
+    let mut future =
+        std::pin::pin!(wait.wait(SourceWaitWake::Recheck, std::future::pending::<()>()));
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(future.as_mut().poll(&mut cx).is_pending());
     assert!(commit_now(&owner));

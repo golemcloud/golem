@@ -21,7 +21,6 @@ use golem_registry_service::repo::model::account_tree::{
     AccountLifecycleState, AccountNode, AccountNodeChange, AccountNodeRecord,
     AccountNodeRevisionRecord, AccountTreeRepoError, effective_state, path_of_chain,
 };
-use golem_registry_service::repo::model::new_repo_uuid;
 use golem_registry_service::repo::registry_change::{ChangeEventId, RegistryChangeEvent};
 use golem_registry_service::services::account_tree_cache::AccountTreeCache;
 use golem_service_base::repo::RepoError;
@@ -39,9 +38,10 @@ fn segment(value: &str) -> AccountSegment {
     AccountSegment::from_str(value).unwrap()
 }
 
-/// A segment that no other test uses, padded to `len` characters.
+/// A segment that no other test uses, padded or cut to `len` characters. The UUID is random,
+/// because time-ordered UUIDs of the same millisecond share their first characters.
 pub fn unique_segment(len: usize) -> AccountSegment {
-    let mut value = format!("t{}", new_repo_uuid().simple());
+    let mut value = format!("t{}", Uuid::new_v4().simple());
     while value.len() < len {
         value.push('a');
     }

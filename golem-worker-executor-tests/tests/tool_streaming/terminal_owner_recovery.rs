@@ -201,9 +201,7 @@ async fn crash_before_session_finished(
         expected_starts
     );
     let owner_loads = fixture.owner_loads();
-    gate.abort();
-    let executor = executor.restart(Teardown::Drop).await?;
-    drop(gate);
+    let executor = executor.crash_at_gate(gate).await?;
     drop(session);
     verify_cold_terminal_session(&fixture, &executor, &call, status, &before, owner_loads).await
 }

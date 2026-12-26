@@ -32,6 +32,7 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
+use std::str::FromStr;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -94,6 +95,14 @@ impl TryFrom<&str> for ToolMiddlewareName {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         crate::base_model::validate_lower_kebab_case_identifier("Tool middleware name", value)?;
         Ok(Self(value.to_string()))
+    }
+}
+
+impl FromStr for ToolMiddlewareName {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 

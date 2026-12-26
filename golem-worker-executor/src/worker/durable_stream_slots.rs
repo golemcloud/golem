@@ -412,7 +412,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .durable_stream_session_status(invocation_key)
             .await?
             .and_then(|status| status.export_source_invocation)
-            .map_or_else(|| *invocation_key, |source| source.idempotency_key))
+            .map_or(*invocation_key, |source| source.idempotency_key))
     }
 
     async fn commit_stream_session_expiry_owned(

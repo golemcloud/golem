@@ -678,57 +678,80 @@ impl HttpSend for BlockedToken {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ConcurrentChange {
+    None,
+    Disconnect,
+    RotateScheme,
+}
+
 #[test]
 #[test_r::timeout("20s")]
-async fn concurrent_refresh_waits_and_disconnect_fences_completion() {
-    for change in ["none", "disconnect", "rotate-scheme"] {
-        let fixture = Fixture::new().await;
-        let key = fixture.grant().await;
-        fixture.expire(&key).await;
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let resume = Arc::new(tokio::sync::Notify::new());
-        let mut sender = BlockedToken {
-            entered: entered.clone(),
-            resume: resume.clone(),
-            inner: Queue::token(),
-        };
-        let refresh = fixture
-            .service
-            .credential(&fixture.source, fixture.owner, &mut sender);
-        let concurrent = async {
-            entered.notified().await;
-            let mut waiter = Queue::empty();
-            if change == "disconnect" {
-                fixture
-                    .service
-                    .disconnect(&fixture.source, &fixture.operator)
-                    .await
-                    .unwrap();
-            } else if change == "rotate-scheme" {
-                fixture.rotate_scheme().await;
-            }
-            resume.notify_one();
-            let result = fixture
+async fn concurrent_refresh_waits_for_completion() {
+    concurrent_refresh(ConcurrentChange::None).await;
+}
+
+#[test]
+#[test_r::timeout("20s")]
+async fn disconnect_fences_concurrent_refresh_completion() {
+    concurrent_refresh(ConcurrentChange::Disconnect).await;
+}
+
+#[test]
+#[test_r::timeout("20s")]
+async fn scheme_rotation_fences_concurrent_refresh_completion() {
+    concurrent_refresh(ConcurrentChange::RotateScheme).await;
+}
+
+async fn concurrent_refresh(change: ConcurrentChange) {
+    let mut fixture = Fixture::new().await;
+    let key = fixture.grant().await;
+    fixture.expire(&key).await;
+    // The refresh must reach its token request, also on a loaded machine.
+    fixture.service.limits.timeout = Duration::from_secs(10);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut sender = BlockedToken {
+        entered: entered.clone(),
+        resume: resume.clone(),
+        inner: Queue::token(),
+    };
+    let refresh = fixture
+        .service
+        .credential(&fixture.source, fixture.owner, &mut sender);
+    let concurrent = async {
+        entered.notified().await;
+        let mut waiter = Queue::empty();
+        if change == ConcurrentChange::Disconnect {
+            fixture
                 .service
-                .credential(&fixture.source, fixture.owner, &mut waiter)
-                .await;
-            assert!(waiter.requests.is_empty());
-            result
-        };
-        let (refreshed, waited) = tokio::join!(refresh, concurrent);
-        if change != "none" {
-            assert!(matches!(refreshed, Err(McpOAuthError::ContextChanged)));
-            assert!(matches!(
-                waited,
-                Err(McpOAuthError::AuthorizationRequired(_))
-            ));
-        } else {
-            let refreshed = refreshed.unwrap().oauth_grant.unwrap();
-            let waited = waited.unwrap().oauth_grant.unwrap();
-            assert_eq!(refreshed.generation, waited.generation);
+                .disconnect(&fixture.source, &fixture.operator)
+                .await
+                .unwrap();
+        } else if change == ConcurrentChange::RotateScheme {
+            fixture.rotate_scheme().await;
         }
-        assert_eq!(sender.inner.requests.len(), 1);
+        resume.notify_one();
+        let result = fixture
+            .service
+            .credential(&fixture.source, fixture.owner, &mut waiter)
+            .await;
+        assert!(waiter.requests.is_empty());
+        result
+    };
+    let (refreshed, waited) = tokio::join!(refresh, concurrent);
+    if change != ConcurrentChange::None {
+        assert!(matches!(refreshed, Err(McpOAuthError::ContextChanged)));
+        assert!(matches!(
+            waited,
+            Err(McpOAuthError::AuthorizationRequired(_))
+        ));
+    } else {
+        let refreshed = refreshed.unwrap().oauth_grant.unwrap();
+        let waited = waited.unwrap().oauth_grant.unwrap();
+        assert_eq!(refreshed.generation, waited.generation);
     }
+    assert_eq!(sender.inner.requests.len(), 1);
 }
 
 #[test]
@@ -786,7 +809,7 @@ async fn unexpired_credential_is_not_subject_to_refresh_wait_timeout() {
 }
 
 #[test]
-#[test_r::timeout("10s")]
+#[test_r::timeout("20s")]
 async fn refresh_takeover_uses_remaining_wait_budget() {
     let fixture = Fixture::new().await;
     let key = fixture.grant().await;

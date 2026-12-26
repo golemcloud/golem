@@ -178,11 +178,11 @@ async fn test_go_generated_guest_streams_e2e() {
             	agent.Handle(consumer.Run, func(ctx *golem.Context[state], _ golem.Unit) string {{
             		remote := golem.Must(provider.UpsertStreamProvider(provider.StreamProviderID{{Name: ctx.State.name}}))
 
-            		total := golem.Must(remote.Consume(golem.StreamOf[int8](1, 2, 3)))
+            		total := golem.Must(remote.Consume(ctx, golem.StreamOf[int8](1, 2, 3)))
             		check(total == 6, "consume returned %d", total)
 
-            		output := golem.Must(remote.Produce())
-            		forwarded := golem.Must(remote.Forward(provider.StreamBundle{{Optional: values.Some(output)}}))
+            		output := golem.Must(remote.Produce(ctx))
+            		forwarded := golem.Must(remote.Forward(ctx, provider.StreamBundle{{Optional: values.Some(output)}}))
             		optional, some := forwarded.Optional.Get()
             		check(some, "forward lost the optional stream")
                     item, err := optional.Next()
@@ -194,9 +194,9 @@ async fn test_go_generated_guest_streams_e2e() {
             		for count := 0; count < 4; count++ {{
             			siblings := make([]golem.AgentStream[provider.StreamItem], 0, count)
             			for range count {{
-            				siblings = append(siblings, golem.Must(remote.Produce()))
+            				siblings = append(siblings, golem.Must(remote.Produce(ctx)))
             			}}
-            			returned := golem.Must(remote.Forward(provider.StreamBundle{{Siblings: siblings}}))
+            			returned := golem.Must(remote.Forward(ctx, provider.StreamBundle{{Siblings: siblings}}))
             			check(len(returned.Siblings) == count, "forwarded %d of %d siblings", len(returned.Siblings), count)
             			for _, s := range returned.Siblings {{
             				s.Close()
@@ -206,7 +206,7 @@ async fn test_go_generated_guest_streams_e2e() {
             		outer := golem.ProduceStream(func(w *golem.AgentStreamWriter[golem.AgentStream[provider.StreamItem]]) error {{
             			return w.Write(golem.StreamOf(provider.StreamItem{{Label: "nested"}}))
             		}})
-            		returned := golem.Must(remote.Nested(outer))
+            		returned := golem.Must(remote.Nested(ctx, outer))
                     inner, err := returned.Next()
                     check(err == nil, "the nested stream is empty: %v", err)
                     item, err = inner.Next()
@@ -216,7 +216,7 @@ async fn test_go_generated_guest_streams_e2e() {
                     _, err = returned.Next()
                     check(err == io.EOF, "the outer stream did not end: %v", err)
 
-            		return "ok:" + golem.Must(remote.Status())
+            		return "ok:" + golem.Must(remote.Status(ctx))
             	}})
             }}
         "#},

@@ -1058,6 +1058,9 @@ impl CursorTx<'_> {
             );
             handle.attach_historical_reconstruction(reconstruction);
         }
+        if claim.resolves_before_host_internal_calls() {
+            self.st.starts.defer_host_internal_calls(handle.start_idx());
+        }
         if claim.is_custom_invocation()
             || (claim.makes_host_internal_calls()
                 && host_internal_calls_are_replay_inert(
