@@ -57,7 +57,7 @@ mod cli;
 mod clocks;
 pub(crate) mod http;
 mod random;
-mod sockets;
+pub(crate) mod sockets;
 
 /// `HasData` marker selecting [`DurableP3View`] as the per-call view for all Preview 3
 /// interfaces. The store-based `HostWithStore` traits are implemented on this type.

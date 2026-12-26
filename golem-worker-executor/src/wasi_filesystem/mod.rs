@@ -37,6 +37,7 @@ use wasmtime::component::{Resource, ResourceTableError};
 
 pub(crate) mod p2;
 pub(crate) mod p3;
+pub(crate) mod recipe;
 
 #[derive(Clone)]
 pub(crate) struct AgentDescriptor {

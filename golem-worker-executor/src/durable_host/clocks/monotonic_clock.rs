@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::io::recipe::PollableOrigin;
 use futures::{FutureExt, executor::block_on};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
@@ -42,7 +43,7 @@ impl wasmtime_wasi::Pollable for TimerDeadline {
     }
 }
 
-fn subscribe_timer<Ctx: WorkerCtx>(
+pub(crate) fn subscribe_timer<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     when: Instant,
 ) -> wasmtime::Result<Resource<Pollable>> {
@@ -53,10 +54,14 @@ fn subscribe_timer<Ctx: WorkerCtx>(
     let remaining = std::time::Duration::from_nanos(when.saturating_sub(now));
     let Some(deadline) = std::time::Instant::now().checked_add(remaining) else {
         let mut view = ctx.as_wasi_view();
-        return block_on(WasiMonotonicClockHost::subscribe_instant(
+        let pollable = block_on(WasiMonotonicClockHost::subscribe_instant(
             &mut view.clocks(),
             when,
-        ));
+        ))?;
+        ctx.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::Timer(when));
+        return Ok(pollable);
     };
     let parent = ctx.table().push(TimerDeadline(deadline))?;
     let pollable = wasmtime_wasi::subscribe(ctx.table(), parent, Some(deadline))?;
@@ -68,6 +73,9 @@ fn subscribe_timer<Ctx: WorkerCtx>(
     ctx.state
         .p2_timer_deadlines
         .insert(pollable.rep(), deadline);
+    ctx.state
+        .pollable_origins
+        .insert(pollable.rep(), PollableOrigin::Timer(when));
     Ok(pollable)
 }
 

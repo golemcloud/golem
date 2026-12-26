@@ -1659,6 +1659,32 @@ impl TestWorkerExecutor {
         receive
     }
 
+    /// Runs once in the durable context of the agent when the next of its agent methods returns
+    /// successfully, before its result is recorded. The guest is not running then, and holds
+    /// only the resources it keeps in its state. The runtime image recipe tests record those
+    /// resources here: no production API reads the host resources of a live agent.
+    pub fn probe_next_agent_invocation_success(
+        &self,
+        agent_id: &AgentId,
+        probe: impl for<'a> FnOnce(
+            &'a mut DurableWorkerCtx<TestWorkerCtx>,
+        )
+            -> futures::future::BoxFuture<'a, Result<(), WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) {
+        let previous = self
+            .additional_test_deps
+            .invocation_success_probes
+            .lock()
+            .unwrap()
+            .insert(*agent_id, Box::new(probe));
+        assert!(
+            previous.is_none(),
+            "agent invocation success probe already armed"
+        );
+    }
+
     /// Pauses after a terminal failure callback returns, before the invocation loop continues.
     /// The receiver reports the caller's stream-terminal details, unchanged by the callback.
     pub fn gate_next_invocation_failure_return(
@@ -5489,6 +5515,15 @@ impl InvocationHooks for TestWorkerCtx {
                 return Err(InterruptKind::Restart.into());
             }
         }
+        let probe = self
+            .additional_test_deps
+            .invocation_success_probes
+            .lock()
+            .unwrap()
+            .remove(&self.agent_id);
+        if let Some(probe) = probe {
+            probe(&mut self.durable_ctx).await?;
+        }
         self.durable_ctx
             .on_agent_invocation_success(full_function_name, consumed_fuel, output, recorded_at)
             .await
@@ -8663,6 +8698,7 @@ type InvocationFailureReturnGates = HashMap<
 #[derive(Clone)]
 pub struct AdditionalTestDeps {
     primary_context_probes: Arc<std::sync::Mutex<HashMap<AgentId, PrimaryContextProbe>>>,
+    invocation_success_probes: Arc<std::sync::Mutex<HashMap<AgentId, PrimaryContextProbe>>>,
     invocation_failure_return_gates: Arc<std::sync::Mutex<InvocationFailureReturnGates>>,
     instance_preparation_probes: Arc<
         std::sync::Mutex<HashMap<AgentId, (InstancePreparationProbe, InstancePreparationProbe)>>,
@@ -8778,6 +8814,7 @@ impl AdditionalTestDeps {
         let rdbms_tx_failures = Arc::new(scc::HashMap::new());
         Self {
             primary_context_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            invocation_success_probes: Arc::default(),
             invocation_failure_return_gates: Arc::default(),
             instance_preparation_probes: Arc::default(),
             native_test_effects: Arc::new(AtomicUsize::new(0)),

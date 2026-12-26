@@ -373,6 +373,9 @@ pub struct HostResourceRecord {
     /// The name of the recipe that recreates the resource.
     pub recipe: String,
     pub payload: Vec<u8>,
+    /// The capture-time representations of the resources this one refers to. They are
+    /// recreated before it.
+    pub depends: Vec<u32>,
 }
 
 /// Whether an image stands alone or applies on top of an earlier image.
