@@ -136,7 +136,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         E: DurableCallTrapError,
     {
         let PreparedContextStart { prepared } = prepared;
-        let host_internal_calls = prepared.claim_options.host_internal_calls;
+        let host_internal_calls = prepared.claim_options.host_internal_calls.are_made();
         if let Err(err) = drain_dropped_call_events_context(store, get_ctx).await {
             return Err(E::from_durable_call_trap(err.into_marked_anyhow()));
         }

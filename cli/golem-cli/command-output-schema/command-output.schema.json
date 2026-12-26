@@ -13052,13 +13052,14 @@
     },
     "QuotaTokenValuePayload": {
       "type": "object",
-      "required": ["environmentId", "resourceName", "expectedUse", "lastCredit", "lastCreditAt"],
+      "required": ["environmentId", "resourceName", "expectedUse", "lastCredit", "lastCreditAt", "transferId"],
       "properties": {
         "environmentId": { "$ref": "#/definitions/EnvironmentId" },
         "resourceName": { "type": "string" },
         "expectedUse": { "type": "integer", "minimum": 0 },
         "lastCredit": { "type": "integer" },
-        "lastCreditAt": { "type": "string" }
+        "lastCreditAt": { "type": "string" },
+        "transferId": { "type": ["string", "null"], "format": "uuid" }
       },
       "additionalProperties": false
     },

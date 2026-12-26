@@ -1097,7 +1097,7 @@ fn sample_status() -> AgentStatusRecord {
     status
         .awaited_rpc
         .binding_records
-        .insert(OplogIndex::from_u64(33), sample_binding(33, 1));
+        .insert(OplogIndex::from_u64(33), Arc::new(sample_binding(33, 1)));
     status
         .awaited_rpc
         .pending_cancellations
@@ -1425,7 +1425,7 @@ fn awaited_rpc_bindings_stay_out_of_the_core() {
         status
             .awaited_rpc
             .binding_records
-            .insert(OplogIndex::from_u64(start_index), binding);
+            .insert(OplogIndex::from_u64(start_index), Arc::new(binding));
     };
     let mut previous = sample_status();
     bind(&mut previous, 40);

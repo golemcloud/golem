@@ -1508,7 +1508,10 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     )
                                 })?;
                                 let status = state.last_known_status.load();
-                                if !status.entity_replay_progress.open.contains_key(&start)
+                                // The bodies of a never-live agent only replay, so none of them
+                                // can receive a new request.
+                                if status.never_live
+                                    || !status.entity_replay_progress.open.contains_key(&start)
                                     || status.cancel_requests.contains_key(&scope)
                                 {
                                     return Ok(());

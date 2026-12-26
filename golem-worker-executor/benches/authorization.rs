@@ -63,7 +63,7 @@ fn kv_target(store: &str, key: &str) -> PermissionTarget {
 fn filesystem_target(path: &str) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: AgentOwnerPattern::parse("acme/shop/prod/cart/agent")
+        owner: AgentOwnerPattern::parse("acme/shop/prod/cart/00000007-0000-8000-8000-000000000002")
             .unwrap()
             .into(),
         resource: FilesystemResourcePattern::Path(FilesystemPathPattern::parse(path).unwrap()),

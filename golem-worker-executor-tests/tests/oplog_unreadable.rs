@@ -1556,10 +1556,10 @@ impl ArchiveFaultAgent {
         Ok((invocation.await?, before_failure))
     }
 
-    /// Checks the oplog after `index`: the preceding invocation ends its held host call, finishes
-    /// and settles, and then the one `Recovery` error records that the history of the agent does
-    /// not decode. The oplog has no other entry there: no start, cancellation or terminal of
-    /// another invocation, and no second error.
+    /// Checks the oplog after `index`: the preceding invocation receives the result of its held
+    /// host call, finishes and settles, and then the one `Recovery` error records that the history
+    /// of the agent does not decode. The oplog has no other entry there: no start, cancellation or
+    /// terminal of another invocation, and no second error.
     async fn assert_prior_invocation_completed_and_the_agent_failed(
         &self,
         index: OplogIndex,
@@ -1569,12 +1569,13 @@ impl ArchiveFaultAgent {
             .get_oplog(&self.agent_id, index.next())
             .await?;
         let agent = self.agent_id.agent_id.to_string();
-        // The held host call writes its `End` after the release, so the `End` comes first.
+        // The gate holds the receipt of the `End`, which is already in the history. The guest
+        // receives the result after the release, so the delivery comes first.
         assert!(
             matches!(
                 oplog.as_slice(),
-                [end, finished, settled, failure]
-                    if matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index <= index)
+                [delivered, finished, settled, failure]
+                    if matches!(&delivered.entry, PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index <= index)
                         && matches!(finished.entry, PublicOplogEntry::AgentInvocationFinished(_))
                         && matches!(settled.entry, PublicOplogEntry::AgentInvocationSettled(_))
                         && matches!(
@@ -1585,7 +1586,7 @@ impl ArchiveFaultAgent {
                                     && failure.error.contains("failed to decode")
                         )
             ),
-            "only the preceding invocation may end its host call, finish and settle, and only the Recovery error of {agent} may follow: {oplog:#?}"
+            "only the preceding invocation may receive its host result, finish and settle, and only the Recovery error of {agent} may follow: {oplog:#?}"
         );
         Ok(())
     }

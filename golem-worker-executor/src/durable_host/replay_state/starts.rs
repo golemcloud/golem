@@ -135,6 +135,8 @@ struct PendingClaim {
     tx: ReplayableOneshot<ResolutionOutcome>,
     parent_start_index: Option<OplogIndex>,
     buffered_bytes: Weak<std::sync::Mutex<OwnedSemaphorePermit>>,
+    /// The call claims its host-internal calls only after it resolves.
+    resolves_before_host_internal_calls: bool,
 }
 
 impl ReplayStarts {
@@ -207,6 +209,7 @@ impl ReplayStarts {
                     tx,
                     parent_start_index,
                     buffered_bytes,
+                    resolves_before_host_internal_calls: false,
                 }),
             },
         );
@@ -222,6 +225,30 @@ impl ReplayStarts {
         } else {
             self.waiting(start)?.buffered_bytes.upgrade()
         }
+    }
+
+    pub fn defer_host_internal_calls(&mut self, start_idx: OplogIndex) {
+        if let Some(ReplayStart::Claimed {
+            terminal: ClaimTerminal::Waiting(claim),
+            ..
+        }) = self.entries.get_mut(&start_idx)
+        {
+            claim.resolves_before_host_internal_calls = true;
+        }
+    }
+
+    /// Whether the retained `Start` belongs to a claimed call that has no result yet and that
+    /// claims its host-internal calls only after it resolves.
+    fn awaits_owner_resolution(&self, retained: &RetainedStart) -> bool {
+        let OplogEntry::Start {
+            parent_start_index: Some(owner),
+            ..
+        } = &retained.entry
+        else {
+            return false;
+        };
+        self.waiting(*owner)
+            .is_some_and(|claim| claim.resolves_before_host_internal_calls)
     }
 
     fn waiting(&self, start_idx: OplogIndex) -> Option<&PendingClaim> {
@@ -441,8 +468,13 @@ impl ReplayStarts {
         self.retained_summary
             .anchors
             .get(&anchor)
-            .and_then(BTreeSet::first)
-            .is_some_and(|idx| *idx < end)
+            .is_some_and(|indices| {
+                indices.range(..end).any(|idx| {
+                    !self.awaits_owner_resolution(
+                        self.get_retained(idx).expect("indexed retained Start"),
+                    )
+                })
+            })
     }
 
     pub fn retained_descendants(&self, root: OplogIndex) -> BTreeSet<OplogIndex> {
