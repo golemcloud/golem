@@ -81,6 +81,19 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>>;
 
+    /// Records the resource at `rep` as [`Recipe::record`] does, within the capture `scope`. A
+    /// type whose resources share table entries with each other, such as a value that names child
+    /// values, uses the scope to depend on a shared entry that a handle holds, instead of
+    /// recording a copy of it, and to claim each entry that it records inside its own record.
+    fn record_among<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &'a mut CaptureScope,
+    ) -> BoxFuture<'a, Result<Recorded, Decline>> {
+        self.record(ctx, rep)
+    }
+
     /// The types of the resources that a record with `payload` depends on, in the order of
     /// [`Recorded::depends`]. A restore checks them before [`Recipe::recreate`] attaches anything
     /// to them.
@@ -104,19 +117,56 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
     /// opened and the restored handle tables no longer hold. The resources that refer to it are
     /// deleted before it. A failed deletion leaves the resource and its state as they were.
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String>;
+
+    /// Checks, before any recreation, that [`Recipe::discard`] can delete the resource at `rep`,
+    /// which the core initializer holds, without touching an entry that a recreation may take. A
+    /// failure is a miss of the restore.
+    fn check_displaced(&self, _ctx: &mut DurableWorkerCtx<Ctx>, _rep: u32) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The host resources that the handles of one capture hold, and the entries that the records of
+/// the capture already hold inside them.
+pub struct CaptureScope {
+    held: HashSet<u32>,
+    claimed: HashSet<u32>,
+}
+
+impl CaptureScope {
+    pub fn new(held: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            held: held.into_iter().collect(),
+            claimed: HashSet::new(),
+        }
+    }
+
+    /// Whether a handle of the capture holds the entry at `rep`.
+    pub fn holds(&self, rep: u32) -> bool {
+        self.held.contains(&rep)
+    }
+
+    /// Claims the entry at `rep` for the record that holds it inside itself. A second claim of
+    /// the same entry fails, because a restore cannot give one entry to two records.
+    pub fn claim(&mut self, rep: u32) -> bool {
+        self.claimed.insert(rep)
+    }
 }
 
 /// Every recipe the executor has.
 pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
     let mut recipes = Vec::new();
+    crate::durable_host::blobstore::recipe::add(&mut recipes);
     crate::durable_host::cli::recipe::add(&mut recipes);
     crate::durable_host::durability::recipe::add(&mut recipes);
     crate::durable_host::golem::recipe::add(&mut recipes);
     crate::durable_host::io::recipe::add(&mut recipes);
+    crate::durable_host::keyvalue::recipe::add(&mut recipes);
     crate::durable_host::sockets::recipe::add(&mut recipes);
     crate::durable_host::p3::sockets::recipe::add(&mut recipes);
     crate::durable_host::permissions::recipe::add(&mut recipes);
     crate::durable_host::quota::recipe::add(&mut recipes);
+    crate::durable_host::rdbms::recipe::add(&mut recipes);
     crate::durable_host::rpc::recipe::add(&mut recipes);
     crate::durable_host::secrets::recipe::add(&mut recipes);
     crate::wasi_filesystem::recipe::add(&mut recipes);
@@ -129,6 +179,7 @@ pub async fn record<Ctx: WorkerCtx>(
     recipes: &[Box<dyn Recipe<Ctx>>],
     handles: &[HandleInfo],
 ) -> Result<Vec<HostResourceRecord>, Decline> {
+    let mut scope = CaptureScope::new(handles.iter().map(|info| info.rep));
     let mut records = Vec::with_capacity(handles.len());
     for info in handles {
         let recipe = recipes
@@ -140,14 +191,17 @@ pub async fn record<Ctx: WorkerCtx>(
                     info.index, info.instance
                 ))
             })?;
-        let recorded = recipe.record(ctx, info.rep).await.map_err(|decline| {
-            Decline(format!(
-                "handle {} of instance {} cannot be recorded by {}: {decline}",
-                info.index,
-                info.instance,
-                recipe.name()
-            ))
-        })?;
+        let recorded = recipe
+            .record_among(ctx, info.rep, &mut scope)
+            .await
+            .map_err(|decline| {
+                Decline(format!(
+                    "handle {} of instance {} cannot be recorded by {}: {decline}",
+                    info.index,
+                    info.instance,
+                    recipe.name()
+                ))
+            })?;
         records.push(HostResourceRecord {
             instance: info.instance,
             handle: info.index,

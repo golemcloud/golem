@@ -28,12 +28,14 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicSnapshotState, RuntimeImageBase, SnapshotState,
+    AgentError, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageBase, SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogShape;
@@ -46,15 +48,16 @@ use golem_worker_executor::services::golem_config::{
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, start_with_overrides,
 };
 use http::HeaderMap;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{inherit_test_dep, test, test_dep, timeout};
 use tokio::sync::mpsc::UnboundedReceiver;
+use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -1414,4 +1417,308 @@ async fn a_retired_scope_card_restored_from_a_runtime_image_lends_no_authority(
         "the restored handle of the retired card lends no authority"
     );
     assert_settled(&fixture.executor, &fixture.worker_id).await
+}
+
+#[test_dep(scope = Shared)]
+async fn image_postgres() -> DockerPostgresRdb {
+    DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await
+}
+
+/// What `use_held_storage` reads: the next read of the result stream, the texts of the kept lazy
+/// values and the shape of the kept column type, and the bytes of the key-value and blob storage
+/// incoming values.
+type HeldStorageReads = (String, Vec<String>, Vec<u8>, Vec<u8>);
+
+/// An agent that keeps storage resources restarts from its runtime image and uses them, as
+/// replay leaves them: the result stream is lost, so its next read reports `resource-lost`
+/// instead of the rows after its first batch; the committed transaction refuses a rollback, as
+/// on a live agent; the lazy values give their texts, whether the guest holds their children or
+/// only the parent holds them; the lazy column type gives its shape; and the key-value and blob
+/// incoming values give the stored bytes. The lazy array and the guest's handles of its children
+/// share their table entries, as in live execution and replay: after the guest drops the handle
+/// of the first child, a read of that child through the array traps on a live agent and on the
+/// restored one alike. A restore that gave the array its own copies of the children would read
+/// the dropped child.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_storage_resources_an_agent_keeps_from_its_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    image_postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_storage_resources(last_unique_id, deps, host_api_tests, image_postgres, &store)
+            .await
+    })
+    .await
+}
+
+async fn restores_the_storage_resources(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let value = b"held value".to_vec();
+    let mut fixture = HeldResourcesFixture::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        store,
+        "storage-restart",
+    )
+    .await?;
+    let held: Result<(), String> = fixture
+        .call(
+            "hold_storage",
+            data_value!(postgres.public_connection_string(), value.clone()),
+        )
+        .await?;
+    assert_eq!(held, Ok(()));
+    let image = fixture.image_after_last_invocation().await?;
+
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let used: Result<HeldStorageReads, String> =
+        fixture.call("use_held_storage", data_value!()).await?;
+    let (read, children, kv, blob) = used.map_err(anyhow::Error::msg)?;
+    assert!(
+        read.starts_with("Error::ResourceLost("),
+        "the restored result stream is lost, as replay leaves it, so its read reports \
+         resource-lost, not more rows: {read}"
+    );
+    assert_eq!(
+        children,
+        ["first", "second", "inner-a+inner-b", "own", "array(text)"].map(String::from),
+        "the lazy values keep their held and their inline children, and the lazy column type its \
+         nested children"
+    );
+    assert_eq!(
+        kv, value,
+        "the key-value incoming value gives the stored bytes"
+    );
+    assert_eq!(
+        blob, value,
+        "the blob incoming value gives the stored bytes"
+    );
+    let rolled_back: Result<(), String> = fixture
+        .call("rollback_held_transaction", data_value!())
+        .await?;
+    let refused = rolled_back.expect_err("the restored transaction is committed");
+    assert!(
+        refused.contains("Transaction terminal is already selected"),
+        "the restored transaction keeps its commit, so a rollback fails: {refused}"
+    );
+    assert_settled(&fixture.executor, &fixture.worker_id).await?;
+
+    let live = agent_key!("HeldResources", "storage-live");
+    let held = fixture
+        .executor
+        .invoke_and_await_typed::<Result<(), String>>(
+            &fixture.component,
+            &live,
+            "hold_storage",
+            data_value!(postgres.public_connection_string(), value.clone()),
+        )
+        .await?;
+    assert_eq!(held, Ok(()));
+    let on_live = fixture
+        .executor
+        .invoke_and_await_typed::<Result<(), String>>(
+            &fixture.component,
+            &live,
+            "rollback_held_transaction",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(
+        on_live,
+        Err(refused),
+        "a live agent refuses the rollback of the committed transaction in the same way"
+    );
+    for agent in [&live, &fixture.agent_id] {
+        let trapped = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                agent,
+                "drop_lazy_child_and_get",
+                data_value!(),
+            )
+            .await
+            .expect_err("the read of a dropped child through the array traps");
+        assert_worker_error!(
+            trapped,
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::Unknown(details),
+                ..
+            } if details.contains("resource not present"),
+            "the array of {agent:?} shares the child's entry with the dropped handle, so the \
+             read finds no entry, on the live agent and on the restored one alike"
+        );
+    }
+
+    Ok(())
+}
+
+/// An agent that keeps a cache vacancy it never filled and one that it filled restarts from its
+/// runtime image. As after replay, only the vacancy it never filled accepts a fill: the fill
+/// stores its value, and the fill of the other vacancy traps, as a second fill does on a live
+/// agent. A restore that made every vacancy available would accept both fills, and one that made
+/// every vacancy filled would refuse both.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_restores_which_kept_cache_vacancies_accept_a_fill(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        let available = format!("available-{}", Uuid::new_v4());
+        let filled = format!("filled-{}", Uuid::new_v4());
+        let mut fixture = HeldResourcesFixture::start(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            &store,
+            "vacancy-restart",
+        )
+        .await?;
+        let held: Result<(), String> = fixture
+            .call(
+                "hold_vacancies",
+                data_value!(available.clone(), filled.clone(), b"before".to_vec()),
+            )
+            .await?;
+        assert_eq!(held, Ok(()));
+        let image = fixture.image_after_last_invocation().await?;
+
+        let mut fixture = fixture.restart_from(image).await?;
+
+        let accepted: Result<(), String> = fixture
+            .call(
+                "fill_held_vacancy",
+                data_value!(available.clone(), b"after".to_vec()),
+            )
+            .await?;
+        assert_eq!(
+            accepted,
+            Ok(()),
+            "the vacancy that was never filled accepts a fill"
+        );
+        let cached: Result<Option<Vec<u8>>, String> =
+            fixture.call("cached", data_value!(available)).await?;
+        assert_eq!(
+            cached,
+            Ok(Some(b"after".to_vec())),
+            "the fill after the restore stores its value"
+        );
+        assert_settled(&fixture.executor, &fixture.worker_id).await?;
+
+        let refused = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent_id,
+                "fill_held_vacancy",
+                data_value!(filled, b"again".to_vec()),
+            )
+            .await
+            .expect_err("the vacancy that was filled refuses a second fill");
+        assert_worker_error!(
+            refused,
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::Unknown(details),
+                ..
+            } if details.contains("vacancy is already filled"),
+            "the restored filled vacancy keeps its claim"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Two lazy values that share a child that no handle holds decline the capture, because a restore
+/// cannot give both of them one entry. Once the guest drops one of them, the next capture gives an
+/// image.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn two_lazy_values_that_share_an_unheld_child_decline_the_capture_until_one_is_dropped(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        let fixture = HeldResourcesFixture::start(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            &store,
+            "storage-shared",
+        )
+        .await?;
+        for method in ["share_lazy_child", "release_shared_lazy_child"] {
+            let result = fixture
+                .executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &fixture.component,
+                    &fixture.agent_id,
+                    method,
+                    data_value!(),
+                )
+                .await?;
+            assert_eq!(result, Ok(()), "{method}");
+        }
+        let started = |oplog: &[PublicOplogEntryWithIndex], method: &str| {
+            oplog
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                        PublicAgentInvocation::AgentMethodInvocation(invocation)
+                            if invocation.method_name == method =>
+                        {
+                            Some(entry.oplog_index)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("the oplog has the {method} invocation"))
+        };
+        let oplog = fixture
+            .executor
+            .wait_for_oplog(
+                &fixture.worker_id,
+                SNAPSHOT_TIMEOUT,
+                "the runtime image after the agent drops one of the sharing values",
+                |oplog| {
+                    image_records(oplog).last().is_some_and(|(image, _)| {
+                        *image > started(oplog, "release_shared_lazy_child")
+                    })
+                },
+            )
+            .await?;
+        let (shared_at, released_at) = (
+            started(&oplog, "share_lazy_child"),
+            started(&oplog, "release_shared_lazy_child"),
+        );
+        assert!(
+            image_records(&oplog)
+                .iter()
+                .all(|(image, _)| *image < shared_at || *image > released_at),
+            "the interval that ends while two lazy values share a child that no handle holds \
+             declines: {:?}",
+            image_records(&oplog)
+        );
+        Ok(())
+    })
+    .await
 }

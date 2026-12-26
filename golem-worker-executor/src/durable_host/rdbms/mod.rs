@@ -55,6 +55,7 @@ pub mod ignite;
 pub mod mysql;
 mod ops;
 pub mod postgres;
+pub(crate) mod recipe;
 pub mod serialized;
 pub mod types;
 
