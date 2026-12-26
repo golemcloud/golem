@@ -2099,7 +2099,7 @@ pub(in crate::worker) fn resolve_snapshot_policy(
 /// What the periodic snapshots of an agent hold: the kind that its agent type declares, else
 /// `default_kind`, the server default. An oplog processor and a standalone tool have no agent
 /// type, and take application snapshots.
-pub(in crate::worker) fn resolve_snapshot_kind(
+pub(crate) fn resolve_snapshot_kind(
     default_kind: SnapshotKind,
     owner_context: &ResolvedOwnerContext,
     metadata: &golem_common::model::component_metadata::ComponentMetadata,

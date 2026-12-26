@@ -3913,12 +3913,48 @@ state in the payload with its size, a `base` (`Full`, or `Link` to an earlier im
 public oplog shows an image without its bytes. An agent type declares the kind of its periodic
 snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_snapshot_kind`
 (`Application`), resolved per agent by `acquisition.rs::resolve_snapshot_kind`. The
-`AutomaticSnapshot` of the status records the kind, and the base of a link. The executor does not
-capture or restore images yet: `take_guest_snapshot` skips the periodic snapshot of an agent type
-of the `RuntimeImage` kind, and a start that selects an image record treats it as a miss:
-`try_load_snapshot` emits the failed recovery without running the load hook, the start rejects
-the record (`PeriodicSnapshotRejections`) and falls back to the previous usable record, the
-authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
+`AutomaticSnapshot` of the status records the kind, and the base of a link. For an agent of the
+`RuntimeImage` kind (`durable_host/runtime_image`), instance creation keeps the memories right
+after the core initializer as the base of full images (`recovery::keep_initial_bases`, right after
+`finish_bootstrap_phase` in `worker/runtime.rs`), before any load, so an agent that starts on a
+snapshot-based update captures images too.
+A base (`memory::MemoryBase`) is the memory's data image, which the module keeps and the fork's
+`Memory::snapshot_data_image` gives without a copy, and the pages in which the base differs from
+it. Keeping the initial bases copies only the pages that pagemap shows written, so a cold start
+pays nothing for the image's size. Wasmtime maps the data image copy-on-write and the executor
+never maps a live memory again, so a page that pagemap does not show written since instance
+creation holds the image's bytes (zeros outside the image) in the live memory and in every base of
+the agent; a memory that Wasmtime initialized by writes instead lists those pages as written. Where pagemap cannot be read, a base is a
+copy of the whole memory and a capture compares every page.
+`take_guest_snapshot` captures the idle instance in place of the save hook: XORed page deltas of
+each memory against the initial bases (full) or the last full image (a link), comparing only pages
+that pagemap shows written. A link holds every page that changed since its full image, so a restore
+reads at most two images and decodes each once; the next image is full after
+`runtime_image_links_per_full` links, or when the last link's compressed pages are as large as the
+full image's. Each link records its ordinal on the full image, so a restored agent keeps
+the count. An image also holds globals, tables, dropped segments, the GC heap as it is (the capture runs no
+collection: one that the oplog does not record would change how the live heap grows afterwards
+compared with a restore or a replay) with its size and the live set that its last collection
+measured, which decide whether a later allocation collects or grows the heap, the handle tables, host-resource records
+and the agent-wide host state that only guest host calls set and that neither the status nor the
+oplog after the image rebuilds: the retry policy overlay of `set-retry-policy` and
+`remove-retry-policy` (`runtime_retry_policy_mutations`, removals kept) and the setting of
+`allow-forwarding-trace-context-headers` (`codec::HostState`; `recovery::host_state` reads it, a
+successful restore writes it back). Other agent-wide state needs no field: secret stand-ins,
+resolved names, wallet cards and revoked cards come from the status or the `Snapshot` entry, and
+the scope identities are host-internal. A new host call that sets agent-wide state without such a
+source must add a field. A
+declined capture takes no snapshot this interval. A full image becomes the base of the next links
+only after its record commits; the base then copies the image's changed pages. A start that selects an
+image record reads the entry chain back to its full image (the reader accepts at most 256 entries),
+downloads the payloads concurrently, checks each payload
+against its own entry's digest and the binding, and restores it in place of `load-snapshot`: it
+writes only the final bytes of each page that an image of the chain stores, so its cost follows
+the stored pages, not the memory's size. A transient oplog read or a payload store failure
+makes the image unavailable: as for an application snapshot whose payload store failed, the start
+skips the record (`mark_periodic_unavailable`) without rejecting it. Any miss, and a restore that broke the instance, is a
+failed load: the start rejects the record (`PeriodicSnapshotRejections`) and falls back, on a new
+instance, to the previous usable record, the authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
 records, because it hands the record to the target's load hook. Both kinds are hints; a cut that
 keeps a link without its base is valid, and the image then counts as a miss.
 

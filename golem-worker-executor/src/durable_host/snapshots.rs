@@ -369,24 +369,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             OplogEntry::Snapshot {
                 state: SnapshotState::RuntimeImage { .. },
                 ..
-            } => {
-                // This executor cannot restore a runtime image: the record is a miss, which
-                // rejects it, and the start falls back to the previous usable record, the
-                // authoritative baseline or a full replay.
-                let error = format!(
-                    "The snapshot at oplog index {snapshot_index} is a runtime image, which this executor cannot restore"
-                );
-                Self::emit_snapshot_recovery_event(
-                    store,
-                    snapshot_index,
-                    false,
-                    Some(error.clone()),
-                );
-                return SnapshotRecoveryResult::Failed(
-                    WorkerExecutorError::runtime(error),
-                    FailureProvenance::Host,
-                );
-            }
+            } => return Self::restore_runtime_image(store, instance, snapshot_index).await,
             OplogEntry::PendingUpdate {
                 description:
                     UpdateDescription::SnapshotBased {
@@ -667,6 +650,99 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             debug!("Snapshot loaded successfully from oplog index {snapshot_index}");
             Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
             SnapshotRecoveryResult::Success
+        }
+    }
+
+    /// Restores the runtime image record at `snapshot_index` in place of the guest's
+    /// `load-snapshot`. A record that does not restore is a failed load, which rejects it; the
+    /// start then runs on a new instance and selects its baseline again.
+    async fn restore_runtime_image(
+        store: &mut (impl AsContextMut<Data = Ctx> + Send),
+        instance: &Instance,
+        snapshot_index: OplogIndex,
+    ) -> SnapshotRecoveryResult {
+        let started = std::time::Instant::now();
+        match runtime_image::recovery::restore(store, instance, snapshot_index).await {
+            Ok(times) => {
+                crate::metrics::workers::record_runtime_image_restore("restored");
+                info!(
+                    %snapshot_index,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    images = times.images,
+                    read_us = times.read.as_micros() as u64,
+                    read_entries_us = times.read_parts.entries.as_micros() as u64,
+                    read_payloads_us = times.read_parts.payloads.as_micros() as u64,
+                    read_parse_us = times.read_parts.parse.as_micros() as u64,
+                    recipes_us = times.recipes.as_micros() as u64,
+                    decode_us = times.decode.as_micros() as u64,
+                    write_us = times.write.as_micros() as u64,
+                    state_us = times.state.as_micros() as u64,
+                    "Restored the runtime image"
+                );
+                let ctx = store.as_context();
+                let ctx = ctx.data().durable_ctx();
+                if ctx.is_live()
+                    && let Err(error) = ctx.reconcile_memory_accounting(true).await
+                {
+                    return SnapshotRecoveryResult::Unavailable(error, FailureProvenance::Host);
+                }
+                Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
+                SnapshotRecoveryResult::Success
+            }
+            Err(runtime_image::recovery::RestoreFailure::Unavailable(reason)) => {
+                // As for an application snapshot whose payload store failed: the record is
+                // skipped for this start, and a later start reads it again.
+                crate::metrics::workers::record_runtime_image_restore("unavailable");
+                let error = format!(
+                    "The runtime image at oplog index {snapshot_index} is unavailable: {reason}"
+                );
+                warn!(%snapshot_index, %reason, "The runtime image is unavailable");
+                Self::emit_snapshot_recovery_event(
+                    store,
+                    snapshot_index,
+                    false,
+                    Some(error.clone()),
+                );
+                let result = payload_download_failure(
+                    store
+                        .as_context()
+                        .data()
+                        .durable_ctx()
+                        .state
+                        .snapshot_replay_purpose,
+                    false,
+                    error,
+                );
+                if matches!(result, SnapshotRecoveryResult::Retry(_)) {
+                    store
+                        .as_context()
+                        .data()
+                        .get_public_state()
+                        .worker()
+                        .mark_periodic_unavailable(snapshot_index);
+                }
+                result
+            }
+            Err(failure) => {
+                crate::metrics::workers::record_runtime_image_restore(match failure {
+                    runtime_image::recovery::RestoreFailure::Miss(_) => "miss",
+                    _ => "broken",
+                });
+                let error = format!(
+                    "The runtime image at oplog index {snapshot_index} does not restore: {failure}"
+                );
+                warn!(%snapshot_index, reason = %failure, "The runtime image does not restore");
+                Self::emit_snapshot_recovery_event(
+                    store,
+                    snapshot_index,
+                    false,
+                    Some(error.clone()),
+                );
+                SnapshotRecoveryResult::Failed(
+                    WorkerExecutorError::runtime(error),
+                    FailureProvenance::Host,
+                )
+            }
         }
     }
 

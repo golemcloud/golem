@@ -1,0 +1,566 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use golem_common::model::retry_policy::{Predicate, RetryPolicy};
+use std::time::Duration;
+use test_r::test;
+use uuid::Uuid;
+
+const BUDGET: u64 = 1 << 30;
+
+/// Bytes that differ on every page and are not symmetric under XOR with the base.
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 12) as u8)
+        .collect()
+}
+
+fn binding() -> ImageBinding {
+    ImageBinding {
+        format_version: FORMAT_VERSION,
+        agent_id: crate::test_agent_id("image"),
+        fingerprint: AgentFingerprint(Uuid::from_u128(7)),
+        component_revision: ComponentRevision::INITIAL.next().unwrap(),
+        wasm_hash: Hash::new(blake3::hash(b"component")),
+    }
+}
+
+fn encode(instance: u32, index: u32, base: &[u8], current: &[u8]) -> MemoryDelta {
+    MemoryDelta::encode(instance, index, base, current, None).unwrap()
+}
+
+/// Applies `delta` to `base` and gives the whole memory.
+fn applied(delta: &MemoryDelta, base: &[u8]) -> Result<Vec<u8>, ImageMiss> {
+    let mut memory = WrittenPages {
+        byte_len: base.len(),
+        pages: BTreeMap::new(),
+    };
+    delta.apply(base, &mut memory)?;
+    Ok(whole(base, &memory))
+}
+
+/// The bytes of the memory that `written` writes on top of `base`.
+fn whole(base: &[u8], written: &WrittenPages) -> Vec<u8> {
+    (0..written.byte_len / PAGE)
+        .flat_map(|page| match written.pages.get(&(page as u32)) {
+            Some(bytes) => bytes.to_vec(),
+            None => base.page(page).to_vec(),
+        })
+        .collect()
+}
+
+fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
+    RuntimeImage {
+        binding: binding(),
+        links: u32::from(base != ImageBase::Full),
+        base,
+        memories,
+        globals: vec![],
+        tables: vec![],
+        dropped_segments: vec![],
+        gc_heap: None,
+        handles: vec![],
+        host_resources: vec![],
+        host_state: HostState::default(),
+    }
+}
+
+fn link(base: u64) -> ImageBase {
+    ImageBase::Link {
+        base: OplogIndex::from_u64(base),
+    }
+}
+
+fn at(index: u64, image: RuntimeImage) -> (OplogIndex, RuntimeImage) {
+    (OplogIndex::from_u64(index), image)
+}
+
+/// A host state that differs from a fresh agent's in every field: one policy set, one removed,
+/// and trace context headers not forwarded.
+fn changed_host_state() -> HostState {
+    HostState {
+        retry_policy_mutations: BTreeMap::from([
+            (
+                "set-by-guest".to_string(),
+                Some(NamedRetryPolicy {
+                    name: "set-by-guest".to_string(),
+                    priority: 7,
+                    predicate: Predicate::PropExists("status-code".to_string()),
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 3,
+                        inner: Box::new(RetryPolicy::Jitter {
+                            factor: 0.25,
+                            inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(1500))),
+                        }),
+                    },
+                }),
+            ),
+            ("removed-by-guest".to_string(), None),
+        ]),
+        forward_trace_context_headers: false,
+    }
+}
+
+/// An image whose every part outside the memories holds something.
+fn populated() -> RuntimeImage {
+    let fresh = pattern(PAGE, 5);
+    let mut current = fresh.clone();
+    current[0] = 42;
+    RuntimeImage {
+        globals: vec![
+            GlobalImage {
+                instance: 1,
+                index: 2,
+                value: GlobalValue::FuncRef(Some(FuncRef::Core {
+                    instance: 0,
+                    func: 9,
+                })),
+            },
+            GlobalImage {
+                instance: 0,
+                index: 0,
+                value: GlobalValue::GcRef(0x1234),
+            },
+            GlobalImage {
+                instance: 0,
+                index: 1,
+                value: GlobalValue::V128(u128::MAX - 3),
+            },
+        ],
+        tables: vec![TableImage {
+            instance: 0,
+            index: 0,
+            entries: vec![
+                Some(FuncRef::Trampoline(3)),
+                None,
+                Some(FuncRef::Core {
+                    instance: 2,
+                    func: 1,
+                }),
+            ],
+        }],
+        dropped_segments: vec![DroppedSegments {
+            instance: 0,
+            data: vec![1, 4],
+            elements: vec![0],
+        }],
+        gc_heap: Some(GcHeapImage {
+            state: [1, 2, 3, 4, 5],
+            bytes: pattern(64, 9),
+            func_refs: vec![None, Some(FuncRef::Trampoline(0))],
+            types: vec![(7, TypeKey { instance: 1, ty: 3 })],
+            capacity: 1 << 20,
+            last_post_gc_allocated_bytes: Some(4096),
+        }),
+        handles: vec![InstanceHandles {
+            backpressure: 1,
+            next_free: 2,
+            slots: vec![
+                HandleSlot::Own { table: 0, rep: 5 },
+                HandleSlot::Free { next: 3 },
+            ],
+        }],
+        host_resources: vec![HostResourceRecord {
+            instance: 0,
+            handle: 1,
+            rep: 5,
+            recipe: "wasi:clocks/monotonic-clock".to_string(),
+            payload: vec![1, 2, 3],
+        }],
+        host_state: changed_host_state(),
+        ..image(ImageBase::Full, vec![encode(0, 0, &fresh, &current)])
+    }
+}
+
+fn decompressed(delta: &MemoryDelta) -> Vec<u8> {
+    zstd::bulk::decompress(&delta.xored, delta.pages.len() * PAGE).unwrap()
+}
+
+#[test]
+fn a_delta_stores_each_changed_page_xored_with_its_base() {
+    let base = pattern(3 * PAGE, 1);
+    let mut current = base.clone();
+    current[PAGE + 17] ^= 0xa5;
+    current.extend(pattern(2 * PAGE, 9));
+    // A grown page that is all zeros stays out of the delta but not out of the length.
+    current.extend(vec![0; PAGE]);
+
+    let delta = encode(0, 0, &base, &current);
+    assert_eq!(delta.pages, vec![1, 3, 4]);
+    assert_eq!(delta.byte_len, 6 * PAGE as u64);
+
+    let mut expected = vec![0u8; PAGE];
+    expected[17] = 0xa5;
+    expected.extend_from_slice(&current[3 * PAGE..5 * PAGE]);
+    assert_eq!(decompressed(&delta), expected);
+
+    assert_eq!(applied(&delta, &base).unwrap(), current);
+}
+
+#[test]
+fn candidate_pages_limit_the_comparison_and_repeated_candidates_count_once() {
+    let base = pattern(4 * PAGE, 2);
+    let mut current = base.clone();
+    current[2 * PAGE] ^= 73;
+    current[3 * PAGE + 100] ^= 1;
+    // Page 0 is a candidate whose bytes are unchanged: it is written but not stored. Page 2 is
+    // listed twice and out of order.
+    let delta = MemoryDelta::encode(0, 0, &base[..], &current, Some(&[2, 0, 9, 2])).unwrap();
+    assert_eq!(delta.pages, vec![2]);
+    let restored = applied(&delta, &base).unwrap();
+    assert_eq!(restored[2 * PAGE], current[2 * PAGE]);
+    assert_eq!(restored[3 * PAGE + 100], base[3 * PAGE + 100]);
+}
+
+#[test]
+fn a_chain_of_links_restores_the_same_memories_as_a_full_image() {
+    let fresh_a = pattern(2 * PAGE, 3);
+    let fresh_b = pattern(PAGE, 8);
+    let fresh = |instance: u32, _: u32| {
+        Some(if instance == 0 {
+            &fresh_a[..]
+        } else {
+            &fresh_b[..]
+        })
+    };
+    let mut a1 = fresh_a.clone();
+    a1[10] = 0xff;
+    let mut a2 = a1.clone();
+    a2.extend(pattern(PAGE, 4));
+    a2[10] = 0x01;
+    let mut a3 = a2.clone();
+    a3[2 * PAGE + 5] ^= 0x80;
+    a3[PAGE + 1] ^= 0x40;
+    let mut b1 = fresh_b.clone();
+    b1[7] = 0x11;
+    let mut b3 = b1.clone();
+    b3[8] = 0x22;
+
+    let chain = vec![
+        at(
+            10,
+            image(
+                ImageBase::Full,
+                vec![encode(0, 0, &fresh_a, &a1), encode(1, 0, &fresh_b, &b1)],
+            ),
+        ),
+        // The memories of a link may come in another order.
+        at(
+            20,
+            image(
+                link(10),
+                vec![encode(1, 0, &b1, &b1), encode(0, 0, &a1, &a2)],
+            ),
+        ),
+        at(
+            30,
+            image(
+                link(20),
+                vec![encode(0, 0, &a2, &a3), encode(1, 0, &b1, &b3)],
+            ),
+        ),
+    ];
+    let from_chain = apply_chain(&chain, fresh, BUDGET).unwrap();
+    let full = vec![at(
+        30,
+        image(
+            ImageBase::Full,
+            vec![encode(0, 0, &fresh_a, &a3), encode(1, 0, &fresh_b, &b3)],
+        ),
+    )];
+    let wholes = |restored: RestoredMemories| -> Vec<((u32, u32), Vec<u8>)> {
+        restored
+            .into_iter()
+            .map(|(key, restored)| {
+                let base = fresh(key.0, key.1).unwrap();
+                (key, whole(base, &restored.last))
+            })
+            .collect()
+    };
+    // A restore writes only the pages that an image of the chain stores.
+    assert_eq!(
+        from_chain
+            .iter()
+            .map(|(key, restored)| (
+                *key,
+                restored.last.pages.keys().copied().collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>(),
+        vec![((0, 0), vec![0, 1, 2]), ((1, 0), vec![0])]
+    );
+    let from_chain = wholes(from_chain);
+    assert_eq!(from_chain, vec![((0, 0), a3.clone()), ((1, 0), b3.clone())]);
+    assert_eq!(
+        from_chain,
+        wholes(apply_chain(&full, fresh, BUDGET).unwrap())
+    );
+
+    // Links applied in the wrong order are refused, not silently mixed.
+    let mut swapped = chain.clone();
+    swapped.swap(1, 2);
+    assert!(matches!(
+        apply_chain(&swapped, fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+}
+
+#[test]
+fn a_chain_that_mixes_agents_memories_or_indices_is_a_miss() {
+    let fresh_a = pattern(PAGE, 3);
+    let fresh_b = pattern(PAGE, 4);
+    let fresh = |instance: u32, _: u32| {
+        Some(if instance == 0 {
+            &fresh_a[..]
+        } else {
+            &fresh_b[..]
+        })
+    };
+    let full = at(
+        10,
+        image(
+            ImageBase::Full,
+            vec![
+                encode(0, 0, &fresh_a, &fresh_a),
+                encode(1, 0, &fresh_b, &fresh_b),
+            ],
+        ),
+    );
+    let both = vec![
+        encode(0, 0, &fresh_a, &fresh_a),
+        encode(1, 0, &fresh_b, &fresh_b),
+    ];
+    let good = at(20, image(link(10), both.clone()));
+    assert!(apply_chain(&[full.clone(), good.clone()], fresh, BUDGET).is_ok());
+
+    let mut other_agent = good.clone();
+    other_agent.1.binding.agent_id = crate::test_agent_id("other");
+    assert!(matches!(
+        apply_chain(&[full.clone(), other_agent], fresh, BUDGET),
+        Err(ImageMiss::Binding { .. })
+    ));
+
+    let mut other_revision = good.clone();
+    other_revision.1.binding.component_revision = ComponentRevision::INITIAL;
+    assert!(matches!(
+        apply_chain(&[full.clone(), other_revision], fresh, BUDGET),
+        Err(ImageMiss::Binding { .. })
+    ));
+
+    let same_twice = at(
+        20,
+        image(
+            link(10),
+            vec![
+                encode(0, 0, &fresh_a, &fresh_a),
+                encode(0, 0, &fresh_a, &fresh_a),
+            ],
+        ),
+    );
+    assert!(matches!(
+        apply_chain(&[full.clone(), same_twice], fresh, BUDGET),
+        Err(ImageMiss::Decode(_))
+    ));
+
+    let one_missing = at(20, image(link(10), both[..1].to_vec()));
+    assert!(matches!(
+        apply_chain(&[full.clone(), one_missing], fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+
+    let mut no_ordinal = good.clone();
+    no_ordinal.1.links = 0;
+    assert!(matches!(
+        apply_chain(&[full.clone(), no_ordinal], fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+    let mut full_with_ordinal = full.clone();
+    full_with_ordinal.1.links = 1;
+    assert!(matches!(
+        apply_chain(&[full_with_ordinal, good.clone()], fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+
+    let not_advancing = at(10, image(link(10), both.clone()));
+    assert!(matches!(
+        apply_chain(&[full.clone(), not_advancing], fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+
+    let doubled_full = at(
+        10,
+        image(
+            ImageBase::Full,
+            vec![
+                encode(0, 0, &fresh_a, &fresh_a),
+                encode(0, 0, &fresh_a, &fresh_a),
+            ],
+        ),
+    );
+    assert!(matches!(
+        apply_chain(&[doubled_full], fresh, BUDGET),
+        Err(ImageMiss::Decode(_))
+    ));
+
+    let too_long: Vec<_> = std::iter::once(full.clone())
+        .chain((1..=MAX_CHAIN_LEN as u64).map(|n| at(10 + n, image(link(9 + n), both.clone()))))
+        .collect();
+    assert!(matches!(
+        apply_chain(&too_long, fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+    assert!(apply_chain(&too_long[..MAX_CHAIN_LEN], fresh, BUDGET).is_ok());
+}
+
+#[test]
+fn an_image_round_trips_and_misses_when_its_bytes_or_binding_differ() {
+    let stored = populated();
+    let bytes = stored.to_bytes().unwrap();
+    let digest = RuntimeImage::digest(&bytes);
+    assert_eq!(
+        RuntimeImage::from_bytes(&bytes, &digest, &binding()).unwrap(),
+        stored
+    );
+
+    let others = [
+        ImageBinding {
+            format_version: FORMAT_VERSION + 1,
+            ..binding()
+        },
+        ImageBinding {
+            agent_id: crate::test_agent_id("other"),
+            ..binding()
+        },
+        ImageBinding {
+            fingerprint: AgentFingerprint(Uuid::from_u128(8)),
+            ..binding()
+        },
+        ImageBinding {
+            component_revision: ComponentRevision::INITIAL.next().unwrap().next().unwrap(),
+            ..binding()
+        },
+        ImageBinding {
+            wasm_hash: Hash::new(blake3::hash(b"other")),
+            ..binding()
+        },
+    ];
+    for other in others {
+        assert!(
+            matches!(
+                RuntimeImage::from_bytes(&bytes, &digest, &other),
+                Err(ImageMiss::Binding { .. })
+            ),
+            "{other:?}"
+        );
+    }
+
+    let mut flipped = bytes.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        RuntimeImage::from_bytes(&flipped, &digest, &binding()),
+        Err(ImageMiss::Digest)
+    );
+
+    let half = &bytes[..bytes.len() / 2];
+    assert!(matches!(
+        RuntimeImage::from_bytes(half, &RuntimeImage::digest(half), &binding()),
+        Err(ImageMiss::Decode(_))
+    ));
+
+    let mut trailing = bytes.clone();
+    trailing.push(255);
+    assert!(matches!(
+        RuntimeImage::from_bytes(&trailing, &RuntimeImage::digest(&trailing), &binding()),
+        Err(ImageMiss::Decode(_))
+    ));
+}
+
+#[test]
+fn a_link_carries_the_whole_host_state_and_keeps_removed_policies() {
+    let stored = RuntimeImage {
+        host_state: changed_host_state(),
+        ..image(link(3), vec![])
+    };
+    let bytes = stored.to_bytes().unwrap();
+    let decoded =
+        RuntimeImage::from_bytes(&bytes, &RuntimeImage::digest(&bytes), &binding()).unwrap();
+    assert_eq!(
+        decoded
+            .host_state
+            .retry_policy_mutations
+            .get("removed-by-guest"),
+        Some(&None),
+        "a removal stays in the image, because it hides a policy of the same name in the \
+         agent config or the environment"
+    );
+    assert!(
+        !decoded.host_state.forward_trace_context_headers,
+        "the image keeps the guest's choice not to forward trace context headers"
+    );
+    assert_eq!(decoded.host_state, changed_host_state());
+}
+
+#[test]
+fn a_corrupt_delta_is_a_miss_before_anything_is_allocated() {
+    let base = pattern(4 * PAGE, 6);
+    let mut current = base.clone();
+    current[5] ^= 1;
+    current[2 * PAGE] ^= 1;
+    let delta = encode(0, 0, &base, &current);
+    assert_eq!(delta.pages, vec![0, 2]);
+    let corrupt = |change: &dyn Fn(&mut MemoryDelta)| {
+        let mut delta = delta.clone();
+        change(&mut delta);
+        applied(&delta, &base)
+    };
+
+    let decode_misses: [&dyn Fn(&mut MemoryDelta); 8] = [
+        &|delta| delta.pages = vec![0, 7],
+        &|delta| delta.pages = vec![2, 0],
+        &|delta| delta.pages = vec![2, 2],
+        &|delta| delta.pages = (0..5).collect(),
+        &|delta| delta.byte_len = 1 << 63,
+        &|delta| delta.byte_len = MAX_MEMORY_BYTES + PAGE as u64,
+        &|delta| delta.byte_len = 4 * PAGE as u64 + 1,
+        &|delta| delta.xored.truncate(3),
+    ];
+    for change in decode_misses {
+        assert!(matches!(corrupt(change), Err(ImageMiss::Decode(_))));
+    }
+    assert!(matches!(
+        corrupt(&|delta| {
+            delta.byte_len = PAGE as u64;
+            delta.pages = vec![0];
+        }),
+        Err(ImageMiss::Shape(_))
+    ));
+
+    // Lengths that are valid one by one but exceed the budget together are refused before any
+    // memory is built.
+    let mut huge = delta.clone();
+    huge.byte_len = MAX_MEMORY_BYTES;
+    let mut other = huge.clone();
+    other.instance = 1;
+    let fresh_calls = std::cell::Cell::new(0);
+    let result = apply_chain(
+        &[at(1, image(ImageBase::Full, vec![huge, other]))],
+        |_, _| {
+            fresh_calls.set(fresh_calls.get() + 1);
+            Some(&base[..])
+        },
+        MAX_MEMORY_BYTES,
+    );
+    assert!(matches!(result, Err(ImageMiss::Shape(_))));
+    assert_eq!(fresh_calls.get(), 0);
+}

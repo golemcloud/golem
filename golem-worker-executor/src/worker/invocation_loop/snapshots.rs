@@ -6,6 +6,7 @@ use golem_common::model::agent::SnapshotKind;
 use golem_common::model::caller::Caller;
 use golem_common::model::oplog::{SnapshotState, UpdateFailureClass};
 use golem_common::model::{InvocationId, LogLevel};
+use wasmtime::AsContextMut;
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Waits, before this generation, with `mark`, ends for the automatic update at the head of
@@ -525,22 +526,110 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             )
             .metadata,
         );
-        if kind == SnapshotKind::RuntimeImage {
-            // This executor cannot capture a runtime image: the agent declines the capture and
-            // takes no snapshot this interval, so its recovery uses its previous record or replay.
-            warn!("Skipping periodic snapshot: this executor cannot capture runtime images");
-            return CommandOutcome::Continue;
-        }
         let snapshots = self.parent.agent_filesystem_snapshots();
         let agent_snapshots = AgentSnapshots::agent(
             &self.owned_agent_id,
             self.parent.initial_worker_metadata.fingerprint,
         );
-        match periodic_snapshot(&mut PeriodicHost(self), &snapshots, &agent_snapshots).await {
+        let mut host = PeriodicHost {
+            invocation: self,
+            runtime_image: kind == SnapshotKind::RuntimeImage,
+            written_image: std::sync::Mutex::new(WrittenImage::default()),
+        };
+        let result = periodic_snapshot(&mut host, &snapshots, &agent_snapshots).await;
+        let written = host
+            .written_image
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(pending), Some(index)) = (written.pending, written.index) {
+            self.adopt_runtime_image(pending, index);
+        }
+        match result {
             PeriodicResult::Continue => CommandOutcome::Continue,
             PeriodicResult::Guest(outcome) => outcome,
             PeriodicResult::NotWritten(failure) => periodic_failure_outcome(&failure),
         }
+    }
+
+    /// Captures a runtime image of the idle agent. A capture that is declined takes no snapshot
+    /// this interval: the agent tries again at the next one, and its recovery uses its previous
+    /// record or replay.
+    async fn capture_runtime_image(
+        &mut self,
+    ) -> Result<crate::durable_host::runtime_image::agent::PendingImage, CommandOutcome> {
+        use crate::durable_host::runtime_image::{codec::Decline, recipes, recovery};
+        let links_per_full = self.parent.config().oplog.runtime_image_links_per_full;
+        let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
+            return Err(CommandOutcome::Continue);
+        };
+        let started = std::time::Instant::now();
+        let images = store.data_mut().durable_ctx_mut().runtime_images.take();
+        let result = match (
+            images.as_ref(),
+            recovery::binding(store.data().durable_ctx()),
+        ) {
+            (Some(images), Some(binding)) => {
+                images
+                    .capture(
+                        &mut store.as_context_mut(),
+                        instance,
+                        binding,
+                        links_per_full,
+                    )
+                    .await
+            }
+            (None, _) => Err(Decline(
+                "the agent keeps no bases of runtime images in this start".to_string(),
+            )),
+            (_, None) => Err(Decline("the agent has no component".to_string())),
+        };
+        store.data_mut().durable_ctx_mut().runtime_images = images;
+        let result = result.and_then(|mut pending| {
+            let recipes = recipes::recipes::<Ctx>();
+            pending.image.host_resources = recipes::record(
+                store.data_mut().durable_ctx_mut(),
+                &recipes,
+                &pending.host_handles,
+            )?;
+            pending.image.host_state = recovery::host_state(store.data().durable_ctx());
+            Ok(pending)
+        });
+        match result {
+            Ok(pending) => {
+                crate::metrics::workers::record_runtime_image_capture(match pending.image.base {
+                    crate::durable_host::runtime_image::codec::ImageBase::Full => "full",
+                    crate::durable_host::runtime_image::codec::ImageBase::Link { .. } => "link",
+                });
+                debug!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    base = ?pending.image.base,
+                    pages = pending.image.memories.iter().map(|memory| memory.pages.len()).sum::<usize>(),
+                    "Captured a runtime image"
+                );
+                Ok(pending)
+            }
+            Err(decline) => {
+                crate::metrics::workers::record_runtime_image_capture("declined");
+                tracing::info!(reason = %decline, "Declined the runtime image capture; no snapshot this interval");
+                Err(CommandOutcome::Continue)
+            }
+        }
+    }
+
+    /// Makes the image whose record was written at `index` the base of the next link.
+    fn adopt_runtime_image(
+        &mut self,
+        pending: crate::durable_host::runtime_image::agent::PendingImage,
+        index: OplogIndex,
+    ) {
+        let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
+            return;
+        };
+        let Some(mut images) = store.data_mut().durable_ctx_mut().runtime_images.take() else {
+            return;
+        };
+        images.adopt(&mut store.as_context_mut(), instance, pending, index);
+        store.data_mut().durable_ctx_mut().runtime_images = Some(images);
     }
 
     /// Runs the lowered save hook of the guest in snapshotting mode, marks the store suspended
@@ -871,16 +960,25 @@ pub(super) fn periodic_failure_outcome(failure: &PeriodicFailure) -> CommandOutc
 /// The invocation loop as the host of a periodic snapshot.
 impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
     type Stop = CommandOutcome;
+    type Snapshot = PeriodicSnapshot;
 
-    async fn snapshot_guest(
-        &mut self,
-    ) -> Result<golem_common::model::oplog::RawSnapshotData, CommandOutcome> {
-        self.0.snapshot_guest_for_periodic().await
+    async fn snapshot_guest(&mut self) -> Result<PeriodicSnapshot, CommandOutcome> {
+        if self.runtime_image {
+            self.invocation
+                .capture_runtime_image()
+                .await
+                .map(|pending| PeriodicSnapshot::RuntimeImage(Box::new(pending)))
+        } else {
+            self.invocation
+                .snapshot_guest_for_periodic()
+                .await
+                .map(PeriodicSnapshot::Application)
+        }
     }
 
     fn since(&self) -> Option<ConfirmedFilesystemSnapshot> {
-        let baselines = self.0.parent.start_baselines_now();
-        self.0
+        let baselines = self.invocation.parent.start_baselines_now();
+        self.invocation
             .filesystem_snapshot_slot
             .since(baselines.periodic.as_ref(), baselines.authoritative)
     }
@@ -890,10 +988,10 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
         wait: std::time::Duration,
         since: Option<TreeMark>,
     ) -> Option<CaptureOutcome> {
-        let snapshots = self.0.parent.agent_filesystem_snapshots();
+        let snapshots = self.invocation.parent.agent_filesystem_snapshots();
         logged_capture(
             measured_capture(
-                || capture(self.0.filesystem, wait, since),
+                || capture(self.invocation.filesystem, wait, since),
                 CaptureOutcome::label,
                 |outcome, elapsed| snapshots.record_capture(outcome, elapsed),
             )
@@ -905,18 +1003,31 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
         &self,
         wait: std::time::Duration,
     ) -> Result<InitialFilesCheck, CaptureError> {
-        measured_check(&self.0.parent, self.0.filesystem, wait).await
+        measured_check(&self.invocation.parent, self.invocation.filesystem, wait).await
     }
 
     async fn entry(
         &self,
-        snapshot: golem_common::model::oplog::RawSnapshotData,
+        snapshot: PeriodicSnapshot,
         name: Option<FilesystemSnapshotName>,
     ) -> Result<OplogEntry, String> {
-        let serialized = golem_common::serialization::serialize(&snapshot.data)
+        use crate::durable_host::runtime_image::{codec::RuntimeImage, recovery};
+        let (bytes, image) = match snapshot {
+            PeriodicSnapshot::Application(snapshot) => (snapshot.data, Err(snapshot.mime_type)),
+            PeriodicSnapshot::RuntimeImage(pending) => (
+                pending
+                    .image
+                    .to_bytes()
+                    .map_err(|error| error.to_string())?,
+                Ok(pending),
+            ),
+        };
+        let size = bytes.len() as u64;
+        let digest = RuntimeImage::digest(&bytes);
+        let serialized = golem_common::serialization::serialize(&bytes)
             .map_err(|err| format!("Failed to serialize snapshot data: {err}"))?;
         let payload = self
-            .0
+            .invocation
             .parent
             .oplog
             .upload_raw_payload(serialized)
@@ -926,16 +1037,36 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
             .map_err(|err| format!("Failed to convert snapshot payload: {err}"))?;
         // Only a Wasm primary takes periodic snapshots.
         let ctx = self
-            .0
+            .invocation
             .store
             .wasm_data()
             .map_err(|error| error.to_string())?
             .durable_ctx();
-        Ok(OplogEntry::snapshot(
-            SnapshotState::Application {
+        let state = match image {
+            Err(mime_type) => SnapshotState::Application {
                 data: payload,
-                mime_type: snapshot.mime_type,
+                mime_type,
             },
+            Ok(pending) => {
+                let binding = recovery::recorded_binding(ctx)
+                    .ok_or_else(|| "the agent has no component".to_string())?;
+                let base = recovery::recorded_base(pending.image.base);
+                self.written_image
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending = Some(*pending);
+                crate::metrics::workers::record_runtime_image_written_bytes(size);
+                SnapshotState::RuntimeImage {
+                    payload,
+                    size,
+                    base,
+                    binding: Box::new(binding),
+                    digest: Box::new(digest),
+                }
+            }
+        };
+        Ok(OplogEntry::snapshot(
+            state,
             ctx.agent_wallet_cards_snapshot(),
             ctx.wallet_generation(),
             name,
@@ -948,9 +1079,9 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
         confirmed_at_once: Option<FilesystemSnapshotName>,
         entry: OplogEntry,
     ) -> Result<(), OplogError> {
-        match confirmed_at_once {
+        let index = match confirmed_at_once {
             Some(name) => match self
-                .0
+                .invocation
                 .parent
                 .oplog
                 .add_pair(
@@ -959,20 +1090,24 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
                 )
                 .await
             {
-                Ok(_) => Ok(()),
-                Err(OplogError::Fenced(fence)) => Err(self.0.parent.retired_by(fence)),
+                Ok((index, _)) => Ok(index),
+                Err(OplogError::Fenced(fence)) => Err(self.invocation.parent.retired_by(fence)),
                 Err(error) => Err(error),
             },
-            None => self.0.parent.add_to_oplog(entry).await.map(drop),
+            None => self.invocation.parent.add_to_oplog(entry).await,
         }?;
-        self.0
+        self.invocation
             .parent
             .commit_oplog_and_update_state(CommitLevel::Always)
             .await?;
         debug!("Periodic snapshot saved successfully");
+        self.written_image
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .index = Some(index);
         // A snapshot is committed between invocations, so no jumpable region is open: a clean
         // boundary to checkpoint the status, aligning the checkpoint with the snapshot index.
-        self.0
+        self.invocation
             .parent
             .checkpoint_status(status_checkpointer::CheckpointReason::Snapshot)
             .await;
@@ -980,11 +1115,11 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
     }
 
     fn confirm(&self, mark: TreeMark) -> Confirm {
-        confirm_by(Arc::downgrade(&self.0.parent), mark)
+        confirm_by(Arc::downgrade(&self.invocation.parent), mark)
     }
 
     fn initial_files_written(&self, mark: TreeMark) {
-        self.0.filesystem_snapshot_slot.record(None, mark);
+        self.invocation.filesystem_snapshot_slot.record(None, mark);
     }
 }
 

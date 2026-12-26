@@ -120,6 +120,7 @@ impl TestEntityBoundaryClaim {
 #[cfg(any(test, feature = "test-utils"))]
 pub use replay_state::ReplayEvent as TestReplayEvent;
 pub(crate) mod revision_update;
+pub(crate) mod runtime_image;
 pub mod schema_value_stream;
 mod secrets;
 pub use schema_value_stream::CoreTypesHost;
@@ -436,6 +437,9 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     agent_export_funcs: AgentExportFuncs,
     /// The Store's file locks; dropping the context releases them.
     file_locks: Option<crate::worker::file_locks::FileLockHolder>,
+    /// The bases of the runtime images of an agent whose snapshots are runtime images: the
+    /// memories after the core initializer, and the last image written or restored.
+    pub(crate) runtime_images: Option<runtime_image::agent::AgentImages>,
     _store_alive_guard: StoreAliveGuard,
 }
 

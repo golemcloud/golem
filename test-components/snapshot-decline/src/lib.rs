@@ -1,7 +1,7 @@
 mod bindings {
     wit_bindgen::generate!({
         path: "../../sdks/rust/golem-rust/wit",
-        inline: "package test:snapshot-decline; world snapshot-decline { export golem:agent/guest@2.0.0; export golem:api/save-snapshot@1.5.0; export golem:api/load-snapshot@1.5.0; }",
+        inline: "package test:snapshot-decline; world snapshot-decline { import wasi:cli/stdout@0.3.0; export golem:agent/guest@2.0.0; export golem:api/save-snapshot@1.5.0; export golem:api/load-snapshot@1.5.0; }",
         world: "test:snapshot-decline/snapshot-decline",
         generate_all,
     });
@@ -14,11 +14,14 @@ use bindings::exports::golem::{
 use bindings::golem::agent::common::*;
 use bindings::golem::core::types::*;
 use bindings::golem::core::types::{MetadataEnvelope, SchemaGraph, SchemaValueTree};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     static COUNT: Cell<u32> = const { Cell::new(0) };
     static DECLINE: Cell<bool> = const { Cell::new(true) };
+    /// Both ends of a stream, which the agent holds at idle between `hold` and `release`.
+    static HELD: RefCell<Option<(wit_bindgen::StreamWriter<u8>, wit_bindgen::StreamReader<u8>)>> =
+        const { RefCell::new(None) };
 }
 
 struct Component;
@@ -50,7 +53,7 @@ fn definition() -> AgentType {
             prompt_hint: None,
             input_schema: InputSchema::Parameters(vec![]),
         },
-        methods: ["increment", "allow", "decline", "get"]
+        methods: ["increment", "allow", "decline", "get", "hold", "release"]
             .into_iter()
             .map(|name| AgentMethod {
                 name: name.into(),
@@ -107,6 +110,14 @@ impl guest::Guest for Component {
                 COUNT.get()
             }
             "get" => COUNT.get(),
+            "hold" => {
+                HELD.set(Some(bindings::wit_stream::new::<u8>()));
+                COUNT.get()
+            }
+            "release" => {
+                HELD.set(None);
+                COUNT.get()
+            }
             _ => return Err(AgentError::InvalidInput(method)),
         };
         Ok(Some(SchemaValueTree {

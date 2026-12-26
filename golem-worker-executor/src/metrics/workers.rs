@@ -58,6 +58,12 @@ lazy_static! {
         catalog::AGENT_STATUS_FLUSH_FAILED_TOTAL.register();
     static ref AGENT_SNAPSHOT_DECLINED_TOTAL: Counter =
         catalog::AGENT_SNAPSHOT_DECLINED_TOTAL.register();
+    static ref RUNTIME_IMAGE_CAPTURE_TOTAL: CounterVec =
+        catalog::RUNTIME_IMAGE_CAPTURE_TOTAL.register();
+    static ref RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL: Counter =
+        catalog::RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL.register();
+    static ref RUNTIME_IMAGE_RESTORE_TOTAL: CounterVec =
+        catalog::RUNTIME_IMAGE_RESTORE_TOTAL.register();
     static ref REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec =
         catalog::REPLAY_METADATA_SCAN_ENTRIES_TOTAL.register();
     static ref AGENT_STATUS_RECOMPUTE_TOTAL: CounterVec =
@@ -126,6 +132,24 @@ pub fn record_agent_status_flush(reason: &'static str) {
 
 pub fn record_agent_snapshot_declined() {
     AGENT_SNAPSHOT_DECLINED_TOTAL.inc();
+}
+
+/// A runtime image capture: `full`, `link` or `declined`.
+pub fn record_runtime_image_capture(outcome: &'static str) {
+    RUNTIME_IMAGE_CAPTURE_TOTAL
+        .with_label_values(&[outcome])
+        .inc();
+}
+
+pub fn record_runtime_image_written_bytes(bytes: u64) {
+    RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL.inc_by(bytes as f64);
+}
+
+/// A runtime image restore: `restored`, `miss` or `broken`.
+pub fn record_runtime_image_restore(outcome: &'static str) {
+    RUNTIME_IMAGE_RESTORE_TOTAL
+        .with_label_values(&[outcome])
+        .inc();
 }
 
 pub fn record_agent_status_flush_failed(reason: &'static str) {

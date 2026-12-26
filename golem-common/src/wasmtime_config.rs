@@ -46,6 +46,9 @@ pub fn create_wasmtime_config(enable_fs_cache: bool) -> Config {
     config.wasm_component_model_async(true);
     config.wasm_component_model_error_context(true);
     config.wasm_gc(true);
+    // Runtime images copy the GC heap as raw bytes, which only the copying collector's heap
+    // supports.
+    config.collector(wasmtime::Collector::Copying);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
     config.wasm_wide_arithmetic(false);
