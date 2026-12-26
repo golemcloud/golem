@@ -15,6 +15,7 @@
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::context::OperatorBypass;
 use crate::durable_host::authorization::targets::http_target;
+use crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation_with;
 use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, CallReplayOutcome, Cancellable, DeferredCallReplayOutcome,
@@ -22,10 +23,12 @@ use crate::durable_host::concurrent::{
     authorize_live_permissions_at_serialized_access_with,
 };
 use crate::durable_host::golem::v1x::retained_access;
-use crate::durable_host::secrets::types::SecretEntry;
-use crate::durable_host::secrets::{
-    canonical_config_key, resolver, secret_entry, validate_secret_value,
+use crate::durable_host::http::egress::refusal;
+use crate::durable_host::secrets::resolver::{
+    EgressHolder, SecretEgressOperation, SecretEgressResolution, authorization_refusal,
 };
+use crate::durable_host::secrets::secret_entry;
+use crate::durable_host::secrets::types::SecretEntry;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::agent::durable_streams as wit;
 use crate::services::active_agents::MemoryGrant;
@@ -34,15 +37,17 @@ use crate::services::external_durable_stream::{
 };
 use crate::services::{HasActiveAgents, HasExternalDurableStreamService, HasWorker};
 use crate::workerctx::WorkerCtx;
-use golem_common::model::agent_secret::{
-    AgentSecretReadMode, AgentSecretRevision, AgentSecretRevisionSelector,
-};
-use golem_common::model::card::SecretVerb;
+use golem_common::model::agent_secret::AgentSecretRevision;
+use golem_common::model::card::network_target::NormalizedHttpTarget;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions::{
     GolemAgentDurableStreamReaderOpen, GolemAgentDurableStreamReaderRead,
     GolemAgentDurableStreamWriterAppend, GolemAgentDurableStreamWriterOpen,
 };
 use golem_common::model::oplog::payload::external_durable_stream::*;
+use golem_common::model::oplog::payload::types::{
+    SecretEgressError, SecretSubstitution, SecretSubstitutionLocation, SerializableHttpErrorCode,
+};
 use golem_common::model::oplog::payload::{
     HostPayloadPair, HostRequestDurableStreamAppend, HostRequestDurableStreamRead,
     HostRequestDurableStreamReaderOpen, HostRequestDurableStreamWriterOpen,
@@ -63,25 +68,21 @@ mod tests;
 #[derive(Clone)]
 struct StreamAuth {
     secret: SecretValuePayload,
-    selection: Arc<Mutex<Option<Result<AgentSecretRevision, DurableStreamError>>>>,
+    selection: Option<Result<AgentSecretRevision, DurableStreamError>>,
 }
 
 impl StreamAuth {
     fn selected(&self) -> Option<DurableStreamAuth> {
-        self.selection
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|revision| DurableStreamAuth {
-                secret: self.secret.clone(),
-                revision,
-            })
+        self.selection.clone().map(|revision| DurableStreamAuth {
+            secret: self.secret.clone(),
+            revision,
+        })
     }
 
     fn deferred(secret: SecretValuePayload) -> Self {
         Self {
             secret,
-            selection: Arc::new(Mutex::new(None)),
+            selection: None,
         }
     }
 
@@ -90,21 +91,9 @@ impl StreamAuth {
         access: &mut impl InitiationAccess<Ctx>,
         url: &str,
     ) -> Result<DurableStreamAuth, WorkerExecutorError> {
-        if let Some(selected) = self.selected() {
-            return Ok(selected);
-        }
-        let mut selected = select_stream_auth(access, url, Some(self.secret.clone()))
+        Ok(select_stream_auth(access, url, Some(self.secret.clone()))
             .await?
-            .expect("authenticated resource selects authentication");
-        if selected.revision.is_ok() {
-            selected.revision = self
-                .selection
-                .lock()
-                .unwrap()
-                .get_or_insert(selected.revision)
-                .clone();
-        }
-        Ok(selected)
+            .expect("authenticated resource selects authentication"))
     }
 }
 
@@ -112,7 +101,7 @@ impl From<DurableStreamAuth> for StreamAuth {
     fn from(auth: DurableStreamAuth) -> Self {
         Self {
             secret: auth.secret,
-            selection: Arc::new(Mutex::new(Some(auth.revision))),
+            selection: Some(auth.revision),
         }
     }
 }
@@ -197,6 +186,28 @@ fn same_auth_identity(
     }
 }
 
+/// The successful injection recorded by an operation, derived only from its selected auth.
+/// A successful selection without a canonical path cannot describe a substitution.
+fn auth_substitutions(auth: Option<&DurableStreamAuth>) -> Option<Vec<SecretSubstitution>> {
+    let Some(DurableStreamAuth {
+        secret,
+        revision: Ok(revision),
+    }) = auth
+    else {
+        return Some(Vec::new());
+    };
+    Some(vec![SecretSubstitution {
+        environment_id: EnvironmentId(secret.environment_id.uuid),
+        owner: secret.owner.clone(),
+        secret_id: secret.secret_id,
+        path: secret.config_key.clone()?,
+        revision: *revision,
+        location: SecretSubstitutionLocation::Header("authorization".into()),
+        auth: None,
+        deployment_revision: None,
+    }])
+}
+
 async fn select_stream_auth<Ctx: WorkerCtx>(
     access: &mut impl InitiationAccess<Ctx>,
     url: &str,
@@ -206,66 +217,50 @@ async fn select_stream_auth<Ctx: WorkerCtx>(
     let entry = SecretEntry::from_snapshot(&secret)
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let selection = async {
-            let key = match canonical_config_key(&entry) {
-                Ok(key) => key,
-                Err(_) => return Ok(Err(denied())),
-            };
-            let scope_key = key.clone();
-            let (scope_denied, service, holder_environment_id) = access.window(move |ctx| {
-                (
-                    ctx.entity_invocation_scope().is_some_and(|scope| {
-                        !scope.activation().policy().secret_keys_revealable().contains(&scope_key)
-                    }),
-                    ctx.state.environment_state_service.clone(),
-                    ctx.owner_environment_identity().environment_id,
-                )
-            }).await?;
-            if scope_denied {
-                return Ok(Err(denied()));
+        let destination = match http_target(url) {
+            Ok(destination) => destination,
+            Err(_) => return Ok(Err(denied())),
+        };
+        let holder = match access.window(|ctx| EgressHolder::of(ctx)).await? {
+            Ok(holder) => holder,
+            Err(error) => {
+                return Ok(Err(egress_denied(
+                    error,
+                    entry.config_key.as_deref(),
+                    &destination,
+                )));
             }
-            let network = match http_target(url) {
-                Ok(target) => target.permission,
-                Err(_) => return Ok(Err(denied())),
-            };
-            let (reveal, bypass) = match resolver::permission_target(
-                service.as_ref(),
-                holder_environment_id,
-                &entry,
-                SecretVerb::Reveal,
+        };
+        let resolution = holder
+            .resolve(
+                &entry.identity(),
+                entry.config_key.as_deref(),
+                SecretEgressOperation::HostClient {
+                    destination: Box::new(destination.clone()),
+                    location: (),
+                    revision: None,
+                },
+                async |targets, bypass| {
+                    Ok(authorize_live_permissions_at_serialized_initiation_with(
+                        access, &targets, bypass,
+                    )
+                    .await?
+                    .map(|_| ())
+                    .map_err(authorization_refusal))
+                },
             )
-            .await?
-            {
-                Ok(target) => target,
-                Err(_) => return Ok(Err(denied())),
-            };
-            if crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation_with(
-                access, &[network, reveal], bypass,
-            )
-                .await?
-                .is_err()
-            {
-                return Ok(Err(denied()));
-            }
-            // The internal read may include plaintext. Authorization must precede it;
-            // only the selected revision crosses this boundary.
-            let selected = service
-                .get_agent_secret_revision(
-                    entry.environment_id,
-                    entry.owner,
-                    entry.secret_id,
-                    key,
-                    AgentSecretRevisionSelector::Current,
-                    AgentSecretReadMode::Live,
-                )
-                .await?;
-            Ok::<_, WorkerExecutorError>(selected.map(|secret| secret.revision).ok_or_else(|| {
-                DurableStreamError::new(
-                    DurableStreamErrorKind::Unavailable,
-                    "Authentication secret unavailable",
-                )
-            }))
-        }
-        .await?;
+            .await?;
+        Ok::<_, WorkerExecutorError>(match resolution {
+            Ok(SecretEgressResolution::HostClient(resolved)) => Ok(resolved.revision),
+            Ok(_) => unreachable!("a host client resolution"),
+            Err(error) => Err(egress_denied(
+                error,
+                entry.config_key.as_deref(),
+                &destination,
+            )),
+        })
+    }
+    .await?;
     Ok(Some(DurableStreamAuth {
         secret,
         revision: selection,
@@ -581,6 +576,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
                 if start.is_live && let Some(auth) = auth {
                     request.auth = Some(auth.select(&mut access, &request.options.url).await?);
                 }
+                request.substitutions = auth_substitutions(request.auth.as_ref())
+                    .ok_or_else(|| WorkerExecutorError::runtime("Stream auth has no substitution path"))?;
                 request.resource_id = request.options.resource_id(request.auth.as_ref())
                     .map_err(WorkerExecutorError::runtime)?;
                 *built_for_start.lock().unwrap() = request.clone();
@@ -596,8 +593,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
             let mut expected = recorded.clone();
             expected.auth = historical.auth.clone();
             expected.resource_id = historical.resource_id.clone();
-            expected.substitutions.clone_from(&historical.substitutions);
-            if expected != historical
+            let substitutions = auth_substitutions(historical.auth.as_ref());
+            expected.substitutions = substitutions.clone().unwrap_or_default();
+            if substitutions.is_none()
+                || expected != historical
                 || !same_auth_identity(
                     reader.auth.as_ref().map(|auth| &auth.secret),
                     historical.auth.as_ref().map(|auth| &auth.secret),
@@ -717,6 +716,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
                 if start.is_live && let Some(auth) = auth {
                     request.auth = Some(auth.select(&mut access, &request.options.url).await?);
                 }
+                request.substitutions = auth_substitutions(request.auth.as_ref())
+                    .ok_or_else(|| WorkerExecutorError::runtime("Stream auth has no substitution path"))?;
                 request.resource_id = request.options.resource_id(request.auth.as_ref())
                     .map_err(WorkerExecutorError::runtime)?;
                 *built_for_start.lock().unwrap() = request.clone();
@@ -732,8 +733,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
             let mut expected = recorded.clone();
             expected.auth = historical.auth.clone();
             expected.resource_id = historical.resource_id.clone();
-            expected.substitutions.clone_from(&historical.substitutions);
-            if expected != historical
+            let substitutions = auth_substitutions(historical.auth.as_ref());
+            expected.substitutions = substitutions.clone().unwrap_or_default();
+            if substitutions.is_none()
+                || expected != historical
                 || !same_auth_identity(
                     writer.auth.as_ref().map(|auth| &auth.secret),
                     historical.auth.as_ref().map(|auth| &auth.secret),
@@ -819,59 +822,82 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         .as_ref()
         .map(|auth| SecretEntry::from_snapshot(&auth.secret))
         .transpose()?;
-    let permissions = accessor.with(|mut access| {
-        let ctx = access.get();
-        let targets = vec![http_target(url.as_str()).map_err(|_| denied())?.permission];
-        if let Some(entry) = &entry {
-            let key = canonical_config_key(entry).map_err(|_| denied())?;
-            if ctx.entity_invocation_scope().is_some_and(|scope| {
-                !scope
-                    .activation()
-                    .policy()
-                    .secret_keys_revealable()
-                    .contains(&key)
-            }) {
-                return Err(denied());
-            }
-        }
-        Ok((
-            targets,
-            ctx.state.environment_state_service.clone(),
-            ctx.owner_environment_identity().environment_id,
-        ))
-    });
-    let (mut permissions, service, holder_environment_id) = match permissions {
-        Ok(permissions) => permissions,
-        Err(error) => return Ok((Err(error), None)),
-    };
+    let destination =
+        http_target(url.as_str()).map_err(|_| anyhow::anyhow!("Invalid stream destination"))?;
     let admission = async {
-        let mut bypass = OperatorBypass::Allowed;
-        if let Some(entry) = &entry {
-            match resolver::permission_target(
-                service.as_ref(),
-                holder_environment_id,
-                entry,
-                SecretVerb::Reveal,
+        let (permit, token) = if let Some(auth) = auth {
+            let entry = entry.expect("authenticated stream has a secret identity");
+            let holder = accessor.with(|mut access| EgressHolder::of(access.get()));
+            let holder = match holder {
+                Ok(holder) => holder,
+                Err(error) => {
+                    return Ok(Err(egress_denied(
+                        error,
+                        entry.config_key.as_deref(),
+                        &destination,
+                    )));
+                }
+            };
+            let revision = match auth.revision {
+                Ok(revision) => revision,
+                Err(error) => return Ok(Err(error)),
+            };
+            let mut permit = None;
+            let resolution = holder
+                .resolve(
+                    &entry.identity(),
+                    entry.config_key.as_deref(),
+                    SecretEgressOperation::HostClient {
+                        destination: Box::new(destination.clone()),
+                        location: (),
+                        revision: Some(revision),
+                    },
+                    async |targets, bypass| {
+                        Ok(authorize_live_permissions_at_serialized_access_with(
+                            accessor,
+                            accessor.getter(),
+                            &targets,
+                            bypass,
+                        )
+                        .await?
+                        .map(|authorized| {
+                            permit = Some(authorized);
+                        })
+                        .map_err(authorization_refusal))
+                    },
+                )
+                .await?;
+            let resolved = match resolution {
+                Ok(SecretEgressResolution::HostClient(resolved)) => resolved,
+                Ok(_) => unreachable!("a host client resolution"),
+                Err(error) => {
+                    return Ok(Err(egress_denied(
+                        error,
+                        entry.config_key.as_deref(),
+                        &destination,
+                    )));
+                }
+            };
+            let SchemaValue::String(token) = *resolved.material.0 else {
+                return Ok(Err(DurableStreamError::new(
+                    DurableStreamErrorKind::InvalidRequest,
+                    "Authentication requires a string secret",
+                )));
+            };
+            (permit, Some(token))
+        } else {
+            let permit = match authorize_live_permissions_at_serialized_access_with(
+                accessor,
+                accessor.getter(),
+                &[destination.permission.clone()],
+                OperatorBypass::Allowed,
             )
             .await?
             {
-                Ok((target, requirement)) => {
-                    permissions.push(target);
-                    bypass = requirement;
-                }
+                Ok(permit) => permit,
                 Err(_) => return Ok(Err(denied())),
-            }
-        }
-        let permit = match authorize_live_permissions_at_serialized_access_with(
-            accessor,
-            accessor.getter(),
-            &permissions,
-            bypass,
-        )
-        .await?
-        {
-            Ok(permit) => permit,
-            Err(_) => return Ok(Err(denied())),
+            };
+            (Some(permit), None)
         };
         // The codec owns the allocation estimate; the host holds admission through durable handoff.
         let reservation = reservation
@@ -897,9 +923,9 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
             ctx.state.check_and_increment_http_call_count()?;
             ctx.record_monthly_http_call()
         })?;
-        Ok::<_, anyhow::Error>(Ok((permit, memory)))
+        Ok::<_, anyhow::Error>(Ok((permit, memory, token)))
     };
-    let (_permit, memory) = tokio::select! {
+    let (_permit, memory, token) = tokio::select! {
         result = tokio::time::timeout_at(deadline, admission) => match result {
             Ok(result) => match result? {
                 Ok(admitted) => admitted,
@@ -919,56 +945,6 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
                 "Durable stream attempt timed out",
             ));
         }
-        let token = if let Some(auth) = auth {
-            let revision = auth.revision?;
-            let entry = entry.expect("authenticated stream has a secret identity");
-            let key = canonical_config_key(&entry).map_err(|_| denied())?;
-            let secret = service
-                .get_agent_secret_revision(
-                    entry.environment_id,
-                    entry.owner.clone(),
-                    entry.secret_id,
-                    key,
-                    AgentSecretRevisionSelector::Fixed(revision),
-                    AgentSecretReadMode::Historical,
-                )
-                .await
-                .map_err(|_| {
-                    DurableStreamError::new(
-                        DurableStreamErrorKind::Unavailable,
-                        "Secret service unavailable",
-                    )
-                })?
-                .ok_or_else(|| {
-                    DurableStreamError::new(
-                        DurableStreamErrorKind::InvalidRequest,
-                        "Pinned authentication secret unavailable",
-                    )
-                })?;
-            let value = secret.secret_value.as_ref().ok_or_else(|| {
-                DurableStreamError::new(
-                    DurableStreamErrorKind::InvalidRequest,
-                    "Authentication secret has no value",
-                )
-            })?;
-            validate_secret_value(&secret, value).map_err(|_| {
-                DurableStreamError::new(
-                    DurableStreamErrorKind::InvalidRequest,
-                    "Authentication secret is invalid",
-                )
-            })?;
-            match value {
-                SchemaValue::String(token) => Some(token.clone()),
-                _ => {
-                    return Err(DurableStreamError::new(
-                        DurableStreamErrorKind::InvalidRequest,
-                        "Authentication requires a string secret",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
         operation(token.as_deref()).await
     };
     let result = tokio::select! {
@@ -978,6 +954,18 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         kind = &mut interrupt => return Err(kind.into()),
     };
     Ok((result, Some(memory)))
+}
+
+fn egress_denied(
+    error: SecretEgressError,
+    path: Option<&[String]>,
+    destination: &NormalizedHttpTarget,
+) -> DurableStreamError {
+    let SerializableHttpErrorCode::InternalError(Some(message)) = refusal(error, path, destination)
+    else {
+        unreachable!("egress refusals have a canonical internal-error message")
+    };
+    DurableStreamError::new(DurableStreamErrorKind::PermissionDenied, message)
 }
 
 fn denied() -> DurableStreamError {

@@ -305,7 +305,6 @@ async fn resolve_operation<L>(
     else {
         return Ok(Err(SecretEgressError::Unavailable));
     };
-    let material = secret.secret_value.take();
     let scheme = match destination.scheme.parse::<SecretDestinationScheme>() {
         Ok(scheme) => scheme,
         Err(_) => return Ok(Err(SecretEgressError::DestinationRejected)),
@@ -317,9 +316,16 @@ async fn resolve_operation<L>(
     {
         return Ok(Err(SecretEgressError::DestinationRejected));
     }
-    let Some(material) = material else {
+    let Some(material) = secret.secret_value.as_ref() else {
         return Ok(Err(SecretEgressError::Unavailable));
     };
+    if super::validate_secret_value(&secret, material).is_err() {
+        return Ok(Err(SecretEgressError::Unavailable));
+    }
+    let material = secret
+        .secret_value
+        .take()
+        .expect("validated secret material");
     Ok(Ok(SecretEgressResolution::HostClient(
         ResolvedSecretRevision {
             environment_id: secret.environment_id,
@@ -478,6 +484,7 @@ mod tests {
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::retry_policy::NamedRetryPolicy;
+    use golem_common::schema::IntoTypedSchemaValue;
     use golem_common::schema::graph::SchemaGraph;
     use golem_common::schema::schema_type::SchemaType;
     use golem_common::schema::schema_value::SchemaValue;
@@ -1021,6 +1028,8 @@ mod tests {
             "missing",
             "empty destinations",
             "no value",
+            "schema mismatch",
+            "schema mismatch outside destination",
             "missing owner",
             "missing key",
             "empty key",
@@ -1060,6 +1069,14 @@ mod tests {
                         .unwrap()
                         .secret_value = None
                 }
+                "schema mismatch" | "schema mismatch outside destination" => {
+                    let mut revision = environments.revision.lock().unwrap();
+                    let secret = revision.as_mut().unwrap();
+                    secret.secret_type = false.into_typed_schema_value().unwrap().into_parts().0;
+                    if failure == "schema mismatch outside destination" {
+                        secret.destinations.clear();
+                    }
+                }
                 _ => {}
             }
             let result = resolve_operation(
@@ -1085,7 +1102,7 @@ mod tests {
             .await;
             match failure {
                 "owner" | "authorization" | "revision" => assert!(result.is_err(), "{failure}"),
-                "empty destinations" => {
+                "empty destinations" | "schema mismatch outside destination" => {
                     assert_eq!(result.unwrap(), Err(SecretEgressError::DestinationRejected))
                 }
                 "missing key" | "empty key" | "empty segment" | "dotted segment"

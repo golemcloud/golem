@@ -43,7 +43,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
-use tokio::sync::Notify;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -57,16 +56,14 @@ inherit_test_dep!(
 /// timeout of `ReadOptions::default()`.
 const SLOW_OWNER_LOOKUP: Duration = Duration::from_secs(32);
 
-/// How long the test waits for the read after the slow owner lookup started. A correct host
-/// may leave the SDK retrying timed-out attempts, so the read need not finish in this window.
-const READ_WINDOW: Duration = Duration::from_secs(35);
-
-/// An [`EnvironmentStateService`] whose owner lookups take [`SLOW_OWNER_LOOKUP`] once a secret
-/// revision was selected, so that only the send-time owner lookup is slow.
+/// An [`EnvironmentStateService`] whose owner lookups take [`SLOW_OWNER_LOOKUP`] after the
+/// test arms it. Started/completed counts distinguish cancelling a lookup at the deadline
+/// from waiting for it and only then noticing that the deadline passed.
 struct SlowOwner {
     inner: TestEnvironmentStateService,
     armed: AtomicBool,
-    started: Notify,
+    started: AtomicUsize,
+    completed: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -76,8 +73,9 @@ impl EnvironmentStateService for SlowOwner {
         id: EnvironmentId,
     ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
         if self.armed.load(Ordering::SeqCst) {
-            self.started.notify_one();
+            self.started.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(SLOW_OWNER_LOOKUP).await;
+            self.completed.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.get_environment_owner(id).await
     }
@@ -106,13 +104,9 @@ impl EnvironmentStateService for SlowOwner {
         selector: AgentSecretRevisionSelector,
         mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
-        let revision = self
-            .inner
+        self.inner
             .get_agent_secret_revision(environment, owner, id, path, selector, mode)
-            .await;
-        // Selection has completed; only the send-time owner lookup is slow.
-        self.armed.store(true, Ordering::SeqCst);
-        revision
+            .await
     }
 
     async fn get_retry_policies(
@@ -136,11 +130,13 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
     let secrets = Arc::new(SlowOwner {
         inner: TestEnvironmentStateService::default(),
         armed: AtomicBool::new(false),
-        started: Notify::new(),
+        started: AtomicUsize::new(0),
+        completed: AtomicUsize::new(0),
     });
     secrets.inner.set_agent_secret(bearer_secret(
         context.default_environment_id,
         "test-ds-secret",
+        &server.url,
     )?);
     let executor = start_with_overrides(
         deps,
@@ -166,24 +162,28 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
     )
     .await?;
 
-    // The read either fails, because each attempt expires during the slow owner lookup, or is
-    // still retrying when the window ends. Neither case nor an exhausted retry budget may send
-    // an expired attempt.
-    tokio::select! {
-        result = executor.invoke_and_await_agent(&component, &agent, "read", data_value!(server.url.clone())) => {
-            let result = result?.into_typed::<Result<Vec<String>, String>>()?;
-            assert!(
-                result.is_err(),
-                "an expired attempt must not succeed: {result:?}"
-            );
-        }
-        () = async {
-            secrets.started.notified().await;
-            tokio::time::sleep(READ_WINDOW).await;
-        } => {}
-    }
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "open_reader",
+            data_value!(server.url.clone()),
+        )
+        .await?;
+    secrets.armed.store(true, Ordering::SeqCst);
+    // The raw reader makes one attempt without SDK retries. A fresh operation may first
+    // finish its Current selection before Start; its send-time owner lookup must be cancelled.
+    let result = executor
+        .invoke_and_await_agent(&component, &agent, "read_open_reader", data_value!())
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    assert!(result.unwrap_err().contains("Timeout"));
+    assert!(
+        secrets.started.load(Ordering::SeqCst) > secrets.completed.load(Ordering::SeqCst),
+        "the attempt deadline must cancel an owner lookup, not wait for it to finish"
+    );
     assert_eq!(
-        server.peer.authenticated_requests.load(Ordering::SeqCst),
+        server.peer.reads.load(Ordering::SeqCst),
         0,
         "no attempt reaches the server after its deadline"
     );
