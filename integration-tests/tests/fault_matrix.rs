@@ -62,6 +62,7 @@ mod rows {
     use integration_tests::invocation_session::{
         OutputObservation, ReattachingSession, SessionCheckpoint, StreamId,
     };
+    use integration_tests::sse::SseReader;
     use reqwest::StatusCode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1090,6 +1091,77 @@ mod rows {
             effect.ensure_happened()?;
             assert_resumed(run, COUNT, &read.delivery())
                 .with_context(|| format!("{}: Durable Streams executor kill", fixture.sdk))?;
+        }
+        Ok(())
+    }
+
+    /// One attempt of an `EventSource` to read an `sse` route to its end, from the last event ID
+    /// that it saw. Stops early once it has `limit` records.
+    async fn read_events(
+        context: &HttpTestContext,
+        path: &str,
+        last_event_id: &mut Option<String>,
+        records: &mut Vec<u32>,
+        limit: usize,
+    ) -> anyhow::Result<Terminal> {
+        let mut request = context.client.get(context.base_url.join(path)?);
+        if let Some(id) = &last_event_id {
+            request = request.header("last-event-id", id);
+        }
+        let response = request.send().await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "the sse route returned {}",
+            response.status()
+        );
+        let mut events = SseReader::new(response);
+        while records.len() < limit {
+            let Some(event) = events.next().await? else {
+                break;
+            };
+            last_event_id.clone_from(&event.id);
+            match event.name.as_deref() {
+                None if event.data.is_none() => {}
+                None => records.push(serde_json::from_value(event.json()?)?),
+                Some("end") => return Ok(Terminal::End),
+                Some("failure") => return Ok(Terminal::Failed(event.json()?.to_string())),
+                Some(name) => anyhow::bail!("unexpected event {name}"),
+            }
+        }
+        Ok(Terminal::Open)
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn sse_route_resumes_after_executor_kill(matrix: &Matrix) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let name = uuid::Uuid::new_v4();
+            let path = format!(
+                "/fault-matrix/{name}/numbered-events/{run}/{COUNT}?delay_ms={PRODUCER_DELAY_MS}"
+            );
+            let (mut id, mut records) = (None, Vec::new());
+            let open =
+                read_events(&context, &path, &mut id, &mut records, PAUSE_AFTER as usize).await?;
+            ensure!(open == Terminal::Open, "the stream ended before the fault");
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            let terminal = within(PHASE, "the resumed event stream", async {
+                loop {
+                    match read_events(&context, &path, &mut id, &mut records, usize::MAX).await {
+                        Ok(Terminal::Open) => {}
+                        Ok(terminal) => return terminal,
+                        Err(error) => tracing::info!("the event stream broke: {error}"),
+                    }
+                    tokio::time::sleep(DURABLE_READ_POLL).await;
+                }
+            })
+            .await?;
+            effect.ensure_happened()?;
+            assert_resumed(run, COUNT, &Delivery::new(records, terminal))
+                .with_context(|| format!("{}: sse route executor kill", fixture.sdk))?;
         }
         Ok(())
     }

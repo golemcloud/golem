@@ -99,18 +99,20 @@ impl HttpApiOpenApiSpec {
             .iter()
             .filter(|route| match &route.behavior {
                 RichRouteBehaviour::CallAgent(inner) => {
-                    inner.route_mode == AgentRouteMode::Plain
-                        || (matches!(
-                            route.route_match.method(),
-                            Some(golem_common::model::agent::HttpMethod::Method(
-                                golem_schema::http::HttpMethod::Put(_)
-                            ))
-                        ) && route
-                            .path
-                            .iter()
-                            .filter(|segment| !matches!(segment, PathSegment::Literal { .. }))
-                            .count()
-                            == inner.base_path_variables as usize)
+                    matches!(
+                        inner.route_mode,
+                        AgentRouteMode::Plain | AgentRouteMode::Sse
+                    ) || (matches!(
+                        route.route_match.method(),
+                        Some(golem_common::model::agent::HttpMethod::Method(
+                            golem_schema::http::HttpMethod::Put(_)
+                        ))
+                    ) && route
+                        .path
+                        .iter()
+                        .filter(|segment| !matches!(segment, PathSegment::Literal { .. }))
+                        .count()
+                        == inner.base_path_variables as usize)
                 }
                 RichRouteBehaviour::CorsPreflight(_) => !ds_only_paths.contains(&route.path),
                 _ => true,
@@ -290,7 +292,17 @@ fn build_operation(
         operation.insert("requestBody".to_string(), request_body);
     }
 
-    if matches!(&route.behavior, RichRouteBehaviour::CallAgent(_)) {
+    let is_sse = matches!(
+        &route.behavior,
+        RichRouteBehaviour::CallAgent(inner) if inner.route_mode == AgentRouteMode::Sse
+    );
+    if is_sse {
+        let mut event_id = header_parameter("Last-Event-ID", false, string_schema());
+        event_id["description"] = json!(
+            "The ID of the last event that the client received. The request then resumes that event stream and starts no invocation."
+        );
+        parameters.push(event_id);
+    } else if matches!(&route.behavior, RichRouteBehaviour::CallAgent(_)) {
         let has_key_binding = parameters.iter().any(|parameter| {
             parameter["in"] == "header"
                 && parameter["name"]
@@ -692,8 +704,8 @@ pub(super) fn insert_operation(
         && !(path_item
             .get("x-golem-route-mode")
             .is_some_and(|mode| mode == "durableStreams")
-            && path_item[key]["x-golem-route-mode"] != "plain"
-            && operation["x-golem-route-mode"] == "plain")
+            && path_item[key]["x-golem-route-mode"] == "durableStreams"
+            && operation["x-golem-route-mode"] != "durableStreams")
     {
         return Err("Duplicate generated operation".into());
     }

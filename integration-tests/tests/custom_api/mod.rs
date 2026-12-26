@@ -25,6 +25,7 @@ mod openapi_generation;
 mod phantom_selection;
 mod raw_http_router;
 mod readonly_http;
+mod sse_routes;
 mod stream_requests;
 
 use golem_test_framework::config::EnvBasedTestDependencies;

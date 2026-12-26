@@ -57,7 +57,8 @@
 //! A fixture whose SDK exposes Durable Streams routes also mounts the agent at
 //! `/fault-matrix/{name}` and serves `PUT /numbered/{run}/{count}?delay_ms={delay_ms}`, which
 //! writes records 1..=count with `delay_ms` before each record, and
-//! `PUT /failing/{run}/{fail_after}`, which runs `produce_then_fail`.
+//! `PUT /failing/{run}/{fail_after}`, which runs `produce_then_fail`. It serves the first method
+//! also as the `sse` route `GET /numbered-events/{run}/{count}?delay_ms={delay_ms}`.
 
 use std::fmt::{Display, Formatter};
 

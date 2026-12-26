@@ -1036,6 +1036,10 @@ message ReadStreamSlotRequest {
   // reads only the invocation that the route decided on. A HEAD and a wait-ready read must omit it.
   optional golem.common.UUID invocation_key = 12;
   string route_scope = 13;
+  // Makes a continuation at the end of a closed slot whose stream did not fail also wait, within
+  // wait_millis, until the session's invocation ends, and return the value_parts of a completed
+  // one.
+  bool await_outcome = 14;
 }
 
 enum StreamSlotReadAdmission {
@@ -1088,6 +1092,9 @@ message ReadStreamSlotSuccess {
   golem.worker.StreamTerminal terminal = 20;
   // Present only once the session's invocation ended.
   StreamSlotInvocationOutcome outcome = 21;
+  // The fields of the method's result record that contain no stream, for a read with
+  // await_outcome that returns a completed outcome. Absent when the result has no such field.
+  golem.schema.TypedSchemaValue value_parts = 22;
 }
 
 message StreamSlotInvocationOutcome {
