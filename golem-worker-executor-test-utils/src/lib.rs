@@ -183,8 +183,8 @@ use golem_worker_executor::services::golem_config::{
 
 use golem_worker_executor::services::key_value::{DefaultKeyValueService, KeyValueService};
 use golem_worker_executor::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
-    OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
+    CallTracking, CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
+    OplogAddReceipt, OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
     ReservedRawStartBuilder, RetainedSnapshot, TEST_READ, UnreadableOplog,
 };
 use golem_worker_executor::services::promise::PromiseService;
@@ -1934,6 +1934,26 @@ impl TestWorkerExecutor {
         match entry {
             OplogEntry::Snapshot { .. } => {}
             OplogEntry::PendingUpdate {
+                description:
+                    golem_common::model::oplog::UpdateDescription::SnapshotBased {
+                        payload: OplogPayload::External { payload_id, .. },
+                        ..
+                    },
+                ..
+            } => {
+                // A pending update downloads the description's payload directly. Only a
+                // subsequent recovery resolves this entry through retained_snapshot.
+                self.additional_test_deps
+                    .snapshot_download_failures
+                    .lock()
+                    .unwrap()
+                    .insert(
+                        (*agent_id, snapshot_index),
+                        (payload_id, SnapshotDownloadFailure::Empty),
+                    );
+                return Ok(());
+            }
+            OplogEntry::PendingUpdate {
                 description: golem_common::model::oplog::UpdateDescription::SnapshotBased { .. },
                 ..
             } => {}
@@ -1978,6 +1998,11 @@ impl TestWorkerExecutor {
                 },
             );
         (entered_rx, release_tx)
+    }
+
+    /// Holds the append owner's answer to the next open-call check during stopped settlement.
+    pub fn gate_next_call_check(&self, agent_id: &AgentId) -> IndexedExecutionGateHandle {
+        IndexedExecutionGate::install(&self.additional_test_deps.call_check_gates, *agent_id)
     }
 
     /// Pauses one `Oplog::read` or `read_exact` starting at the given index before accessing storage.
@@ -7948,6 +7973,20 @@ impl Oplog for TestOplog {
         committed
     }
 
+    async fn track_calls(&self, request: CallTracking) -> (OplogIndex, bool) {
+        let check = matches!(request, CallTracking::Check(..));
+        let result = self.oplog.track_calls(request).await;
+        if check {
+            IndexedExecutionGate::enter_and_wait(
+                &self.additional_test_deps.call_check_gates,
+                &self.owned_agent_id.agent_id,
+                result.0,
+            )
+            .await;
+        }
+        result
+    }
+
     async fn current_oplog_index(&self) -> OplogIndex {
         self.oplog.current_oplog_index().await
     }
@@ -8172,6 +8211,9 @@ impl Oplog for TestOplog {
                 }
                 Some((_, SnapshotDownloadFailure::Missing)) => {
                     return Err(RawOplogPayloadDownloadError::Missing(payload_id));
+                }
+                Some((_, SnapshotDownloadFailure::Empty)) => {
+                    return Ok(golem_common::serialization::serialize(&Vec::<u8>::new()).unwrap());
                 }
                 None => {}
             }
@@ -8648,6 +8690,8 @@ enum SnapshotDownloadFailure {
     Once,
     /// The payload is missing from the store.
     Missing,
+    /// The guest receives an empty snapshot.
+    Empty,
 }
 
 struct OplogReadGate {
@@ -8722,6 +8766,7 @@ pub struct AdditionalTestDeps {
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     omitted_snapshots: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
+    call_check_gates: IndexedExecutionGates,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_service_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
@@ -8825,6 +8870,7 @@ impl AdditionalTestDeps {
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
             omitted_snapshots: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            call_check_gates: Arc::default(),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
             oplog_service_read_gates: Arc::default(),
