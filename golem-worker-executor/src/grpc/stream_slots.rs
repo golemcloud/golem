@@ -21,6 +21,7 @@ use super::{
 };
 use crate::worker;
 use golem_api_grpc::proto::golem::workerexecutor::v1 as proto;
+use golem_common::model::InvocationId;
 use golem_common::model::durable_stream::{StreamOffset, StreamSessionExpiryPolicy};
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -266,6 +267,7 @@ impl TryFrom<proto::ExportStreamControl> for worker::ExportStreamControlRequest 
     fn try_from(request: proto::ExportStreamControl) -> Result<Self, Self::Error> {
         Ok(Self {
             requester: super::extract_caller(&request.caller)?,
+            decided_invocation: request.invocation_key.map(|key| InvocationId(key.into())),
             session: request.session,
             route_scope: request.route_scope,
             slot: request.slot,

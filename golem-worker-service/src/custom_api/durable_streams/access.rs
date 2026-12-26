@@ -17,18 +17,20 @@ use crate::denials::StreamReadDenials;
 use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess;
 use golem_common::model::authority::{
-    AgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind, InvocationOwner,
-    InvocationTarget, Operation, Resource, StreamTarget, Target,
+    AgentTarget, AgentVerb, AuthorizationRequest, CatalogOperation, DesignatedKind,
+    InvocationOwner, InvocationTarget, InvocationVerb, Operation, OperationPart,
+    OperationShapeError, Resource, StreamTarget, Target,
 };
 use golem_common::model::durable_stream::StreamId;
 use golem_common::model::{AgentFingerprint, AgentId, InvocationId};
-use golem_service_base::custom_api::CallAgentBehaviour;
+use golem_service_base::custom_api::{CallAgentBehaviour, DurableStreamSlotDirection};
 use golem_service_base::model::auth::denial::{DenialRenderer, UnknownId};
 use http::{HeaderValue, StatusCode};
 
 impl DurableStreamsHandler {
     /// Decides whether the route caller may start the route's method on the agent that the route
-    /// selects. An allow binds `start` to the agent fingerprint that the decision used, so the
+    /// selects, and may also cancel the started invocation when the request sets an expiry
+    /// policy. An allow binds `start` to the agent fingerprint that the decision used, so the
     /// executor refuses the start when the agent changed after the decision. A decision on a
     /// missing agent names no fingerprint, so only a grant that covers every incarnation of the
     /// agent allows it, and the start then accepts whichever incarnation exists. Returns the
@@ -39,19 +41,30 @@ impl DurableStreamsHandler {
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
         agent_id: &AgentId,
+        sets_expiry: bool,
         start: &mut InvocationStart,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
         let fingerprint = self
             .worker_service
             .current_agent_fingerprint(agent_id, route.route.environment_id)
             .await?;
-        let agent = agent_target(route, behaviour, agent_id, fingerprint);
+        let agent = Target::Agent(agent_target(route, behaviour, agent_id, fingerprint));
+        let method = Resource::Method(behaviour.method_name.clone());
+        let operation = if sets_expiry {
+            Operation::new(
+                CatalogOperation::CreateExpiringSession,
+                vec![
+                    OperationPart::new(AgentVerb::Invoke, method, agent.clone()),
+                    OperationPart::new(InvocationVerb::Cancel, Resource::None, agent),
+                ],
+            )
+        } else {
+            Operation::single(CatalogOperation::InvokeAgent, method, agent)
+        };
         let denied = self
             .decide(
                 request,
-                CatalogOperation::InvokeAgent,
-                Resource::Method(behaviour.method_name.clone()),
-                Target::Agent(agent),
+                operation,
                 vec![UnknownId::new(DesignatedKind::Agent, agent_id)],
             )
             .await?;
@@ -73,40 +86,22 @@ impl DurableStreamsHandler {
         resolved: &ReadStreamSlotSuccess,
         stream: bool,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
-        let invocation_id = InvocationId(
-            resolved
-                .invocation_key
-                .ok_or_else(|| anyhow::anyhow!("stream session has no invocation identity"))?
-                .into(),
-        );
-        let fingerprint = resolved
-            .agent_fingerprint
-            .ok_or_else(|| anyhow::anyhow!("stream session has no agent fingerprint"))?;
-        let invocation = InvocationTarget {
-            invocation_id,
-            owner: InvocationOwner::Agent(agent_target(
-                route,
-                behaviour,
-                agent_id,
-                Some(AgentFingerprint(fingerprint.into())),
-            )),
-        };
-        let mut designated = vec![
-            UnknownId::new(DesignatedKind::Agent, agent_id),
-            UnknownId::new(DesignatedKind::Invocation, invocation_id.0),
-        ];
+        let invocation = invocation_target(route, behaviour, agent_id, resolved)?;
+        let mut designated = invocation_designated(agent_id, &invocation);
         match resolved.stream_id.filter(|_| stream) {
             Some(stream_id) => {
                 let stream_id = StreamId(stream_id.into());
                 designated.push(UnknownId::new(DesignatedKind::Stream, stream_id.0));
                 self.decide(
                     request,
-                    CatalogOperation::ReadStream,
-                    Resource::None,
-                    Target::Stream(StreamTarget {
-                        stream_id,
-                        owner: invocation,
-                    }),
+                    Operation::single(
+                        CatalogOperation::ReadStream,
+                        Resource::None,
+                        Target::Stream(StreamTarget {
+                            stream_id,
+                            owner: invocation,
+                        }),
+                    ),
                     designated,
                 )
                 .await
@@ -114,9 +109,11 @@ impl DurableStreamsHandler {
             None => {
                 self.decide(
                     request,
-                    CatalogOperation::ReadInvocation,
-                    Resource::None,
-                    Target::Invocation(invocation),
+                    Operation::single(
+                        CatalogOperation::ReadInvocation,
+                        Resource::None,
+                        Target::Invocation(invocation),
+                    ),
                     designated,
                 )
                 .await
@@ -124,18 +121,41 @@ impl DurableStreamsHandler {
         }
     }
 
+    /// Decides whether the route caller may delete a slot of the session that `resolved`
+    /// describes. Deleting an input slot ends the invocation's input, so it needs `send`.
+    /// Deleting an output slot needs `cancel`. Returns the answer of a denial.
+    pub(super) async fn decide_slot_delete(
+        &self,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
+        agent_id: &AgentId,
+        resolved: &ReadStreamSlotSuccess,
+        direction: DurableStreamSlotDirection,
+    ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
+        let invocation = invocation_target(route, behaviour, agent_id, resolved)?;
+        let designated = invocation_designated(agent_id, &invocation);
+        let operation = match direction {
+            DurableStreamSlotDirection::Input => CatalogOperation::SendInvocationInput,
+            DurableStreamSlotDirection::Output => CatalogOperation::CancelInvocation,
+        };
+        self.decide(
+            request,
+            Operation::single(operation, Resource::None, Target::Invocation(invocation)),
+            designated,
+        )
+        .await
+    }
+
     async fn decide(
         &self,
         request: &RichRequest,
-        operation: CatalogOperation,
-        resource: Resource,
-        target: Target,
+        operation: Result<Operation, OperationShapeError>,
         designated: Vec<UnknownId>,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
         let decision = AuthorizationRequest::new(
             caller_from_request(request)?,
-            Operation::single(operation, resource, target)
-                .map_err(|error| anyhow::anyhow!("invalid route operation: {error:?}"))?,
+            operation.map_err(|error| anyhow::anyhow!("invalid route operation: {error:?}"))?,
         );
         Ok(match self.route_authority.decide(&decision).await {
             Ok(_) => None,
@@ -152,6 +172,40 @@ impl DurableStreamsHandler {
             }
         })
     }
+}
+
+/// The invocation of the session that `resolved` describes.
+fn invocation_target(
+    route: &ResolvedRouteEntry,
+    behaviour: &CallAgentBehaviour,
+    agent_id: &AgentId,
+    resolved: &ReadStreamSlotSuccess,
+) -> Result<InvocationTarget, RequestHandlerError> {
+    let invocation_id = InvocationId(
+        resolved
+            .invocation_key
+            .ok_or_else(|| anyhow::anyhow!("stream session has no invocation identity"))?
+            .into(),
+    );
+    let fingerprint = resolved
+        .agent_fingerprint
+        .ok_or_else(|| anyhow::anyhow!("stream session has no agent fingerprint"))?;
+    Ok(InvocationTarget {
+        invocation_id,
+        owner: InvocationOwner::Agent(agent_target(
+            route,
+            behaviour,
+            agent_id,
+            Some(AgentFingerprint(fingerprint.into())),
+        )),
+    })
+}
+
+fn invocation_designated(agent_id: &AgentId, invocation: &InvocationTarget) -> Vec<UnknownId> {
+    vec![
+        UnknownId::new(DesignatedKind::Agent, agent_id),
+        UnknownId::new(DesignatedKind::Invocation, invocation.invocation_id.0),
+    ]
 }
 
 fn agent_target(

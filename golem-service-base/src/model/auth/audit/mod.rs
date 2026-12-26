@@ -303,6 +303,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | SendInvocationInput | SendToolInput | SendHostedExecInput | ListInvocations
         | ReadTask | CancelTask | SendTaskInput | ReadStream | AppendStream | SendToPromise
         | SendToWebhook | ReadArtifact | ReadToolFiles | ReadAgentOutput => false,
+        CreateExpiringSession => false,
         // Host calls.
         FilesystemRead
         | FilesystemWrite

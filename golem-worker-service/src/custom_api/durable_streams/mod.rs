@@ -275,7 +275,8 @@ impl DurableStreamsHandler {
             }
             (&Method::POST, _, _) => unreachable!("POST resource policy checked before dispatch"),
             (&Method::DELETE, Some(session), slot) => {
-                self.delete(request, route, &agent_id, session, slot).await
+                self.delete(request, route, behaviour, &agent_id, session, slot)
+                    .await
             }
             (&Method::PUT, Some(session), None) if generated_session => {
                 self.create_generated(request, route, behaviour, &target, &session, expiry_policy)
@@ -399,7 +400,20 @@ pub(super) fn error_response(
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
         )) if details.starts_with("IdempotencyConflict:") => {
-            return Ok(idempotency_key_conflict());
+            return Ok(idempotency_key_problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "idempotency-key-conflict",
+            ));
+        }
+        // Only a creating request gets this answer, so no other request learns that the session
+        // existed.
+        RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
+            WorkerExecutorError::InvalidRequest { details },
+        )) if details.starts_with("IdempotencyKeyExpired:") => {
+            return Ok(idempotency_key_problem(
+                StatusCode::CONFLICT,
+                "idempotency-key-expired",
+            ));
         }
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
@@ -627,15 +641,14 @@ pub(crate) fn response(status: StatusCode) -> RouteExecutionResult {
     }
 }
 
-/// A creating request that repeats a session ID with a different request.
-fn idempotency_key_conflict() -> RouteExecutionResult {
-    let status = StatusCode::UNPROCESSABLE_ENTITY;
+/// A creating request whose session ID cannot start its invocation.
+fn idempotency_key_problem(status: StatusCode, error: &str) -> RouteExecutionResult {
     body_response(
         status,
         serde_json::json!({
             "type": "about:blank",
             "status": status.as_u16(),
-            "error": "idempotency-key-conflict",
+            "error": error,
         })
         .to_string()
         .into_bytes(),
@@ -741,7 +754,8 @@ mod tests {
             let created = handler
                 .create(&mut request, &route, &call, &target, "session", None)
                 .await
-                .unwrap();
+                .unwrap()
+                .unwrap_or_else(|denied| panic!("the start was denied: {}", denied.status));
             assert_eq!(created.replayed, replayed);
             let receipt = request.accepted_invocation.unwrap();
             assert_eq!(receipt.id, expected);
@@ -1389,26 +1403,47 @@ mod tests {
     }
 
     #[test]
-    async fn invocation_identity_conflict_is_unprocessable_but_other_stream_errors_are_unchanged() {
-        for (details, expected) in [
+    async fn session_id_errors_have_a_problem_body_but_other_stream_errors_are_unchanged() {
+        for (details, expected, problem) in [
             (
                 "IdempotencyConflict: invocation identity was already accepted with a different request",
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Some((422, "idempotency-key-conflict")),
             ),
             (
                 "IdempotencyConflict: runtime card changed",
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Some((422, "idempotency-key-conflict")),
             ),
-            ("NotFound: session is unavailable", StatusCode::NOT_FOUND),
-            ("StaleEpoch: stale attachment", StatusCode::BAD_REQUEST),
+            (
+                "IdempotencyKeyExpired: the session has expired",
+                StatusCode::CONFLICT,
+                Some((409, "idempotency-key-expired")),
+            ),
+            (
+                "NotFound: session is unavailable",
+                StatusCode::NOT_FOUND,
+                None,
+            ),
+            (
+                "StaleEpoch: stale attachment",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
             (
                 "InvalidAttachmentState: active attachment",
                 StatusCode::BAD_REQUEST,
+                None,
             ),
-            ("InputConflict: input changed", StatusCode::BAD_REQUEST),
+            (
+                "InputConflict: input changed",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
             (
                 "invalid IdempotencyConflict: other validation",
                 StatusCode::BAD_REQUEST,
+                None,
             ),
         ] {
             let error = RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
@@ -1417,10 +1452,8 @@ mod tests {
             let response = error_response(error).unwrap();
             assert_eq!(response.status, expected, "{details}");
             assert!(!response.headers.contains_key(http::header::RETRY_AFTER));
-            match response.body {
-                ResponseBody::PoemBody { body, content_type }
-                    if expected == StatusCode::UNPROCESSABLE_ENTITY =>
-                {
+            match (response.body, problem) {
+                (ResponseBody::PoemBody { body, content_type }, Some((status, error))) => {
                     assert_eq!(content_type, Some("application/problem+json"));
                     let body: serde_json::Value =
                         serde_json::from_slice(&body.into_vec().await.unwrap()).unwrap();
@@ -1428,13 +1461,13 @@ mod tests {
                         body,
                         serde_json::json!({
                             "type": "about:blank",
-                            "status": 422,
-                            "error": "idempotency-key-conflict",
+                            "status": status,
+                            "error": error,
                         }),
                         "{details}"
                     );
                 }
-                ResponseBody::NoBody if expected != StatusCode::UNPROCESSABLE_ENTITY => {}
+                (ResponseBody::NoBody, None) => {}
                 _ => panic!("unexpected body for {details}"),
             }
         }
