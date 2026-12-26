@@ -1,3 +1,15 @@
+# Invocation task ownership
+
+Go agent types remain serial until the async runtime preserves the component task
+that owns each goroutine. Serial admission does not serialize goroutines within
+one invocation. Use `sync.Mutex` to protect shared state across RPC waits.
+
+A handler's goroutine can park on an in-guest channel after the result without
+keeping the agent busy. A later invocation can wake it without a deadlock panic,
+but its subsequent host calls run on the waking invocation's component task. They
+can borrow that invocation's caller and authority. Join handler goroutines before
+returning. Passing `ctx` shares cancellation; it does not change host attribution.
+
 # Results and tool outputs
 
 `tool.Invocation.Detach` permanently stops local result delivery. A later `Wait` returns

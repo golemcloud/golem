@@ -4,21 +4,19 @@
 pub async fn initialize(
   agent_type : String,
   input : @types.SchemaValueTree,
-  _background_group : @async-core.TaskGroup[Unit],
+  background_group : @async-core.TaskGroup[Unit],
 ) -> Result[Unit, @types.AgentError] {
-  let context = @agents.InvocationContext::current()
+  let context = @agents.InvocationContext::current(background_group~)
   defer context.end()
   if @agents.get_agent_instance() is Some(_) {
     @agents.panic_with_message(
       "initialize", "Agent instance is already initialized",
     )
   } else {
-    (
-      @agents.construct_and_set_instance(agent_type, input, context) catch {
-        @caller.Cancelled => Err(@types.AgentError::Cancelled)
-        error => raise error
-      }
-    ).map_err(@model.sanitize_agent_error)
+    (@agents.construct_and_set_instance(agent_type, input, context) catch {
+      @caller.Cancelled => Err(@types.AgentError::Cancelled)
+      error => raise error
+    }).map_err(@model.sanitize_agent_error)
   }
 }
 
@@ -27,9 +25,9 @@ pub async fn initialize(
 pub async fn invoke(
   method_name : String,
   input : @types.SchemaValueTree,
-  _background_group : @async-core.TaskGroup[Unit],
+  background_group : @async-core.TaskGroup[Unit],
 ) -> Result[@types.SchemaValueTree?, @types.AgentError] {
-  let context = @agents.InvocationContext::current()
+  let context = @agents.InvocationContext::current(background_group~)
   defer context.end()
   let result = match @agents.get_agent_instance() {
     None =>

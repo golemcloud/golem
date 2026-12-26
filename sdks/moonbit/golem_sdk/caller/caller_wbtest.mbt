@@ -112,6 +112,7 @@ test "a context read during its call keeps that caller after the call ends" {
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
+    background_group: None,
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -137,6 +138,7 @@ test "a context first read after its call ended refuses" {
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
+    background_group: None,
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -157,6 +159,7 @@ test "a call that returned a stream reads the caller at its end, for the produce
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
+    background_group: None,
     read: () => {
       reads.val += 1
       Caller::anonymous()

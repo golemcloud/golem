@@ -161,6 +161,7 @@ pub(all) struct AgentInfo {
   name : String
   description : String
   mode : AgentMode
+  serial : Bool
   snapshotting : AgentSnapshotting
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
@@ -309,6 +310,29 @@ fn extract_agent_mode(attrs : @list.List[@attribute.Attribute]) -> AgentMode {
     }
   })
   result
+}
+
+///|
+/// Extracts the serial admission flag from `#derive.agent` attributes.
+fn extract_agent_serial(
+  attrs : @list.List[@attribute.Attribute],
+) -> Bool raise AgentParseError {
+  let mut serial = false
+  for attr in attrs {
+    if attr.parsed
+      is Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) {
+      for prop in props {
+        match prop {
+          Expr(Ident({ name: "serial", qual: None, })) => serial = true
+          Labeled("serial", Bool(value)) => serial = value
+          Labeled("serial", _) =>
+            raise AgentParseError("The serial option must be a Bool")
+          _ => ()
+        }
+      }
+    }
+  }
+  serial
 }
 
 ///|
@@ -1495,6 +1519,7 @@ pub fn parse_agents(
 ) -> Array[AgentInfo] raise AgentParseError {
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
+  let agent_serial : Map[String, Bool] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
   let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
@@ -1556,6 +1581,7 @@ pub fn parse_agents(
           let snapshotting = extract_agent_snapshotting(type_decl.attrs)
           agent_names[name] = desc
           agent_modes[name] = mode
+          agent_serial[name] = extract_agent_serial(type_decl.attrs)
           agent_snapshotting[name] = snapshotting
           if router {
             if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
@@ -1902,6 +1928,7 @@ pub fn parse_agents(
           name,
           description,
           mode: agent_modes.get(name).unwrap_or(Durable),
+          serial: agent_serial.get(name).unwrap_or(false),
           snapshotting,
           constructor_params: params,
           constructor_description: ctor_desc,

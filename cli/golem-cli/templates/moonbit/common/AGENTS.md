@@ -90,10 +90,11 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Agent types admit concurrent invocations by default. Use `#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission. Protect shared state across awaits with `@agents.Mutex`: call `acquire()` and release it with `defer mutex.release()`
+- Start invocation-owned background work with `ctx.spawn(async fn() { ... })`. It shares `ctx.signal()` and retains the caller after the result. After settlement the task uses the agent's own authority without borrowing another invocation's scope card
 - Agents can **spawn other agents** and communicate with them via **RPC** (see Agent-to-Agent Communication)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
-- **Async handles cannot outlive invocations** — every WASI `pollable` or `future-*` resource (e.g. those returned by `@http.handle`) must be subscribed to / `get()`-ed within the same invocation; do not store unresolved pollables or futures in agent state to consume them from a later invocation
+- Keep host futures and streams on the task that started them, including invocation-owned background tasks. Do not store unresolved host handles in agent state for another invocation to consume
 
 ## Durability & Automatic Retries
 

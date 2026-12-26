@@ -6,6 +6,23 @@ Build durable, fault-tolerant agents on the [Golem](https://golem.cloud) platfor
 
 This SDK lets you write Golem agents in MoonBit with minimal boilerplate. Agents are compiled to WebAssembly components and run on Golem, which provides automatic durable execution, persistent state, and agent-to-agent communication.
 
+## Tasks and invocation admission
+
+`#derive.agent` admits concurrent invocations by default. Use
+`#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission.
+Serial admission does not serialize tasks within an invocation.
+An await lets other tasks access the same state. Use `@agents.Mutex`
+to protect a critical section: call `mutex.acquire()` and put
+`defer mutex.release()` before code that may suspend. The lock stays held
+across awaits.
+
+A method's `@agents.InvocationContext` can start background work with
+`ctx.spawn(async fn() { ... })`. The task belongs to that invocation and may
+continue after its result, retaining its caller and sharing `ctx.signal()`.
+After the invocation settles, the task uses the agent's own authority without
+borrowing another invocation's scope card.
+Join work that must finish before the result in a local task group instead.
+
 ## WebAssembly backends
 
 The SDK supports `wasm` and the opt-in `wasm-gc` backend in the same package.

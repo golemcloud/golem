@@ -121,6 +121,11 @@ pub(all) struct ConstructedAgent {
 }
 
 ///|
+/// A FIFO mutex for shared agent state. Acquiring it keeps it held across
+/// awaits; release it in a `defer` at the end of the critical section.
+pub using @async-core {type Mutex}
+
+///|
 pub using @caller {
   type Caller,
   type Cancelled,

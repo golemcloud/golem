@@ -14,3 +14,7 @@ var Agent = golem.DefineAgent[Id](golem.Spec{
 })
 
 var Emit = Agent.Method[EmitIn, golem.Unit]("emit", golem.Description("Log one record per level"))
+
+var Park = Agent.Method[Id, string]("park")
+var Wake = Agent.Method[golem.Unit, string]("wake")
+var Who = Agent.Method[golem.Unit, string]("who")

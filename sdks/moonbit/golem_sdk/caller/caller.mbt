@@ -480,16 +480,20 @@ struct InvocationContext {
   mut ended : Bool
   read : () -> Caller
   cancel_signal : CancelSignal
+  background_group : @async_core.TaskGroup[Unit]?
 }
 
 ///|
 /// The context of the running invocation, read from the host on first use.
-pub fn InvocationContext::current() -> InvocationContext {
+pub fn InvocationContext::current(
+  background_group? : @async_core.TaskGroup[Unit],
+) -> InvocationContext {
   {
     cached: None,
     ended: false,
     read: () => Caller::from_wit(@invocationContext.caller()),
     cancel_signal: { requested: false, },
+    background_group,
   }
 }
 
@@ -501,7 +505,27 @@ pub fn InvocationContext::from_caller(caller : Caller) -> InvocationContext {
     ended: false,
     read: () => caller,
     cancel_signal: { requested: false, },
+    background_group: None,
   }
+}
+
+///|
+/// Start background work on this invocation's component task. The work may
+/// continue after the result, with the original caller and shared signal.
+/// After settlement it uses the agent's own authority, without a scope card
+/// from another invocation.
+pub fn InvocationContext::spawn(
+  self : InvocationContext,
+  f : async () -> Unit,
+) -> Unit {
+  guard !self.ended else {
+    abort("cannot spawn work after the invocation result")
+  }
+  guard self.background_group is Some(group) else {
+    abort("this InvocationContext has no invocation task group")
+  }
+  ignore(self.caller())
+  group.spawn_bg(f)
 }
 
 ///|

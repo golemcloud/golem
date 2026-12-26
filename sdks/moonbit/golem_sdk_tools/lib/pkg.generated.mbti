@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk_tools/lib"
 
 import {
@@ -207,6 +207,7 @@ pub(all) struct AgentInfo {
   name : String
   description : String
   mode : AgentMode
+  serial : Bool
   snapshotting : AgentSnapshotting
   constructor_params : Array[(String, ParamType)]
   constructor_description : String

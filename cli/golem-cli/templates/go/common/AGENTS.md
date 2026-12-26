@@ -97,7 +97,8 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Agent types remain serial until the Go async runtime preserves goroutine task ownership. Serial admission does not serialize goroutines within an invocation. Protect shared state with `sync.Mutex`, including critical sections that await an RPC
+- Join handler goroutines before returning. A goroutine parked on an in-guest channel can resume on a later invocation's component task, borrowing its caller and authority. Pass `ctx` to goroutines that need the invocation's cancellation signal
 - Agents can **spawn other agents** and communicate with them via **RPC** (see the `golem-call-another-agent-go` skill)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
 - **Async handles cannot outlive invocations** — every async host resource (e.g. an outgoing-HTTP response or an RPC `*golem.Invocation` handle) must be used within the same invocation; do not store an unresolved response or a handle in agent state. To reach a triggered or scheduled invocation from a later invocation, store its `ID()` and rebuild the handle with the method descriptor's `Invocation(id)`
