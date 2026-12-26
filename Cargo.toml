@@ -348,7 +348,7 @@ walkdir = "2.5.0"
 wasip2 = "1.0.2"
 wasm-encoder = "0.251.0"
 wasm-metadata = { version = "0.251.0", features = ["oci"] }
-wasm-rquickjs = { version = "0.5.8", features = ["optimize", "use-golem-wasmtime"] }
+wasm-rquickjs = { git = "https://github.com/golemcloud/wasm-rquickjs", rev = "687a47a78c5d46f36d49b22b1064ccbf4630f97a", features = ["optimize", "use-golem-wasmtime"] }
 wasmparser = "0.251.0"
 wasmprinter = "0.251.0"
 wasmtime = { version = "=50.0.1", features = ["component-model", "component-model-async", "component-model-bytes", "anyhow"] }

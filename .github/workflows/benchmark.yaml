@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  WASM_RQUICKJS_VERSION: "0.5.8"
+  WASM_RQUICKJS_VERSION: "687a47a78c5d46f36d49b22b1064ccbf4630f97a"
   WASI_SDK_VERSION: "25"
   WASI_SDK_PATH: /opt/wasi-sdk
 
