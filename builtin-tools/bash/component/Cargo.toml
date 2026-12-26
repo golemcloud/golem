@@ -25,6 +25,7 @@ wit-bindgen.workspace = true
 wasi-logger = "0.1"
 
 [dev-dependencies]
+bash-shell = { path = "../shell", features = ["test-support"] }
 tokio = { version = "1", features = ["rt"] }
 
 [lints]

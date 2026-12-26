@@ -107,7 +107,7 @@ The session stops with status 255 if its current directory is refused or input c
 
 ## Interrupt commands and recover results
 
-Ctrl+C during a command **stops the command** when the bound function supports cancellation. The built-in Bash function supports it. The CLI cancels the call's input stream; Bash sends INT to the script and its child processes, then KILL one second later if needed. The output written before the stop has already appeared. The call returns the final working directory and exit status 130. The next command can run immediately.
+Ctrl+C during a command **stops the command** when the bound function's `run` has an optional input stream. The CLI cancels that stream, and the function stops the command. The output written before the stop has already appeared. The call returns the final working directory and exit status 130. The next command can run immediately.
 
 A command still queued behind another invocation is cancelled before it starts. If the command finished before cancellation took effect, the CLI displays its completed result instead.
 
@@ -119,11 +119,11 @@ A command still queued behind another invocation is cancelled before it starts. 
 
 If no result arrives within five seconds, or you press Ctrl+C again, the CLI **stops waiting**. It prints a `golem invocation get` command with the full invocation ID to retrieve the result later. The interactive session returns to the prompt with status 130; `-c` and piped sessions exit with 130. Stopping the wait does not confirm that the command stopped.
 
-With a function whose `run` has no optional input stream, Ctrl+C only stops waiting and requests cancellation of a queued call. A command that has started continues until it finishes or reaches its time limit. The next command waits behind it, and the CLI prints the lookup command for its result.
+With a function whose `run` has no optional input stream, including the built-in Bash function, Ctrl+C only stops waiting and requests cancellation of a queued call. A command that has started continues until it finishes or reaches its time limit. The next command waits behind it, and the CLI prints the lookup command for its result.
 
 ### Recover after a disconnect
 
-For functions that support cancellation, commands use a live invocation session. Opening the session has a ten-second limit. If an established connection drops, the client attempts to reconnect and retrieve the result; Ctrl+C can interrupt the wait. Functions without this support use a scalar call, which reports a connection failure without reconnecting.
+Each command uses a live invocation session, whether or not Ctrl+C can stop it. Opening the session has a ten-second limit. If an established connection drops, the client attempts to reconnect and retrieve the result; Ctrl+C can interrupt the wait.
 
 If the call fails before a result arrives, the command might already have run. Use the printed lookup command before retrying a command with side effects. The session exits with 255 because it no longer knows the working directory. If the actor itself has failed, recover or recreate it before running more commands.
 

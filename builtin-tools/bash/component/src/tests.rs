@@ -27,7 +27,7 @@ fn reflected_bash_commands_describe_their_purpose_and_constraints() {
         "do not persist between calls",
         "between 1 and 3600 seconds",
         "exit code 124",
-        "exit code 130",
+        "empty input",
         "as the script writes it",
     ] {
         assert!(run.doc.description.contains(constraint), "{constraint}");
@@ -53,7 +53,7 @@ struct Collected {
 
 async fn collect(cwd: &str, script: &str, timeout: u32) -> Result<Collected, BashError> {
     let mut output = bash_shell::session::LineResult::default();
-    let result = run_script(cwd, script, timeout, None, &mut output).await?;
+    let result = run_script(cwd, script, timeout, &mut output).await?;
     Ok(Collected {
         exit_code: result.exit_code,
         cwd: result.cwd,
@@ -194,7 +194,7 @@ fn a_stdin_failure_behind_a_full_input_hangs_it_up() {
     // A hang-up drops what the shell has not read; a clean end would keep it.
     assert_eq!(input.clone().read(&mut [0; 16]).unwrap(), 0);
 
-    // With one more chunk in front of the failure, the pump holds that chunk and reads no further
+    // With one more chunk in front of the failure, the pump queues that chunk and reads no further
     // until the shell makes room: the failure stays unseen, and the queued bytes stay readable.
     let stdin = futures::stream::iter([
         Ok(vec![b'x'; 64 << 10]),
@@ -214,4 +214,52 @@ fn a_stdin_failure_behind_a_full_input_hangs_it_up() {
     // lines behind the first chunk are dropped.
     assert!(pumped.poll_unpin(&mut cx).is_ready());
     assert_eq!(input.clone().read(&mut [0; 16]).unwrap(), 0);
+}
+
+/// A session's `stdin` whose first chunk fills the input, so the pump has read a second chunk that
+/// waits for room when the test goes on.
+fn stdin_that_waits_for_room(
+    second: &[u8],
+) -> (
+    futures::channel::mpsc::UnboundedSender<Result<Vec<u8>, &'static str>>,
+    SessionInput,
+    impl std::future::Future<Output = ()> + Unpin,
+) {
+    use futures::FutureExt as _;
+    let (stdin, items) = futures::channel::mpsc::unbounded();
+    stdin.unbounded_send(Ok(vec![b'x'; 64 << 10])).unwrap();
+    stdin.unbounded_send(Ok(second.to_vec())).unwrap();
+    let input = SessionInput::default();
+    let mut pumped = Box::pin(pump(items, input.clone()));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pumped.poll_unpin(&mut cx).is_pending());
+    (stdin, input, pumped)
+}
+
+#[test]
+fn an_end_of_input_comes_after_the_stdin_that_waits_for_room() {
+    use std::io::Read as _;
+    let (_stdin, input, _pumped) = stdin_that_waits_for_room(b"tail\n");
+    input.control(bash_shell::session::ControlItem::EndOfInput);
+    let mut read = vec![0; 128 << 10];
+    let count = input.clone().read(&mut read).unwrap();
+    assert_eq!(count, (64 << 10) + 5);
+    assert_eq!(&read[count - 5..count], b"tail\n");
+    assert_eq!(input.clone().read(&mut read).unwrap(), 0);
+}
+
+#[test]
+fn a_cancel_drops_the_stdin_that_waits_for_room_and_keeps_what_follows() {
+    use futures::FutureExt as _;
+    use std::io::Read as _;
+    let (stdin, input, mut pumped) = stdin_that_waits_for_room(b"typed ahead\n");
+    // The cancel comes while a line runs that reads none of the stdin.
+    input.start_line();
+    input.control(bash_shell::session::ControlItem::Cancel);
+    stdin.unbounded_send(Ok(b"after\n".to_vec())).unwrap();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pumped.poll_unpin(&mut cx).is_pending());
+    let mut read = [0; 64];
+    let count = input.clone().read(&mut read).unwrap();
+    assert_eq!(&read[..count], b"after\n");
 }
