@@ -245,7 +245,6 @@ impl ReplayState {
             transaction_markers,
             claim_delta,
             invocation_boundaries,
-            http_frames,
         } = metadata;
         crate::metrics::workers::record_replay_metadata_scan(
             if metadata_floor == OplogIndex::INITIAL {
@@ -287,7 +286,6 @@ impl ReplayState {
             stream_observations: std::sync::Mutex::new(stream_observations),
             overlap,
             invocation_boundaries: std::sync::Mutex::new(invocation_boundaries),
-            http_frames: Arc::new(std::sync::Mutex::new(http_frames)),
             position: PublishedPosition {
                 last_replayed_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
                 last_replayed_non_hint_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
@@ -375,7 +373,6 @@ impl ReplayState {
         let mut transaction_markers = TransactionMarkers::new();
         let mut claim_delta = facts::ClaimDelta::default();
         let mut invocation_boundaries = InvocationBoundaries::new();
-        let mut http_frames = super::super::HttpFrameIndex::default();
         let through = open_calls.map_or(to, |(_, horizon)| to.max(horizon));
         let mut source = source::ForwardSource::new(oplog.as_ref(), agent_id, first, through);
         while let Some(mut entries) = source.next_batch().await? {
@@ -435,7 +432,7 @@ impl ReplayState {
                 } = &entry
                     && *parent_start_index < marker_idx
                 {
-                    http_frames.insert(*parent_start_index, marker_idx, history.frame(marker_idx)?);
+                    history.index_http_frame(*parent_start_index, marker_idx)?;
                 }
                 if let OplogEntry::ToolAttachmentRead {
                     observation,
@@ -929,7 +926,6 @@ impl ReplayState {
             transaction_markers,
             claim_delta,
             invocation_boundaries,
-            http_frames,
         })
     }
 
@@ -1136,7 +1132,6 @@ impl ReplayState {
                         !entries.is_empty()
                     });
                     cursor.invocation_boundaries.lock().unwrap().retain(|index, _| *index <= new_target);
-                    cursor.http_frames.lock().unwrap().truncate(new_target);
                     cursor.tool_attachment_reconstruction.lock().unwrap()
                         .truncate(new_target);
                 }
@@ -1151,7 +1146,6 @@ impl ReplayState {
                         transaction_markers,
                         claim_delta,
                         invocation_boundaries,
-                        http_frames,
                     } = delta;
                     let mut markers = cursor.completion_markers.lock().unwrap();
                     let mut points = cursor.ordering_points.lock().unwrap();
@@ -1224,7 +1218,6 @@ impl ReplayState {
                         }
                     }
                     cursor.invocation_boundaries.lock().unwrap().extend(invocation_boundaries);
-                    cursor.http_frames.lock().unwrap().extend(http_frames);
                     let mut current = cursor.tool_attachment_reconstruction.lock().unwrap();
                     current.starts.extend(attachments.starts);
                     current.accepted.extend(attachments.accepted);

@@ -115,7 +115,9 @@ impl FrameTestOplog {
             OwnerToolOperations::new(),
             self.current_oplog_index().await,
             None,
-            false,
+            // This frame-only fixture has no send Start to claim before automatic
+            // live publication. Keep replay open until the test acquires its frames.
+            true,
             ReplayOverlap::SERIAL,
         )
         .await

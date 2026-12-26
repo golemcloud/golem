@@ -4,30 +4,71 @@ use golem_common::model::oplog::{
     HostRequest, HostStreamKind, OplogEntry, OplogIndex, OplogPayload,
 };
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-/// A physical frame belongs to one send, even across multiple attempts to finish it.
+type Frames = BTreeMap<OplogIndex, FrameRef>;
+
+/// The first consumer takes ownership of its send. Keep only a weak link for
+/// target changes, so the last drain or resend releases the frames immediately.
 #[derive(Debug, Default)]
-pub struct HttpFrameIndex(BTreeMap<(OplogIndex, OplogIndex), FrameRef>);
+pub struct HttpFrameIndex {
+    pending: BTreeMap<OplogIndex, Frames>,
+    active: BTreeMap<OplogIndex, Weak<Mutex<Frames>>>,
+}
 
 impl HttpFrameIndex {
     pub fn insert(&mut self, send: OplogIndex, index: OplogIndex, frame: FrameRef) {
-        self.0.insert((send, index), frame);
+        self.pending.entry(send).or_default().insert(index, frame);
+    }
+
+    pub fn acquire(&mut self, send: OplogIndex) -> Arc<Mutex<Frames>> {
+        if let Some(frames) = self.active.get(&send).and_then(Weak::upgrade) {
+            return frames;
+        }
+        let frames = Arc::new(Mutex::new(self.pending.remove(&send).unwrap_or_default()));
+        self.active.insert(send, Arc::downgrade(&frames));
+        frames
+    }
+
+    pub fn retire(&mut self, through: OplogIndex, pins: &BTreeMap<OplogIndex, usize>) {
+        self.pending
+            .retain(|send, _| *send > through || pins.contains_key(send));
+        self.active.retain(|_, frames| frames.strong_count() != 0);
+    }
+
+    pub fn abandon(&mut self, send: OplogIndex) {
+        self.pending.remove(&send);
     }
 
     pub fn truncate(&mut self, target: OplogIndex) {
-        self.0.retain(|(_, index), _| *index <= target);
+        self.pending.retain(|_, frames| {
+            frames.retain(|index, _| *index <= target);
+            !frames.is_empty()
+        });
+        self.active.retain(|_, frames| {
+            let Some(frames) = frames.upgrade() else {
+                return false;
+            };
+            frames.lock().unwrap().retain(|index, _| *index <= target);
+            true
+        });
     }
 
     pub fn extend(&mut self, additions: Self) {
-        self.0.extend(additions.0);
+        for (send, frames) in additions.pending {
+            if let Some(active) = self.active.get(&send).and_then(Weak::upgrade) {
+                active.lock().unwrap().extend(frames);
+            } else {
+                self.pending.entry(send).or_default().extend(frames);
+            }
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct HttpRequestFrames {
     send: OplogIndex,
-    index: Arc<Mutex<HttpFrameIndex>>,
+    index: Arc<Mutex<Frames>>,
     store: FrameStore,
     oplog: Arc<dyn Oplog>,
 }
@@ -36,7 +77,7 @@ impl ReplayState {
     pub fn http_request_frames(&self, send: OplogIndex) -> HttpRequestFrames {
         HttpRequestFrames {
             send,
-            index: self.cursor.http_frames.clone(),
+            index: self.cursor.history.http_frames(send),
             store: self.cursor.history.frame_store(),
             oplog: self.cursor.oplog.clone(),
         }
@@ -68,14 +109,7 @@ impl HttpRequestFrames {
     }
 
     pub fn indices(&self) -> Vec<OplogIndex> {
-        self.index
-            .lock()
-            .unwrap()
-            .0
-            .range((self.send, self.send.next())..)
-            .take_while(|((send, _), _)| *send == self.send)
-            .map(|((_, index), _)| *index)
-            .collect()
+        self.index.lock().unwrap().keys().copied().collect()
     }
 
     pub async fn append(&self, bytes: Vec<u8>) -> Result<OplogIndex, OplogError> {
@@ -111,7 +145,7 @@ impl HttpRequestFrames {
             }
         };
         let index = self.oplog.add(entry).await?;
-        self.index.lock().unwrap().insert(self.send, index, frame);
+        self.index.lock().unwrap().insert(index, frame);
         Ok(index)
     }
 
@@ -123,8 +157,7 @@ impl HttpRequestFrames {
             .index
             .lock()
             .unwrap()
-            .0
-            .get(&(self.send, index))
+            .get(&index)
             .cloned()
             .ok_or_else(|| {
                 OplogPayloadDownloadError::Backend(anyhow::anyhow!(

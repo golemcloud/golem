@@ -353,6 +353,7 @@ pub enum TerminalKind {
 
 #[derive(Debug, Default)]
 struct Directory {
+    http_frames: super::super::HttpFrameIndex,
     evidence: BTreeMap<OplogIndex, (Option<Charge>, Option<Charge>)>,
     positional: BTreeMap<OplogIndex, Record>,
     records: BTreeMap<OplogIndex, Record>,
@@ -384,6 +385,7 @@ impl Drop for CallPin {
             if let Some(through) = directory.retired
                 && self.start <= through
             {
+                directory.http_frames.abandon(self.start);
                 while let Some((&(_, end), _)) = directory
                     .terminals
                     .range((self.start, self.start)..=(self.start, through))
@@ -482,7 +484,9 @@ impl ReplayHistory {
 
     pub fn retire_calls(&self, through: OplogIndex) {
         let mut directory = self.directory.write().unwrap();
+        let directory = &mut *directory;
         directory.retired = Some(through);
+        directory.http_frames.retire(through, &directory.pins);
         let mut terminals = std::mem::take(&mut directory.terminals);
         terminals.retain(|&(start, end), _| {
             if end > through || directory.pins.contains_key(&start) {
@@ -495,8 +499,24 @@ impl ReplayHistory {
         directory.retire_entity_requests();
     }
 
-    pub fn frame(&self, index: OplogIndex) -> Result<FrameRef, WorkerExecutorError> {
+    fn frame(&self, index: OplogIndex) -> Result<FrameRef, WorkerExecutorError> {
         self.record(index).map(FrameRef)
+    }
+
+    pub fn index_http_frame(
+        &mut self,
+        send: OplogIndex,
+        index: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        let frame = self.frame(index)?;
+        Self::staged_directory(&mut self.directory)
+            .http_frames
+            .insert(send, index, frame);
+        Ok(())
+    }
+
+    pub fn http_frames(&self, send: OplogIndex) -> Arc<Mutex<BTreeMap<OplogIndex, FrameRef>>> {
+        self.directory.write().unwrap().http_frames.acquire(send)
     }
 
     // Skipped identities and wallet events can outlive the source batch without a
@@ -685,6 +705,7 @@ impl ReplayHistory {
         current.positional.extend(suffix.positional);
         current.records.extend(suffix.records);
         current.terminals.extend(suffix.terminals);
+        current.http_frames.extend(suffix.http_frames);
         current.entity_requests.extend(suffix.entity_requests);
         current.evidence.extend(suffix.evidence);
     }
@@ -712,6 +733,7 @@ impl ReplayHistory {
         current.positional.retain(|idx, _| *idx <= target);
         current.records.retain(|idx, _| *idx <= target);
         current.terminals.retain(|(_, idx), _| *idx <= target);
+        current.http_frames.truncate(target);
         current.entity_requests.retain(|idx| *idx <= target);
         current.retired = current.retired.map(|through| through.min(target));
         current.evidence.retain(|idx, _| *idx <= target);
@@ -1007,6 +1029,55 @@ mod tests {
         );
         let replacement = store.store_frame(&frame(64)).await.unwrap();
         assert_eq!(replacement.load().await.unwrap(), frame(64));
+        assert!(replay.is_live_published());
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn the_last_http_resend_releases_its_frames_while_the_worker_stays_live() {
+        use golem_common::model::oplog::payload::types::SerializableP3HttpRequestBodyFrame;
+        use golem_common::model::oplog::{HostRequest, HostRequestP3HttpClientRequestBodyFrame};
+
+        let send = OplogIndex::from_u64(2);
+        let request = HostRequest::from(HostRequestP3HttpClientRequestBodyFrame {
+            frame: SerializableP3HttpRequestBodyFrame::Data {
+                offset: 0,
+                bytes: vec![3, 7, 11],
+            },
+        });
+        let replay = replay_state_over(vec![
+            OplogEntry::grow_memory(1),
+            start_named(HostFunctionName::P3HttpClientSend),
+            OplogEntry::host_stream_frame(
+                send,
+                HostStreamKind::P3HttpRequestBody,
+                OplogPayload::Inline(Box::new(request.clone())),
+            ),
+            end_for(2, 42),
+        ])
+        .await;
+        let store = replay.cursor.history.frame_store();
+        let handle = replay
+            .claim_concurrent_start(
+                &HostFunctionName::P3HttpClientSend,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        let drain = replay.http_request_frames(handle.start_idx());
+        let resend = drain.clone();
+        replay.await_resolution(handle).await.unwrap();
+        replay.await_natural_tail_end(None).await.unwrap();
+        replay
+            .publish_primary_live(&replay_linear_memory())
+            .await
+            .unwrap();
+        drop(drain);
+        assert_eq!(resend.request(send.next()).await.unwrap(), request);
+        assert_eq!(store.directory.available_permits(), RECORDS - 4);
+        drop(resend);
+        assert_eq!(store.directory.available_permits(), RECORDS);
+        assert_eq!(store.resident.available_permits(), RESIDENT);
         assert!(replay.is_live_published());
     }
 
