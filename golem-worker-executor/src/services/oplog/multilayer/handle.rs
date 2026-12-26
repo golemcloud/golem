@@ -787,6 +787,12 @@ impl Oplog for MultiLayerOplog {
         for (level, layer) in self.lower.iter().enumerate() {
             if let Some((start, count)) = read.next_range() {
                 let entries = layer.read_source(start, count).await.map_err(unreadable)?;
+                let entries = unless_retired(
+                    self,
+                    &self.owned_agent_id,
+                    OplogReadSource::Archive(level),
+                    entries,
+                )?;
                 read.add_source(OplogReadSource::Archive(level), entries)
                     .map_err(unreadable)?;
             } else {
@@ -808,18 +814,31 @@ impl Oplog for MultiLayerOplog {
     async fn length(&self) -> Result<u64, UnreadableOplog> {
         let mut total_length = self.primary.length().await?;
         for (level, layer) in self.lower.iter().enumerate() {
-            total_length += layer
+            let length = layer
                 .length()
                 .await
                 .map_err(|error| unreadable_archive(&self.owned_agent_id, level, error))?;
+            total_length += unless_retired(
+                self,
+                &self.owned_agent_id,
+                OplogReadSource::Archive(level),
+                length,
+            )?;
         }
         Ok(total_length)
     }
 
     async fn try_length(&self) -> Result<u64, String> {
         let mut total_length = self.primary.try_length().await?;
-        for layer in &self.lower {
-            total_length += layer.length().await.map_err(|error| error.to_string())?;
+        for (level, layer) in self.lower.iter().enumerate() {
+            let length = layer.length().await.map_err(|error| error.to_string())?;
+            total_length += unless_retired(
+                self,
+                &self.owned_agent_id,
+                OplogReadSource::Archive(level),
+                length,
+            )
+            .map_err(|error| error.to_string())?;
         }
         Ok(total_length)
     }

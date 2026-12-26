@@ -19,7 +19,9 @@ use golem_common::model::account::AccountId;
 
 use super::*;
 use crate::services::oplog::compressed::CompressedOplogArchiveService;
+use crate::services::oplog::ephemeral::tests::{GatedArchive, SingletonArchiveService};
 use crate::services::oplog::primary::PrimaryOplogService;
+use crate::services::oplog::reader::{OplogReadError, OplogReadSource};
 use crate::services::oplog::tests::{
     default_execution_status, default_last_known_status, make_agent_metadata,
 };
@@ -88,9 +90,22 @@ async fn open_idle_multilayer(
     agent_name: &str,
 ) -> (Arc<dyn Oplog>, MultiLayerOplogService, AgentId) {
     let indexed = Arc::new(InMemoryIndexedStorage::new());
+    let archive: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
+        indexed.clone(),
+        1,
+        RetryConfig::default(),
+    ));
+    open_multilayer(agent_name, indexed, archive).await
+}
+
+async fn open_multilayer(
+    agent_name: &str,
+    indexed: Arc<InMemoryIndexedStorage>,
+    archive: Arc<dyn OplogArchiveService>,
+) -> (Arc<dyn Oplog>, MultiLayerOplogService, AgentId) {
     let primary_service = Arc::new(
         PrimaryOplogService::new(
-            indexed.clone(),
+            indexed,
             Arc::new(InMemoryBlobStorage::new()),
             100,
             100,
@@ -100,11 +115,6 @@ async fn open_idle_multilayer(
         )
         .await,
     );
-    let archive: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
-        indexed,
-        1,
-        RetryConfig::default(),
-    ));
     let account_id = AccountId::new();
     let environment_id = EnvironmentId::new();
     let agent_id = crate::test_agent_id(agent_name);
@@ -135,6 +145,43 @@ async fn open_idle_multilayer(
     .await
     .unwrap();
     (oplog, service, agent_id)
+}
+
+#[test]
+async fn archive_read_overtaken_by_retirement_is_unreadable() {
+    let archive = Arc::new(GatedArchive::default());
+    archive.release(1);
+    archive
+        .append(&[(OplogIndex::INITIAL, OplogEntry::suspend().rounded())])
+        .await
+        .unwrap();
+    let (oplog, _, _) = open_multilayer(
+        "archive-read-overtaken-by-retirement",
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(SingletonArchiveService(archive.clone())),
+    )
+    .await;
+
+    let (read_held, release_read) = archive.pause_next_read();
+    let read = tokio::spawn({
+        let oplog = oplog.clone();
+        async move { oplog.read_exact(OplogIndex::INITIAL, 1).await }
+    });
+    read_held.await.unwrap();
+    oplog.retire();
+    release_read.send(()).unwrap();
+
+    let error = read.await.unwrap().unwrap_err().error;
+    assert!(
+        matches!(
+            &error,
+            OplogReadError::SourceUnavailable {
+                source: OplogReadSource::Archive(0),
+                detail,
+            } if detail.contains("retired")
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

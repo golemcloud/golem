@@ -37,7 +37,7 @@ use std::fmt::{Debug, Formatter};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use test_r::{test, timeout};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub struct GatedArchive {
     entries: Mutex<BTreeMap<OplogIndex, OplogEntry>>,
@@ -50,6 +50,7 @@ pub struct GatedArchive {
     /// `fence`, so only the writer task's latch can tell the oplog.
     refusal: Mutex<Option<OplogFence>>,
     drop_fails: std::sync::atomic::AtomicBool,
+    pause_read: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl Default for GatedArchive {
@@ -62,6 +63,7 @@ impl Default for GatedArchive {
             read_calls: AtomicUsize::new(0),
             refusal: Mutex::default(),
             drop_fails: std::sync::atomic::AtomicBool::new(false),
+            pause_read: Mutex::default(),
         }
     }
 }
@@ -87,6 +89,15 @@ impl GatedArchive {
     pub fn fail_appends(&self) {
         self.append_permits.close();
     }
+
+    /// Holds the next read: the first receiver fires when the read is held, and the read goes
+    /// on once the sender fires.
+    pub fn pause_next_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.pause_read.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
+    }
 }
 
 #[async_trait]
@@ -98,6 +109,11 @@ impl OplogArchive for GatedArchive {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
+        let pause = self.pause_read.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         let end = idx.as_u64().saturating_add(n);
         Ok(self
             .entries
@@ -175,7 +191,7 @@ impl OplogArchive for GatedArchive {
     }
 }
 
-struct SingletonArchiveService(Arc<GatedArchive>);
+pub struct SingletonArchiveService(pub Arc<GatedArchive>);
 
 impl Debug for SingletonArchiveService {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -656,6 +672,64 @@ async fn failed_writer_is_joined_and_reported_by_close() {
     fixture.oplog.retire();
     assert!(fixture.oplog.closed().await.is_err());
     assert_eq!(fixture.archive.length().await.unwrap(), 0);
+}
+
+#[test]
+#[timeout("30s")]
+async fn read_after_retirement_is_unreadable_without_a_panic() {
+    let fixture = fixture(1).await;
+    fixture.archive.release(1);
+    fixture.oplog.add(entry(0)).await.unwrap();
+    fixture.oplog.commit(CommitLevel::Always).await.unwrap();
+    fixture.oplog.retire();
+    fixture.oplog.closed().await.unwrap();
+
+    let error = fixture
+        .oplog
+        .read_exact(OplogIndex::INITIAL, 1)
+        .await
+        .unwrap_err()
+        .error;
+    assert!(
+        matches!(
+            &error,
+            OplogReadError::SourceUnavailable {
+                source: OplogReadSource::EphemeralBuffer,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+#[timeout("30s")]
+async fn archive_read_overtaken_by_retirement_is_unreadable() {
+    let fixture = fixture(1).await;
+    fixture.archive.release(1);
+    fixture.oplog.add(entry(0)).await.unwrap();
+    fixture.oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let (read_held, release_read) = fixture.archive.pause_next_read();
+    let read = tokio::spawn({
+        let oplog = fixture.oplog.clone();
+        async move { oplog.read_exact(OplogIndex::INITIAL, 1).await }
+    });
+    read_held.await.unwrap();
+    fixture.oplog.retire();
+    release_read.send(()).unwrap();
+
+    let error = read.await.unwrap().unwrap_err().error;
+    assert!(
+        matches!(
+            &error,
+            OplogReadError::SourceUnavailable {
+                source: OplogReadSource::Archive(0),
+                detail,
+            } if detail.contains("retired")
+        ),
+        "{error:?}"
+    );
 }
 
 fn refusal(fixture: &Fixture) -> OplogFence {
