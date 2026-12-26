@@ -1688,6 +1688,7 @@ fn hydrated_invocation_result_cache_is_bounded() {
     cache.insert(
         first,
         InvocationResult::Lazy {
+            stderr: Default::default(),
             oplog_idx: OplogIndex::from_u64(2),
             background_failure: None,
         },
@@ -1698,6 +1699,7 @@ fn hydrated_invocation_result_cache_is_bounded() {
     cache.insert(
         second,
         InvocationResult::Lazy {
+            stderr: Default::default(),
             oplog_idx: OplogIndex::from_u64(4),
             background_failure: None,
         },

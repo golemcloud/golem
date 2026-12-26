@@ -25,6 +25,7 @@ use golem_common::model::oplog::{
     HostRequestNoInput, HostResponseMonotonicClockTimestamp, LogLevel, ReplayDivergence, ReplayStep,
 };
 use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy, RetryPolicyState};
+use std::sync::Weak;
 use std::time::Duration;
 use test_r::test;
 use tokio::sync::mpsc;
@@ -56,8 +57,8 @@ fn completed(end_idx: u64) -> Resolution {
 fn resolver_out_of_order_completion() {
     // [S1, S2, E2, E1]: claim both, then resolve E2 before E1.
     let mut resolver = ReplayStarts::default();
-    let mut rx1 = resolver.register(idx(1), None).unwrap();
-    let mut rx2 = resolver.register(idx(2), None).unwrap();
+    let mut rx1 = resolver.register(idx(1), None, Weak::new()).unwrap();
+    let mut rx2 = resolver.register(idx(2), None, Weak::new()).unwrap();
     assert!(rx1.try_recv().is_err());
     assert!(rx2.try_recv().is_err());
 
@@ -83,7 +84,7 @@ fn resolver_out_of_order_completion() {
 fn resolver_cancelled() {
     // [S1, Cancelled1]
     let mut resolver = ReplayStarts::default();
-    let mut rx = resolver.register(idx(1), None).unwrap();
+    let mut rx = resolver.register(idx(1), None, Weak::new()).unwrap();
     assert!(resolver.resolve_if_pending(
         idx(1),
         idx(2),
@@ -105,7 +106,7 @@ fn resolver_missing_pending_is_dropped_not_buffered() {
     let mut resolver = ReplayStarts::default();
     // No registration: resolve_if_pending must not buffer (this is the unregistered-End case).
     assert!(!resolver.resolve_if_pending(idx(1), idx(2), completed(2)));
-    let mut rx = resolver.register(idx(1), None).unwrap();
+    let mut rx = resolver.register(idx(1), None, Weak::new()).unwrap();
     assert!(rx.try_recv().is_err());
 }
 
@@ -114,8 +115,8 @@ fn resolver_fail_all_pending_incomplete_wakes_everyone() {
     // End-of-replay must wake every still-suspended awaiter as Incomplete, not leave them
     // hanging. A resolved awaiter is already gone and is unaffected.
     let mut resolver = ReplayStarts::default();
-    let mut rx1 = resolver.register(idx(1), None).unwrap();
-    let mut rx2 = resolver.register(idx(2), None).unwrap();
+    let mut rx1 = resolver.register(idx(1), None, Weak::new()).unwrap();
+    let mut rx2 = resolver.register(idx(2), None, Weak::new()).unwrap();
     assert!(resolver.resolve_if_pending(idx(1), idx(3), completed(3)));
 
     resolver.fail_all_pending_incomplete();
@@ -136,7 +137,7 @@ fn resolver_fail_all_pending_incomplete_wakes_everyone() {
 #[test]
 fn resolver_duplicate_resolution_is_ignored() {
     let mut resolver = ReplayStarts::default();
-    let mut rx = resolver.register(idx(1), None).unwrap();
+    let mut rx = resolver.register(idx(1), None, Weak::new()).unwrap();
     assert!(resolver.resolve_if_pending(idx(1), idx(2), completed(2)));
     // Second resolution: no longer pending.
     assert!(!resolver.resolve_if_pending(idx(1), idx(3), completed(3)));
@@ -210,6 +211,7 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
                 start_idx: idx(5),
                 entity_admission: false,
                 close_start_span: false,
+                start_span_id: None,
                 function_type: DurableFunctionType::ReadRemote,
                 request_upload: PendingUpload::already_durable(),
                 cancellation_recorder: None,
@@ -317,6 +319,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
         .unwrap();
     let seed_oplog_dyn: Arc<dyn Oplog> = seed_oplog;
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -514,6 +517,7 @@ async fn a_fenced_completion_marker_is_reported_rather_than_panicked() {
         .unwrap();
     let seed_oplog_dyn: Arc<dyn Oplog> = seed_oplog;
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id,
@@ -559,6 +563,7 @@ async fn completion_delivery_markers_preserve_handoff_order() {
         .unwrap();
     let seed_oplog_dyn: Arc<dyn Oplog> = seed_oplog;
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 3),
@@ -817,6 +822,7 @@ async fn terminal_guard_torn_during_teardown_keeps_cleanup_but_no_marker() {
                 start_idx: idx(1),
                 entity_admission: false,
                 close_start_span: false,
+                start_span_id: None,
                 function_type: DurableFunctionType::ReadLocal,
                 request_upload: PendingUpload::already_durable(),
                 cancellation_recorder: None,
@@ -1204,6 +1210,7 @@ async fn tail_gated_token_over_crash_tail(
     }
     let oplog_dyn: Arc<dyn Oplog> = oplog.clone();
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 4),
@@ -1531,7 +1538,11 @@ impl Oplog for InMemoryOplog {
         self.enqueue_add(entry).await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> crate::services::oplog::OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> crate::services::oplog::OplogAddReceipt {
         if let Some(fence) = self.fence.clone() {
             return Box::pin(async move { Err(crate::services::oplog::OplogError::Fenced(fence)) });
         }
@@ -1564,6 +1575,9 @@ impl Oplog for InMemoryOplog {
                             .forget();
                     }
                     entries.lock().await.push(entry);
+                    if let Some(assigned) = assigned {
+                        let _ = assigned.send(OplogIndex::from_u64(index));
+                    }
                     *next += 1;
                     drop(next);
                     append_progress.notify_waiters();
@@ -1703,6 +1717,7 @@ impl Oplog for InMemoryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -1902,6 +1917,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             start_idx,
             entity_admission: false,
             close_start_span: false,
+            start_span_id: None,
             function_type: DurableFunctionType::ReadRemote,
             request_upload: PendingUpload::already_durable(),
             cancellation_recorder: None,
@@ -1920,6 +1936,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
 
     let persist_oplog: Arc<dyn Oplog> = oplog.clone();
     let persist_replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 5),
@@ -2518,6 +2535,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         start_idx: idx(5),
         entity_admission: false,
         close_start_span: false,
+        start_span_id: None,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
         cancellation_recorder: None,
@@ -2530,6 +2548,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         start_idx: idx(8),
         entity_admission: false,
         close_start_span: false,
+        start_span_id: None,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
         cancellation_recorder: None,
@@ -2801,6 +2820,7 @@ async fn access_terminal_effect_acceptance_rechecks_before_enqueue() {
         let accepted = accept_access_terminal_effect(
             &42,
             &erased,
+            None,
             OplogEntry::End {
                 timestamp: Timestamp::now_utc(),
                 start_index: idx(23),
@@ -2897,6 +2917,7 @@ async fn access_terminal_effect_survives_waiter_drop_and_requires_commit() {
         let (publication, append) = accept_access_terminal_effect(
             &(),
             &erased,
+            None,
             OplogEntry::End {
                 timestamp: Timestamp::now_utc(),
                 start_index: idx(23),

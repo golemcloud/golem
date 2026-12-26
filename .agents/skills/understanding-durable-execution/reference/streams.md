@@ -373,11 +373,12 @@ Native guest reads record one `ConsumerItemValue` or `ConsumerTerminal` at Wasmt
 consumption observer. The observer synchronously reserves the oplog position with `enqueue_add`,
 then owned work commits the record under producer admission. Persisted metadata folds the record
 from the oplog; the native continuation does not apply it again to a resident consumer head.
-Before a host observation append or source-loss overlay validates an affected reader, it replaces
-that reader's head from fresh persisted metadata at its returned coverage horizon plus the local
-oplog suffix through a fixed current horizon. This includes native observations whose positions
+Before validating a host observation or source-loss overlay, capture `StreamTail` from the open oplog **before** loading the committed projection. Rebuild the affected head with `StreamTail::after`: discard overlap with the returned coverage and apply only uncovered facts through the captured horizon. A standalone store without covering metadata folds the missing committed range in batches. This includes native observations whose positions
 are reserved but whose continuations have not entered the mutation lane. Re-observations retain
 their original logical progress; prospective host records apply only after reconciliation.
+
+Use `StreamSessionIndexService` for committed evidence. Consumer journal pages name visible positions per reader; `guest_last_ordinal` is inclusive so a partially consumed packed read still blocks disposal. `session_payloads` can resolve retained originals of re-observations even when a revert removed them from those pages. Use the indexed lifecycle proof for the initial pending invocation and producer coordinates for exact item reads. Extend the session fold when evidence is missing; do not add a probe or reader scan.
+
 No history scan or additional metadata lookup is added to native reads. The record's position is the
 guest boundary: replay retains the reconstructed item there until the observer acknowledges
 waitable delivery or callback. After source/cursor readiness, `InputObservationDelivery::prepare`

@@ -746,6 +746,10 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
         permit,
         operation,
         plan,
+        parent_position: match target {
+            ToolCallTarget::Underlying(underlying) => Some(underlying.position.clone()),
+            _ => None,
+        },
     }))
 }
 
@@ -900,7 +904,8 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
                 context.caller.clone(),
                 context.call_mode,
                 context.descriptor.clone(),
-                prepared.plan.clone(),
+                prepared.plan,
+                prepared.parent_position,
                 context.input.clone(),
                 env_overlay,
                 invocation_id,

@@ -26,6 +26,10 @@ const STATUS_ENTITY_REPLAY_OPEN_PREFIX: &str = "eo:";
 const STATUS_ENTITY_REPLAY_ROUTE_PREFIX: &str = "ep:";
 const STATUS_ENTITY_REPLAY_MEMBER_PREFIX: &str = "em:";
 const STATUS_ENTITY_REPLAY_CHILD_PREFIX: &str = "ec:";
+const REQUEST_PREFIX: &str = "request:";
+const CONTEXT_PREFIX: &str = "context:";
+const UPDATE_PREFIX: &str = "update:";
+const SNAPSHOT_PREFIX: &str = "snapshot:";
 
 #[cfg(test)]
 #[path = "entity_replay_tests.rs"]
@@ -82,6 +86,13 @@ pub(super) const STATUS_FINISHED_TARGETS_FIELD: &str = "finished-targets";
 /// potentially large updates, regions, or transfer index.
 pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
     SplitStatusParts {
+        history: golem_common::model::agent::WorkerHistory {
+            requests: std::mem::take(&mut status.history.requests),
+            pending_contexts: std::mem::take(&mut status.history.pending_contexts),
+            updates: std::mem::take(&mut status.history.updates),
+            snapshots: std::mem::take(&mut status.history.snapshots),
+            ..Default::default()
+        },
         invocation_results: std::mem::replace(
             &mut status.invocation_results,
             InvocationResultMembership::new(0, 1, 1),
@@ -107,6 +118,11 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
 
 pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
+        history: golem_common::model::agent::WorkerHistory {
+            initialization: status.history.initialization,
+            stderr: status.history.stderr.clone(),
+            ..Default::default()
+        },
         agent_id: status.agent_id,
         status: status.status,
         last_error_kind: status.last_error_kind,
@@ -193,6 +209,40 @@ pub(super) fn compute_status_field_writes(
     let mut dels: Vec<String> = Vec::new();
 
     sets.push((STATUS_CORE_FIELD.to_string(), serialize(core)?));
+    let history = &parts.history;
+    let old = previous.map(|status| &status.history);
+    write_keyed_fields(
+        old.map(|h| &h.requests),
+        &history.requests,
+        existing_split_fields,
+        REQUEST_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        old.map(|h| &h.pending_contexts),
+        &history.pending_contexts,
+        existing_split_fields,
+        CONTEXT_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        old.map(|h| &h.updates),
+        &history.updates,
+        existing_split_fields,
+        UPDATE_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        old.map(|h| &h.snapshots),
+        &history.snapshots,
+        existing_split_fields,
+        SNAPSHOT_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
 
     let progress = &parts.entity_replay_progress;
     let previous_progress = previous.map(|status| &status.entity_replay_progress);
@@ -536,6 +586,7 @@ pub(super) fn reassemble_cached_status(
     let mut resolved_name_links: Option<golem_common::model::agent::ResolvedNames> = None;
     let mut followed_lookups: Option<golem_common::model::agent::FollowedLookups> = None;
     let mut webhooks = BTreeMap::new();
+    let mut history = golem_common::model::agent::WorkerHistory::default();
     let mut promises = BTreeMap::new();
     let mut webhook_deliveries = BTreeMap::new();
     let mut finished_targets: Option<FinishedTargets> = None;
@@ -591,6 +642,26 @@ pub(super) fn reassemble_cached_status(
                 ),
                 decode::<()>(&bytes).ok()?,
             );
+        } else if let Some(index) = name.strip_prefix(REQUEST_PREFIX) {
+            history.requests.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(CONTEXT_PREFIX) {
+            history.pending_contexts.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(UPDATE_PREFIX) {
+            history.updates.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(SNAPSHOT_PREFIX) {
+            history.snapshots.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
         } else if let Some(number) = name.strip_prefix(STATUS_WEBHOOK_PREFIX) {
             webhooks.insert(
                 number.parse::<u64>().ok()?,
@@ -637,6 +708,10 @@ pub(super) fn reassemble_cached_status(
     }
 
     let mut status = core?;
+    status.history.requests = history.requests;
+    status.history.pending_contexts = history.pending_contexts;
+    status.history.updates = history.updates;
+    status.history.snapshots = history.snapshots;
     if !has_entity_replay_progress {
         return None;
     }
@@ -881,6 +956,10 @@ impl DefaultWorkerService {
         // Reassemble the record (moving the parts back into `core`, no clone) so the caller gets
         // back a complete baseline for computing the next delta.
         let mut reassembled = core;
+        reassembled.history.requests = parts.history.requests;
+        reassembled.history.pending_contexts = parts.history.pending_contexts;
+        reassembled.history.updates = parts.history.updates;
+        reassembled.history.snapshots = parts.history.snapshots;
         reassembled.invocation_results = parts.invocation_results;
         reassembled.skipped_regions = parts.skipped_regions;
         reassembled.deleted_regions = parts.deleted_regions;

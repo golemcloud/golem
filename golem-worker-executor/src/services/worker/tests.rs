@@ -219,6 +219,7 @@ impl OplogService for IndexTestOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -447,6 +448,7 @@ fn invocation_entries(keys: &[InvocationId]) -> BTreeMap<OplogIndex, OplogEntry>
 
 fn result_at(terminal: u64) -> InvocationResultPosition {
     InvocationResultPosition {
+        stderr: Default::default(),
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
         end: golem_common::model::InvocationEnd::Completed,
@@ -1240,6 +1242,13 @@ fn sample_status() -> AgentStatusRecord {
 fn promise_record(state: PromiseState) -> PromiseRecord {
     PromiseRecord {
         schema_entry: OplogIndex::from_u64(11),
+        schema: golem_common::model::oplog::OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(
+                &golem_common::schema::SchemaGraph::empty(),
+            )
+            .unwrap(),
+            cached: None,
+        },
         state,
         creating_invocation_id: idempotency_key("creator"),
     }
@@ -1516,16 +1525,43 @@ async fn a_written_status_is_a_complete_baseline_for_the_next_write() {
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 4));
     let namespace =
         DefaultWorkerService::status_namespace(&owned_agent_id, AgentFingerprint::new());
-    let status = sample_status();
-
+    let mut status = sample_status();
+    let mut entries = BTreeMap::new();
+    let key = InvocationId::new();
+    invocation_pair(&mut entries, 40, &key);
+    let index = OplogIndex::from_u64(40);
+    let entry = decode::<OplogEntry>(&serialize(&entries[&index]).unwrap()).unwrap();
+    status.history.requests.insert(
+        index,
+        Arc::new(golem_common::model::agent::InvocationPayloadRef::from_entry(&entry).unwrap()),
+    );
+    status.history.initialization = Some((index, key));
     let written = service
-        .write_split_status(&owned_agent_id, namespace, None, status.clone())
+        .write_split_status(&owned_agent_id, namespace.clone(), None, status.clone())
         .await
         .unwrap();
 
     assert_eq!(
         written, status,
         "a part missing from the baseline is written again on every flush"
+    );
+    status.oplog_idx = status.oplog_idx.next();
+    status.history.requests.clear();
+    service
+        .write_split_status(
+            &owned_agent_id,
+            namespace.clone(),
+            Some(&written),
+            status.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .read_split_status(&owned_agent_id, namespace)
+            .await
+            .unwrap(),
+        Some(status)
     );
 }
 
@@ -3504,6 +3540,7 @@ impl OplogService for FakeOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _idx: OplogIndex,
@@ -3523,6 +3560,7 @@ impl OplogService for FakeOplogService {
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         _idx: OplogIndex,

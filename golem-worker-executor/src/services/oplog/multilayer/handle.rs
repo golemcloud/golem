@@ -657,8 +657,12 @@ impl Oplog for MultiLayerOplog {
         tasks_result.and(result).and(primary_result)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
-        self.primary.enqueue_add(entry)
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
+        self.primary.enqueue_add_with_assignment(entry, assigned)
     }
 
     async fn add_atomic_batch(
@@ -753,6 +757,10 @@ impl Oplog for MultiLayerOplog {
         self.primary.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.primary.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
@@ -772,6 +780,7 @@ impl Oplog for MultiLayerOplog {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -779,7 +788,7 @@ impl Oplog for MultiLayerOplog {
         let mut read = OplogRead::new(idx, n).map_err(unreadable)?;
 
         if let Some((start, count)) = read.next_range() {
-            let entries = self.primary.read_source(start, count).await?;
+            let entries = self.primary.read_source(permit, start, count).await?;
             read.add_source(OplogReadSource::Primary, entries)
                 .map_err(unreadable)?;
         }
@@ -799,10 +808,11 @@ impl Oplog for MultiLayerOplog {
 
     async fn try_read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
-        self.primary.try_read_source(idx, n).await
+        self.primary.try_read_source(permit, idx, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {

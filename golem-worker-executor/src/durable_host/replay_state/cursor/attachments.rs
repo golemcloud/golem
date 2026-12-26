@@ -1,6 +1,19 @@
 use super::*;
 
 impl ReplayState {
+    /// A replacement boundary may have a different entity parent from its original input.
+    pub async fn tool_attachment_parent(
+        &self,
+        boundary: OplogIndex,
+    ) -> Result<Option<OplogIndex>, WorkerExecutorError> {
+        Ok(self
+            .cursor
+            .history
+            .attachment(boundary)
+            .await?
+            .entity_parent_start_index())
+    }
+
     /// Finds the original logical input and its retained boundary's native read attempt.
     pub(crate) fn tool_attachment_observation(
         &self,
@@ -66,12 +79,18 @@ impl ReplayState {
             }
             (read.clone(), history.observations[&source].clone())
         };
-        let entries = self.cursor.oplog.read_exact(source, 1).await?;
-        let Some(OplogEntry::ToolAttachmentRead {
+        let check_retention = || {
+            self.cursor
+                .oplog
+                .retention()
+                .check_agent_from(&self.cursor.owned_agent_id.agent_id, source)
+        };
+        check_retention()?;
+        let OplogEntry::ToolAttachmentRead {
             observation,
             payload,
             ..
-        }) = entries.get(&source)
+        } = self.cursor.history.attachment(source).await?
         else {
             return Err(WorkerExecutorError::runtime(
                 "missing original attachment entry",
@@ -86,7 +105,7 @@ impl ReplayState {
             Some(payload) => Some(
                 self.cursor
                     .oplog
-                    .download_payload_classified(payload.clone())
+                    .download_payload_classified(payload)
                     .await
                     .map_err(|error| {
                         super::metadata::unreadable_history_payload(
@@ -101,6 +120,7 @@ impl ReplayState {
         };
         // Re-read acceptance after the download: a change to the replay target can remove it.
         let current = self.cursor.tool_attachment_reconstruction.lock().unwrap();
+        check_retention()?;
         if current.history.observations.get(&source) != Some(&read)
             || current.history.observations.get(&requested_index) != Some(&requested_read)
         {
@@ -630,6 +650,7 @@ mod read_error_tests {
         )
         .await;
         let replay = ReplayState::new_for_owner(
+            None,
             owned_agent_id.clone(),
             oplog.clone(),
             DeletedRegions::new(),
