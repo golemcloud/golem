@@ -19,6 +19,16 @@ retry_after = "5s"
 api = 33554432
 upload = 2147483648
 
+[advanced.registry_service.builtin_artifacts]
+max_download_time = "15m"
+
+[advanced.registry_service.builtin_artifacts.retries]
+max_attempts = 10
+max_delay = "30s"
+max_jitter_factor = 0.15
+min_delay = "1s"
+multiplier = 2.0
+
 [advanced.registry_service.builtin_artifacts.source_overrides]
 
 [advanced.registry_service.builtin_plugins]
