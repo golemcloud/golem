@@ -509,6 +509,20 @@ pub(crate) struct SettlementWalk {
 }
 
 impl SettlementWalk {
+    #[cfg(test)]
+    pub(crate) fn new(
+        replay_state: ReplayState,
+        anchor: OplogIndex,
+        invocation_id: golem_common::model::InvocationId,
+    ) -> Self {
+        Self {
+            replay_state,
+            anchor,
+            invocation_id,
+            park: Default::default(),
+        }
+    }
+
     /// Where the invocation settles: at its recorded `AgentInvocationSettled`, or at the replay
     /// tail.
     pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
@@ -521,6 +535,11 @@ impl SettlementWalk {
     /// that wait when the work never consumes the entry.
     pub(crate) fn waits_for_other_work(&self) -> bool {
         self.park.index().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_at(&self) -> Option<OplogIndex> {
+        self.park.index()
     }
 
     /// Decides the walk after the agent was idle while it waited for other work: `None` when

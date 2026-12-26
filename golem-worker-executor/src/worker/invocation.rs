@@ -59,6 +59,7 @@ use golem_schema::schema::wit::{decode_value_with, encode_value_with, encode_val
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use tracing::{Instrument, Level, debug, span};
 use wasmtime::component::Accessor;
 use wasmtime::{AsContextMut, StoreContextMut};
@@ -1302,7 +1303,7 @@ type Materialized = Result<Result<SchemaValue, WorkerExecutorError>, InterruptKi
 type MaterializedReceiver = futures::channel::oneshot::Receiver<Materialized>;
 
 /// A wait of an invocation in flight that needs no Store.
-type WaitFor<T> = Pin<Box<dyn Future<Output = T> + Send + Sync>>;
+pub(crate) type WaitFor<T> = Pin<Box<dyn Future<Output = T> + Send + Sync>>;
 
 /// What an invocation in flight waited for, completed.
 pub enum Waited {
@@ -2213,7 +2214,6 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             Some((index, invocation.0.call.key, own.clone()))
         })
         .collect::<Vec<_>>();
-    let oldest_draining = draining.first().map(|(index, _, _)| *index);
     // The last invocation of the busy period waits for the agent's idle; with another
     // invocation running, it ends at once, without a run.
     let awaiting_idle = invocations
@@ -2227,8 +2227,6 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     {
         return Ok(BusyStop::Waited(index, Waited::Idle));
     }
-    // The Store has one idle wait. The agent's idle ends a drain first; the walks then take their
-    // turn in a later run. An invocation that waits for the agent's idle never runs beside a walk.
     let walks = invocations
         .iter()
         .enumerate()
@@ -2237,10 +2235,7 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let walks_wait_for_idle = !walks.is_empty() && draining.is_empty();
-    let idle_tracker = tracker.clone();
-    let idle_runtime = runtime.clone();
-    let mut waits = invocations
+    let waits = invocations
         .iter_mut()
         .enumerate()
         .filter_map(|(index, invocation)| match &mut invocation.0.phase {
@@ -2253,72 +2248,18 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             InFlightPhase::Draining { .. } | InFlightPhase::AwaitingIdle { .. } => None,
         })
         .collect::<Vec<_>>();
-    let ended_attribution = attribution.clone();
+    let waits = BusyWaits {
+        waits,
+        draining,
+        walks,
+        awaiting_idle,
+    };
     let stop = run_event_loop_until(
         store,
-        async move |_accessor: &Accessor<Ctx>| {
-            let mut interrupt = interrupt;
-            let mut drained = oldest_draining.map(|oldest| {
-                (
-                    oldest,
-                    Box::pin(runtime.idle_or(
-                        move || tracker.counts().total() == 0,
-                        move || {
-                            draining.iter().any(|(_, key, own)| {
-                                !ended_attribution.has_task_group(*key)
-                                    && own.counts().invocation() == 0
-                            })
-                        },
-                    )),
-                )
-            });
-            let waiting_walks = walks.clone();
-            let mut idle = (awaiting_idle.is_some() || walks_wait_for_idle).then(|| {
-                Box::pin(idle_runtime.idle(move || {
-                    idle_tracker.counts().total() == 0
-                        && (awaiting_idle.is_some()
-                            || waiting_walks
-                                .iter()
-                                .any(|(_, walk)| walk.waits_for_other_work()))
-                }))
-            });
-            let mut wake = std::pin::pin!(wake);
-            std::future::poll_fn(|cx| {
-                // An interrupt stops the run also when every export waits on in-guest state,
-                // where no host call sees it.
-                if let std::task::Poll::Ready(kind) = interrupt.as_mut().poll(cx) {
-                    return std::task::Poll::Ready(Stop::Interrupted(kind));
-                }
-                // Before the agent's idle: a walk whose entry was consumed clears its park here, so
-                // the idle decision never looks at a cursor that a delivery holds.
-                for (index, wait) in waits.iter_mut() {
-                    if let std::task::Poll::Ready(waited) = wait.poll(cx) {
-                        return std::task::Poll::Ready(Stop::Waited(*index, waited));
-                    }
-                }
-                if let Some(idle) = idle.as_mut()
-                    && idle.as_mut().poll(cx).is_ready()
-                {
-                    // A walk that looks again since the idle point goes on in the next run.
-                    let index = awaiting_idle
-                        .or_else(|| {
-                            walks
-                                .iter()
-                                .find(|(_, walk)| walk.waits_for_other_work())
-                                .or(walks.first())
-                                .map(|(index, _)| *index)
-                        })
-                        .expect("only an invocation in flight waits for the agent's idle");
-                    return std::task::Poll::Ready(Stop::Waited(index, Waited::Idle));
-                }
-                if let Some((oldest, drained)) = drained.as_mut()
-                    && drained.as_mut().poll(cx).is_ready()
-                {
-                    return std::task::Poll::Ready(Stop::Drained(*oldest));
-                }
-                wake.as_mut().poll(cx).map(Stop::Woken)
-            })
-            .await
+        async |_accessor: &Accessor<Ctx>| {
+            waits
+                .stop(runtime, tracker, attribution.clone(), interrupt, wake)
+                .await
         },
         false,
     )
@@ -2346,8 +2287,109 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     })
 }
 
+/// What the root of a busy-period run waits for. An index is the position of an invocation in the
+/// busy period.
+pub(crate) struct BusyWaits<'a> {
+    pub(crate) waits: Vec<(usize, Wait<'a>)>,
+    /// The invocations that wait for the end of their own work, with the tail work of each.
+    pub(crate) draining: Vec<(
+        usize,
+        crate::durable_host::InvocationKey,
+        crate::durable_host::tail_work::TailWorkTracker,
+    )>,
+    /// The settlement walks among `waits`.
+    pub(crate) walks: Vec<(usize, SettlementWalk)>,
+    /// The last invocation of the busy period, when it waits for the agent's idle.
+    pub(crate) awaiting_idle: Option<usize>,
+}
+
+impl BusyWaits<'_> {
+    /// Waits until the run stops. `tracker` counts all tail work of the agent.
+    pub(crate) async fn stop<W>(
+        self,
+        runtime: Arc<crate::worker::suspension::RuntimeStore>,
+        tracker: crate::durable_host::tail_work::TailWorkTracker,
+        attribution: crate::durable_host::InvocationAttribution,
+        mut interrupt: Pin<Box<dyn Future<Output = InterruptKind> + Send>>,
+        wake: impl Future<Output = W> + Send,
+    ) -> Stop<W> {
+        let Self {
+            mut waits,
+            draining,
+            walks,
+            awaiting_idle,
+        } = self;
+        let oldest_draining = draining.first().map(|(index, _, _)| *index);
+        // The Store has one idle wait. The agent's idle ends a drain first; the walks then take
+        // their turn in a later run. An invocation that waits for the agent's idle never runs
+        // beside a walk.
+        let walks_wait_for_idle = !walks.is_empty() && draining.is_empty();
+        let idle_tracker = tracker.clone();
+        let mut drained = oldest_draining.map(|oldest| {
+            (
+                oldest,
+                Box::pin(runtime.idle_or(
+                    move || tracker.counts().total() == 0,
+                    move || {
+                        draining.iter().any(|(_, key, own)| {
+                            !attribution.has_task_group(*key) && own.counts().invocation() == 0
+                        })
+                    },
+                )),
+            )
+        });
+        let waiting_walks = walks.clone();
+        let mut idle = (awaiting_idle.is_some() || walks_wait_for_idle).then(|| {
+            Box::pin(runtime.idle(move || {
+                idle_tracker.counts().total() == 0
+                    && (awaiting_idle.is_some()
+                        || waiting_walks
+                            .iter()
+                            .any(|(_, walk)| walk.waits_for_other_work()))
+            }))
+        });
+        let mut wake = std::pin::pin!(wake);
+        std::future::poll_fn(|cx| {
+            // An interrupt stops the run also when every export waits on in-guest state,
+            // where no host call sees it.
+            if let std::task::Poll::Ready(kind) = interrupt.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Stop::Interrupted(kind));
+            }
+            // Before the agent's idle: a walk whose entry was consumed clears its park here, so
+            // the idle decision never looks at a cursor that a delivery holds.
+            for (index, wait) in waits.iter_mut() {
+                if let std::task::Poll::Ready(waited) = wait.poll(cx) {
+                    return std::task::Poll::Ready(Stop::Waited(*index, waited));
+                }
+            }
+            if let Some(idle) = idle.as_mut()
+                && idle.as_mut().poll(cx).is_ready()
+            {
+                // A walk that looks again since the idle point goes on in the next run.
+                let index = awaiting_idle
+                    .or_else(|| {
+                        walks
+                            .iter()
+                            .find(|(_, walk)| walk.waits_for_other_work())
+                            .or(walks.first())
+                            .map(|(index, _)| *index)
+                    })
+                    .expect("only an invocation in flight waits for the agent's idle");
+                return std::task::Poll::Ready(Stop::Waited(index, Waited::Idle));
+            }
+            if let Some((oldest, drained)) = drained.as_mut()
+                && drained.as_mut().poll(cx).is_ready()
+            {
+                return std::task::Poll::Ready(Stop::Drained(*oldest));
+            }
+            wake.as_mut().poll(cx).map(Stop::Woken)
+        })
+        .await
+    }
+}
+
 /// One wait of a busy-period run, other than a drain.
-enum Wait<'a> {
+pub(crate) enum Wait<'a> {
     Return(&'a mut ExportReturn),
     Terminal(&'a mut WaitFor<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>),
     Walk(
@@ -2372,7 +2414,7 @@ impl Wait<'_> {
 }
 
 /// What the root of a busy-period run returns, before the drained invocations are known.
-enum Stop<W> {
+pub(crate) enum Stop<W> {
     Waited(usize, Waited),
     /// A draining invocation ended its own work, or the agent is idle; the index is the oldest
     /// draining invocation.
@@ -3409,35 +3451,41 @@ async fn run_until_walked<Ctx: WorkerCtx>(
     let walk = walk.clone();
     run_event_loop_until(
         store,
-        async move |_accessor: &Accessor<Ctx>| {
-            let idle = async {
-                match &runtime {
-                    Some(runtime) => {
-                        runtime
-                            .idle(move || {
-                                tracker.counts().total() == 0 && walk.waits_for_other_work()
-                            })
-                            .await
-                    }
-                    None => {
-                        std::future::poll_fn(|_| match walk.waits_for_other_work() {
-                            true => std::task::Poll::Ready(()),
-                            false => std::task::Poll::Pending,
-                        })
-                        .await
-                    }
-                }
-            };
-            // The walk is polled first, so a poll in which it starts to wait sees that it does.
-            tokio::select! {
-                biased;
-                walked = run.as_mut() => Waited::Walked(walked),
-                () = idle => Waited::Idle,
-            }
-        },
+        async |_accessor: &Accessor<Ctx>| walked_or_idle(runtime, tracker, walk, run).await,
         false,
     )
     .await
+}
+
+/// The wait of the root of [`run_until_walked`]. `tracker` counts all tail work of the agent.
+pub(crate) async fn walked_or_idle(
+    runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
+    tracker: crate::durable_host::tail_work::TailWorkTracker,
+    walk: SettlementWalk,
+    run: &mut WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
+) -> Waited {
+    let idle = async {
+        match &runtime {
+            Some(runtime) => {
+                runtime
+                    .idle(move || tracker.counts().total() == 0 && walk.waits_for_other_work())
+                    .await
+            }
+            None => {
+                std::future::poll_fn(|_| match walk.waits_for_other_work() {
+                    true => std::task::Poll::Ready(()),
+                    false => std::task::Poll::Pending,
+                })
+                .await
+            }
+        }
+    };
+    // The walk is polled first, so a poll in which it starts to wait sees that it does.
+    tokio::select! {
+        biased;
+        walked = run.as_mut() => Waited::Walked(walked),
+        () = idle => Waited::Idle,
+    }
 }
 
 /// Runs the Store's event loop until the agent is idle (D8) and no tail work is active: the
@@ -3699,7 +3747,7 @@ enum ExportKind {
 }
 
 /// What the export task of an invocation in flight sends when the export returns.
-enum ExportOutput {
+pub(crate) enum ExportOutput {
     Initialize(Result<(), core_wire::AgentError>),
     Invoke(Result<Option<core_wire::SchemaValueTree>, core_wire::AgentError>),
     ExternalTool(crate::durable_host::tool::ToolInvokeResponse),

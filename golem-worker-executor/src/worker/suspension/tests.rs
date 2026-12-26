@@ -41,6 +41,36 @@ fn guest_block(runtime: &Arc<RuntimeStore>, run: RuntimeRunId) {
     );
 }
 
+/// Runs `root` as the root of a run of `runtime` until it returns. The run blocks at every poll
+/// that leaves `root` pending.
+pub(crate) async fn drive_to_blocks<T>(
+    runtime: &Arc<RuntimeStore>,
+    root: impl Future<Output = T>,
+) -> T {
+    let run = runtime_run_ids(1)[0];
+    let mut root = std::pin::pin!(root);
+    let run_to_block = std::future::poll_fn(|cx| {
+        let generation = {
+            let state = runtime.owner.state.lock().unwrap();
+            state.stores[&runtime.store_id].driver.generation as usize
+        };
+        runtime.observe(RuntimeObservation::DriverInvalidated {
+            run,
+            generation,
+            reason: RuntimeInvalidation::Poll,
+        });
+        let polled = root.as_mut().poll(cx);
+        if polled.is_pending() {
+            runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
+        }
+        polled.map(Ok)
+    });
+    runtime
+        .drive(run_to_block, None, None, false)
+        .await
+        .unwrap()
+}
+
 #[test]
 async fn guest_delivery_consumes_an_already_published_block() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
