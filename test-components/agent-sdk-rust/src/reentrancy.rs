@@ -28,7 +28,7 @@ pub struct Hop {
     pub detach: bool,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SerialHop {
     fn new(name: String) -> Self;
 
@@ -637,7 +637,7 @@ impl SharedHop for SharedHopImpl {
 }
 
 /// Calls `total` on the hop that created it from its constructor, and keeps the outcome.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CallbackOnCreate {
     async fn new(name: String, back: String, back_shared: bool) -> Self;
 

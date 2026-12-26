@@ -101,7 +101,7 @@ impl KeyValueLoadTest for KeyValueLoadTestImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RevisionEnvAgent {
     fn new() -> Self;
     fn get_revision_from_env_var(&self) -> String;

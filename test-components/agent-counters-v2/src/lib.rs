@@ -13,7 +13,7 @@ struct PackageFileConfig {
     text: String,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait PackageFileAgent {
     fn new(#[agent_config] config: golem_rust::agentic::Config<PackageFileConfig>) -> Self;
     fn ping(&self);
@@ -555,7 +555,7 @@ impl ScheduleCounter for ScheduleCounterImpl {
 
 /// Schedules no-op polls on durable targets. Keeping scheduling separate from
 /// the target lets the benchmark prepare target residency before registration.
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait ScheduleEmitter {
     fn new(id: String) -> Self;
     fn warm(&self);
@@ -731,7 +731,7 @@ impl ConstructorCalls for ConstructorCallsImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait ConstructorEffect {
     async fn new(name: String) -> Self;
     fn observed(&self) -> u32;
@@ -915,7 +915,7 @@ mod constructor_probe {
         );
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     trait ConstructorExitProbe {
         fn new(name: String) -> Self;
     }
@@ -929,7 +929,7 @@ mod constructor_probe {
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     trait ConstructorProbeParent {
         fn new(name: String) -> Self;
         async fn create_child(&self, name: String, fail: bool, block: bool) -> String;

@@ -56,7 +56,7 @@ impl FaultMatrix for FaultMatrixImpl {
     }
 }
 
-#[agent_definition(mount = "/fault-matrix/{name}")]
+#[agent_definition(mount = "/fault-matrix/{name}", serial = true)]
 pub trait FaultMatrixFixture {
     fn new(name: String) -> Self;
 

@@ -149,7 +149,7 @@ async fn nap_then_fetch(nap_ms: u32, authority: &str, watchdog_ms: u32) -> Strin
     (work, watchdog).race().await
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait NapFetchOwner {
     fn new(name: String) -> Self;
 

@@ -3393,7 +3393,7 @@ impl SharedTally for SharedTallyImpl {
 }
 
 /// A serial agent that calls the `SharedTally` methods that take or return streams.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SharedTallyStreamCaller {
     fn new(name: String) -> Self;
 
@@ -3513,7 +3513,7 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
 }
 
 /// A serial agent that calls `SharedTally` methods that wait.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SharedTallyCaller {
     fn new(name: String) -> Self;
 

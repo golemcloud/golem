@@ -109,7 +109,7 @@ impl InvocationContext for InvocationContextImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait InvocationContextError {
     fn new(name: String) -> Self;
     fn trigger_error(&self);

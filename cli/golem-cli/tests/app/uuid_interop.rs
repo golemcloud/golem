@@ -186,7 +186,7 @@ fn write_rust_caller(ctx: &TestContext) {
                 }};
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustUuidCaller {
                 fn new(name: String) -> Self;
                 async fn run(&self, target: String, key: String) -> String;

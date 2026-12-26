@@ -21,7 +21,7 @@ pub struct StdTimeApisResult {
     pub odt: String,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Clocks {
     fn new(name: String) -> Self;
 

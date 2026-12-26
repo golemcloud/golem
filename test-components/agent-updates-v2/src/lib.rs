@@ -58,7 +58,7 @@ impl CounterAgent for CounterImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait NewCaller {
     fn new() -> Self;
     async fn call(&self, name: u64) -> u32;
@@ -169,7 +169,7 @@ impl UpdateTest for UpdateTestImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RevisionEnvAgent {
     fn new() -> Self;
     fn get_revision_from_env_var(&self) -> String;
@@ -333,7 +333,7 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
 /// `SnapshotUpdateTest` with a snapshot larger than the executor's default
 /// `max_payload_size`, so it is stored outside the oplog and read back through a
 /// download. Only the first byte carries information.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait ExternalSnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;

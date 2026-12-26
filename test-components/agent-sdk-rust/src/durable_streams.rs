@@ -392,7 +392,7 @@ where
     output
 }
 
-#[agent_definition(mount = "/invalid-durable-stream-agent")]
+#[agent_definition(mount = "/invalid-durable-stream-agent", serial = true)]
 pub trait InvalidDurableStreamAgent {
     fn new() -> Self;
 
@@ -416,7 +416,7 @@ impl InvalidDurableStreamAgent for InvalidDurableStreamAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents")]
+#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents", serial = true)]
 pub trait EphemeralStreamAgent {
     fn new() -> Self;
 
@@ -459,7 +459,7 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
     }
 }
 
-#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true)]
+#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true, serial = true)]
 pub trait PhantomStreamAgent {
     fn new() -> Self;
 

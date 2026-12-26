@@ -1,6 +1,6 @@
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait PromiseAgent {
     fn new(name: String) -> Self;
     async fn get_promise(&self) -> PromiseId;

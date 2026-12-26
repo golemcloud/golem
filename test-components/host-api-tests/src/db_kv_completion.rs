@@ -50,7 +50,7 @@ async fn commit(address: String) {
     transaction.commit().await.unwrap();
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait DbKvCompletion {
     fn new(name: String) -> Self;
     async fn set_twice(&self, bucket: String);
@@ -76,7 +76,7 @@ impl DbKvCompletion for DbKvCompletionImpl {
     }
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralDbKvCompletion {
     fn new(name: String) -> Self;
     async fn set_twice(&self, bucket: String);

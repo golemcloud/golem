@@ -228,7 +228,7 @@ pub trait HttpClient4 {
     async fn get_in_spawned_task_after_return(&self) -> String;
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(ephemeral, serial = true)]
 pub trait EphemeralHttpClient4 {
     fn new() -> Self;
 

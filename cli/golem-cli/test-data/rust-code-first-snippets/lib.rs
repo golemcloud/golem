@@ -587,7 +587,7 @@ impl BarAgent for BarAgentImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait SingletonAgent {
     fn new() -> Self;
     fn get_value(&self) -> u32;

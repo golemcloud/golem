@@ -407,7 +407,7 @@ fn decode_scope_observation(
     <(bool, bool, bool) as FromSchema>::from_value(&value).expect("invalid scope-card observation")
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScopeCardAgent {
     fn new(name: String) -> Self;
 
@@ -2109,7 +2109,7 @@ async fn lent_scope_observation(root_card_id: &CardId) -> (Option<CardId>, Optio
 
 /// A scope-card callee whose provisioning decides whether it may inspect
 /// cards.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SealedScopeAgent {
     fn new(name: String) -> Self;
 
@@ -2574,7 +2574,7 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(ephemeral, serial = true)]
 pub trait EphemeralScopeCardAgent {
     fn new(name: String) -> Self;
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use wasi::filesystem::preopens;
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait FilesystemTree {
     fn new(name: String) -> Self;
     /// Applies one filesystem operation (`remove`, `write`, `rename` or `link`) and gives `ok`
