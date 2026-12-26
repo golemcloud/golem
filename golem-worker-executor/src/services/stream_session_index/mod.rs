@@ -26,9 +26,9 @@ use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::services::worker::DERIVED_CACHE_EXPIRY;
 use crate::services::worker::DurableStreamRecoveryMetadata;
 use crate::services::worker_fork::lineage::StreamForkLineage;
-use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use crate::storage::keyvalue::{
-    KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
+    KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace, StreamIndexPublication,
+    StreamIndexStage,
 };
 use bytes::Bytes;
 use golem_common::base_model::durable_stream::{
@@ -164,43 +164,44 @@ pub struct StreamSessionIndexService {
     kv: Arc<dyn KeyValueStorage + Send + Sync>,
     oplog: Weak<dyn OplogService>,
     locks: Arc<StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>>,
-    scratch: Option<Arc<tokio::sync::SemaphorePermit<'static>>>,
+    scratch: Option<StreamIndexStage>,
 }
 
-// Refold publication is a single CAS. Reserve for both the private rows and the copy
-// read for publication. Never wait for another fold while holding an index lock.
+// Never wait for another fold while holding an index lock. Only the current chunk is in
+// flight: private rows live in a separate expiring namespace until the storage CAS.
 static REFOLDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-const REFOLD_BYTES: usize = 64 * 1024 * 1024;
+const REFOLD_CHUNK_SIZE: u64 = 128;
 
-#[derive(Default)]
-struct RefoldRows {
-    sizes: HashMap<String, usize>,
-    bytes: usize,
+struct PrivateFold {
+    kv: Arc<dyn KeyValueStorage + Send + Sync>,
+    stage: StreamIndexStage,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
-impl RefoldRows {
-    fn account(
-        &mut self,
-        fields: &[(String, Vec<u8>)],
-        removals: &HashSet<String>,
-    ) -> Result<(), SessionError> {
-        for key in removals {
-            self.bytes -= self.sizes.remove(key).unwrap_or_default();
-        }
-        for (key, value) in fields {
-            // Include the namespace prefix and the per-row directory, not just the payload.
-            let size = value.len() + 2 * key.len() + 512;
-            let previous = self.sizes.insert(key.clone(), size).unwrap_or_default();
-            self.bytes = self.bytes - previous + size;
-            if self.bytes > REFOLD_BYTES {
-                return Err(format!(
-                    "stream index refold needs {} bytes, limit {REFOLD_BYTES}",
-                    self.bytes
-                )
-                .into());
+impl PrivateFold {
+    // Keep the slot until the discard completes, even when the reader drops its wait.
+    fn start_discard(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let permit = self.permit.take()?;
+        tokio::runtime::Handle::try_current().ok()?;
+        let kv = self.kv.clone();
+        let stage = self.stage.clone();
+        Some(spawn_with_activity(async move {
+            if let Err(error) = kv.finish_stream_index(&stage, None).await {
+                tracing::warn!(
+                    agent_id = %stage.owned_agent_id,
+                    generation = %stage.generation,
+                    %error,
+                    "Failed to discard a private stream index"
+                );
             }
-        }
-        Ok(())
+            drop(permit);
+        }))
+    }
+}
+
+impl Drop for PrivateFold {
+    fn drop(&mut self) {
+        self.start_discard();
     }
 }
 
@@ -244,7 +245,7 @@ impl StreamSessionIndexService {
         fields: Arc<[String]>,
         decode_fields: impl Fn(&[Option<Bytes>]) -> Result<T, ProjectionError> + Sync,
     ) -> Result<(Bytes, Metadata, T), SessionError> {
-        let namespace = Self::namespace(id, fingerprint);
+        let namespace = self.fold_namespace(id, fingerprint);
         let mut minimum = OplogIndex::NONE;
         loop {
             let values = self
@@ -277,14 +278,7 @@ impl StreamSessionIndexService {
             let target = refold_target(minimum, coverage);
             minimum = minimum.max(coverage.unwrap_or(minimum));
             let through = self
-                .refold_and_publish(
-                    id,
-                    mode,
-                    fingerprint,
-                    target,
-                    &namespace,
-                    expected.as_deref(),
-                )
+                .refold_and_publish(id, mode, fingerprint, target, expected.as_deref())
                 .await?;
             minimum = minimum.max(through);
         }
@@ -863,16 +857,54 @@ impl StreamSessionIndexService {
         }
     }
 
-    fn private_fold(&self) -> Result<Self, SessionError> {
+    fn fold_namespace(
+        &self,
+        id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> KeyValueStorageNamespace {
+        self.scratch
+            .as_ref()
+            .map(StreamIndexStage::namespace)
+            .unwrap_or_else(|| Self::namespace(id, fingerprint))
+    }
+
+    async fn private_fold<T, F: Future<Output = Result<T, SessionError>>>(
+        &self,
+        id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        publication: Option<StreamIndexPublication<'_>>,
+        fold: impl FnOnce(Self) -> F,
+    ) -> Result<T, SessionError> {
         if self.scratch.is_some() {
             return Err("a private stream index fold cannot refold itself".into());
         }
         let permit = REFOLDS
             .try_acquire()
             .map_err(|_| SessionError::RecoveryRequired)?;
-        let mut service = Self::new(Arc::new(InMemoryKeyValueStorage::new()), self.oplog.clone());
-        service.scratch = Some(Arc::new(permit));
-        Ok(service)
+        let mut private = PrivateFold {
+            kv: self.kv.clone(),
+            stage: StreamIndexStage {
+                owned_agent_id: id.clone(),
+                fingerprint,
+                generation: Uuid::new_v4(),
+            },
+            permit: Some(permit),
+        };
+        let mut service = Self::new(self.kv.clone(), self.oplog.clone());
+        service.scratch = Some(private.stage.clone());
+        let result = fold(service).await;
+        if result.is_ok() && publication.is_some() {
+            self.kv
+                .finish_stream_index(&private.stage, publication)
+                .await
+                .map_err(String::from)?;
+            private.permit = None;
+        } else if let Some(discard) = private.start_discard()
+            && let Err(error) = join_or_park_at_runtime_shutdown(discard).await
+        {
+            tracing::warn!(agent_id = %id, %error, "Private stream index discard task failed");
+        }
+        result
     }
 
     pub async fn catch_up(
@@ -1083,7 +1115,7 @@ impl StreamSessionIndexService {
         let lock = self.index_lock(id);
         let _guard = lock.inner.lock().await;
         let mut horizon = horizon;
-        let namespace = Self::namespace(id, fingerprint);
+        let namespace = self.fold_namespace(id, fingerprint);
         let oplog = self
             .oplog
             .upgrade()
@@ -1094,7 +1126,11 @@ impl StreamSessionIndexService {
         // The index covers the retained oplog: the entries before its start are gone. The
         // `Create` entry is kept below the start, and names the producer.
         let retention = oplog.retention(id, mode).await?;
-        let mut rows = self.scratch.as_ref().map(|_| RefoldRows::default());
+        let chunk_size = if self.scratch.is_some() {
+            REFOLD_CHUNK_SIZE
+        } else {
+            1024
+        };
         loop {
             let mut expected = self
                 .kv
@@ -1139,7 +1175,6 @@ impl StreamSessionIndexService {
                         mode,
                         fingerprint,
                         refold_target(horizon, None),
-                        &namespace,
                         expected.as_deref(),
                     )
                     .await?;
@@ -1149,7 +1184,7 @@ impl StreamSessionIndexService {
                 return Ok(());
             }
             // A horizon below the retained start leaves nothing to index.
-            let Some(chunk) = retention.chunk(metadata.covered_through.next(), horizon, 1024)
+            let Some(chunk) = retention.chunk(metadata.covered_through.next(), horizon, chunk_size)
             else {
                 return Ok(());
             };
@@ -1257,7 +1292,6 @@ impl StreamSessionIndexService {
                     mode,
                     fingerprint,
                     refold_target(horizon, Some(metadata.covered_through)),
-                    &namespace,
                     expected.as_deref(),
                 )
                 .await?;
@@ -1807,7 +1841,6 @@ impl StreamSessionIndexService {
                         mode,
                         fingerprint,
                         refold_target(horizon, Some(metadata.covered_through)),
-                        &namespace,
                         expected.as_deref(),
                     )
                     .await?;
@@ -1827,9 +1860,6 @@ impl StreamSessionIndexService {
                     continue;
                 }
             };
-            if let Some(rows) = &mut rows {
-                rows.account(&fields, &removals)?;
-            }
             let refs: Vec<_> = fields
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_slice()))
@@ -1858,7 +1888,6 @@ impl StreamSessionIndexService {
         mode: AgentMode,
         fingerprint: AgentFingerprint,
         target: RefoldTarget,
-        namespace: &KeyValueStorageNamespace,
         expected: Option<&[u8]>,
     ) -> Result<OplogIndex, SessionError> {
         let horizon = match target {
@@ -1868,55 +1897,18 @@ impl StreamSessionIndexService {
                 minimum.max(oplog.get_last_index(id, mode).await?)
             }
         };
-        let scratch_service = self.private_fold()?;
-        let scratch = &scratch_service.kv;
-        Box::pin(scratch_service.catch_up_inner(id, mode, fingerprint, horizon)).await?;
-
-        let scratch_keys = scratch
-            .with("stream_session_index", "refold_read")
-            .keys(namespace.clone())
-            .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
-        let scratch_values = scratch
-            .with_entity("stream_session_index", "refold_read", "session")
-            .get_many_raw(namespace.clone(), scratch_keys.clone().into())
-            .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
-        let retained = scratch_keys.iter().cloned().collect::<HashSet<_>>();
-        let old_keys = self
-            .kv
-            .with("stream_session_index", "refold_publish")
-            .keys(namespace.clone())
-            .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
-        let deletes = old_keys
-            .iter()
-            .filter(|key| !retained.contains(*key))
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let pairs = scratch_keys
-            .iter()
-            .zip(scratch_values.iter())
-            .map(|(key, value)| {
-                Ok((
-                    key.as_str(),
-                    value
-                        .as_deref()
-                        .ok_or("scratch stream index row is missing")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, SessionError>>()?;
-        self.kv
-            .with_entity("stream_session_index", "refold_publish", "session")
-            .compare_and_mutate_many_raw(
-                namespace.clone(),
-                METADATA_FIELD,
+        self.private_fold(
+            id,
+            fingerprint,
+            Some(StreamIndexPublication {
+                marker: METADATA_FIELD,
                 expected,
-                &pairs,
-                &deletes,
-                DERIVED_CACHE_EXPIRY,
-            )
-            .await?;
+            }),
+            |scratch| async move {
+                Box::pin(scratch.catch_up_inner(id, mode, fingerprint, horizon)).await
+            },
+        )
+        .await?;
         // The next read uses shared storage, whether the CAS won or lost.
         Ok(horizon)
     }
@@ -1931,8 +1923,10 @@ impl StreamSessionIndexService {
         key: &InvocationId,
         lookup: SessionLookup,
     ) -> Result<Option<DurableStreamSessionStatus>, SessionError> {
-        let scratch = self.private_fold()?;
-        Box::pin(scratch.lookup_in(id, mode, fingerprint, key, lookup, false)).await
+        self.private_fold(id, fingerprint, None, |scratch| async move {
+            Box::pin(scratch.lookup_in(id, mode, fingerprint, key, lookup, false)).await
+        })
+        .await
     }
 
     async fn lookup_inner(

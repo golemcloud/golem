@@ -65,15 +65,16 @@ pub(crate) fn unanswered_index_read(
     error: String,
 ) -> SessionError {
     match namespace {
-        KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. } => {
-            SessionError::Unreadable(UnreadableOplog::new(
-                &owned_agent_id.agent_id,
-                OplogReadError::source_unavailable(
-                    OplogReadSource::Other("stream session index"),
-                    error,
-                ),
-            ))
-        }
+        KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
+        | KeyValueStorageNamespace::StreamIndexStage(
+            crate::storage::keyvalue::StreamIndexStage { owned_agent_id, .. },
+        ) => SessionError::Unreadable(UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("stream session index"),
+                error,
+            ),
+        )),
         _ => SessionError::Failed(error),
     }
 }

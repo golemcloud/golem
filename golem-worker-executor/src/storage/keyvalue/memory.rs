@@ -16,6 +16,7 @@ use crate::storage::keyvalue::{KeyValueStorage, KeyValueStorageError, KeyValueSt
 use async_trait::async_trait;
 use bytes::Bytes;
 use scc::hash_map::Entry;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +30,8 @@ pub struct InMemoryKeyValueStorage {
     /// writes. `scc::HashMap` only provides per-key atomicity; this lock provides the cross-key
     /// all-or-nothing semantics the split agent-status cache relies on. Writes take the write
     /// lock, reads take the read lock. (`sets`/`sorted_sets` are independent and not guarded.)
-    kvs_lock: tokio::sync::RwLock<()>,
+    // A refold switches the physical namespace of the stream index under this same lock.
+    kvs_lock: tokio::sync::RwLock<HashMap<KeyValueStorageNamespace, KeyValueStorageNamespace>>,
 }
 
 impl Default for InMemoryKeyValueStorage {
@@ -44,7 +46,7 @@ impl InMemoryKeyValueStorage {
             kvs: scc::HashMap::new(),
             sets: scc::HashMap::new(),
             sorted_sets: scc::HashMap::new(),
-            kvs_lock: tokio::sync::RwLock::new(()),
+            kvs_lock: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -77,9 +79,10 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         key: &str,
         value: &[u8],
     ) -> Result<(), KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let guard = self.kvs_lock.write().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         self.kvs
-            .upsert_async(Self::composite_key(&namespace, key), value.to_vec())
+            .upsert_async(Self::composite_key(namespace, key), value.to_vec())
             .await;
         Ok(())
     }
@@ -106,10 +109,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         pairs: &[(&str, &[u8])],
     ) -> Result<(), KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let guard = self.kvs_lock.write().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         for (key, value) in pairs {
             self.kvs
-                .upsert_async(Self::composite_key(&namespace, key), value.to_vec())
+                .upsert_async(Self::composite_key(namespace, key), value.to_vec())
                 .await;
         }
         Ok(())
@@ -126,10 +130,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         deletes: &[&str],
         pairs: &[(&str, &[u8])],
     ) -> Result<bool, KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let guard = self.kvs_lock.write().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         let matches = self
             .kvs
-            .read_async(&Self::composite_key(&namespace, key), |_, value| {
+            .read_async(&Self::composite_key(namespace, key), |_, value| {
                 expected == Some(value.as_slice())
             })
             .await
@@ -139,12 +144,12 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         }
         for field_key in deletes {
             self.kvs
-                .remove_async(&Self::composite_key(&namespace, field_key))
+                .remove_async(&Self::composite_key(namespace, field_key))
                 .await;
         }
         for (field_key, value) in pairs {
             self.kvs
-                .upsert_async(Self::composite_key(&namespace, field_key), value.to_vec())
+                .upsert_async(Self::composite_key(namespace, field_key), value.to_vec())
                 .await;
         }
         Ok(true)
@@ -162,10 +167,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         deletions: &[&str],
         _expiry: Duration,
     ) -> Result<bool, KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let mut guard = self.kvs_lock.write().await;
+        let physical = guard.get(&namespace).unwrap_or(&namespace);
         let matches = self
             .kvs
-            .read_async(&Self::composite_key(&namespace, key), |_, value| {
+            .read_async(&Self::composite_key(physical, key), |_, value| {
                 expected == Some(value.as_slice())
             })
             .await
@@ -175,15 +181,58 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         }
         for (field, value) in sets {
             self.kvs
-                .upsert_async(Self::composite_key(&namespace, field), value.to_vec())
+                .upsert_async(Self::composite_key(physical, field), value.to_vec())
                 .await;
         }
         for field in deletions {
             self.kvs
-                .remove_async(&Self::composite_key(&namespace, field))
+                .remove_async(&Self::composite_key(physical, field))
                 .await;
         }
+        if sets.is_empty() && deletions.contains(&key) && physical != &namespace {
+            let prefix = Self::composite_key(physical, "");
+            if self.kvs.iter_sync(|key, _| !key.starts_with(&prefix))
+                && let Some(previous) = guard.remove(&namespace)
+            {
+                guard.remove(&previous);
+            }
+        }
         Ok(true)
+    }
+
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        let mut guard = self.kvs_lock.write().await;
+        let source = stage.namespace();
+        let dest = stage.destination();
+        let current = guard.get(&dest).unwrap_or(&dest);
+        if current == &source {
+            return Ok(());
+        }
+        let publish = publication.is_some_and(|p| {
+            self.kvs
+                .contains_sync(&Self::composite_key(&source, p.marker))
+                && self
+                    .kvs
+                    .read_sync(&Self::composite_key(current, p.marker), |_, value| {
+                        p.expected == Some(value.as_slice())
+                    })
+                    .unwrap_or(p.expected.is_none())
+        });
+        let discard = Self::composite_key(if publish { current } else { &source }, "");
+        if publish {
+            // Resolve the consumed stage to the empty original prefix. Only the public name
+            // may see the winning rows, even on a retry after an ambiguous response.
+            if let Some(previous) = guard.insert(dest.clone(), source.clone()) {
+                guard.remove(&previous);
+            }
+            guard.insert(source, dest);
+        }
+        self.kvs.retain_sync(|key, _| !key.starts_with(&discard));
+        Ok(())
     }
 
     async fn set_if_not_exists(
@@ -195,10 +244,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         key: &str,
         value: &[u8],
     ) -> Result<bool, KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let guard = self.kvs_lock.write().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         match self
             .kvs
-            .entry_async(Self::composite_key(&namespace, key))
+            .entry_async(Self::composite_key(namespace, key))
             .await
         {
             Entry::Occupied(_) => Ok(false),
@@ -217,10 +267,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         key: &str,
     ) -> Result<Option<Bytes>, KeyValueStorageError> {
-        let _guard = self.kvs_lock.read().await;
+        let guard = self.kvs_lock.read().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         Ok(self
             .kvs
-            .read_async(&Self::composite_key(&namespace, key), |_, value| {
+            .read_async(&Self::composite_key(namespace, key), |_, value| {
                 Bytes::from(value.clone())
             })
             .await)
@@ -235,12 +286,13 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         keys: Arc<[String]>,
     ) -> Result<Vec<Option<Bytes>>, KeyValueStorageError> {
         // Single read lock for the whole batch so the returned values are a consistent snapshot.
-        let _guard = self.kvs_lock.read().await;
+        let guard = self.kvs_lock.read().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         let mut result = Vec::new();
         for key in keys.iter() {
             result.push(
                 self.kvs
-                    .read_async(&Self::composite_key(&namespace, key), |_, value| {
+                    .read_async(&Self::composite_key(namespace, key), |_, value| {
                         Bytes::from(value.clone())
                     })
                     .await,
@@ -257,8 +309,8 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         namespace: KeyValueStorageNamespace,
     ) -> Result<Vec<(String, Bytes)>, KeyValueStorageError> {
         // Single read lock for the whole scan so the returned pairs are a consistent snapshot.
-        let _guard = self.kvs_lock.read().await;
-        let prefix = Self::composite_key(&namespace, "");
+        let guard = self.kvs_lock.read().await;
+        let prefix = Self::composite_key(guard.get(&namespace).unwrap_or(&namespace), "");
         let mut result = Vec::new();
         self.kvs
             .iter_async(|key, value| {
@@ -278,9 +330,10 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         key: &str,
     ) -> Result<(), KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let guard = self.kvs_lock.write().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         self.kvs
-            .remove_async(&Self::composite_key(&namespace, key))
+            .remove_async(&Self::composite_key(namespace, key))
             .await;
         Ok(())
     }
@@ -292,10 +345,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         keys: Arc<[String]>,
     ) -> Result<(), KeyValueStorageError> {
-        let _guard = self.kvs_lock.write().await;
+        let guard = self.kvs_lock.write().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         for key in keys.iter() {
             self.kvs
-                .remove_async(&Self::composite_key(&namespace, key))
+                .remove_async(&Self::composite_key(namespace, key))
                 .await;
         }
         Ok(())
@@ -308,10 +362,11 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         key: &str,
     ) -> Result<bool, KeyValueStorageError> {
-        let _guard = self.kvs_lock.read().await;
+        let guard = self.kvs_lock.read().await;
+        let namespace = guard.get(&namespace).unwrap_or(&namespace);
         Ok(self
             .kvs
-            .contains_async(&Self::composite_key(&namespace, key))
+            .contains_async(&Self::composite_key(namespace, key))
             .await)
     }
 
@@ -321,8 +376,8 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         _api_name: &'static str,
         namespace: KeyValueStorageNamespace,
     ) -> Result<Vec<String>, KeyValueStorageError> {
-        let _guard = self.kvs_lock.read().await;
-        let prefix = Self::composite_key(&namespace, "");
+        let guard = self.kvs_lock.read().await;
+        let prefix = Self::composite_key(guard.get(&namespace).unwrap_or(&namespace), "");
         let mut result = Vec::new();
         self.kvs
             .iter_async(|key, _| {
