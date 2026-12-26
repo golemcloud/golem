@@ -34,6 +34,8 @@ static LOG_STATE_BUFFER: LazyLock<RwLock<Vec<String>>> = LazyLock::new(RwLock::d
 static TRACING_SUPPRESSIONS: AtomicUsize = AtomicUsize::new(0);
 static STDOUT_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
 static STDERR_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
+static RAW_OUTPUT_STARTED: AtomicBool = AtomicBool::new(false);
+static RAW_OUTPUT_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 static TERMINAL_WIDTH: OnceLock<Option<usize>> = OnceLock::new();
 /// Columns kept free at the right edge when wrapping logged text. Callers that
 /// pre-format multi-line output must reserve it too, else their lines re-wrap.
@@ -116,12 +118,15 @@ impl LogState {
     }
 
     fn set_output(&mut self, output: Output) {
-        let switching_from_buffered_to_err =
-            self.output == Output::BufferedUntilErr && output == Output::Stderr;
+        let switching_from_buffered_to_err = output == Output::Stderr
+            && (self.output == Output::BufferedUntilErr
+                || RAW_OUTPUT_DIAGNOSTICS.load(Ordering::Relaxed) != 0);
 
         self.output = output;
 
-        if switching_from_buffered_to_err {
+        if switching_from_buffered_to_err
+            && reservation_aware_output(Output::Stderr) != Output::BufferedUntilErr
+        {
             let mut buffer = LOG_STATE_BUFFER.write().unwrap();
             for line in buffer.iter() {
                 match reservation_aware_output(Output::Stderr) {
@@ -222,18 +227,70 @@ impl Drop for RawOutputReservation {
         if self.stderr {
             STDERR_RESERVATIONS.fetch_sub(1, Ordering::Relaxed);
         }
+        if STDOUT_RESERVATIONS.load(Ordering::Relaxed) == 0
+            && STDERR_RESERVATIONS.load(Ordering::Relaxed) == 0
+        {
+            RAW_OUTPUT_STARTED.store(false, Ordering::Relaxed);
+            LOG_STATE_BUFFER.write().unwrap().clear();
+        }
     }
 }
 
 pub(crate) fn reservation_aware_output(output: Output) -> Output {
+    if RAW_OUTPUT_DIAGNOSTICS.load(Ordering::Relaxed) != 0 {
+        return match output {
+            Output::Stdout | Output::Stderr if !RAW_OUTPUT_STARTED.load(Ordering::Relaxed) => {
+                Output::Stderr
+            }
+            Output::Stdout | Output::Stderr => Output::None,
+            output => output,
+        };
+    }
     let stdout_reserved = STDOUT_RESERVATIONS.load(Ordering::Relaxed) != 0;
     let stderr_reserved = STDERR_RESERVATIONS.load(Ordering::Relaxed) != 0;
     match output {
         Output::Stdout if stdout_reserved && !stderr_reserved => Output::Stderr,
         Output::Stderr if stderr_reserved && !stdout_reserved => Output::Stdout,
+        Output::Stdout | Output::Stderr
+            if stdout_reserved
+                && stderr_reserved
+                && !RAW_OUTPUT_STARTED.load(Ordering::Relaxed) =>
+        {
+            Output::BufferedUntilErr
+        }
         Output::Stdout if stdout_reserved => Output::None,
         Output::Stderr if stderr_reserved => Output::None,
         output => output,
+    }
+}
+
+pub(crate) fn mark_raw_output_started() {
+    if !RAW_OUTPUT_STARTED.swap(true, Ordering::Relaxed) {
+        LOG_STATE_BUFFER.write().unwrap().clear();
+    }
+}
+
+/// Terminal diagnostics may use stderr only until the tool emits raw output.
+pub(crate) struct RawOutputDiagnostics {
+    enabled: bool,
+}
+
+impl RawOutputDiagnostics {
+    pub(crate) fn new() -> Self {
+        let enabled = STDOUT_RESERVATIONS.load(Ordering::Relaxed) != 0
+            || STDERR_RESERVATIONS.load(Ordering::Relaxed) != 0;
+        if enabled {
+            RAW_OUTPUT_DIAGNOSTICS.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { enabled }
+    }
+}
+
+impl Drop for RawOutputDiagnostics {
+    fn drop(&mut self) {
+        if self.enabled {
+            RAW_OUTPUT_DIAGNOSTICS.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

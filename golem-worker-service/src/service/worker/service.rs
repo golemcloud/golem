@@ -404,7 +404,7 @@ impl AgentPermission {
                 resource: resource.clone(),
             }),
             Self::Oplog(resource) => PermissionTarget::Oplog(ClassPermissionTarget {
-                owner,
+                owner: owner.into(),
                 verb: Some(OplogVerb::Read),
                 resource: resource.clone(),
             }),
@@ -3765,9 +3765,16 @@ impl WorkerService {
         let agent_id = self
             .prepare_invocation_lookup(&mut start, &auth_ctx, surface)
             .await?;
-        self.worker_client
-            .invoke_agent_session_one_shot(&agent_id, start)
-            .await
+        match self
+            .worker_client
+            .invoke_agent_session_one_shot(&agent_id, start, None)
+            .await?
+        {
+            super::client::OneShotInvocationOutput::Completed(output) => Ok(*output),
+            super::client::OneShotInvocationOutput::Accepted(_) => {
+                unreachable!("unbounded invocation lookup")
+            }
+        }
     }
 
     async fn prepare_invocation_lookup(

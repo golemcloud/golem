@@ -19,7 +19,8 @@ use crate::registry::OplogProcessorPlugin;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetOplogRequest, get_oplog_response, worker_executor_client::WorkerExecutorClient,
 };
-use golem_client::api::RegistryServiceClient;
+use golem_client::api::{InvocationClient, RegistryServiceClient};
+use golem_client::model::{InvocationOutcome, InvocationState};
 use golem_common::model::component::{
     ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginGrantSource,
     PluginInstallation, PluginInstallationAction, PluginInstallationSource, PluginPriority,
@@ -39,10 +40,12 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{
     TestDsl, TestDslExtended, component_update, default_test_agent_initial_permissions_for_account,
+    poll_until,
 };
 use golem_test_framework::oplog_processor::OplogProcessorCallbacks;
 use reqwest::StatusCode;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 const MIDDLEWARE_NAME: &str = "streaming-universal-pass-through";
 
@@ -89,6 +92,7 @@ pub struct ToolInvocationResponse {
     /// The `Golem-Invocation-Id` header, or `None` when it is missing or malformed.
     pub invocation_id: Option<OwnedInvocationId>,
     pub body: String,
+    pub final_result: Option<InvocationOutcome>,
 }
 
 impl StandaloneToolProcessors {
@@ -302,7 +306,7 @@ impl StandaloneToolProcessors {
             .base_http_client()
             .await
             .post(format!(
-                "http://{}:{}/v1/runtime/envs/{}/invoke-tool",
+                "http://{}:{}/v1/runtime/envs/{}/tools/{TOOL_NAME}/invocations",
                 service.http_host(),
                 service.http_port(),
                 self.env,
@@ -310,7 +314,7 @@ impl StandaloneToolProcessors {
             .bearer_auth(user.token.secret())
             .header("Idempotency-Key", "standalone-processors")
             .json(&serde_json::json!({
-                "toolName": TOOL_NAME, "commandPath": ["no-stream"],
+                "commandPath": ["no-stream"],
                 "input": input, "mode": mode,
             }))
             .send()
@@ -321,10 +325,51 @@ impl StandaloneToolProcessors {
             .get("Golem-Invocation-Id")
             .and_then(|header| header.to_str().ok()?.parse::<OwnedInvocationId>().ok());
         let body = response.text().await?;
+        let final_result = if status.is_success() && mode == "await" {
+            let id = invocation_id
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing standalone invocation receipt: {body}"))?
+                .to_string();
+            let client = service.invocation_http_client(&user.token).await;
+            let completed = poll_until(
+                Duration::from_secs(60),
+                Duration::from_millis(100),
+                "the standalone tool result",
+                || async {
+                    let invocation = client.get_invocation(&self.env.0, &id, None).await?;
+                    Ok(if invocation.summary.state == InvocationState::Completed {
+                        Ok(invocation)
+                    } else {
+                        Err(format!("{:?}", invocation.summary.state))
+                    })
+                },
+            )
+            .await?;
+            let receipt: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(receipt["invocationId"], id);
+            assert_eq!(
+                status.as_u16(),
+                if receipt["result"].is_null() {
+                    202
+                } else {
+                    200
+                }
+            );
+            if !receipt["result"].is_null() {
+                assert_eq!(
+                    serde_json::to_value(&completed.result)?["result"],
+                    receipt["result"]
+                );
+            }
+            completed.result
+        } else {
+            None
+        };
         Ok(ToolInvocationResponse {
             status,
             invocation_id,
             body,
+            final_result,
         })
     }
 

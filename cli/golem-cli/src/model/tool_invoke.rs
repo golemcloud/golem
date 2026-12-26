@@ -48,7 +48,7 @@ impl TextOutput for ToolInvocationSessionView {
 }
 
 /// The help of a tool or of one of its subcommands, which `tool invoke` returns
-/// for `-- --help` instead of invoking the tool.
+/// for `<tool> --help` instead of invoking the tool.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvokeHelpView {

@@ -368,7 +368,8 @@ mod tests {
         Box::new(PermissionTarget::Oplog(ClassPermissionTarget {
             owner: AgentOwnerPattern::AccountAgents {
                 account: AccountEmail::new("owner@example.com"),
-            },
+            }
+            .into(),
             verb: Some(OplogVerb::Read),
             resource: OplogResourcePattern::Any,
         }))

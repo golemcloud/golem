@@ -1562,31 +1562,14 @@ pub mod tool {
         /// Existing actor to host the invocation; omit for a standalone invocation
         #[arg(long = "actor", alias = "agent", value_name = "ACTOR")]
         pub agent: Option<RawAgentId>,
-        /// Deployed tool name
-        pub tool_name: ToolName,
-        /// Tool subcommands, arguments and options after `--`; use `-- --help` for tool help
-        #[arg(last = true, value_name = "TOOL_ARGUMENT")]
+        /// Deployed tool name followed by its commands, arguments and options; use <tool> --help for tool help
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "TOOL_AND_ARGUMENTS")]
         pub tool_args: Vec<String>,
-        /// Read raw tool stdin from this file; use `-` for process stdin
-        #[arg(long, value_name = "PATH")]
-        pub stdin: Option<std::path::PathBuf>,
-        /// Request raw tool stdout
-        #[arg(long)]
-        pub stdout: bool,
-        /// Write raw stdout to a file instead of process stdout
-        #[arg(long, requires = "stdout")]
-        pub output: Option<std::path::PathBuf>,
-        /// Request raw tool stderr
-        #[arg(long)]
-        pub stderr: bool,
-        /// Write raw stderr to a file instead of process stderr
-        #[arg(long, requires = "stderr")]
-        pub stderr_output: Option<std::path::PathBuf>,
         /// Enqueue without waiting
-        #[arg(long, conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
+        #[arg(long)]
         pub trigger: bool,
         /// Schedule execution at an RFC 3339 timestamp
-        #[arg(long, requires = "trigger", conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
+        #[arg(long)]
         pub schedule_at: Option<Timestamp>,
         /// Idempotency key; `-` generates a fresh key
         #[arg(long, short)]
@@ -2979,6 +2962,36 @@ pub mod invocation {
             /// interrupted agent ends only after the agent resumes
             #[arg(long, default_value_t = false)]
             r#await: bool,
+        },
+        /// Interrupt a standalone tool invocation; requires a tool interrupt grant
+        Interrupt {
+            /// Accepted invocation ID, `tool:<tool name>.<UUID>`
+            invocation_id: String,
+        },
+        /// Resume an interrupted standalone tool invocation; requires a tool resume grant
+        Resume {
+            /// Accepted invocation ID, `tool:<tool name>.<UUID>`
+            invocation_id: String,
+        },
+        /// Read one page of a standalone tool invocation's oplog
+        ///
+        /// Requires a tool-owned oplog read grant covering the page. Large entries remain
+        /// omitted. Hosted and ordinary actor invocations use actor management instead.
+        Oplog {
+            /// Accepted invocation ID, `tool:<tool name>.<UUID>`
+            invocation_id: String,
+            /// First entry; defaults to the retained start when no cursor is given
+            #[arg(long, conflicts_with = "cursor")]
+            from: Option<u64>,
+            /// Entries per page; defaults to the HTTP batch size
+            #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+            count: Option<u64>,
+            /// Continue from the cursor printed by the previous page
+            #[arg(long)]
+            cursor: Option<golem_common::model::oplog::OplogCursor>,
+            /// Show verified caller claims
+            #[arg(long)]
+            show_claims: bool,
         },
         /// Show the call tree below an invocation
         ///
@@ -4529,42 +4542,106 @@ mod test {
     }
 
     #[test]
+    fn standalone_invocation_management_parses_ids_and_bounded_pages() {
+        use crate::command::invocation::InvocationSubcommand;
+
+        let id = "tool:search.01234567-89ab-cdef-0123-456789abcdef";
+        for command in ["interrupt", "resume", "oplog"] {
+            assert!(GolemCliCommand::try_parse_from(["golem", "invocation", command, id]).is_ok());
+            assert!(GolemCliCommand::try_parse_from(["golem", "invocation", command]).is_err());
+            assert!(
+                GolemCliCommand::try_parse_from([
+                    "golem",
+                    "invocation",
+                    command,
+                    "--tool",
+                    "search",
+                    "--idempotency-key",
+                    "key"
+                ])
+                .is_err()
+            );
+        }
+        let parsed = GolemCliCommand::try_parse_from([
+            "golem",
+            "invocation",
+            "oplog",
+            id,
+            "--from",
+            "77",
+            "--count",
+            "5",
+            "--show-claims",
+        ])
+        .unwrap();
+        let GolemCliSubcommand::Invocation {
+            subcommand:
+                InvocationSubcommand::Oplog {
+                    invocation_id,
+                    from,
+                    count,
+                    cursor,
+                    show_claims,
+                },
+        } = parsed.subcommand
+        else {
+            panic!("expected invocation oplog")
+        };
+        assert_eq!(invocation_id, id);
+        assert_eq!(from, Some(77));
+        assert_eq!(count, Some(5));
+        assert!(cursor.is_none());
+        assert!(show_claims);
+        for args in [
+            vec!["--count", "0"],
+            vec!["--cursor", "bad"],
+            vec!["--from", "77", "--cursor", "80-0-0123456789abcdef"],
+        ] {
+            assert!(
+                GolemCliCommand::try_parse_from(
+                    ["golem", "invocation", "oplog", id].into_iter().chain(args)
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn tool_invoke_enforces_live_io_argument_ownership() {
         let base = ["golem", "tool", "invoke", "native"];
         assert!(GolemCliCommand::try_parse_from(base).is_ok());
-        assert!(
-            GolemCliCommand::try_parse_from(
-                base.into_iter().chain(["--component", "example:component"])
-            )
-            .is_err()
-        );
-        for suffix in [
-            &["--trigger", "--stdin", "-"][..],
-            &["--trigger", "--stdout"][..],
-            &["--trigger", "--stderr"][..],
-            &["--lookup"][..],
-            &["--output", "result.bin"][..],
-            &["--stderr-output", "errors.bin"][..],
+        for flag in [
+            "--stdin",
+            "--stdout",
+            "--stderr",
+            "--output",
+            "--stderr-output",
+            "--lookup",
         ] {
             assert!(
-                GolemCliCommand::try_parse_from(base.into_iter().chain(suffix.iter().copied()))
+                GolemCliCommand::try_parse_from(["golem", "tool", "invoke", flag, "native"])
                     .is_err(),
-                "unexpectedly accepted {suffix:?}"
+                "unexpectedly accepted removed Golem flag {flag}"
             );
         }
-        assert!(
-            GolemCliCommand::try_parse_from(base.into_iter().chain([
-                "--stdin",
-                "-",
-                "--stdout",
-                "--output",
-                "result.bin",
-                "--stderr",
-                "--stderr-output",
-                "errors.bin"
-            ]))
-            .is_ok()
-        );
+        let parsed = GolemCliCommand::try_parse_from([
+            "golem",
+            "tool",
+            "invoke",
+            "--schedule-at",
+            "2030-01-01T00:00:00Z",
+            "native",
+            "query",
+        ])
+        .unwrap();
+        let GolemCliSubcommand::Tool {
+            subcommand: crate::command::tool::ToolSubcommand::Invoke(args),
+        } = parsed.subcommand
+        else {
+            panic!()
+        };
+        assert!(!args.trigger);
+        assert!(args.schedule_at.is_some());
     }
 
     #[test]
@@ -4616,10 +4693,24 @@ mod test {
     }
 
     #[test]
-    fn tool_invoke_passes_tool_options_after_separator_unchanged() {
+    fn tool_invoke_passes_every_argument_after_the_tool_name_unchanged() {
         let parsed = GolemCliCommand::try_parse_from([
-            "golem", "tool", "invoke", "--stdout", "native", "--", "query", "--stdout", "--help",
-            "-vv", "--", "-file",
+            "golem",
+            "tool",
+            "invoke",
+            "--trigger",
+            "native",
+            "query",
+            "--stdout",
+            "--help",
+            "-vv",
+            "--trigger",
+            "--format",
+            "tool-format",
+            "--actor",
+            "tool-actor",
+            "--",
+            "-file",
         ])
         .unwrap();
         let GolemCliSubcommand::Tool {
@@ -4628,15 +4719,35 @@ mod test {
         else {
             panic!()
         };
-        assert!(args.stdout);
+        assert!(args.trigger);
         assert_eq!(
             args.tool_args,
-            ["query", "--stdout", "--help", "-vv", "--", "-file"]
+            [
+                "native",
+                "query",
+                "--stdout",
+                "--help",
+                "-vv",
+                "--trigger",
+                "--format",
+                "tool-format",
+                "--actor",
+                "tool-actor",
+                "--",
+                "-file"
+            ]
         );
-        assert!(
-            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native", "query",])
-                .is_err()
-        );
+        let parsed =
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native", "--trigger"])
+                .unwrap();
+        let GolemCliSubcommand::Tool {
+            subcommand: crate::command::tool::ToolSubcommand::Invoke(args),
+        } = parsed.subcommand
+        else {
+            panic!()
+        };
+        assert!(!args.trigger);
+        assert_eq!(args.tool_args, ["native", "--trigger"]);
     }
 
     #[test]

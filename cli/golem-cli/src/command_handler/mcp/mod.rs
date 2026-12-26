@@ -2273,11 +2273,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_invoke_takes_its_tool_arguments_after_the_separator() {
+    fn tool_invoke_keeps_its_tool_name_and_arguments_together() {
+        use clap::Parser;
+
         let command = parse(
             argv(
                 "tool_invoke",
-                json!({"agent": "A(\"a\")", "tool_name": "bash", "tool_args": ["run", "--yes"]}),
+                json!({"agent": "A(\"a\")", "tool_args": ["bash", "run", "--yes"]}),
             )
             .unwrap(),
         );
@@ -2288,12 +2290,10 @@ mod tests {
         else {
             panic!("not tool invoke");
         };
-        assert_eq!(args.tool_name.to_string(), "bash");
-        assert_eq!(args.tool_args, vec!["run".to_string(), "--yes".to_string()]);
+        assert_eq!(args.tool_args, vec!["bash", "run", "--yes"]);
         assert!(
-            argv(
-                "tool_invoke",
-                json!({"agent": "A(\"a\")", "tool_name": "--yes"})
+            crate::command::GolemCliCommand::try_parse_from(
+                argv("tool_invoke", json!({"agent": "A(\"a\")", "tool_args": []})).unwrap()
             )
             .is_err()
         );

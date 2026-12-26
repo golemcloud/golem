@@ -58,6 +58,9 @@
       "$ref": "#/definitions/invocation.cancel"
     },
     {
+      "$ref": "#/definitions/invocation.control"
+    },
+    {
       "$ref": "#/definitions/invocation.get"
     },
     {
@@ -1888,6 +1891,20 @@
         "acceptedAt": { "type": ["string", "null"] },
         "changedAt": { "type": "string" },
         "cancelRequested": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "invocation.control": {
+      "type": "object",
+      "description": "Acknowledgement of a standalone tool invocation interrupt or resume. The accepted invocation keeps its identity.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation interrupt",
+      "x-golem-commands": ["invocation interrupt", "invocation resume"],
+      "required": ["$type", "invocationId", "action"],
+      "properties": {
+        "$type": { "const": "invocation.control" },
+        "invocationId": { "type": "string" },
+        "action": { "enum": ["interrupt", "resume"] }
       },
       "additionalProperties": false
     },
@@ -4171,9 +4188,10 @@
     },
     "agent.oplog-page": {
       "type": "object",
-      "description": "One page of an agent's oplog, emitted by `golem agent oplog --page`. Each entry is the `agent.oplog` document that `golem agent oplog` streams for it. A page can be empty and still have a cursor, when the server's scan budget ended a search before a match.",
+      "description": "One page of an actor's or standalone tool invocation's oplog. Each entry uses the agent.oplog shape. Large entries can remain omitted. A page can be empty and still have a cursor, when the server's scan budget ended before a match.",
       "x-golem-output-mode": "single",
       "x-golem-command": "agent oplog",
+      "x-golem-commands": ["agent oplog", "invocation oplog"],
       "required": [
         "$type",
         "entries"
@@ -11059,7 +11077,7 @@
     },
     "tool.invoke-help": {
       "type": "object",
-      "description": "Help of a native external tool or of one of its subcommands, which `golem tool invoke` returns for `-- --help` instead of invoking the tool.",
+      "description": "Help of a native external tool or of one of its subcommands, which `golem tool invoke` returns for `<tool> --help` instead of invoking the tool.",
       "x-golem-output-mode": "single",
       "x-golem-command": "tool invoke",
       "required": ["$type", "help"],
@@ -13343,6 +13361,10 @@
     {
       "type": "invocation.cancel",
       "rustType": "InvocationCancelView"
+    },
+    {
+      "type": "invocation.control",
+      "rustType": "InvocationControlView"
     },
     {
       "type": "invocation.get",

@@ -798,6 +798,7 @@ struct RecordingWorkerClient {
     oplog_page_first_index: Mutex<u64>,
     oplog_page_requests: Mutex<Vec<(Option<OplogIndex>, ClaimVisibility)>>,
     oplog_page_error: Mutex<Option<WorkerExecutorError>>,
+    oplog_page_response: Mutex<Option<GetOplogResponse>>,
     metadata_retention_requests: Mutex<Vec<bool>>,
 }
 
@@ -853,6 +854,7 @@ impl RecordingWorkerClient {
             oplog_page_first_index: Mutex::new(0),
             oplog_page_requests: Mutex::new(Vec::new()),
             oplog_page_error: Mutex::new(None),
+            oplog_page_response: Mutex::new(None),
             metadata_retention_requests: Mutex::new(Vec::new()),
         }
     }
@@ -1176,12 +1178,12 @@ impl WorkerClient for RecordingWorkerClient {
 
     async fn interrupt(
         &self,
-        _: &AgentId,
+        agent_id: &AgentId,
         _: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         _: AuthCtx,
     ) -> WorkerResult<()> {
-        assert_eq!(expected_fingerprint, self.fingerprint);
+        self.check_incarnation(agent_id, expected_fingerprint)?;
         self.effects.lock().unwrap().push("interrupt");
         Ok(())
     }
@@ -1365,7 +1367,7 @@ impl WorkerClient for RecordingWorkerClient {
 
     async fn resume(
         &self,
-        _: &AgentId,
+        agent_id: &AgentId,
         _: bool,
         _: bool,
         _: EnvironmentId,
@@ -1373,7 +1375,7 @@ impl WorkerClient for RecordingWorkerClient {
         requester: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
-        assert_eq!(expected_fingerprint, self.fingerprint);
+        self.check_incarnation(agent_id, expected_fingerprint)?;
         self.effects.lock().unwrap().push("resume");
         self.control_requesters
             .lock()
@@ -1427,6 +1429,9 @@ impl WorkerClient for RecordingWorkerClient {
             .push((from, claims));
         if let Some(error) = self.oplog_page_error.lock().unwrap().take() {
             return Err(error.into());
+        }
+        if let Some(response) = self.oplog_page_response.lock().unwrap().clone() {
+            return Ok(response);
         }
         Ok(GetOplogResponse {
             entries: vec![golem_common::model::oplog::PublicOplogPageEntry::Included(
@@ -1866,7 +1871,8 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         agent_id: &AgentId,
         start: InvocationStart,
-    ) -> WorkerResult<AgentInvocationOutput> {
+        _result_wait: Option<std::time::Duration>,
+    ) -> WorkerResult<crate::service::worker::client::OneShotInvocationOutput> {
         self.record_tool_pin(*agent_id, &start);
         let key: golem_common::model::InvocationId = if start.mode()
             == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup
@@ -1910,7 +1916,7 @@ impl WorkerClient for RecordingWorkerClient {
         let mut output = self.invocation_output.lock().unwrap().clone();
         output.agent_id = Some(*agent_id);
         output.idempotency_key.get_or_insert(key);
-        Ok(output)
+        Ok(crate::service::worker::client::OneShotInvocationOutput::Completed(Box::new(output)))
     }
 
     async fn deliver_card_transfer(
@@ -2542,6 +2548,21 @@ fn auth_ctx_with_permissions(positive: Vec<PermissionTarget>) -> AuthCtx {
     )
 }
 
+fn auth_ctx_with_grants(positive: Vec<PermissionPattern>) -> AuthCtx {
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("caller@golem"),
+        EffectiveSurface::from_grants(
+            &positive,
+            &[],
+            &[],
+            &[],
+            &golem_common::model::card::recipient::RecipientPattern::Any,
+        )
+        .unwrap(),
+    )
+}
+
 fn scoped_invocation_auth() -> AuthCtx {
     auth_ctx_with_permissions(vec![
         PermissionTarget::Tool(ClassPermissionTarget {
@@ -2565,7 +2586,7 @@ fn scoped_invocation_auth() -> AuthCtx {
 fn oplog_target(agent_id: &AgentId, resource: OplogResourcePattern) -> PermissionTarget {
     PermissionTarget::Oplog(ClassPermissionTarget {
         owner: match agent_target(agent_id, AgentVerb::View, AgentResourcePattern::Empty) {
-            PermissionTarget::Agent(target) => target.owner,
+            PermissionTarget::Agent(target) => target.owner.into(),
             _ => unreachable!(),
         },
         verb: Some(OplogVerb::Read),
@@ -9654,6 +9675,553 @@ async fn standalone_tool_get_routes_without_an_index_and_keeps_the_public_id() {
         )
     );
     assert!(got.result.is_none());
+}
+
+#[test]
+async fn standalone_management_requires_independent_grants_and_preserves_fingerprint() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationKind, InvocationLifecycleState,
+    };
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::{InvocationOwner, OwnedInvocationId};
+
+    let harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    let permission = |class: &str, owner: &str, verb: &str, resource: &str| {
+        parse_permission(&format!(
+            "{class}(weather@golem/weather-app/prod/{owner}) @ * : {verb} : {resource}"
+        ))
+        .unwrap()
+    };
+    let starter = auth_ctx_with_grants(vec![permission("tool", "weather", "invoke", "*")]);
+    let mut request = harness.tool_request();
+    request.mode = NativeToolInvocationMode::Schedule;
+    harness
+        .worker_service
+        .invoke_tool_rest(
+            harness.environment_id,
+            request,
+            Some(RestHarness::tool_key()),
+            starter.clone(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    let (owner, _) = harness.worker_client.invocation_session_start();
+    let pin = harness.worker_client.standalone_pins.lock().unwrap()[&owner].clone();
+    let id = OwnedInvocationId::new(
+        InvocationOwner::Tool(pin.tool_name.clone()),
+        pin.invocation_id,
+    );
+    *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+        pin.invocation_id,
+        InvocationLifecycleState::Pending,
+        InvocationKind::Tool,
+        Some("tool:weather/current".into()),
+    ));
+    *harness.worker_client.oplog_page_first_index.lock().unwrap() = 77;
+    let grants = [
+        permission("tool", "weather", "interrupt", "*"),
+        permission("tool", "weather", "resume", "*"),
+        permission("oplog", "weather", "read", "start=77:end=81"),
+        permission("tool", "other", "interrupt", "*"),
+        permission("oplog", "*/*", "read", "*"),
+    ];
+    for (grant_index, grant) in grants.into_iter().enumerate() {
+        let auth = auth_ctx_with_grants(vec![grant]);
+        assert!(
+            !pin.caller
+                .is_same_starter(&harness.worker_service.rest_caller(&auth))
+        );
+        for action in 0..3 {
+            harness.worker_client.effects.lock().unwrap().clear();
+            let result = match action {
+                0 => {
+                    harness
+                        .worker_service
+                        .interrupt_tool_invocation(
+                            harness.environment_id,
+                            &id,
+                            auth.clone(),
+                            Surface::Rest,
+                        )
+                        .await
+                }
+                1 => {
+                    harness
+                        .worker_service
+                        .resume_tool_invocation(
+                            harness.environment_id,
+                            &id,
+                            auth.clone(),
+                            Surface::Rest,
+                        )
+                        .await
+                }
+                _ => harness
+                    .worker_service
+                    .get_tool_invocation_oplog(
+                        harness.environment_id,
+                        &id,
+                        None,
+                        None,
+                        5,
+                        ClaimVisibility::Shown,
+                        auth.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .map(|_| ()),
+            };
+            assert_eq!(
+                result.is_ok(),
+                action == grant_index,
+                "action {action}, grant {grant_index}: {result:?}"
+            );
+            let effects = harness.worker_client.effects.lock().unwrap();
+            let dispatched = effects
+                .iter()
+                .filter(|effect| {
+                    matches!(
+                        **effect,
+                        "interrupt" | "resume" | "get-oplog" | "get-oplog-with-claims"
+                    )
+                })
+                .count();
+            assert_eq!(dispatched, usize::from(action == grant_index));
+        }
+    }
+    assert_eq!(
+        harness
+            .worker_client
+            .oplog_page_requests
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[(Some(OplogIndex::from_u64(77)), ClaimVisibility::Shown)]
+    );
+    for auth in [
+        starter,
+        auth_ctx_with_grants(vec![permission("tool", "weather", "view", "*")]),
+    ] {
+        for action in 0..3 {
+            let result = match action {
+                0 => {
+                    harness
+                        .worker_service
+                        .interrupt_tool_invocation(
+                            harness.environment_id,
+                            &id,
+                            auth.clone(),
+                            Surface::Rest,
+                        )
+                        .await
+                }
+                1 => {
+                    harness
+                        .worker_service
+                        .resume_tool_invocation(
+                            harness.environment_id,
+                            &id,
+                            auth.clone(),
+                            Surface::Rest,
+                        )
+                        .await
+                }
+                _ => harness
+                    .worker_service
+                    .get_tool_invocation_oplog(
+                        harness.environment_id,
+                        &id,
+                        None,
+                        None,
+                        5,
+                        ClaimVisibility::Hidden,
+                        auth.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .map(|_| ()),
+            };
+            assert!(result.is_err());
+        }
+    }
+    let auth = auth_ctx_with_grants(vec![permission(
+        "oplog",
+        "weather",
+        "read",
+        "start=77:end=81",
+    )]);
+    for (from, count) in [(76, 5), (77, 6)] {
+        assert!(
+            harness
+                .worker_service
+                .get_tool_invocation_oplog(
+                    harness.environment_id,
+                    &id,
+                    Some(OplogIndex::from_u64(from)),
+                    None,
+                    count,
+                    ClaimVisibility::Hidden,
+                    auth.clone(),
+                    Surface::Rest
+                )
+                .await
+                .is_err()
+        );
+    }
+    let auth = auth_ctx_with_grants(vec![permission("tool", "weather", "interrupt", "*")]);
+    harness.worker_client.effects.lock().unwrap().clear();
+    *harness
+        .worker_client
+        .recreate_after_metadata
+        .lock()
+        .unwrap() = Some(AgentFingerprint(Uuid::new_v4()));
+    assert!(
+        harness
+            .worker_service
+            .interrupt_tool_invocation(harness.environment_id, &id, auth, Surface::Rest)
+            .await
+            .is_err()
+    );
+    assert!(
+        !harness
+            .worker_client
+            .effects
+            .lock()
+            .unwrap()
+            .contains(&"interrupt")
+    );
+}
+
+#[test]
+async fn standalone_management_hides_unknown_and_hosted_invocations_before_authorization() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationKind, InvocationLifecycleState,
+    };
+    use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
+    let harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    let unique = InvocationId(Uuid::new_v4());
+    let agent_id = harness.some_agent_id().agent_id;
+    let hosted = OwnedInvocationId::new(agent_id, unique);
+    let unknown_tool = OwnedInvocationId::new(
+        InvocationOwner::Tool(ToolName::try_from("unknown").unwrap()),
+        unique,
+    );
+    let missing = OwnedInvocationId::new(
+        InvocationOwner::Tool(ToolName::try_from("weather").unwrap()),
+        unique,
+    );
+    *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+        unique,
+        InvocationLifecycleState::Pending,
+        InvocationKind::Tool,
+        Some("tool:weather/current".into()),
+    ));
+    for (environment, id) in [
+        (harness.environment_id, &hosted),
+        (harness.environment_id, &unknown_tool),
+        (harness.environment_id, &missing),
+        (EnvironmentId::new(), &missing),
+    ] {
+        for action in 0..3 {
+            let auth = auth_ctx_with_permissions(vec![]);
+            let error = match action {
+                0 => {
+                    harness
+                        .worker_service
+                        .interrupt_tool_invocation(environment, id, auth, Surface::Rest)
+                        .await
+                }
+                1 => {
+                    harness
+                        .worker_service
+                        .resume_tool_invocation(environment, id, auth, Surface::Rest)
+                        .await
+                }
+                _ => harness
+                    .worker_service
+                    .get_tool_invocation_oplog(
+                        environment,
+                        id,
+                        None,
+                        None,
+                        5,
+                        ClaimVisibility::Hidden,
+                        auth,
+                        Surface::Rest,
+                    )
+                    .await
+                    .map(|_| ()),
+            }
+            .unwrap_err();
+            assert!(!matches!(
+                error,
+                WorkerServiceError::StandaloneInvocationRequired(_)
+            ));
+            assert!(matches!(
+                crate::api::common::ApiEndpointError::from(error),
+                crate::api::common::ApiEndpointError::NotFound(_)
+            ));
+        }
+    }
+    for kind in [InvocationKind::Tool, InvocationKind::Method] {
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            unique,
+            InvocationLifecycleState::Pending,
+            kind,
+            Some("method".into()),
+        ));
+        assert!(matches!(
+            harness
+                .worker_service
+                .interrupt_tool_invocation(
+                    harness.environment_id,
+                    &hosted,
+                    AuthCtx::system(),
+                    Surface::Rest
+                )
+                .await,
+            Err(WorkerServiceError::StandaloneInvocationRequired(_))
+        ));
+    }
+    assert!(
+        !harness
+            .worker_client
+            .effects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|effect| matches!(
+                *effect,
+                "interrupt" | "resume" | "get-oplog" | "get-oplog-with-claims"
+            ))
+    );
+}
+
+#[test]
+async fn standalone_management_rest_routes_enforce_grants_and_redact_oplog() {
+    use crate::api::invocation::InvocationApi;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationKind, InvocationLifecycleState,
+    };
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::oplog::public_oplog_entry::HostStreamFrameParams;
+    use golem_common::model::oplog::{HostStreamKind, PublicOplogEntry, PublicOplogPageEntry};
+    use golem_common::model::{InvocationOwner, OwnedInvocationId};
+    use golem_common::schema::SecretValuePayload;
+    use poem::http::{Method, StatusCode};
+    use poem::{Endpoint, IntoEndpoint, Request, Response};
+    use poem_openapi::OpenApiService;
+
+    struct RouteAuth(Mutex<AuthCtx>);
+    #[async_trait]
+    impl AuthService for RouteAuth {
+        async fn authenticate_token(
+            &self,
+            _: golem_common::model::auth::TokenSecret,
+        ) -> Result<AuthCtx, AuthServiceError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+    async fn send(app: &impl Endpoint, method: Method, path: &str) -> Response {
+        app.get_response(
+            Request::builder()
+                .method(method)
+                .uri(path.parse().unwrap())
+                .header(
+                    "Authorization",
+                    "Bearer 00000000-0000-0000-0000-000000000001",
+                )
+                .finish(),
+        )
+        .await
+    }
+
+    let harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    let mut request = harness.tool_request();
+    request.mode = NativeToolInvocationMode::Schedule;
+    harness
+        .worker_service
+        .invoke_tool_rest(
+            harness.environment_id,
+            request,
+            Some(RestHarness::tool_key()),
+            AuthCtx::system(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    let (owner, _) = harness.worker_client.invocation_session_start();
+    let pin = harness.worker_client.standalone_pins.lock().unwrap()[&owner].clone();
+    let id = OwnedInvocationId::new(
+        InvocationOwner::Tool(pin.tool_name.clone()),
+        pin.invocation_id,
+    );
+    let hosted = OwnedInvocationId::new(harness.some_agent_id().agent_id, pin.invocation_id);
+    *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+        pin.invocation_id,
+        InvocationLifecycleState::Pending,
+        InvocationKind::Tool,
+        Some("tool:weather/current".into()),
+    ));
+    *harness.worker_client.oplog_page_first_index.lock().unwrap() = 77;
+    let mut entry = harness
+        .worker_client
+        .incarnation_entry(OplogIndex::from_u64(77));
+    entry.entry = PublicOplogEntry::HostStreamFrame(HostStreamFrameParams {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index: OplogIndex::INITIAL,
+        kind: HostStreamKind::P3HttpRequestBody,
+        payload: TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+            SchemaValue::Secret(SecretValuePayload {
+                secret_id: Uuid::from_u128(987654321),
+                environment_id: harness.environment_id.0.into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+                config_key: Some(vec!["credential".into()]),
+                resolved_at: JiffTimestamp::UNIX_EPOCH,
+                category: None,
+            }),
+        ),
+    });
+    let cursor = OplogCursor {
+        next_oplog_index: 80,
+        current_component_revision: 0,
+        query_hash: OplogCursor::query_hash(harness.worker_client.current_fingerprint(), None),
+    };
+    *harness.worker_client.oplog_page_response.lock().unwrap() = Some(GetOplogResponse {
+        entries: vec![PublicOplogPageEntry::Included(entry)],
+        next: Some(cursor.clone()),
+        first_index_in_chunk: 77,
+        last_index: 81,
+        scan: None,
+    });
+    let auth = Arc::new(RouteAuth(Mutex::new(AuthCtx::system())));
+    let client = harness.worker_client.clone();
+    let base = format!("/v1/runtime/envs/{}/invocations", harness.environment_id);
+    let app = OpenApiService::new(
+        InvocationApi::new(Arc::new(harness.worker_service), auth.clone()),
+        "test",
+        "1",
+    )
+    .into_endpoint();
+    for action in ["interrupt", "resume"] {
+        assert_eq!(
+            send(&app, Method::POST, &format!("{base}/{id}/{action}"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for (method, suffix) in [
+        (Method::POST, "interrupt"),
+        (Method::POST, "resume"),
+        (Method::GET, "oplog?count=5"),
+    ] {
+        assert_eq!(
+            send(&app, method, &format!("{base}/invalid/{suffix}"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for query in [
+        "count=5&cursor=invalid",
+        "count=invalid",
+        "count=5&from=invalid",
+    ] {
+        assert_eq!(
+            send(&app, Method::GET, &format!("{base}/{id}/oplog?{query}"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    *auth.0.lock().unwrap() = auth_ctx_with_permissions(vec![]);
+    for target in [&id, &hosted] {
+        for (method, suffix) in [
+            (Method::POST, "interrupt"),
+            (Method::POST, "resume"),
+            (Method::GET, "oplog?count=5"),
+        ] {
+            let response = send(&app, method, &format!("{base}/{target}/{suffix}")).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = response.into_body().into_string().await.unwrap();
+            assert!(!body.contains("STANDALONE_INVOCATION_REQUIRED"));
+        }
+    }
+    *auth.0.lock().unwrap() = AuthCtx::system();
+    for (method, suffix) in [
+        (Method::POST, "interrupt"),
+        (Method::POST, "resume"),
+        (Method::GET, "oplog?count=5"),
+    ] {
+        let response = send(&app, method, &format!("{base}/{hosted}/{suffix}")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .into_body()
+                .into_string()
+                .await
+                .unwrap()
+                .contains("STANDALONE_INVOCATION_REQUIRED")
+        );
+    }
+    *auth.0.lock().unwrap() = auth_ctx_with_grants(vec![
+        parse_permission(
+            "oplog(weather@golem/weather-app/prod/weather) @ * : read : start=77:end=81",
+        )
+        .unwrap(),
+    ]);
+    for (query, claims) in [
+        ("count=5", ClaimVisibility::Hidden),
+        ("count=5&include=claims", ClaimVisibility::Shown),
+    ] {
+        let response = send(&app, Method::GET, &format!("{base}/{id}/oplog?{query}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().into_string().await.unwrap();
+        assert!(body.contains("<redacted: secret>"), "{body}");
+        assert!(!body.contains("credential"));
+        assert!(!body.contains(&Uuid::from_u128(987654321).to_string()));
+        assert_eq!(
+            client.oplog_page_requests.lock().unwrap().last(),
+            Some(&(Some(OplogIndex::from_u64(77)), claims))
+        );
+    }
+    let continued = send(
+        &app,
+        Method::GET,
+        &format!("{base}/{id}/oplog?count=2&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(continued.status(), StatusCode::OK);
+    for query in ["count=6", "from=76&count=5"] {
+        assert_ne!(
+            send(&app, Method::GET, &format!("{base}/{id}/oplog?{query}"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_ne!(
+        send(
+            &app,
+            Method::GET,
+            &format!("{base}/{id}/oplog?count=3&cursor={cursor}")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
 }
 
 fn invocation_summary_proto(

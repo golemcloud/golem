@@ -246,7 +246,6 @@ async fn declaration_configuration_is_shared_by_callers_and_isolated_by_declarat
             "--agent",
             &constructor,
             "isolated-probe",
-            "--",
             "apply",
             "operator",
         ])
@@ -593,7 +592,6 @@ impl ToolInvocationOwner for ToolInvocationOwnerImpl {
             cmd::TOOL,
             cmd::INVOKE,
             "compat-leaf",
-            "--",
             "execute",
             r#"{"kept":"visible","discarded":"outer-only"}"#,
         ])
@@ -616,7 +614,6 @@ impl ToolInvocationOwner for ToolInvocationOwnerImpl {
             cmd::TOOL,
             cmd::INVOKE,
             "nominal-leaf",
-            "--",
             "check",
             r#"{"middlewareValue":"invalid-for-leaf"}"#,
         ])
@@ -656,7 +653,6 @@ async fn adapter_uses_lookup_identity_with_presented_metadata_and_generated_clie
             "--agent",
             &constructor,
             "compat-leaf",
-            "--",
             "--help",
         ])
         .await;
@@ -672,7 +668,6 @@ async fn adapter_uses_lookup_identity_with_presented_metadata_and_generated_clie
             "--agent",
             &constructor,
             "compat-leaf",
-            "--",
             "--help",
         ])
         .await;

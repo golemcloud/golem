@@ -949,7 +949,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 filesystem,
-                &golem_common::model::card::owner::PolymorphicFilesystemOwnerPattern::Tool(
+                &golem_common::model::card::owner::PolymorphicAgentOrToolOwnerPattern::Tool(
                     golem_common::model::card::owner::PolymorphicToolOwnerPattern::Concrete(
                         context.owner_pattern()
                     ),

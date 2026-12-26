@@ -369,6 +369,11 @@ retained-owner routing needs no upstream discovery. Acceptance still requires co
 Another component or argument set at the same address is an idempotency conflict, not another
 invocation.
 
+Standalone management resumes the accepted owner's existing invocation through the ordinary
+resume decision and reconstruction path. It requires the owner's fingerprint and rejects force;
+it never enqueues a replacement invocation. Component-agent-only ingress still guards updates,
+reverts and plugin changes.
+
 Standalone nested calls use the accepted declaration's consumer-local reachability list. Each
 new callee resolves its current declaration and records its own activation; replay uses that
 recorded activation. The list is not a transitive deployment snapshot. Hosted bodies keep the
@@ -381,6 +386,8 @@ or publisher. Environment-relative templates resolve under that consumer; agent/
 templates fail. Host-only owners need no component metadata or Wasm memory. Hosted bodies retain
 their agent wallet. Starter checks use the exact durable acceptance pin, including before Pending;
 declaration View or Invoke grants alone confer no access to an existing standalone invocation.
+Interrupt, resume and oplog reads require their independent management grants, without starter
+or result-read authority.
 
 The owner wallet excludes only the exact intrinsic initial card derived from its accepted standalone activation from registry liveness checks and wallet interest. Registry absence does not revoke this local card. An explicit MCP import `initialCard` replaces the intrinsic resource-host/port default, including when empty. Deployment derives and atomically persists an issued card against the deployer's delegation surface. Its activation retains that card's identity and parent IDs; the executor monomorphizes it without replacing its ancestry. Issued import cards remain registry-backed, so parent revocation or expiry removes their authority at the ordinary synchronization boundary. Unchanged imports retain the same issued card across reorder and redeployment without recreating revoked records. Same-ID local cards with different payloads and unrelated system cards also remain registry-backed. Scope roots always require registry validation, including a root with the local card's ID. Recorded removal and expiry still remove wallet membership; the local classification never reinstalls a card.
 

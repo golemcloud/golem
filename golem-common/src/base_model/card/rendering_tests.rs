@@ -541,8 +541,8 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
     prop_oneof![
         class_permission::<FilesystemClass>(
             prop_oneof![
-                agent_owner().prop_map(PolymorphicFilesystemOwnerPattern::Agent),
-                tool_owner().prop_map(PolymorphicFilesystemOwnerPattern::Tool),
+                agent_owner().prop_map(PolymorphicAgentOrToolOwnerPattern::Agent),
+                tool_owner().prop_map(PolymorphicAgentOrToolOwnerPattern::Tool),
             ]
             .boxed(),
             option_verb(vec![
@@ -582,7 +582,11 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
             .boxed()
         ),
         class_permission::<OplogClass>(
-            agent_owner(),
+            prop_oneof![
+                agent_owner().prop_map(PolymorphicAgentOrToolOwnerPattern::Agent),
+                tool_owner().prop_map(PolymorphicAgentOrToolOwnerPattern::Tool),
+            ]
+            .boxed(),
             option_verb(vec![OplogVerb::Read]),
             prop_oneof![
                 Just(OplogResourcePattern::Any),
@@ -618,7 +622,12 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
         agent_permission(),
         class_permission::<ToolClass>(
             tool_owner(),
-            option_verb(vec![ToolVerb::Invoke, ToolVerb::View]),
+            option_verb(vec![
+                ToolVerb::Invoke,
+                ToolVerb::View,
+                ToolVerb::Interrupt,
+                ToolVerb::Resume
+            ]),
             Just(ToolResourcePattern::AnyInvocation).boxed()
         ),
         class_permission::<KvClass>(

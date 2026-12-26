@@ -15,8 +15,8 @@
 use super::*;
 use crate::model::auth::TokenId;
 use crate::model::card::owner::{
-    AccountOwnerPattern, AgentOwnerLeafPattern, AgentOwnerPattern, ApplicationOwnerPattern,
-    ComponentOwnerPattern, EmptyOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    AccountOwnerPattern, AgentOrToolOwnerPattern, AgentOwnerLeafPattern, AgentOwnerPattern,
+    ApplicationOwnerPattern, ComponentOwnerPattern, EmptyOwnerPattern, EnvironmentOwnerPattern,
     OwnerPattern, ToolOwnerPattern,
 };
 use crate::model::card::recipient::RecipientPattern;
@@ -36,7 +36,7 @@ pub(super) fn fs(
 ) -> PermissionPattern {
     PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
+        owner: AgentOrToolOwnerPattern::parse(owner).unwrap(),
         recipient: AgentRecipientPattern::parse(recipient).unwrap(),
         resource,
     })
@@ -45,7 +45,7 @@ pub(super) fn fs(
 pub(super) fn fs_target(owner: &str, resource: FilesystemResourcePattern) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
+        owner: AgentOrToolOwnerPattern::parse(owner).unwrap(),
         resource,
     })
 }
@@ -75,7 +75,8 @@ fn oplog_read(resource: OplogResourcePattern) -> PermissionPattern {
     PermissionPattern::Oplog(ClassPermissionPattern::<OplogClass> {
         verb: Some(OplogVerb::Read),
         owner: AgentOwnerPattern::parse("acme/shop/prod/cart/00000007-0000-8000-8000-000000000002")
-            .unwrap(),
+            .unwrap()
+            .into(),
         recipient: AgentRecipientPattern::parse("acme/*/*/*/*").unwrap(),
         resource,
     })
@@ -310,7 +311,7 @@ pub(super) fn with_agent_leaf(
     let owner = match &mut target {
         PermissionTarget::Filesystem(target) => target.owner.as_agent_mut().unwrap(),
         PermissionTarget::Env(target) => &mut target.owner,
-        PermissionTarget::Oplog(target) => &mut target.owner,
+        PermissionTarget::Oplog(target) => target.owner.as_agent_mut().unwrap(),
         PermissionTarget::Config(target) => &mut target.owner,
         PermissionTarget::Agent(target) => &mut target.owner,
         _ => panic!("not an agent-owned target"),
@@ -1854,14 +1855,14 @@ fn attenuation_accepts_fully_denied_ceiling_against_implicit_and_explicit_top() 
     let universal = vec![
         grant!(
             Filesystem,
-            FilesystemOwnerPattern::Agent(AgentOwnerPattern::AnyAgents),
+            AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::AnyAgents),
             FilesystemResourcePattern::any()
         ),
         grant!(Network, EmptyOwnerPattern, NetworkResourcePattern::Any),
         grant!(Env, AgentOwnerPattern::AnyAgents, EnvResourcePattern::Any),
         grant!(
             Oplog,
-            AgentOwnerPattern::AnyAgents,
+            AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::AnyAgents),
             OplogResourcePattern::Any
         ),
         grant!(

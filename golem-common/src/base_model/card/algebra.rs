@@ -264,7 +264,7 @@ fn agent_owner(target: &PermissionTarget) -> Option<&AgentOwnerPattern> {
     match target {
         PermissionTarget::Filesystem(target) => target.owner.as_agent(),
         PermissionTarget::Env(target) => Some(&target.owner),
-        PermissionTarget::Oplog(target) => Some(&target.owner),
+        PermissionTarget::Oplog(target) => target.owner.as_agent(),
         PermissionTarget::Config(target) => Some(&target.owner),
         PermissionTarget::Agent(target) => Some(&target.owner),
         _ => None,
@@ -275,7 +275,7 @@ fn agent_owner_mut(target: &mut PermissionTarget) -> Option<&mut AgentOwnerPatte
     match target {
         PermissionTarget::Filesystem(target) => target.owner.as_agent_mut(),
         PermissionTarget::Env(target) => Some(&mut target.owner),
-        PermissionTarget::Oplog(target) => Some(&mut target.owner),
+        PermissionTarget::Oplog(target) => target.owner.as_agent_mut(),
         PermissionTarget::Config(target) => Some(&mut target.owner),
         PermissionTarget::Agent(target) => Some(&mut target.owner),
         _ => None,

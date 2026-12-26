@@ -125,6 +125,34 @@ impl StructuredOutput for InvocationListView {
     const KIND: &'static str = "invocation.list";
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InvocationControlAction {
+    Interrupt,
+    Resume,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvocationControlView {
+    pub invocation_id: String,
+    pub action: InvocationControlAction,
+}
+
+impl StructuredOutput for InvocationControlView {
+    const KIND: &'static str = "invocation.control";
+}
+
+impl TextOutput for InvocationControlView {
+    fn log(&self) {
+        let action = match self.action {
+            InvocationControlAction::Interrupt => "Interrupted",
+            InvocationControlAction::Resume => "Resumed",
+        };
+        logln(format!("{action} invocation {}", self.invocation_id));
+    }
+}
+
 impl TextOutput for InvocationListView {
     fn log(&self) {
         let mut table = new_table_full_condensed(vec![

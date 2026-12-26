@@ -1116,7 +1116,12 @@ pub(in crate::worker) fn normalize_stream_join_authority(
                     owner
                 }
                 PermissionPattern::Env(grant) => &mut grant.owner,
-                PermissionPattern::Oplog(grant) => &mut grant.owner,
+                PermissionPattern::Oplog(grant) => {
+                    let Some(owner) = grant.owner.as_agent_mut() else {
+                        continue;
+                    };
+                    owner
+                }
                 PermissionPattern::Config(grant) => &mut grant.owner,
                 _ => continue,
             };
@@ -1171,7 +1176,12 @@ pub(in crate::worker) fn normalize_stream_join_authority(
                         owner
                     }
                     PermissionTarget::Env(target) => &mut target.owner,
-                    PermissionTarget::Oplog(target) => &mut target.owner,
+                    PermissionTarget::Oplog(target) => {
+                        let Some(owner) = target.owner.as_agent_mut() else {
+                            continue;
+                        };
+                        owner
+                    }
                     PermissionTarget::Config(target) => &mut target.owner,
                     _ => continue,
                 };

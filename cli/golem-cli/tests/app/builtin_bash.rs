@@ -9,9 +9,8 @@ use axum::{
     routing::get,
 };
 use golem_cli::{fs, versions};
-use golem_common::model::invocation_session_public::PublicInvocationResult;
 use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION;
-use golem_common::schema::{ExternalTypedSchemaValue, TypedSchemaValue};
+use golem_common::schema::ExternalTypedSchemaValue;
 use golem_schema::render::json_value::to_json_value;
 use indoc::{formatdoc, indoc};
 use serde::Deserialize;
@@ -39,34 +38,6 @@ pub(super) struct BashResult {
 struct RunResult {
     exit_code: u8,
     cwd: String,
-}
-
-/// Where a call's streamed stdout and stderr were written.
-struct Streamed {
-    stdout: std::path::PathBuf,
-    stderr: std::path::PathBuf,
-}
-
-impl Streamed {
-    fn new(ctx: &TestContext) -> Self {
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let call = CALLS.fetch_add(1, Ordering::SeqCst);
-        Self {
-            stdout: ctx.cwd_path_join(format!("bash-call-{call}.stdout")),
-            stderr: ctx.cwd_path_join(format!("bash-call-{call}.stderr")),
-        }
-    }
-
-    fn result(&self, result: RunResult) -> BashResult {
-        let read =
-            |path: &std::path::Path| String::from_utf8(std::fs::read(path).unwrap()).unwrap();
-        BashResult {
-            stdout: read(&self.stdout),
-            stderr: read(&self.stderr),
-            exit_code: result.exit_code,
-            cwd: result.cwd,
-        }
-    }
 }
 
 // Start an isolated server with three owners: full access, no sibling binding, and denied sibling files.
@@ -246,15 +217,13 @@ pub(super) async fn invoke(ctx: &TestContext, owner: &str, cwd: &str, script: &s
     invoke_with_key(ctx, owner, cwd, script, &uuid::Uuid::new_v4().to_string()).await
 }
 
-// A call that waits for its result attaches both output streams, which `run` requires, and
-// writes them to the files of `streamed`.
+// A call that waits for its result attaches both declared process output streams.
 async fn invoke_raw(
     ctx: &TestContext,
     owner: &str,
     cwd: &str,
     script: &str,
     key: &str,
-    streamed: &Streamed,
 ) -> RawOutput {
     let started = Instant::now();
     let output = tokio::time::timeout(
@@ -270,14 +239,7 @@ async fn invoke_raw(
                 owner,
                 "--idempotency-key",
                 key,
-                "--stdout",
-                "--output",
-                streamed.stdout.to_str().unwrap(),
-                "--stderr",
-                "--stderr-output",
-                streamed.stderr.to_str().unwrap(),
                 "bash",
-                "--",
                 "run",
                 "--cwd",
                 cwd,
@@ -300,24 +262,14 @@ async fn invoke_with_key(
     script: &str,
     key: &str,
 ) -> BashResult {
-    let streamed = Streamed::new(ctx);
-    let output = invoke_raw(ctx, owner, cwd, script, key, &streamed).await;
+    let output = invoke_raw(ctx, owner, cwd, script, key).await;
     assert!(output.success(), "{}", output.stderr_text());
-    let session: Value = serde_json::from_slice(output.stdout()).unwrap();
-    streamed.result(decode_session_result(&session))
-}
-
-// The result of a call that streamed its output, from the CLI's session report.
-fn decode_session_result(session: &Value) -> RunResult {
-    match serde_json::from_value(session["result"].clone()).unwrap() {
-        PublicInvocationResult::ToolSuccess {
-            result: Some(value),
-        } => {
-            let typed = TypedSchemaValue::try_from(value).unwrap();
-            let value = to_json_value(typed.graph(), &typed.graph().root, typed.value()).unwrap();
-            serde_json::from_value(value).unwrap()
-        }
-        result => panic!("bash did not succeed: {result:?} in {session:#}"),
+    let result = recorded_run(ctx, owner, key).await;
+    BashResult {
+        stdout: output.stdout_text(),
+        stderr: output.stderr_text(),
+        exit_code: result.exit_code,
+        cwd: result.cwd,
     }
 }
 
@@ -372,7 +324,6 @@ async fn trigger_on(
                 "--idempotency-key",
                 key,
                 "bash",
-                "--",
                 "run",
                 "--cwd",
                 cwd,
@@ -422,7 +373,7 @@ async fn lookup_on(ctx: &TestContext, owner: &str, key: &str) -> Value {
 }
 
 /// The recorded result of the owner's `bash run` call with `key`, read without starting a call.
-async fn recorded_run(ctx: &TestContext, key: &str) -> RunResult {
+async fn recorded_run(ctx: &TestContext, owner: &str, key: &str) -> RunResult {
     let lookup = ctx
         .cli([
             "--format",
@@ -430,7 +381,7 @@ async fn recorded_run(ctx: &TestContext, key: &str) -> RunResult {
             "invocation",
             "get",
             "--agent",
-            OWNER,
+            owner,
             "--tool",
             "bash",
             "--command",
@@ -451,7 +402,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     let ctx = context().await;
     let hosted = invoke_with_key(&ctx, OWNER, "", "echo hosted", "hosted-lookup-key").await;
     assert_result(&hosted, "hosted\n", "", 0);
-    let recorded = recorded_run(&ctx, "hosted-lookup-key").await;
+    let recorded = recorded_run(&ctx, OWNER, "hosted-lookup-key").await;
     assert_eq!((recorded.exit_code, recorded.cwd), (0, hosted.cwd));
     let manifest_path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: Value =
@@ -491,8 +442,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     assert!(declaration.success_or_dump());
     let declaration = declaration.stdout_json::<Value>().pop().unwrap();
     // A standalone call: the server picks the owner agent and the final invocation key.
-    let call = async |seed: &str, stdin: Option<&std::path::Path>| {
-        let streamed = Streamed::new(&ctx);
+    let call = async |seed: &str, input: &[u8], count: usize| {
         let mut args = vec![
             flag::YES,
             "--format",
@@ -501,42 +451,46 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
             cmd::INVOKE,
             "--idempotency-key",
             seed,
-            "--stdout",
-            "--output",
-            streamed.stdout.to_str().unwrap(),
-            "--stderr",
-            "--stderr-output",
-            streamed.stderr.to_str().unwrap(),
         ];
-        if let Some(stdin) = stdin {
-            args.extend(["--stdin", stdin.to_str().unwrap()]);
-        }
-        args.extend(["bash", "--", "run", "--timeout", "10", "--", &script]);
-        let output = ctx.cli_with_input(args, &[]).await;
+        args.extend(["bash", "run", "--timeout", "10", "--", &script]);
+        let output = ctx.cli_with_input(args, input).await;
         assert!(output.success(), "{}", output.stderr_text());
-        let session: Value = serde_json::from_slice(output.stdout()).unwrap();
-        let result = streamed.result(decode_session_result(&session));
-        (session, result)
+        assert_eq!(output.stdout(), format!("execution={count}\n").as_bytes());
+        let lookup = ctx
+            .cli([
+                "--format",
+                "json",
+                "invocation",
+                "get",
+                "--tool",
+                "bash",
+                "--command",
+                "run",
+                "--idempotency-key",
+                seed,
+            ])
+            .await;
+        assert!(lookup.success_or_dump());
+        lookup.stdout_json::<Value>().pop().unwrap()["summary"].clone()
     };
-    let live_input = ctx.cwd_path_join("live-tool-stdin");
-    std::fs::write(&live_input, []).unwrap();
-    for (count, seed, stdin) in [
-        (1, "component-tool-final-lookup-not-a-uuid", None),
+    for (count, seed, input) in [
         (
-            2,
-            "component-tool-live-final-lookup-not-a-uuid",
-            Some(live_input.as_path()),
+            1,
+            "component-tool-final-lookup-not-a-uuid",
+            b"asymmetric-input\n".as_slice(),
         ),
+        (2, "component-tool-second-final-lookup-not-a-uuid", &[]),
     ] {
-        let (session, result) = call(seed, stdin).await;
-        assert_result(&result, &format!("execution={count}\n"), "", 0);
+        let session = call(seed, input, count).await;
         let invocation_id = session["invocationId"]
             .as_str()
             .expect("the receipt has its invocation ID");
-        let key = session["idempotencyKey"].as_str().unwrap();
+        let key = invocation_id.rsplit_once('.').unwrap().1;
         uuid::Uuid::parse_str(key).expect("the receipt contains the accepted invocation UUID");
         assert_eq!(invocation_id, format!("tool:bash.{key}"));
         assert_ne!(key, seed);
+        let completed = await_completion_response_on(&ctx, "", invocation_id).await;
+        let result = decode_result(&completed["result"]);
         for _ in 0..2 {
             let found = lookup_on(&ctx, "", invocation_id).await;
             let owner: golem_common::model::AgentId =
@@ -762,8 +716,7 @@ async fn closed_stdout_ends_tool_invoke_file_download_and_agent_list_with_the_ex
 {
     let ctx = context().await;
 
-    // A tool that fails prints its failure to stdout, so a closed stdout ends the command. The
-    // streams of `run` go to files, so stdout carries only the failure.
+    // Tool help writes to stdout before any invocation, and honors a closed pipe.
     let tool_args = [
         flag::YES,
         "--format",
@@ -772,27 +725,17 @@ async fn closed_stdout_ends_tool_invoke_file_download_and_agent_list_with_the_ex
         cmd::INVOKE,
         "--agent",
         OWNER,
-        "--stdout",
-        "--output",
-        "/dev/null",
-        "--stderr",
-        "--stderr-output",
-        "/dev/null",
         "bash",
-        "--",
         "run",
-        "--cwd",
-        "tmp",
-        "--",
-        "true",
+        "--help",
     ];
     let failing = ctx.cli_with_input(tool_args, &[]).await;
-    assert_eq!(failing.exit_code(), Some(1), "{}", failing.stderr_text());
+    assert!(failing.success(), "{}", failing.stderr_text());
     let failing_closed = ctx.cli_with_broken_stdout(tool_args).await;
     assert_eq!(
         failing_closed.exit_code(),
         Some(CLOSED_OUTPUT_EXIT),
-        "a failing tool that reports to a closed stdout did not end with the exit code of SIGPIPE: {}",
+        "tool help on a closed stdout did not end with the exit code of SIGPIPE: {}",
         failing_closed.stderr_text()
     );
     assert!(!failing_closed.stderr_text().contains("panicked"));
@@ -856,7 +799,6 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
                 "--agent",
                 OWNER,
                 "bash",
-                "--",
                 "run",
                 "--help",
             ],
@@ -868,7 +810,7 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
     assert!(help.stdout_text().contains("--timeout"));
 
     // A script past the call's time limit is stopped (TERM, then KILL a second later): exit 124.
-    let streamed = Streamed::new(&ctx);
+    let key = uuid::Uuid::new_v4().to_string();
     let limited = ctx
         .cli_with_input(
             [
@@ -879,14 +821,9 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
                 cmd::INVOKE,
                 "--agent",
                 OWNER,
-                "--stdout",
-                "--output",
-                streamed.stdout.to_str().unwrap(),
-                "--stderr",
-                "--stderr-output",
-                streamed.stderr.to_str().unwrap(),
+                "--idempotency-key",
+                &key,
                 "bash",
-                "--",
                 "run",
                 "--timeout",
                 "1",
@@ -897,8 +834,13 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
         )
         .await;
     assert!(limited.success(), "{}", limited.stderr_text());
-    let session: Value = serde_json::from_slice(limited.stdout()).unwrap();
-    let result = streamed.result(decode_session_result(&session));
+    let recorded = recorded_run(&ctx, OWNER, &key).await;
+    let result = BashResult {
+        stdout: limited.stdout_text(),
+        stderr: limited.stderr_text(),
+        exit_code: recorded.exit_code,
+        cwd: recorded.cwd,
+    };
     assert_result(
         &result,
         "start\n",
@@ -1082,23 +1024,37 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
             "cwd /tmp/builtin-bash/missing: No such file or directory",
         ),
     ] {
+        let key = uuid::Uuid::new_v4().to_string();
         let invalid = invoke_raw(
             &ctx,
             OWNER,
             cwd,
             "printf bad >/tmp/builtin-bash/invalid-cwd",
-            &uuid::Uuid::new_v4().to_string(),
-            &Streamed::new(&ctx),
+            &key,
         )
         .await;
-        // The CLI prints a tool's failure as its result, then exits with status 1.
+        // Both raw outputs suppress the report; the typed failure remains available by lookup.
         assert_eq!(invalid.exit_code(), Some(1), "{}", invalid.stderr_text());
-        let invalid: Value = serde_json::from_slice(invalid.stdout()).unwrap();
-        assert!(
-            matches!(
-                serde_json::from_value(invalid["result"].clone()).unwrap(),
-                PublicInvocationResult::ToolFailure { .. }
-            ),
+        let lookup = ctx
+            .cli([
+                "--format",
+                "json",
+                "invocation",
+                "get",
+                "--agent",
+                OWNER,
+                "--tool",
+                "bash",
+                "--command",
+                "run",
+                "--idempotency-key",
+                &key,
+            ])
+            .await;
+        assert!(lookup.success_or_dump());
+        let invalid = lookup.stdout_json::<Value>().pop().unwrap();
+        assert_eq!(
+            invalid["result"]["result"]["type"], "Failure",
             "{invalid:#}"
         );
         assert!(invalid.to_string().contains("invalid-cwd"), "{invalid:#}");
@@ -1432,9 +1388,9 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
     assert!(crash.success_or_dump());
     // The key still finds the recorded result after the crash. A second `run` with the key is a
     // new streamed attempt, which the server refuses: it never appends a second x.
-    let recovered = recorded_run(&ctx, "bash-replay").await;
+    let recovered = recorded_run(&ctx, OWNER, "bash-replay").await;
     assert_eq!((recovered.exit_code, recovered.cwd), (0, before.cwd));
-    let repeated = invoke_raw(&ctx, OWNER, "", script, "bash-replay", &Streamed::new(&ctx)).await;
+    let repeated = invoke_raw(&ctx, OWNER, "", script, "bash-replay").await;
     assert!(!repeated.success());
     assert!(
         repeated.stderr_text().contains("attempt-conflict"),

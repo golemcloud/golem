@@ -41,7 +41,7 @@ pub fn default_tool_initial_permission_grants(
     });
     for grant in &mut grants {
         if let PolymorphicPermissionPattern::Filesystem(pattern) = grant {
-            pattern.owner = super::owner::PolymorphicFilesystemOwnerPattern::Tool(
+            pattern.owner = super::owner::PolymorphicAgentOrToolOwnerPattern::Tool(
                 PolymorphicToolOwnerPattern::Concrete(context.owner_pattern()),
             );
         }
@@ -72,7 +72,7 @@ pub fn default_agent_initial_permission_grants(
             resource: EnvResourcePattern::Any,
         }),
         PolymorphicPermissionPattern::Oplog(PolymorphicClassPermissionPattern {
-            owner: PolymorphicAgentOwnerPattern::Agent,
+            owner: PolymorphicAgentOwnerPattern::Agent.into(),
             recipient: recipient.clone(),
             verb: None,
             resource: OplogResourcePattern::Any,
