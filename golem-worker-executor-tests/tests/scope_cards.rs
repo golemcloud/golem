@@ -14045,6 +14045,7 @@ pub mod secret_egress;
 mod socket_policy;
 mod unreadable_card_replay;
 mod wallet_boundary;
+mod websocket_egress;
 
 const CARD_LIVENESS_FUNCTION: &str = "golem::permissions::types::card-liveness";
 
