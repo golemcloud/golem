@@ -324,7 +324,7 @@ fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
 }
 
 /// An agent that reports the caller of each of its invocations and counts its bumps.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CallerReport {
     fn new(name: String) -> Self;
 

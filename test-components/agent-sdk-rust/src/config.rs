@@ -524,7 +524,7 @@ pub struct SecretHandleAgentConfig {
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SecretHandleAgent {
     fn new(name: String, #[agent_config] config: Config<SecretHandleAgentConfig>) -> Self;
 

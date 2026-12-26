@@ -123,7 +123,7 @@ impl FilesystemTree for FilesystemTreeImpl {
 /// A filesystem agent with snapshots. It counts the operations that it applied, and its
 /// application snapshot holds the count, so a start from a snapshot shows whether the replay
 /// after the snapshot ran.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotTree {
     fn new(name: String) -> Self;
     /// Applies one filesystem operation (`remove`, `write`, `rename`, `link`, `mkdir`, `rmdir` or

@@ -102,7 +102,7 @@ fn reserve_instantiation_memory_for_growth_counter() {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait InstantiationGrowthCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -131,7 +131,7 @@ impl InstantiationGrowthCounter for InstantiationGrowthCounterImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Counter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -289,7 +289,7 @@ impl Counter for CounterImpl {
 /// the shard-manager's health check asks the Kubernetes API rather than the
 /// executor. A partition between the two is invisible to everything else, which
 /// is exactly why S1's first three runs measured nothing.
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait QuotaCounter {
     fn new(id: String) -> Self;
 
@@ -351,7 +351,7 @@ impl QuotaCounter for QuotaCounterImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait EphemeralCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -443,7 +443,7 @@ impl EphemeralCounter for EphemeralCounterImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait EphemeralSingletonCounter {
     fn new() -> Self;
     fn increment(&mut self) -> u32;
@@ -488,7 +488,7 @@ fn now_millis() -> u64 {
 
 /// Near-no-op target for scheduled actions. The scheduled action under test is
 /// dispatching this method, not its guest-side work.
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait ScheduleCounter {
     fn new(id: String) -> Self;
 
@@ -637,7 +637,7 @@ impl ScheduleEmitter for ScheduleEmitterImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait HostFunctionTests {
     fn new(id: String) -> Self;
     fn generate_idempotency_keys(&mut self) -> (String, String);
@@ -660,7 +660,7 @@ impl HostFunctionTests for HostFunctionTestsImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait FailingCounter {
     fn new(id: String) -> Self;
     fn add(&mut self, value: u64);
@@ -691,7 +691,7 @@ impl FailingCounter for FailingCounterImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait ConstructorCalls {
     async fn new(name: String, self_call: bool) -> Self;
     fn increment(&mut self) -> u32;

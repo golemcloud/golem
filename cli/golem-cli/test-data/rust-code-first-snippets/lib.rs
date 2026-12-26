@@ -10,7 +10,7 @@ use golem_rust::{agent_definition, agent_implementation, description};
 
 use model::*;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Rust Code First FooAgent")]
 trait FooAgent {
     async fn new(opt_string: Option<String>) -> Self;
@@ -310,7 +310,7 @@ impl FooAgent for FooAgentImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Rust Code First BarAgent")]
 trait BarAgent {
     async fn new(opt_string: Option<String>) -> Self;

@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait InvocationContext {
     fn new(name: String) -> Self;
     async fn test1(&self);
@@ -133,7 +133,7 @@ impl InvocationContextError for InvocationContextErrorImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait InvocationContextRestart {
     fn new(name: String) -> Self;
     fn long_running(&mut self) -> u32;

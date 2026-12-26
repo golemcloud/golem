@@ -100,7 +100,7 @@ impl EphemeralDbKvCompletion for EphemeralDbKvCompletionImpl {
 
 /// Takes snapshots with the executor's default policy, so a transaction committed after `touch`
 /// lies after a snapshot.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotDbCommit {
     fn new(name: String) -> Self;
     fn touch(&mut self) -> u32;

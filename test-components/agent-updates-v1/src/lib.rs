@@ -18,7 +18,7 @@ pub struct CounterAgentConfig {
     pub var2: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Counter agent V1")]
 pub trait CounterAgent {
     // The agent constructor, it's parameters identify the agent
@@ -69,7 +69,7 @@ impl Caller for CallerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait UpdateTest {
     fn new() -> Self;
     async fn f1(&mut self, speed_ms: u64) -> u64;
@@ -162,7 +162,7 @@ impl RevisionEnvAgent for RevisionEnvAgentImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;

@@ -45,7 +45,7 @@ The generated Rust source uses the current `golem-rust` macros:
 ```rust
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/counters/{name}")]
+#[agent_definition(serial = true, mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 

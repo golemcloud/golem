@@ -112,7 +112,7 @@ fn write_rust_target(ctx: &TestContext) {
                 pub all: Vec<Uuid>,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustUuidTarget {
                 fn new(key: Uuid, #[agent_config] config: Config<TargetConfig>) -> Self;
                 fn echo(&self, value: Uuid) -> Uuid;

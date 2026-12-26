@@ -4703,7 +4703,7 @@ async fn test_go_agent_guest_bridge_e2e() {
                 pub step: u32,
             }
 
-            #[agent_definition(mount = "/counters/{name}")]
+            #[agent_definition(serial = true, mount = "/counters/{name}")]
             pub trait CounterAgent {
                 fn new(name: String, #[agent_config] config: Config<CounterConfig>) -> Self;
 

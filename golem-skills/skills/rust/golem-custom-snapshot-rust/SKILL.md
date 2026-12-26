@@ -21,7 +21,7 @@ Snapshotting solves two distinct problems:
 Snapshotting must be enabled via the `snapshotting` attribute on `#[agent_definition]`. Without it, snapshotting is disabled:
 
 ```rust
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[agent_definition(serial = true, mount = "/counters/{name}", snapshotting = "every(1)")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -59,7 +59,7 @@ When snapshotting is enabled and the implementation has no custom `save_snapshot
 use serde::{Serialize, Deserialize};
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[agent_definition(serial = true, mount = "/counters/{name}", snapshotting = "every(1)")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -95,7 +95,7 @@ For custom binary formats, compatibility with non-Rust components, or migration 
 ```rust
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/snapshot-counters/{name}", snapshotting = "every(1)")]
+#[agent_definition(serial = true, mount = "/snapshot-counters/{name}", snapshotting = "every(1)")]
 pub trait CounterWithSnapshotAgent {
     fn new(name: String) -> Self;
 

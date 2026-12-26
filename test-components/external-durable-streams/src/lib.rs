@@ -107,7 +107,7 @@ pub struct AuthConfig {
     pub bearer: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait AuthenticatedDurableStreams {
     fn new(id: String, #[agent_config] config: Config<AuthConfig>) -> Self;
     async fn read(&self, url: String) -> Result<Vec<String>, String>;

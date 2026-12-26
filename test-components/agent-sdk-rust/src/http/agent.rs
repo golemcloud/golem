@@ -425,6 +425,7 @@ impl CorsAgent for CorsAgentImpl {
 }
 
 #[agent_definition(
+    serial = true,
     mount = "/webhook-agents/{agent_name}",
     webhook_suffix = "/webhook-agent"
 )]

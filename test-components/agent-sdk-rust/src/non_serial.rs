@@ -17,7 +17,7 @@ use crate::invocation_context_probe::InvocationContextProbeClient;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// An agent with `serial = false`. Its methods take `&self` and share one agent value, which
+/// A concurrent agent by default. Its methods take `&self` and share one agent value, which
 /// keeps its state in a `Cell` and a `RefCell`. Background work spawned with `spawn_local`
 /// updates the same value.
 /// A method-only client of `SharedTally`, whose awaited calls return RPC
@@ -27,7 +27,7 @@ pub trait SharedTallyReader {
     fn read_total(&self) -> u64;
 }
 
-#[agent_definition(serial = false)]
+#[agent_definition]
 pub trait SharedTally {
     fn new(name: String) -> Self;
 
@@ -464,6 +464,10 @@ pub trait SharedTally {
     /// Like `leave_probe_waiter`, but once woken, the background work waits for `release` in
     /// place of a timer, so it reads its caller and calls the probe only when `release` completes.
     async fn leave_probe_waiter_until_released(&self, release: PromiseId, probe: String) -> String;
+
+    /// Counts inspectable scope cards, then leaves a parked task that records the count again
+    /// when `wake_until_woken_line` wakes it and waits for that observation.
+    async fn leave_scope_waiter(&self) -> u64;
 
     /// Completes the channels of the waiting background work, then waits for `release`.
     /// Returns how many channels it completed.
@@ -3027,6 +3031,39 @@ impl SharedTally for SharedTallyImpl {
             Self::call_probe(&reports, probe).await;
         });
         "returned".to_string()
+    }
+
+    async fn leave_scope_waiter(&self) -> u64 {
+        async fn inspectable_scope_cards() -> Vec<golem_rust::permissions::CardId> {
+            let mut ids = Vec::new();
+            for card in golem_rust::permissions::wallet().await {
+                if let golem_rust::permissions::WalletCard::Scope(scope) = card
+                    && scope.inspect().await.is_ok()
+                {
+                    ids.push(scope.id().await);
+                }
+            }
+            ids
+        }
+
+        let before = inspectable_scope_cards().await;
+        let count = before.len() as u64;
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        self.waiters.borrow_mut().push(wake);
+        let reports = self.probe_reports.clone();
+        let observed = self.woken_work_waiters.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            let after = inspectable_scope_cards().await;
+            let original = after.iter().filter(|id| before.contains(id)).count();
+            reports
+                .borrow_mut()
+                .push(format!("scope={} original={original}", after.len()));
+            for waiter in std::mem::take(&mut *observed.borrow_mut()) {
+                let _ = waiter.send(());
+            }
+        });
+        count
     }
 
     async fn wake_waiters_and_wait(&self, release: PromiseId) -> u64 {

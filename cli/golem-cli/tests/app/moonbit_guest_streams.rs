@@ -137,7 +137,7 @@ async fn moonbit_guest_streams_context() -> TestContext {
             fn status(&self) -> String { "ready".into() }
         }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamGate {
             fn new(name: String) -> Self;
             fn arm(&mut self, promise: golem_rust::PromiseId);

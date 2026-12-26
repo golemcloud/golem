@@ -25,7 +25,7 @@ pub struct FramedRecord {
     pub number: u32,
 }
 
-#[agent_definition(mount = "/durable-stream-agents/{id}")]
+#[agent_definition(serial = true, mount = "/durable-stream-agents/{id}")]
 pub trait DurableStreamAgent {
     fn new(id: String) -> Self;
 

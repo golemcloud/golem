@@ -85,7 +85,7 @@ async fn deploy_app(ctx: &mut TestContext) {
                 pub mark: String,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait CounterAgent {
                 fn new(name: String, #[agent_config] config: Config<CounterConfig>) -> Self;
                 fn increment(&mut self) -> u32;

@@ -190,7 +190,7 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[agent_definition(mount = "/task-agents/{name}")]
+#[agent_definition(serial = true, mount = "/task-agents/{name}")]
 pub trait TaskAgent {
     fn new(name: String) -> Self;
 

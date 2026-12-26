@@ -5,7 +5,7 @@ use golem_rust::wasip3::wit_bindgen::rt::async_support::{
 };
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait HttpClient4 {
     fn new() -> Self;
 

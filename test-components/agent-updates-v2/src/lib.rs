@@ -19,7 +19,7 @@ pub struct CounterAgentConfig {
     pub var2: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Counter agent V2")]
 pub trait CounterAgent {
     // CHANGE from v1: 'name: String' replaced with a 'name: u64'
@@ -78,7 +78,7 @@ impl NewCaller for NewCallerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait UpdateTest {
     fn new() -> Self;
     async fn f1(&mut self, speed_ms: u64) -> u64;
@@ -199,7 +199,7 @@ impl RevisionEnvAgent for RevisionEnvAgentImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;

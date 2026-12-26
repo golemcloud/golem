@@ -100,7 +100,7 @@ impl RustParent for RustParentImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustChild {
     fn new(id: Uuid) -> Self;
     fn set(&mut self, payload: Payload);
@@ -171,7 +171,7 @@ fn datetime_200ms_from_now() -> Datetime {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScheduledInvocationServer {
     fn new(name: String) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -202,7 +202,7 @@ impl ScheduledInvocationServer for ScheduledInvocationServerImpl {
 }
 
 /// Schedules `inc_global_by(1)` on itself from its constructor, at `seconds` since the epoch
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConstructorSelfScheduler {
     async fn new(name: String, seconds: u64) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -284,7 +284,7 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScheduledInvocationClient {
     fn new(name: String) -> Self;
 
@@ -564,7 +564,7 @@ impl ConfiguredRpcTarget for ConfiguredRpcTargetImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StreamingRpcTarget {
     fn new(name: String) -> Self;
 
@@ -1873,7 +1873,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
 // -- RPC test agents (replacing old caller/counters components) --
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -1935,7 +1935,7 @@ pub enum TimelineNode {
     Leaf,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcGlobalState {
     fn new(name: String) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -1976,7 +1976,7 @@ impl RpcGlobalState for RpcGlobalStateImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcCaller {
     fn new(name: String) -> Self;
 
@@ -2104,7 +2104,7 @@ impl RpcCaller for RpcCallerImpl {
     }
 }
 
-#[actor_definition]
+#[actor_definition(serial = true)]
 pub trait RpcBlockingCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -2396,7 +2396,7 @@ struct RpcAuthTesterImpl {
 
 // -- Cancel test agents --
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CancelTester {
     fn new(name: String) -> Self;
 
