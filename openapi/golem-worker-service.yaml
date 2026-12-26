@@ -3270,7 +3270,7 @@ paths:
       - Cookie: []
       - Token: []
       operationId: invoke_agent
-  /v1/runtime/envs/{environment_id}/invoke-tool:
+  /v1/runtime/envs/{environment_id}/tools/{tool_name}/invocations:
     post:
       tags:
       - Agent
@@ -3283,6 +3283,13 @@ paths:
         schema:
           type: string
           format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: tool_name
+        schema:
+          type: string
         in: path
         required: true
         deprecated: false
@@ -3305,7 +3312,7 @@ paths:
           description: |-
             An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
             paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-            resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
+            resolves. Both hosted and standalone tool invocations can be
             read through the invocation endpoints.
           content:
             application/json; charset=utf-8:
@@ -3313,10 +3320,29 @@ paths:
                 $ref: '#/components/schemas/NativeToolInvocationResponse'
           headers:
             GOLEM-INVOCATION-ID:
+              required: true
               deprecated: false
               schema:
                 type: string
             GOLEM-ENVIRONMENT-ID:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+        '202':
+          description: The invocation was accepted and continues without this request waiting for its result.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/NativeToolInvocationResponse'
+          headers:
+            GOLEM-INVOCATION-ID:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+            GOLEM-ENVIRONMENT-ID:
+              required: true
               deprecated: false
               schema:
                 type: string
@@ -4083,6 +4109,376 @@ paths:
       - Cookie: []
       - Token: []
       operationId: get_invocation
+  /v1/runtime/envs/{environment_id}/invocations/{invocation_id}/interrupt:
+    post:
+      tags:
+      - Invocation
+      summary: Interrupt a standalone tool invocation
+      description: |-
+        Requires an explicit tool interrupt grant. Hosted and ordinary actor invocations use
+        actor management instead. Interruption preserves the accepted invocation for resume.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: invocation_id
+        schema:
+          type: string
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: interrupt_tool_invocation
+  /v1/runtime/envs/{environment_id}/invocations/{invocation_id}/resume:
+    post:
+      tags:
+      - Invocation
+      summary: Resume a standalone tool invocation
+      description: |-
+        Requires an explicit tool resume grant. Resumes the accepted invocation without
+        submitting another invocation or changing its identity.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: invocation_id
+        schema:
+          type: string
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: resume_tool_invocation
+  /v1/runtime/envs/{environment_id}/invocations/{invocation_id}/oplog:
+    get:
+      tags:
+      - Invocation
+      summary: Read the oplog of a standalone tool invocation
+      description: |-
+        Requires a tool-owned oplog read grant covering this page. With no start or cursor,
+        reads from the retained start. Reading the invocation result grants no oplog access.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: invocation_id
+        schema:
+          type: string
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: from
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: count
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      - name: cursor
+        schema:
+          $ref: '#/components/schemas/OplogCursor'
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: include
+        schema:
+          $ref: '#/components/schemas/OplogInclude'
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/GetOplogResponse'
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_tool_invocation_oplog
   /v1/runtime/envs/{environment_id}/invocations/{invocation_id}/cancel:
     post:
       tags:
@@ -7989,15 +8385,12 @@ components:
         Select an existing host with `agentId`, or omit it for a standalone declaration owner.
         Standalone component and host tools use durable owners. Input is required.
       required:
-      - toolName
       - commandPath
       - mode
       properties:
         agentId:
           type: string
           format: uuid
-        toolName:
-          type: string
         commandPath:
           type: array
           items:
@@ -11239,6 +11632,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     RawSnapshotData:
       type: object
       title: RawSnapshotData

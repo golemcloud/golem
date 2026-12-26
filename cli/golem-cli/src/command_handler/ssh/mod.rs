@@ -261,7 +261,7 @@ async fn cancel_call(
             &format!("{agent}.{accepted}"),
         )
         .await;
-    let summary = invocation::cancel_answer(answer).map_service_error()?;
+    let summary = answer.map_service_error()?;
     Ok(match summary.state {
         golem_client::model::InvocationState::Cancelled => CancelOutcome::Cancelled,
         state if invocation::is_terminal(&state) => CancelOutcome::Finished,

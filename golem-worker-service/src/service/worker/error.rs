@@ -62,6 +62,10 @@ pub enum WorkerServiceError {
     AgentNotFound(AgentId),
     #[error("Invocation not found: {0}")]
     InvocationNotFound(String),
+    #[error(
+        "Invocation {0} is not a standalone tool invocation; use actor management for hosted or ordinary invocations"
+    )]
+    StandaloneInvocationRequired(String),
     /// Each denied request to an agent, or to one of its invocations or promises, gets this
     /// text, whether the target exists or not, so a denial does not tell a caller whether it
     /// exists or which component owns it. `target` is the target that the request names, as an
@@ -117,6 +121,7 @@ impl SafeDisplay for WorkerServiceError {
             Self::AccountIdNotFound(_) => self.to_string(),
             Self::AgentNotFound(_) => self.to_string(),
             Self::InvocationNotFound(_) => self.to_string(),
+            Self::StandaloneInvocationRequired(_) => self.to_string(),
             Self::AgentAccessDenied { .. } => self.to_string(),
             Self::SelfTarget => self.to_string(),
             Self::Internal(_) => self.to_string(),
@@ -256,6 +261,10 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
             WorkerServiceError::TypeChecker(_) => Self::BadRequest(ErrorsBody {
                 errors: vec![error.to_safe_string()],
                 code: api::error_code::TYPE_CHECKER_ERROR.to_string(),
+            }),
+            WorkerServiceError::StandaloneInvocationRequired(_) => Self::BadRequest(ErrorsBody {
+                errors: vec![error.to_safe_string()],
+                code: api::error_code::STANDALONE_INVOCATION_REQUIRED.to_string(),
             }),
             WorkerServiceError::RegistryServiceError(RegistryServiceError::BadRequest(_)) => {
                 Self::BadRequest(ErrorsBody {

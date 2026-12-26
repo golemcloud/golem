@@ -117,6 +117,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_invocation_cancel_result
     ),
     registry_entry!(
+        "InvocationControlView",
+        "invocation.control",
+        arb_invocation_control_result
+    ),
+    registry_entry!(
         "InvocationGetView",
         "invocation.get",
         arb_invocation_get_result
@@ -7668,6 +7673,22 @@ fn arb_invocation_diff_result() -> OutputDocumentStrategy {
 fn arb_invocation_cancel_result() -> OutputDocumentStrategy {
     serialized_output(
         arb_invocation_summary().prop_map(crate::model::invocation::InvocationCancelView),
+    )
+}
+
+fn arb_invocation_control_result() -> OutputDocumentStrategy {
+    use crate::model::invocation::{InvocationControlAction, InvocationControlView};
+    serialized_output(
+        (arb_invocation_summary(), any::<bool>()).prop_map(|(summary, resume)| {
+            InvocationControlView {
+                invocation_id: summary.invocation_id,
+                action: if resume {
+                    InvocationControlAction::Resume
+                } else {
+                    InvocationControlAction::Interrupt
+                },
+            }
+        }),
     )
 }
 

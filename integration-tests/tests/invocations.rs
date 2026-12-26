@@ -17,8 +17,8 @@ use anyhow::anyhow;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
 use golem_client::api::{
-    AgentClient, AgentError, InvocationCancelInvocationError, InvocationClient,
-    InvocationClientLive, InvocationListInvocationsError, RegistryServiceClient,
+    AgentClient, AgentError, InvocationClient, InvocationClientLive, InvocationError,
+    RegistryServiceClient,
 };
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome, InvocationPage,
@@ -31,9 +31,12 @@ use golem_common::model::caller::{
     Caller, ClaimVisibility, Claims, Pair, Principal, PrincipalRef, PublicCaller, TokenProvenance,
     ToolPrincipal, UserPrincipal,
 };
-use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
+use golem_common::model::component::{
+    ComponentUpdate, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
+};
 use golem_common::model::environment::Environment;
 use golem_common::model::oplog::OplogInclude;
+use golem_common::model::tool::{ToolBindingInput, ToolFilesystemAccess};
 use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId, Timestamp};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
@@ -48,17 +51,172 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::invocation_session::id_target;
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
+
+#[test]
+#[timeout("3 minutes")]
+async fn standalone_tool_await_returns_202_and_continues_once(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = LocalHttpServer::serve(axum::Router::new().route(
+        "/",
+        axum::routing::post({
+            let effects = effects.clone();
+            let release = release.clone();
+            move || {
+                let effects = effects.clone();
+                let release = release.clone();
+                async move {
+                    effects.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.unwrap().forget();
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }
+        }),
+    ))
+    .await?;
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let provider = user
+        .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+        .store()
+        .await?;
+    user.registry_service_client()
+        .await
+        .update_component(
+            &provider.id.0,
+            &ComponentUpdate {
+                tool_deployment_config_updates: Some(BTreeMap::from([(
+                    "streaming".try_into().unwrap(),
+                    ToolDeploymentConfigUpdate {
+                        tool: None,
+                        provision: Some(ToolProvisionConfigUpdate {
+                            config: None,
+                            env: Some(BTreeMap::from([(
+                                "NATIVE_ORDER_HTTP_PORT".into(),
+                                server.port().to_string(),
+                            )])),
+                            plugin_updates: Vec::new(),
+                            files_to_add_or_update: BTreeMap::new(),
+                            files_to_remove: Vec::new(),
+                            file_permission_updates: BTreeMap::new(),
+                        }),
+                        binding: Some(ToolBindingInput {
+                            filesystem_access: ToolFilesystemAccess::Allowed,
+                            ..Default::default()
+                        }),
+                        initial_permissions: None,
+                        components: None,
+                        agents: None,
+                    },
+                )])),
+                ..component_update(provider.revision)
+            },
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await?;
+    user.deploy_environment(env.id).await?;
+    let service = deps.worker_service();
+    let http = service.base_http_client().await;
+    let input: ExternalTypedSchemaValue = StandaloneToolInput {
+        value: "standalone-held-effect".into(),
+    }
+    .into_typed_schema_value()?
+    .try_into()
+    .map_err(anyhow::Error::msg)?;
+    let url = format!(
+        "http://{}:{}/v1/runtime/envs/{}/tools/streaming/invocations",
+        service.http_host(),
+        service.http_port(),
+        env.id
+    );
+    let submit = || {
+        http.post(&url)
+            .bearer_auth(user.token.secret())
+            .header("Idempotency-Key", "bounded-await")
+            .json(&json!({"commandPath": ["no-stream"], "input": input, "mode": "await"}))
+            .send()
+    };
+    let response = tokio::time::timeout(ACCEPT_TIMEOUT, submit()).await??;
+    assert_eq!(response.status().as_u16(), 202);
+    let id = response.headers()["Golem-Invocation-Id"]
+        .to_str()?
+        .to_string();
+    assert_eq!(
+        response.headers()["Golem-Environment-Id"].to_str()?,
+        env.id.to_string()
+    );
+    let receipt: Value = response.json().await?;
+    assert_eq!(receipt["invocationId"], id);
+    assert!(receipt["result"].is_null(), "{receipt}");
+    poll_until(
+        ACCEPT_TIMEOUT,
+        LOOKUP_POLL,
+        "the held external effect",
+        || async {
+            Ok(if effects.load(Ordering::SeqCst) == 1 {
+                Ok(())
+            } else {
+                Err("effect not reached".into())
+            })
+        },
+    )
+    .await?;
+    let client = service.invocation_http_client(&user.token).await;
+    let pending = client.get_invocation(&env.id.0, &id, None).await?;
+    assert_eq!(pending.summary.invocation_id, id);
+    assert_ne!(pending.summary.state, InvocationState::Completed);
+    release.add_permits(1);
+    let completed = poll_until(
+        ACCEPT_TIMEOUT,
+        LOOKUP_POLL,
+        "completion after HTTP 202",
+        || async {
+            let found = client.get_invocation(&env.id.0, &id, None).await?;
+            Ok(if found.summary.state == InvocationState::Completed {
+                Ok(found)
+            } else {
+                Err(format!("{:?}", found.summary.state))
+            })
+        },
+    )
+    .await?;
+    assert!(serde_json::to_string(&completed.result)?.contains("no-stream:standalone-held-effect"));
+    let repeated = submit().await?;
+    assert_eq!(repeated.status().as_u16(), 200);
+    assert_eq!(repeated.headers()["Golem-Invocation-Id"].to_str()?, id);
+    let repeated: Value = repeated.json().await?;
+    assert_eq!(repeated["invocationId"], id);
+    assert_eq!(
+        repeated["result"],
+        serde_json::to_value(&completed.result)?["result"]
+    );
+    for _ in 0..2 {
+        let found = client.get_invocation(&env.id.0, &id, None).await?;
+        assert_eq!(
+            serde_json::to_value(found)?,
+            serde_json::to_value(&completed)?
+        );
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
 
 /// How long a test waits for an agent to suspend at its promise, or for the awaited call to be
 /// accepted.
@@ -110,7 +268,7 @@ async fn list_invocations(
     environment_id: &Uuid,
     agent: &Uuid,
     query: ListQuery<'_>,
-) -> Result<InvocationPage, golem_client::Error<InvocationListInvocationsError>> {
+) -> Result<InvocationPage, golem_client::Error<InvocationError>> {
     client
         .list_invocations(
             environment_id,
@@ -204,15 +362,33 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     .into_typed_schema_value()?
     .try_into()
     .map_err(anyhow::Error::msg)?;
+    for forbidden in ["toolName", "idempotencyKey"] {
+        let mut request = json!({"commandPath": ["no-stream"], "input": input, "mode": "await"});
+        request[forbidden] = json!("body-must-not-override-identity");
+        let rejected = http
+            .post(format!("{base}/tools/streaming/invocations"))
+            .bearer_auth(user.token.secret())
+            .json(&request)
+            .send()
+            .await?;
+        assert_eq!(rejected.status().as_u16(), 400, "body field {forbidden}");
+    }
+    let removed = http
+        .post(format!("{base}/invoke-tool"))
+        .bearer_auth(user.token.secret())
+        .json(&json!({"toolName": "streaming", "commandPath": ["no-stream"], "input": input}))
+        .send()
+        .await?;
+    assert_eq!(removed.status().as_u16(), 404);
     let invoke =
         async |token: &TokenSecret, hosted: bool| -> anyhow::Result<ToolInvocationReceipt> {
             let response = http
-                .post(format!("{base}/invoke-tool"))
+                .post(format!("{base}/tools/streaming/invocations"))
                 .bearer_auth(token.secret())
                 .header("Idempotency-Key", "shared-key")
                 .json(&json!({
                     "agentId": hosted.then_some(agent.agent_id),
-                    "toolName": "streaming", "commandPath": ["no-stream"],
+                    "commandPath": ["no-stream"],
                     "input": input, "mode": "await",
                 }))
                 .send()
@@ -230,9 +406,37 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
                 .expect("acceptance header")
                 .to_str()?
                 .to_string();
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Golem-Environment-Id")
+                    .unwrap()
+                    .to_str()?,
+                env.id.to_string()
+            );
+            let body: Value = response.json().await?;
+            assert_eq!(
+                status.as_u16(),
+                if body["result"].is_null() { 202 } else { 200 }
+            );
+            let invocations = service.invocation_http_client(token).await;
+            poll_until(
+                ACCEPT_TIMEOUT,
+                LOOKUP_POLL,
+                "the accepted tool result",
+                || async {
+                    let invocation = invocations.get_invocation(&env.id.0, &id, None).await?;
+                    Ok(if invocation.summary.state == InvocationState::Completed {
+                        Ok(())
+                    } else {
+                        Err(format!("{:?}", invocation.summary.state))
+                    })
+                },
+            )
+            .await?;
             Ok(ToolInvocationReceipt {
                 invocation_id: id,
-                body: response.json().await?,
+                body,
             })
         };
     let ToolInvocationReceipt {
@@ -251,6 +455,12 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     );
     let client = service.invocation_http_client(&user.token).await;
     verify_standalone_result_after_service_restart(&service, &client, env.id.0, &id).await?;
+    let repeated = invoke(&user.token, false).await?;
+    assert_eq!(repeated.invocation_id, id);
+    assert!(
+        !repeated.body["result"].is_null(),
+        "the recorded result is returned inline"
+    );
     let other_client = service.invocation_http_client(&other.token).await;
     // Same external key, other caller scope → not found, then a distinct invocation.
     assert_api_error(
@@ -969,14 +1179,31 @@ async fn check_cancel_states(seeded: &SeededInvocations) -> anyhow::Result<()> {
 
     // A started invocation records a cancel request and answers `202`. It keeps its state: a
     // request is a flag, and the waiting method, which ignores it, completes later.
+    let worker_service = seeded.user.deps.worker_service();
+    let http = worker_service.base_http_client().await;
+    let response = http
+        .post(format!(
+            "http://{}:{}/v1/runtime/envs/{env_id}/invocations/{}/cancel",
+            worker_service.http_host(),
+            worker_service.http_port(),
+            seeded.waiting.invocation_id,
+        ))
+        .bearer_auth(seeded.user.token.secret())
+        .send()
+        .await?;
+    assert_eq!(response.status().as_u16(), 202);
+    let requested: InvocationSummary = response.json().await?;
+    assert!(matches!(
+        requested.state,
+        InvocationState::Running | InvocationState::Waiting
+    ));
+    assert!(requested.cancel_requested);
     for _ in 0..2 {
         match client
             .cancel_invocation(env_id, &seeded.waiting.invocation_id)
             .await
         {
-            Err(golem_client::Error::Item(InvocationCancelInvocationError::Error202(
-                requested,
-            ))) => {
+            Ok(requested) => {
                 assert!(
                     matches!(
                         requested.state,

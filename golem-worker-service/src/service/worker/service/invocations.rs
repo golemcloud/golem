@@ -23,27 +23,41 @@ use crate::api::invocation::{
     InvocationKind, InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState,
     InvocationSummary, InvocationToolResult,
 };
+use crate::service::worker::ExistingAgent;
 use crate::service::worker::InvocationCallerRead;
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_common::SafeDisplay;
-use golem_common::model::authority::{CatalogOperation, Resource};
-use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
-use golem_common::model::card::{
-    AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, OplogResourcePattern,
+use golem_common::model::authority::{
+    CatalogOperation, InvocationOwner as DecisionInvocationOwner, InvocationTarget, Operation,
+    Resource, Target, ToolTarget,
 };
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
+use golem_common::model::card::owner::ToolOwnerPattern;
+use golem_common::model::card::{
+    AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, ClassPermissionTarget,
+    OplogResourcePattern, OplogVerb, PermissionTarget, ToolResourcePattern, ToolVerb,
+};
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
+use golem_common::model::oplog::{OplogCursor, OplogIndex};
 use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::{
     AgentId, AgentInvocationResult, BackgroundFailure, IdempotencyKey, InvocationOwner,
     OwnedAgentId, OwnedInvocationId, RESERVED_TYPE_TAG, StandaloneToolInvocation,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::GetOplogResponse;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
 use jiff::Timestamp;
 use std::time::SystemTime;
 use tracing::warn;
+
+enum ToolInvocationAccess {
+    Interrupt,
+    Resume,
+    Oplog { start: Option<u64>, count: u64 },
+}
 
 pub(super) struct InvocationAgent {
     pub(super) agent_id: OwnedAgentId,
@@ -558,6 +572,293 @@ impl WorkerService {
         let requested = (accepted && summary.state != InvocationState::Cancelled)
             || !summary.state.is_terminal();
         Ok(InvocationCancellation { summary, requested })
+    }
+
+    pub async fn interrupt_tool_invocation(
+        &self,
+        environment_id: EnvironmentId,
+        id: &OwnedInvocationId,
+        auth: AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let (agent_id, existing) = self
+            .standalone_invocation_for_management(
+                environment_id,
+                id,
+                &ToolInvocationAccess::Interrupt,
+                &auth,
+                surface,
+            )
+            .await?;
+        self.worker_client
+            .interrupt(
+                &agent_id,
+                environment_id,
+                existing.metadata.fingerprint,
+                auth,
+            )
+            .await
+    }
+
+    pub async fn resume_tool_invocation(
+        &self,
+        environment_id: EnvironmentId,
+        id: &OwnedInvocationId,
+        auth: AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let (agent_id, existing) = self
+            .standalone_invocation_for_management(
+                environment_id,
+                id,
+                &ToolInvocationAccess::Resume,
+                &auth,
+                surface,
+            )
+            .await?;
+        self.worker_client
+            .resume(
+                &agent_id,
+                false,
+                false,
+                environment_id,
+                existing.metadata.fingerprint,
+                self.rest_caller(&auth),
+                auth,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_tool_invocation_oplog(
+        &self,
+        environment_id: EnvironmentId,
+        id: &OwnedInvocationId,
+        from: Option<OplogIndex>,
+        cursor: Option<OplogCursor>,
+        count: u64,
+        claims: ClaimVisibility,
+        auth: AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<GetOplogResponse> {
+        let start = cursor
+            .as_ref()
+            .map(|cursor| cursor.next_oplog_index)
+            .or(from.map(|index| index.as_u64()));
+        let (agent_id, existing) = self
+            .standalone_invocation_for_management(
+                environment_id,
+                id,
+                &ToolInvocationAccess::Oplog { start, count },
+                &auth,
+                surface,
+            )
+            .await?;
+        self.worker_client
+            .get_oplog(
+                &agent_id,
+                if start.is_none() {
+                    existing.retained_start
+                } else {
+                    from
+                },
+                cursor,
+                count,
+                None,
+                claims,
+                environment_id,
+                existing.metadata.fingerprint,
+                auth,
+            )
+            .await
+    }
+
+    async fn standalone_invocation_for_management(
+        &self,
+        environment_id: EnvironmentId,
+        id: &OwnedInvocationId,
+        access: &ToolInvocationAccess,
+        auth: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<(AgentId, ExistingAgent)> {
+        let InvocationOwner::Tool(name) = id.owner() else {
+            let InvocationOwner::Agent(agent_id) = id.owner() else {
+                unreachable!()
+            };
+            let read = AgentAccess::on_named_invocation(
+                CatalogOperation::ReadInvocation,
+                id,
+                AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
+            );
+            self.agent_for_invocation_read(environment_id, agent_id, auth, &read, surface)
+                .await?;
+            self.invocation_summary(environment_id, agent_id, id, auth.clone())
+                .await?;
+            return Err(WorkerServiceError::StandaloneInvocationRequired(
+                id.to_string(),
+            ));
+        };
+        let include_retained_start =
+            matches!(access, ToolInvocationAccess::Oplog { start: None, .. });
+        let resolved = async {
+            let agent_id = self.invocation_address(environment_id, id, auth).await?;
+            let existing = self
+                .worker_client
+                .get_metadata(
+                    &agent_id,
+                    environment_id,
+                    include_retained_start,
+                    auth.clone(),
+                )
+                .await?;
+            let pin = existing
+                .standalone_tool
+                .as_ref()
+                .ok_or_else(|| WorkerServiceError::InvocationNotFound(id.to_string()))?;
+            if pin.invocation_id != id.id()
+                || pin.tool_name != *name
+                || pin.consumer.environment_id != environment_id
+                || existing.metadata.agent_id != agent_id
+                || existing.metadata.environment_id != environment_id
+                || existing.metadata.owner_kind
+                    != golem_common::model::agent::OwnerKind::StandaloneTool
+            {
+                return Err(WorkerServiceError::InvocationNotFound(id.to_string()));
+            }
+            pin.validate_owner(agent_id, environment_id, existing.component_id)
+                .map_err(WorkerServiceError::Internal)?;
+            Ok((agent_id, existing))
+        }
+        .await;
+        let (agent_id, existing) = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let identity = self
+                    .agent_types
+                    .environment_identity(environment_id)
+                    .await?;
+                self.authorize_tool_invocation_management(
+                    &identity,
+                    name,
+                    id,
+                    access,
+                    None,
+                    auth,
+                    &self.audit.denials_only(),
+                    surface,
+                )
+                .await?;
+                return Err(unknown_tool_invocation(id, error));
+            }
+        };
+        let pin = existing.standalone_tool.as_ref().unwrap();
+        self.authorize_tool_invocation_management(
+            &pin.consumer,
+            &pin.tool_name,
+            id,
+            access,
+            existing.retained_start,
+            auth,
+            &self.audit,
+            surface,
+        )
+        .await?;
+        if include_retained_start
+            && !existing
+                .retained_start
+                .is_some_and(|start| start >= OplogIndex::INITIAL)
+        {
+            return Err(WorkerServiceError::Internal(
+                "Missing or invalid retained start in tool metadata".into(),
+            ));
+        }
+        let summary = self
+            .invocation_summary(environment_id, &agent_id, id, auth.clone())
+            .await?;
+        if summary.kind != Some(InvocationKind::Tool) {
+            return Err(WorkerServiceError::Internal(
+                "Standalone tool invocation has a non-tool summary".into(),
+            ));
+        }
+        Ok((agent_id, existing))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_tool_invocation_management(
+        &self,
+        identity: &EnvironmentIdentity,
+        name: &ToolName,
+        id: &OwnedInvocationId,
+        access: &ToolInvocationAccess,
+        retained_start: Option<OplogIndex>,
+        auth: &AuthCtx,
+        audit: &golem_service_base::model::auth::audit::DecisionAudit,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let owner = ToolOwnerPattern::Tool {
+            account: identity.account_email.clone(),
+            application: identity.application_name.clone(),
+            environment: identity.environment_name.clone(),
+            tool: name.to_string(),
+        };
+        let (operation, check) = match access {
+            ToolInvocationAccess::Interrupt | ToolInvocationAccess::Resume => {
+                let (operation, verb) = match access {
+                    ToolInvocationAccess::Interrupt => (
+                        CatalogOperation::InterruptToolInvocation,
+                        ToolVerb::Interrupt,
+                    ),
+                    _ => (CatalogOperation::ResumeToolInvocation, ToolVerb::Resume),
+                };
+                (
+                    operation,
+                    PermissionTarget::Tool(ClassPermissionTarget {
+                        owner,
+                        verb: Some(verb),
+                        resource: ToolResourcePattern::AnyInvocation,
+                    }),
+                )
+            }
+            ToolInvocationAccess::Oplog { start, count } => (
+                CatalogOperation::ReadToolInvocationOplog,
+                PermissionTarget::Oplog(ClassPermissionTarget {
+                    owner: owner.into(),
+                    verb: Some(OplogVerb::Read),
+                    resource: super::oplog_page_window(
+                        start
+                            .or(retained_start.map(|index| index.as_u64()))
+                            .unwrap_or(1)
+                            .max(1),
+                        *count,
+                        None,
+                    ),
+                }),
+            ),
+        };
+        let operation = Operation::single(
+            operation,
+            Resource::None,
+            Target::Invocation(InvocationTarget {
+                invocation_id: id.id(),
+                owner: DecisionInvocationOwner::Tool(ToolTarget {
+                    environment_id: identity.environment_id,
+                    tool_name: name.clone(),
+                }),
+            }),
+        )
+        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+        self.decide_with(
+            audit,
+            auth,
+            self.entry_request(auth, operation),
+            vec![vec![check].into()],
+            surface,
+        )
+        .await
+        .map_err(|error| {
+            error.hide_denial(|| WorkerServiceError::InvocationNotFound(id.to_string()))
+        })?;
+        Ok(())
     }
 
     async fn invocation_address(

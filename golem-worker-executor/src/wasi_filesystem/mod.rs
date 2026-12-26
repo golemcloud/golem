@@ -152,7 +152,7 @@ pub(crate) fn filesystem_permission_targets<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     requests: &[(FilesystemVerb, CanonicalGuestPath)],
 ) -> Result<Vec<PermissionTarget>, WorkerExecutorError> {
-    let owner: golem_common::model::card::owner::FilesystemOwnerPattern = match ctx.owner_context()
+    let owner: golem_common::model::card::owner::AgentOrToolOwnerPattern = match ctx.owner_context()
     {
         golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(invocation) => {
             crate::durable_host::authorization::context::standalone_permission_context(invocation)

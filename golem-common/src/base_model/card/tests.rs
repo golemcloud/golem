@@ -63,7 +63,7 @@ use crate::base_model::component::{ComponentId, ComponentRevision};
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::{AgentId, InvocationId, OplogIndex};
 use crate::model::card::owner::{
-    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    AgentOrToolOwnerPattern, AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern,
     OwnerPattern,
 };
 use crate::model::card::recipient::RecipientPattern;
@@ -227,7 +227,7 @@ fn card_holder_wallet_id_hash_has_golden_vectors() {
 fn fs(owner: &str, recipient: &str, resource: FilesystemResourcePattern) -> PermissionPattern {
     PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
+        owner: AgentOrToolOwnerPattern::parse(owner).unwrap(),
         recipient: AgentRecipientPattern::parse(recipient).unwrap(),
         resource,
     })
@@ -236,7 +236,7 @@ fn fs(owner: &str, recipient: &str, resource: FilesystemResourcePattern) -> Perm
 fn fs_target(owner: &str, resource: FilesystemResourcePattern) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
+        owner: AgentOrToolOwnerPattern::parse(owner).unwrap(),
         resource,
     })
 }
@@ -377,6 +377,9 @@ fn declaration_filesystem_and_tool_slots_resolve_without_an_agent_context() {
         for (class, verb, resource) in [
             ("filesystem", "read", "/data/**"),
             ("tool", "invoke", "query --limit=10"),
+            ("tool", "interrupt", "*"),
+            ("tool", "resume", "*"),
+            ("oplog", "read", "start=7:end=11"),
         ] {
             let permission = parse_polymorphic_permission(&format!(
                 "{class}({owner}) @ {recipient} : {verb} : {resource}"
@@ -496,8 +499,8 @@ fn declaration_defaults_keep_filesystems_disjoint_from_agents_and_other_declarat
             "{owner}"
         );
     }
-    let agent = FilesystemOwnerPattern::parse("consumer@example.com/shop/prod/*/*").unwrap();
-    let declaration = FilesystemOwnerPattern::parse("consumer@example.com/shop/prod/*").unwrap();
+    let agent = AgentOrToolOwnerPattern::parse("consumer@example.com/shop/prod/*/*").unwrap();
+    let declaration = AgentOrToolOwnerPattern::parse("consumer@example.com/shop/prod/*").unwrap();
     assert!(!agent.subsumes(&declaration));
     assert!(!declaration.subsumes(&agent));
     let permission = fs(

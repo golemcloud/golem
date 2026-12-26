@@ -445,7 +445,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
         let worker = worker.unretired_generation().await?;
-        worker.ensure_component_agent_ingress("resume")?;
+        if worker.initial_worker_metadata.owner_kind
+            == golem_common::model::agent::OwnerKind::StandaloneTool
+        {
+            if force || expected_fingerprint.is_none() {
+                return Err(WorkerExecutorError::invalid_request(
+                    "a standalone tool resume requires an incarnation and cannot be forced",
+                ));
+            }
+        } else {
+            worker.ensure_component_agent_ingress("resume")?;
+        }
         let metadata = worker.try_get_latest_worker_metadata().await?;
 
         match resume_decision(

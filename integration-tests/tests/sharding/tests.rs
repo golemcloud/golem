@@ -1434,11 +1434,8 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
         response.status,
         response.body
     );
-    assert!(
-        response.body.contains("no-stream:standalone-promise"),
-        "{}",
-        response.body
-    );
+    let result = serde_json::to_string(&response.final_result.context("completed tool result")?)?;
+    assert!(result.contains("no-stream:standalone-promise"), "{result}");
     assert_eq!(checkpoints.effects(), 1);
 
     await_and_check_deliveries(deps, &processors, &source).await
