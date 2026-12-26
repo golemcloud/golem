@@ -1,6 +1,8 @@
 use super::{FrameRef, FrameStore, ReplayState};
 use crate::services::oplog::{Oplog, OplogError, OplogOps, OplogPayloadDownloadError};
-use golem_common::model::oplog::{HostRequest, HostStreamKind, OplogEntry, OplogIndex};
+use golem_common::model::oplog::{
+    HostRequest, HostStreamKind, OplogEntry, OplogIndex, OplogPayload,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -82,11 +84,32 @@ impl HttpRequestFrames {
             OplogEntry::host_stream_frame(self.send, HostStreamKind::P3HttpRequestBody, payload);
         // Reserve the replay copy before the append. Publish it only on success, without
         // another await between getting the assigned physical index and installing it.
-        let frame = self
-            .store
-            .store_frame(&entry)
-            .await
-            .map_err(|error| OplogError::Payload(error.to_string()))?;
+        let frame = match self.store.store_frame(&entry).await {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Only a failed reservation proves no entry refers to the upload. An
+                // append error can also mean the oplog stored the entry but lost its reply.
+                if let OplogEntry::HostStreamFrame {
+                    payload:
+                        OplogPayload::External {
+                            payload_id,
+                            md5_hash,
+                            ..
+                        },
+                    ..
+                } = entry
+                    && let Err(cleanup_error) =
+                        self.oplog.delete_raw_payload(payload_id, md5_hash).await
+                {
+                    tracing::warn!(
+                        send = %self.send,
+                        error = %cleanup_error,
+                        "Failed to delete an unappended HTTP request frame payload"
+                    );
+                }
+                return Err(OplogError::Payload(error.to_string()));
+            }
+        };
         let index = self.oplog.add(entry).await?;
         self.index.lock().unwrap().insert(self.send, index, frame);
         Ok(index)
@@ -126,5 +149,96 @@ impl HttpRequestFrames {
                 self.send
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::oplog::tests::{
+        default_execution_status, default_last_known_status, make_agent_metadata,
+    };
+    use crate::services::oplog::{OplogService, PrimaryOplogService};
+    use crate::storage::indexed::memory::InMemoryIndexedStorage;
+    use golem_common::model::account::AccountId;
+    use golem_common::model::agent::AgentMode;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::{OwnedAgentId, RetryConfig};
+    use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+    use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
+    use std::path::Path;
+    use test_r::test;
+
+    #[test]
+    async fn refused_http_frame_reservation_deletes_only_the_unappended_payload() {
+        let blobs = Arc::new(InMemoryBlobStorage::new());
+        let service = PrimaryOplogService::new(
+            Arc::new(InMemoryIndexedStorage::new()),
+            blobs.clone(),
+            100,
+            1,
+            0, // Force every nonempty frame into blob storage.
+            32,
+            RetryConfig::default(),
+        )
+        .await;
+        let agent = crate::test_agent_id("http-frame-reservation");
+        let environment = EnvironmentId::new();
+        let owner = OwnedAgentId::new(environment, &agent);
+        let oplog = service
+            .open(
+                &mut service.lock_lifecycle(&agent).await,
+                &owner,
+                AgentMode::Durable,
+                None,
+                make_agent_metadata(agent, AccountId::new(), environment),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await
+            .unwrap();
+        let namespace = BlobStorageNamespace::OplogPayload {
+            environment_id: owner.environment_id(),
+            agent_id: owner.agent_id(),
+            agent_mode: AgentMode::Durable,
+        };
+        let payloads = async || {
+            blobs
+                .list_blobs_below("test", "frames", namespace.clone(), Path::new(""))
+                .await
+                .unwrap()
+        };
+        let send = OplogIndex::NONE;
+        let store = FrameStore::memory_only();
+        let frames = HttpRequestFrames::live(send, store.clone(), oplog.clone());
+        let first = frames.append(vec![42]).await.unwrap();
+        let original = payloads().await;
+        assert_eq!(original.len(), 1);
+
+        // Pin progressively smaller frames until even an empty inline frame cannot fit.
+        let mut pins = Vec::new();
+        for size in [64 * 1024, 1024, 0] {
+            let entry = OplogEntry::host_stream_frame(
+                send,
+                HostStreamKind::P3HttpRequestBody,
+                OplogPayload::SerializedInline {
+                    bytes: vec![0; size],
+                    cached: None,
+                },
+            );
+            while let Ok(pin) = store.store_frame(&entry).await {
+                pins.push(pin);
+            }
+        }
+
+        let error = frames.append(vec![42]).await.unwrap_err();
+
+        assert!(
+            matches!(error, OplogError::Payload(details) if details.contains("resident bytes"))
+        );
+        assert_eq!(oplog.current_oplog_index().await, first);
+        assert_eq!(frames.indices(), vec![first]);
+        assert_eq!(payloads().await, original);
     }
 }
