@@ -36,6 +36,7 @@ name = "agent_resolution_cache"
 harness = false
 
 [dependencies]
+golem-a2a = { workspace = true }
 golem-api-grpc = { workspace = true }
 golem-async-trait = { workspace = true }
 golem-common = { workspace = true, default-features = true }
@@ -50,6 +51,7 @@ async-trait = { workspace = true }
 bigdecimal = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 conditional-trait-gen = { workspace = true }
 cookie = { workspace = true }
 derive_more = { workspace = true }

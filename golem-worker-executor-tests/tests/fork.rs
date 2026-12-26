@@ -2703,3 +2703,511 @@ async fn expired_queued_session_is_cancelled_without_starting(
     }));
     Ok(())
 }
+
+/// The number of `message-NNNN` items that the `json` invocations of these tests stream.
+const JSON_ITEMS: u32 = 3;
+
+/// A read of `slot` of the invocation `key` of `method` on `agent` from the start, without a
+/// session, as the worker service sends it for an A2A task.
+fn invocation_read(
+    agent: &OwnedAgentId,
+    key: InvocationId,
+    method: &str,
+    slot: &str,
+) -> ReadStreamSlotRequest {
+    ReadStreamSlotRequest {
+        agent_id: Some(agent.agent_id.into()),
+        environment_id: Some(agent.environment_id.into()),
+        auth_ctx: Some(AuthCtx::System.into()),
+        slot: slot.into(),
+        expected_method: method.into(),
+        max_items: 100,
+        max_bytes: MAX_READ_BYTES,
+        admission: StreamSlotReadAdmission::Invocation as i32,
+        invocation_key: Some(key.into()),
+        ..Default::default()
+    }
+}
+
+/// Runs `method` with `input` on `agent` through an invocation session, without a public
+/// Durable Streams session, to its end, and returns its invocation key.
+async fn run_in_invocation_session(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &OwnedAgentId,
+    method: &str,
+    input: golem_common::schema::TypedSchemaValue,
+) -> anyhow::Result<InvocationId> {
+    let fingerprint = executor.get_worker_metadata(agent).await?.fingerprint;
+    let start = executor
+        .invocation(component, method)
+        .on_agent(agent)
+        .input(input)?
+        .with_request_key()
+        .allow_streams()
+        .fresh_attempt()
+        .expect_fingerprint(fingerprint.0)
+        .build()?;
+    let mut session = executor.open_session(start).await?;
+    let accepted = session.accepted().await?;
+    let outcome = session.collect_with_output().await?;
+    assert!(outcome.terminal.is_success(), "{:?}", outcome.terminal);
+    Ok(accepted
+        .idempotency_key
+        .expect("an accepted invocation has a key")
+        .into())
+}
+
+/// The values of the items of `read`.
+fn item_values(read: &ReadStreamSlotSuccess) -> anyhow::Result<Vec<SchemaValue>> {
+    read.items
+        .iter()
+        .map(|item| {
+            let Some(stream_slot_item::Content::Value(bytes)) = &item.content else {
+                anyhow::bail!("an item without a value: {item:?}");
+            };
+            SchemaValue::try_from(ProtoSchemaValue::decode(bytes.as_slice())?)
+                .map_err(anyhow::Error::msg)
+        })
+        .collect()
+}
+
+/// The string values of the items of `read`.
+fn string_items(read: &ReadStreamSlotSuccess) -> anyhow::Result<Vec<String>> {
+    item_values(read)?
+        .into_iter()
+        .map(|value| match value {
+            SchemaValue::String(value) => Ok(value),
+            other => anyhow::bail!("an item that is not a string: {other:?}"),
+        })
+        .collect()
+}
+
+fn json_items() -> Vec<String> {
+    (0..JSON_ITEMS)
+        .map(|index| format!("message-{index:04}"))
+        .collect()
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_invocation_read_returns_what_a_session_read_returns(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        local_resume(WorkerServiceOptions::default()).await?,
+    )
+    .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "invocation-read-matches-session-read"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let created = create_session(
+        &executor,
+        slot.create(
+            &executor,
+            &component,
+            Some(ExpiryKind::TtlSeconds(LONG_TTL_SECONDS)),
+        )?,
+    )
+    .await?;
+    let key: InvocationId = created.invocation_key.unwrap().into();
+    wait_session_ready(&executor, &slot).await?;
+    for (sequence, value) in ["first", "second", "third"].into_iter().enumerate() {
+        let appended = executor
+            .client
+            .clone()
+            .append_to_stream_slot(slot.append(value, sequence as u64)?)
+            .await?
+            .into_inner();
+        assert!(
+            matches!(
+                appended.result,
+                Some(append_to_stream_slot_response::Result::Accepted(_))
+            ),
+            "{appended:?}"
+        );
+    }
+
+    let by_session = read_success(
+        &executor,
+        ReadStreamSlotRequest {
+            invocation_key: created.invocation_key,
+            max_items: 100,
+            ..slot.read(StreamSlotReadAdmission::Continuation)
+        },
+    )
+    .await?;
+    let by_invocation =
+        read_success(&executor, invocation_read(&agent, key, "echo", "input")).await?;
+
+    assert_eq!(
+        string_items(&by_session)?,
+        ["first", "second", "third"],
+        "the session read sees every appended item"
+    );
+    assert_eq!(by_invocation.items, by_session.items);
+    assert_eq!(by_invocation.head_offset, by_session.head_offset);
+    assert_eq!(by_invocation.next_offset, by_session.next_offset);
+    assert_eq!(by_invocation.closed, by_session.closed);
+    assert_eq!(by_invocation.up_to_date, by_session.up_to_date);
+    assert_eq!(by_invocation.stream_identity, by_session.stream_identity);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_invocation_read_refreshes_no_session_and_records_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        local_resume(WorkerServiceOptions::default()).await?,
+    )
+    .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "invocation-read-changes-nothing"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let created = create_session(
+        &executor,
+        slot.create(
+            &executor,
+            &component,
+            Some(ExpiryKind::TtlSeconds(SLIDING_TTL_SECONDS)),
+        )?,
+    )
+    .await?;
+    let key: InvocationId = created.invocation_key.unwrap().into();
+    let initial_deadline = created.expiry_deadline_millis.unwrap();
+    wait_session_ready(&executor, &slot).await?;
+    let records_before = executor.stream_session_records(&agent).await?.len();
+
+    // Past the coalescing window, a touching read would extend the session.
+    tokio::time::sleep(PAST_MIN_EXTENSION).await;
+    read_success(&executor, invocation_read(&agent, key, "echo", "input")).await?;
+
+    let head = read_success(&executor, slot.read(StreamSlotReadAdmission::Head)).await?;
+    assert_eq!(
+        head.expiry_deadline_millis,
+        Some(initial_deadline),
+        "an invocation read must not refresh the session's sliding expiry"
+    );
+    assert_eq!(
+        executor.stream_session_records(&agent).await?.len(),
+        records_before,
+        "an invocation read must record no stream session change, such as an attachment"
+    );
+    let touched = read_success(&executor, slot.touching_read(created.invocation_key)).await?;
+    assert!(
+        touched.expiry_deadline_millis.unwrap() > initial_deadline,
+        "a touching read at the same time extends the session, so the check above is not vacuous"
+    );
+    assert!(
+        executor.stream_session_records(&agent).await?.len() > records_before,
+        "the extension is recorded, so the record count above can change"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_stream_output_started_without_a_public_session_is_readable_by_its_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "stream-output-by-invocation"),
+        )
+        .await?;
+
+    let streaming = run_in_invocation_session(
+        &executor,
+        &component,
+        &agent,
+        "json",
+        data_value!(JSON_ITEMS, 0u64),
+    )
+    .await?;
+    let plain =
+        run_in_invocation_session(&executor, &component, &agent, "mark", data_value!(7u64)).await?;
+
+    let read = read_success(
+        &executor,
+        invocation_read(&agent, streaming, "json", "$result"),
+    )
+    .await?;
+    assert_eq!(string_items(&read)?, json_items());
+    assert!(read.closed, "the finished invocation closed its output");
+    assert!(read.up_to_date);
+
+    // A session-path invocation without a stream output has its result as the one item of
+    // `$result`, so each key reads its own invocation on the shared agent.
+    let plain_read =
+        read_success(&executor, invocation_read(&agent, plain, "mark", "$result")).await?;
+    assert_eq!(item_values(&plain_read)?, [SchemaValue::U64(7)]);
+    assert!(plain_read.closed);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_invocation_read_after_a_restart_returns_the_same_items_without_loading_the_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "invocation-read-after-restart"),
+        )
+        .await?;
+    let key = run_in_invocation_session(
+        &executor,
+        &component,
+        &agent,
+        "json",
+        data_value!(JSON_ITEMS, 0u64),
+    )
+    .await?;
+    let before = read_success(&executor, invocation_read(&agent, key, "json", "$result")).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert!(
+        !executor.worker_is_loaded(&agent).await,
+        "the restart leaves the agent unloaded"
+    );
+    let loads_before = executor.instance_load_count(&agent.agent_id);
+    let oplog_before = agent_oplog_length(deps, &context, &agent).await?;
+    let after = read_success(&executor, invocation_read(&agent, key, "json", "$result")).await?;
+
+    // The read comes from the oplog and the stream index.
+    assert_eq!(string_items(&after)?, json_items());
+    assert_eq!(after.items, before.items);
+    assert_eq!(after.head_offset, before.head_offset);
+    assert!(after.closed);
+
+    // The read does not start the agent.
+    assert_eq!(executor.instance_load_count(&agent.agent_id), loads_before);
+    assert!(!executor.worker_is_loaded(&agent).await);
+    assert_eq!(
+        agent_oplog_length(deps, &context, &agent).await?,
+        oplog_before,
+        "the read writes nothing to the agent's oplog"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_invocation_read_finds_only_its_own_slot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "invocation-read-misses"),
+        )
+        .await?;
+    let key = run_in_invocation_session(
+        &executor,
+        &component,
+        &agent,
+        "json",
+        data_value!(JSON_ITEMS, 0u64),
+    )
+    .await?;
+
+    for (what, request) in [
+        (
+            "an unknown invocation",
+            invocation_read(&agent, InvocationId(Uuid::new_v4()), "json", "$result"),
+        ),
+        (
+            "another slot of the invocation",
+            invocation_read(&agent, key, "json", "input"),
+        ),
+        (
+            "the invocation as another method",
+            invocation_read(&agent, key, "bytes", "$result"),
+        ),
+    ] {
+        let read = read_slot(&executor, request).await?;
+        assert!(
+            matches!(read, read_stream_slot_response::Result::NotFound(_)),
+            "{what}: {read:?}"
+        );
+    }
+    let own = read_success(&executor, invocation_read(&agent, key, "json", "$result")).await?;
+    assert_eq!(string_items(&own)?, json_items());
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_invocation_read_finds_the_stream_of_an_ok_result_and_none_for_an_err_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "invocation-read-result"),
+        )
+        .await?;
+    let streamed = run_in_invocation_session(
+        &executor,
+        &component,
+        &agent,
+        "guarded_json",
+        data_value!(JSON_ITEMS, false),
+    )
+    .await?;
+    let refused = run_in_invocation_session(
+        &executor,
+        &component,
+        &agent,
+        "guarded_json",
+        data_value!(JSON_ITEMS, true),
+    )
+    .await?;
+
+    let ok = read_success(
+        &executor,
+        invocation_read(&agent, streamed, "guarded_json", "$result"),
+    )
+    .await?;
+    assert_eq!(
+        string_items(&ok)?,
+        json_items(),
+        "the `$result` slot of an `ok` result is the stream in its `ok` case"
+    );
+    let err = read_slot(
+        &executor,
+        invocation_read(&agent, refused, "guarded_json", "$result"),
+    )
+    .await?;
+    assert!(
+        matches!(err, read_stream_slot_response::Result::NotFound(_)),
+        "an `err` result has no stream, so its `$result` slot names nothing: {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_invocation_read_admits_only_the_system(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "invocation-read-system-only"),
+        )
+        .await?;
+    let key = run_in_invocation_session(
+        &executor,
+        &component,
+        &agent,
+        "json",
+        data_value!(JSON_ITEMS, 0u64),
+    )
+    .await?;
+
+    let user_read = read_slot(
+        &executor,
+        ReadStreamSlotRequest {
+            auth_ctx: Some(executor.auth_ctx().into()),
+            ..invocation_read(&agent, key, "json", "$result")
+        },
+    )
+    .await?;
+    assert!(
+        matches!(
+            &user_read,
+            read_stream_slot_response::Result::Failure(failure)
+                if matches!(
+                    &failure.error,
+                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidRequest(error))
+                        if error.details.contains("system-only action")
+                )
+        ),
+        "a user read by invocation was not refused as system-only: {user_read:?}"
+    );
+    let system_read =
+        read_success(&executor, invocation_read(&agent, key, "json", "$result")).await?;
+    assert_eq!(string_items(&system_read)?, json_items());
+    Ok(())
+}

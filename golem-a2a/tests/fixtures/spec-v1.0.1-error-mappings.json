@@ -1,0 +1,56 @@
+[
+  {
+    "jsonrpcCode": -32001,
+    "httpStatus": 404,
+    "grpcStatus": "NOT_FOUND",
+    "reason": "TASK_NOT_FOUND"
+  },
+  {
+    "jsonrpcCode": -32002,
+    "httpStatus": 400,
+    "grpcStatus": "FAILED_PRECONDITION",
+    "reason": "TASK_NOT_CANCELABLE"
+  },
+  {
+    "jsonrpcCode": -32003,
+    "httpStatus": 400,
+    "grpcStatus": "FAILED_PRECONDITION",
+    "reason": "PUSH_NOTIFICATION_NOT_SUPPORTED"
+  },
+  {
+    "jsonrpcCode": -32004,
+    "httpStatus": 400,
+    "grpcStatus": "FAILED_PRECONDITION",
+    "reason": "UNSUPPORTED_OPERATION"
+  },
+  {
+    "jsonrpcCode": -32005,
+    "httpStatus": 400,
+    "grpcStatus": "INVALID_ARGUMENT",
+    "reason": "CONTENT_TYPE_NOT_SUPPORTED"
+  },
+  {
+    "jsonrpcCode": -32006,
+    "httpStatus": 500,
+    "grpcStatus": "INTERNAL",
+    "reason": "INVALID_AGENT_RESPONSE"
+  },
+  {
+    "jsonrpcCode": -32007,
+    "httpStatus": 400,
+    "grpcStatus": "FAILED_PRECONDITION",
+    "reason": "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+  },
+  {
+    "jsonrpcCode": -32008,
+    "httpStatus": 400,
+    "grpcStatus": "FAILED_PRECONDITION",
+    "reason": "EXTENSION_SUPPORT_REQUIRED"
+  },
+  {
+    "jsonrpcCode": -32009,
+    "httpStatus": 400,
+    "grpcStatus": "FAILED_PRECONDITION",
+    "reason": "VERSION_NOT_SUPPORTED"
+  }
+]
