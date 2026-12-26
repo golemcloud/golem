@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 // Rust enforces the witness types. Keep expansions of the authority surface,
 // including constructors in descendant modules, visible in code review.
 const owners = new Map(Object.entries({
-  'durable_host/concurrent/call/terminal/effect.rs': 1,
+  'durable_host/concurrent/call/terminal/effect/mod.rs': 1,
   'durable_host/durable_session/input.rs': 1,
   'durable_host/durable_stream/fork/mod.rs': 3,
   'durable_host/durable_stream/items.rs': 2,
