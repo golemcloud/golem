@@ -191,7 +191,9 @@ mod resolution;
 mod starts;
 
 use abandoned::AbandonedStarts;
-pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
+pub(crate) use claims::{
+    CustomStartClaimOutcome, HostInternalCalls, ReplayStartClaimOutcome, StartClaim,
+};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 

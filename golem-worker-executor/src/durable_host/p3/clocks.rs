@@ -18,6 +18,7 @@ use crate::durable_host::concurrent::{
     DurableCallSession, NotCancellable, reserve_invocation_id_before_await,
 };
 use crate::durable_host::p3::{DurableP3, DurableP3View};
+use crate::durable_host::replay_state::HostInternalCalls;
 use crate::durable_host::suspendable_wait::{
     ParkOutcome, WaitBound, ephemeral_sleep_too_long_error, wait_for_ready,
 };
@@ -174,8 +175,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> monotonic_clock::HostWithStore<U> for Du
                 super::durable_worker_ctx::<Ctx, U>,
                 DurableFunctionType::ReadLocal,
                 AccessClaimOptions {
-                    host_internal_calls: true,
-                    resolves_before_host_internal_calls: true,
+                    host_internal_calls: HostInternalCalls::ClaimedAfterResolution,
                     abandon_incomplete_host_internal_calls: store.with(|mut access| {
                         super::durable_worker_ctx::<Ctx, U>(access.data_mut())
                             .parks_incomplete_tool_guest_replay()

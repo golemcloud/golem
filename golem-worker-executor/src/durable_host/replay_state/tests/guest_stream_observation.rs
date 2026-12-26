@@ -200,7 +200,7 @@ async fn guest_stream_observation_waits_for_host_internal_claims_or_adoption() {
                     &DurableFunctionType::ReadLocal,
                 )
                 .with_invocation_id(Some(test_invocation_id(7)))
-                .with_host_internal_calls(true),
+                .with_host_internal_calls(HostInternalCalls::ClaimedBeforeResolution),
             )
             .await
             .unwrap()
@@ -277,8 +277,7 @@ async fn open_import_before_observation(completes_later: bool) -> ReplayState {
 
 async fn claim_open_import(
     rs: &ReplayState,
-    host_internal_calls: bool,
-    resolves_first: bool,
+    host_internal_calls: HostInternalCalls,
 ) -> ReplayCallHandle {
     let ReplayStartClaimOutcome::Claimed { handle, .. } = rs
         .claim_start_or_replay_end(
@@ -287,8 +286,7 @@ async fn claim_open_import(
                 &DurableFunctionType::ReadLocal,
             )
             .with_invocation_id(Some(test_invocation_id(7)))
-            .with_host_internal_calls(host_internal_calls)
-            .with_resolution_before_host_internal_calls(resolves_first),
+            .with_host_internal_calls(host_internal_calls),
         )
         .await
         .unwrap()
@@ -317,7 +315,7 @@ async fn guest_stream_observation_passes_an_open_import_that_resolves_before_its
                 .is_err(),
             "the read must wait for the import itself"
         );
-        let outer = claim_open_import(&rs, true, true).await;
+        let outer = claim_open_import(&rs, HostInternalCalls::ClaimedAfterResolution).await;
         tokio::time::timeout(Duration::from_secs(2), delivery)
             .await
             .expect("the read must not wait for the host-internal call of the open import")
@@ -355,9 +353,12 @@ async fn guest_stream_observation_passes_an_open_import_that_resolves_before_its
 #[test]
 #[test_r::timeout("10s")]
 async fn guest_stream_observation_waits_for_a_call_claimed_before_its_open_owner_resolves() {
-    for host_internal_calls in [false, true] {
+    for host_internal_calls in [
+        HostInternalCalls::None,
+        HostInternalCalls::ClaimedBeforeResolution,
+    ] {
         let rs = open_import_before_observation(true).await;
-        let _owner = claim_open_import(&rs, host_internal_calls, false).await;
+        let _owner = claim_open_import(&rs, host_internal_calls).await;
         let order = GuestReadOrder {
             anchor: OplogIndex::from_u64(2),
         };
@@ -368,7 +369,7 @@ async fn guest_stream_observation_waits_for_a_call_claimed_before_its_open_owner
             )
             .await
             .is_err(),
-            "host-internal calls: {host_internal_calls}"
+            "host-internal calls: {host_internal_calls:?}"
         );
     }
 }

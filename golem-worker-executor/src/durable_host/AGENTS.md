@@ -247,9 +247,9 @@ Native SQLx transaction cursors retain the physical connection until exhaustion 
   a fresh blocked wait and share the Store's one-event-per-block gate with accessor completions,
   live and replay alike. Replay first claims every earlier retained Start of the consuming
   invocation, including host-internal descendants; import issuance alone does not release a read.
-  The exception is an import that is still open at the read and that sets
-  `AccessClaimOptions::resolves_before_host_internal_calls`: it claims its host-internal calls
-  only after it resolves, so the read does not wait for them.
+  The exception is an import that is still open at the read and that starts with
+  `HostInternalCalls::ClaimedAfterResolution`: it claims its host-internal calls only after it
+  resolves, so the read does not wait for them.
   Host-side takes do not use this gate. Packed bytes record only the consumed portion. A crash before
   consumption leaves no record and recovery re-reads the source by offset. Host projections keep
   take-time journaling. A zero-progress native read cancellation retains the producer's receive

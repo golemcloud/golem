@@ -35,10 +35,7 @@ pub(super) fn matching_admission_refusal(
                             ),
                         ),
                     ))
-                })? == claim
-                    .clone()
-                    .with_abandoned_host_internal_calls(false)
-                    .with_resolution_before_host_internal_calls(false)
+                })? == claim.recorded_identity()
         }
         SerializableToolAdmissionRefusal::AtRecordedOplogEntry { .. }
         | SerializableToolAdmissionRefusal::BeforePositional { .. }
@@ -59,6 +56,26 @@ pub(crate) enum StartKind {
     Call,
     /// A durable scope `Start`, which carries no request.
     Scope,
+}
+
+/// Whether a call makes host-internal calls under its own `Start` (see
+/// `DurableCallSession::invoke_host_internal_access`), and when replay claims them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HostInternalCalls {
+    /// The call makes none.
+    #[default]
+    None,
+    /// The call claims them before it resolves. A guest read recorded after them waits for them.
+    ClaimedBeforeResolution,
+    /// The call claims them only after it resolves. A guest read recorded while the call is open
+    /// must not wait for them: the terminal of the call can lie only behind that read.
+    ClaimedAfterResolution,
+}
+
+impl HostInternalCalls {
+    pub(crate) fn are_made(self) -> bool {
+        self != Self::None
+    }
 }
 
 /// Typed descriptor of the recorded `Start` entry a replay claim is looking for. Every claim is
@@ -190,22 +207,26 @@ impl StartClaim {
         self
     }
 
-    /// Marks the call as one that makes host-internal calls under its own `Start`.
-    pub(crate) fn with_host_internal_calls(mut self, host_internal_calls: bool) -> Self {
-        self.host_internal_calls = host_internal_calls;
+    /// Sets whether the call makes host-internal calls, which is part of its recorded identity,
+    /// and when replay claims them, which is not.
+    pub(crate) fn with_host_internal_calls(mut self, calls: HostInternalCalls) -> Self {
+        self.host_internal_calls = calls.are_made();
+        self.resolves_before_host_internal_calls =
+            calls == HostInternalCalls::ClaimedAfterResolution;
         self
+    }
+
+    /// The claim without its replay policy, as an admission refusal records it.
+    fn recorded_identity(&self) -> Self {
+        Self {
+            resolves_before_host_internal_calls: false,
+            abandon_incomplete_host_internal_calls: false,
+            ..self.clone()
+        }
     }
 
     pub(super) fn makes_host_internal_calls(&self) -> bool {
         self.host_internal_calls
-    }
-
-    pub(crate) fn with_resolution_before_host_internal_calls(
-        mut self,
-        resolves_before: bool,
-    ) -> Self {
-        self.resolves_before_host_internal_calls = resolves_before;
-        self
     }
 
     pub(super) fn resolves_before_host_internal_calls(&self) -> bool {

@@ -9554,7 +9554,12 @@ async fn claim_of_a_call_cancelled_before_delivery_drains_its_host_internal_call
         (false, None, true, true, false),
         (true, None, false, true, true),
     ];
-    for (read_closed, wait_cancelled, host_internal_calls, abandoned, read_left) in cases {
+    for (read_closed, wait_cancelled, makes_calls, abandoned, read_left) in cases {
+        let host_internal_calls = if makes_calls {
+            HostInternalCalls::ClaimedAfterResolution
+        } else {
+            HostInternalCalls::None
+        };
         let mut entries = vec![
             OplogEntry::RecoverySucceeded {
                 timestamp: Timestamp::now_utc(),
@@ -9599,7 +9604,7 @@ async fn claim_of_a_call_cancelled_before_delivery_drains_its_host_internal_call
             rs.has_unclaimed_retained_starts(),
             read_left,
             "read closed: {read_closed}, wait cancelled: {wait_cancelled:?}, \
-             host-internal calls: {host_internal_calls}, abandoned: {abandoned}"
+             host-internal calls: {makes_calls}, abandoned: {abandoned}"
         );
     }
 }

@@ -4804,7 +4804,7 @@ Before the blocked-wait gate, a replayed native read waits for every earlier ret
 its invocation, including host-internal descendants, to be claimed or adopted as replay-inert;
 reserving an import's ordinal alone does not release the read. The exception is an open
 import that claims its host-internal calls only after it resolves
-(`resolves_before_host_internal_calls`): those calls do not hold the read.
+(`HostInternalCalls::ClaimedAfterResolution`): those calls do not hold the read.
 
 A block during a synchronous call releases only that call's own work. An import that its guest
 caller lowered synchronously (every P2 call, P3 `read-directory`, any import a guest keeps sync)

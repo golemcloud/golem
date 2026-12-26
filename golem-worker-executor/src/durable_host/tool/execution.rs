@@ -303,6 +303,7 @@ where
     Ctx: WorkerCtx,
 {
     use crate::durable_host::concurrent::{AccessClaimOptions, Cancellable, DurableCallSession};
+    use crate::durable_host::replay_state::HostInternalCalls;
     use golem_common::model::oplog::host_functions::GolemToolAwaitInvokeResults;
     use golem_common::model::oplog::{
         DurableFunctionType, HostRequest, HostRequestGolemToolAwaitInvokeResults,
@@ -328,7 +329,7 @@ where
             accessor.getter(),
             DurableFunctionType::ReadLocal,
             AccessClaimOptions {
-                host_internal_calls: true,
+                host_internal_calls: HostInternalCalls::ClaimedBeforeResolution,
                 invocation_id,
                 ..Default::default()
             },
