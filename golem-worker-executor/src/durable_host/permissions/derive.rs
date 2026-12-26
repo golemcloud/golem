@@ -378,7 +378,7 @@ impl DerivationCall {
                 .attribution
                 .resolve()
                 .and_then(|key| key.invocation_id()),
-            invocation_key: ctx.state.get_current_idempotency_key(),
+            invocation_key: ctx.state.originating_invocation_id(),
             key_position: ctx.idempotency_key_position(logical),
             context: caller_monomorphization_context(ctx),
         }
@@ -985,11 +985,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
                 .iter()
                 .map(|parent| ScopeParentHandle::capture(ctx, parent))
                 .collect::<Vec<_>>();
-            let ordinal = ctx.state.invocation_state().scope_card_mint_ordinal;
-            let reserved = ordinal.checked_add(1).map(|next| {
-                ctx.state.invocation_state_mut().scope_card_mint_ordinal = next;
-                ordinal
-            });
+            let reserved = ctx.state.take_scope_card_mint_ordinal();
             let call = DerivationCall::capture(ctx, call_invocation_id);
             let reservation = call
                 .invocation_key

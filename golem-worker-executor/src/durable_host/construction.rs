@@ -605,10 +605,9 @@ impl PrivateDurableWorkerState {
             attribution: Default::default(),
             invocations: {
                 let mut invocations = execution_state::Invocations::default();
-                invocations
-                    .loop_entry_mut()
-                    .authority
-                    .replace_surface(agent_effective_surface);
+                for authority in invocations.authorities_mut() {
+                    authority.replace_surface(agent_effective_surface.clone());
+                }
                 invocations
             },
             invocation_callers: Default::default(),

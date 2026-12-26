@@ -406,3 +406,17 @@ so store tasks it spawns capture the same cut-off state
 background work stay the method's, and the scope card stays installed until the drain ends.
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
+
+Work that resumes after its invocation settled has the agent's own authority, with no scope card,
+and keeps the strictness and the cancel request of its own invocation. It never takes them from the
+invocation the loop runs. Read them through `authority()`, `invocation_strictness()`,
+`operator_authorizes_current_invocation()`, `cancel_scope()` and `cancel_delivery()`, never through
+`invocation_state()`, which falls back to the loop's entry for such work. Scope-card transitions of
+the loop write the loop's entry, and a change to what every authority derives from the wallet goes
+over `Invocations::authorities_mut()`.
+
+An identity that host code builds, or an ownership that it checks, takes the invocation from
+`originating_invocation_id()`: the parent of a durable call's idempotency key, the parent of a
+streaming RPC or an entity call, the consumer of an attachment, and the invocation of a derived,
+installed or lent card. `get_current_idempotency_key()` falls back to the loop's invocation for work
+of a closed invocation. It is for the loop's own code and for the invocation that a retry error names.

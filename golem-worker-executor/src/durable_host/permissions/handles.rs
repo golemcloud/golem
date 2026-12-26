@@ -22,7 +22,7 @@ use super::{
     Uuid, WorkerCtx, WorkerExecutorError, permission_error_to_anyhow, permissions_types, serialize,
     worker_error_to_permission_error,
 };
-use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::attribution::{InvocationKey, with_import_access};
 use crate::durable_host::concurrent::{
     AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, InvocationIdSource,
     access_invocation_id,
@@ -280,7 +280,7 @@ pub(crate) fn decide_scope_card_lend<Ctx: WorkerCtx>(
 ) -> Result<(), String> {
     let invocation_key = ctx
         .state
-        .get_current_idempotency_key()
+        .originating_invocation_id()
         .ok_or_else(|| "scope cards require an active invocation".to_string())?;
     let owner = current_scope_owner(
         ctx,
@@ -312,6 +312,7 @@ pub(crate) fn decide_scope_card_lend<Ctx: WorkerCtx>(
 
 /// The invocation that owns a scope-card handle when a decision is made: the handle's entry if
 /// the guest still holds it, or else the owner it had when the import was called.
+/// The scope cards of an invocation end with it, so a closed invocation owns none.
 pub(super) fn current_scope_owner<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     rep: u32,
@@ -319,7 +320,7 @@ pub(super) fn current_scope_owner<Ctx: WorkerCtx>(
     captured: Option<golem_common::model::InvocationId>,
 ) -> Option<golem_common::model::InvocationId> {
     let handle = Resource::<PermissionCardHandleRep>::new_borrow(rep);
-    match ctx
+    let owner = match ctx
         .table()
         .get(&handle)
         .ok()
@@ -331,7 +332,12 @@ pub(super) fn current_scope_owner<Ctx: WorkerCtx>(
             ..
         }) if card.scope_card_id == scope_card_id => *invocation_key,
         _ => captured,
-    }
+    };
+    owner.filter(|owner| {
+        ctx.state
+            .invocations
+            .is_open(InvocationKey::Invocation(*owner))
+    })
 }
 
 /// The lineage that a scope card derived from the handle inherits; see
@@ -751,7 +757,7 @@ impl<T: Send + 'static, Ctx: WorkerCtx> HostPermissionCardWithStore<T>
         accessor.with(|mut access| {
             let ctx = access.get();
             DurabilityHost::observe_function_call(ctx, "golem::core::permission-card", "drop");
-            ctx.state.authority_mut().forget_scope_handle(rep.rep());
+            ctx.state.forget_scope_handle(rep.rep());
             ctx.table().delete(rep)?;
             Ok(())
         })
@@ -765,7 +771,7 @@ impl<Ctx: WorkerCtx> PermissionCardResolver for DurableWorkerCtx<Ctx> {
         &mut self,
         handle: Resource<PermissionCardHandleRep>,
     ) -> Result<PermissionCardValuePayload, Self::Error> {
-        self.state.authority_mut().forget_scope_handle(handle.rep());
+        self.state.forget_scope_handle(handle.rep());
         let rep = self.table().delete(handle).map_err(invalid_handle_error)?;
         match rep.into_payload::<PermissionCardEntry>() {
             Ok(entry) => entry.into_snapshot(),
@@ -809,7 +815,7 @@ impl<Ctx: WorkerCtx> PermissionCardResolver for DurableWorkerCtx<Ctx> {
     }
 
     fn drop_permission_card_handle(&mut self, handle: Resource<PermissionCardHandleRep>) {
-        self.state.authority_mut().forget_scope_handle(handle.rep());
+        self.state.forget_scope_handle(handle.rep());
         let _ = self.table().delete(handle);
     }
 }

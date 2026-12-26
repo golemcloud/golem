@@ -15,9 +15,10 @@
 //! Execution state that belongs to one invocation of a Store, keyed by its [`InvocationKey`].
 //!
 //! Host code reads the entry of the invocation it is attributed to (see [`super::attribution`]).
-//! Code that no invocation is attributed to, which is the invocation loop's own code, agent-level
-//! work, and work of a closed invocation, such as a task parked past its invocation, read the
-//! entry of the invocation the loop runs or last ran.
+//! Code that no invocation is attributed to, which is the invocation loop's own code, reads the
+//! entry of the invocation the loop runs or last ran. So does work of a closed invocation, such as
+//! a task parked past its invocation, except for the state that decides what the work may do: its
+//! authority ([`Invocations::authority`]) and what [`ClosedInvocation`] keeps.
 //!
 //! An invocation's entry is open from its begin to its close, at its `AgentInvocationSettled`
 //! or at a terminal that settles it. Closing folds the entry into the
@@ -195,10 +196,6 @@ impl<'a> AuthorityView<'a> {
 
     pub fn scope_root_cards(&self) -> &'a BTreeMap<CardId, StoredCard> {
         self.authority.scope_root_cards()
-    }
-
-    pub fn scope_interest(&self) -> Option<&'a Arc<CardInterestContribution>> {
-        self.authority.scope_interest()
     }
 
     pub fn next_expiration(&self) -> Option<jiff::Timestamp> {
@@ -685,12 +682,29 @@ impl Default for InvocationExecutionState {
     }
 }
 
+/// What an invocation keeps after its entry closed, while its tasks can still make guest calls.
+/// Such a task still belongs to the invocation, so what it may do does not depend on which
+/// invocation the loop runs when the task resumes.
+pub struct ClosedInvocation {
+    /// The `AgentInvocationStarted` index of the invocation, which numbers its guest calls.
+    anchor: OplogIndex,
+    import_ordinals: ImportOrdinals,
+    /// The ID that names the invocation's own cancel request.
+    pub invocation_id: Option<OwnedInvocationId>,
+    pub strictness: InvocationStrictness,
+    pub read_only_method_name: Option<String>,
+    scope_card_mint_ordinal: u64,
+}
+
 pub struct Invocations {
     loop_key: InvocationKey,
     entries: HashMap<InvocationKey, InvocationExecutionState>,
-    /// The anchor and the import ordinals of each invocation whose entry closed while its tasks
-    /// can still make guest calls; see [`Self::closed_numbering`].
-    closed_numbering: HashMap<InvocationKey, (OplogIndex, ImportOrdinals)>,
+    /// The closed invocations whose tasks can still make guest calls.
+    closed: HashMap<InvocationKey, ClosedInvocation>,
+    /// The authority of the work of every closed invocation: the agent's own. The scope cards of
+    /// an invocation end with it, so no scope card is ever installed here, and one authority
+    /// serves all closed invocations.
+    closed_authority: InvocationAuthority,
 }
 
 impl Default for Invocations {
@@ -698,7 +712,8 @@ impl Default for Invocations {
         Self {
             loop_key: InvocationKey::AgentLevel,
             entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
-            closed_numbering: HashMap::new(),
+            closed: HashMap::new(),
+            closed_authority: InvocationAuthority::default(),
         }
     }
 }
@@ -733,7 +748,7 @@ impl Invocations {
         for existing in ended {
             self.close(existing);
         }
-        self.closed_numbering.remove(&key);
+        self.closed.remove(&key);
         self.loop_key = key;
         if key == InvocationKey::AgentLevel {
             return;
@@ -772,7 +787,8 @@ impl Invocations {
 
     /// Closes the entry of `key`, at the invocation's `AgentInvocationSettled` or at a terminal
     /// that settles it. Its state becomes the agent-level entry: work that runs before the next
-    /// invocation begins, and work still attributed to the closed invocation, reads it there.
+    /// invocation begins reads it there. Work still attributed to the closed invocation has the
+    /// agent's own authority from now on ([`Self::authority`]) and keeps [`ClosedInvocation`].
     /// Its tail-work counter closes, so such work counts on the invocation that drives it, or on
     /// agent-level work. The schema producers of agent-level work stay in the agent-level entry
     /// until a settlement settles them.
@@ -784,8 +800,17 @@ impl Invocations {
             entry.tail_work.close();
             entry.in_flight = false;
             if let Some(anchor) = entry.start_index.filter(|index| *index != OplogIndex::NONE) {
-                self.closed_numbering
-                    .insert(key, (anchor, entry.import_ordinals.clone()));
+                self.closed.insert(
+                    key,
+                    ClosedInvocation {
+                        anchor,
+                        import_ordinals: entry.import_ordinals.clone(),
+                        invocation_id: entry.invocation_id.clone(),
+                        strictness: entry.strictness,
+                        read_only_method_name: entry.read_only_method_name.clone(),
+                        scope_card_mint_ordinal: entry.scope_card_mint_ordinal,
+                    },
+                );
             }
             entry.close_cancel_delivery();
             let agent_level = self
@@ -881,18 +906,79 @@ impl Invocations {
         }
     }
 
-    /// The anchor and the import ordinals of `attributed` when it is an invocation whose entry
-    /// closed. Its work that resumes after it settled still belongs to it, so its guest calls
-    /// continue its own numbering. [`Self::key`] counts such work as the invocation the loop runs
-    /// or last ran, which depends on scheduling.
+    /// Whether `attributed` is an invocation whose entry closed.
+    pub fn is_closed(&self, attributed: Option<InvocationKey>) -> bool {
+        attributed.is_some_and(|key| key != InvocationKey::AgentLevel && !self.is_open(key))
+    }
+
+    /// What `attributed` keeps when it is an invocation whose entry closed while its tasks can
+    /// still make guest calls. [`Self::key`] counts the work of such a task as the invocation the
+    /// loop runs or last ran, which depends on scheduling.
+    pub fn closed(&self, attributed: Option<InvocationKey>) -> Option<&ClosedInvocation> {
+        let key = attributed.filter(|key| !self.is_open(*key))?;
+        self.closed.get(&key)
+    }
+
+    /// The anchor and the import ordinals of `attributed` when it is a closed invocation
+    /// ([`Self::closed`]): its guest calls continue its own numbering.
     pub fn closed_numbering(
         &self,
         attributed: Option<InvocationKey>,
     ) -> Option<(OplogIndex, &ImportOrdinals)> {
-        let key = attributed.filter(|key| !self.is_open(*key))?;
-        self.closed_numbering
-            .get(&key)
-            .map(|(anchor, ordinals)| (*anchor, ordinals))
+        self.closed(attributed)
+            .map(|closed| (closed.anchor, &closed.import_ordinals))
+    }
+
+    /// The authority of `attributed`: that of its entry, or the agent's own for the work of an
+    /// invocation whose entry closed, whichever invocation the loop runs.
+    pub fn authority(&self, attributed: Option<InvocationKey>) -> &InvocationAuthority {
+        if self.is_closed(attributed) {
+            &self.closed_authority
+        } else {
+            &self.get(attributed).authority
+        }
+    }
+
+    pub fn authority_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationAuthority {
+        if self.is_closed(attributed) {
+            &mut self.closed_authority
+        } else {
+            &mut self.get_mut(attributed).authority
+        }
+    }
+
+    /// Every authority, for reads and changes of what they all derive from the agent's wallet.
+    pub fn authorities(&self) -> impl Iterator<Item = &InvocationAuthority> {
+        self.entries
+            .values()
+            .map(|entry| &entry.authority)
+            .chain(std::iter::once(&self.closed_authority))
+    }
+
+    /// Every authority, in the order of [`Self::authorities`].
+    pub fn authorities_mut(&mut self) -> impl Iterator<Item = &mut InvocationAuthority> {
+        self.entries
+            .values_mut()
+            .map(|entry| &mut entry.authority)
+            .chain(std::iter::once(&mut self.closed_authority))
+    }
+
+    /// Takes the ordinal of the next scope card that `attributed` derives. `None` once the
+    /// ordinals are exhausted.
+    pub fn take_scope_card_mint_ordinal(
+        &mut self,
+        attributed: Option<InvocationKey>,
+    ) -> Option<u64> {
+        let closed = attributed
+            .filter(|key| !self.is_open(*key))
+            .filter(|key| self.closed.contains_key(key));
+        let next = match closed.and_then(|key| self.closed.get_mut(&key)) {
+            Some(closed) => &mut closed.scope_card_mint_ordinal,
+            None => &mut self.get_mut(attributed).scope_card_mint_ordinal,
+        };
+        let ordinal = *next;
+        *next = ordinal.checked_add(1)?;
+        Some(ordinal)
     }
 
     /// The invocation that owns what the guest calls of `attributed` open, such as custom
@@ -905,10 +991,10 @@ impl Invocations {
         }
     }
 
-    /// Forgets the numbering of the closed invocations that `keep` does not keep: those whose
-    /// tasks all exited, so that no guest call of theirs can start anymore.
-    pub fn retain_closed_numbering(&mut self, keep: impl Fn(InvocationKey) -> bool) {
-        self.closed_numbering.retain(|key, _| keep(*key));
+    /// Forgets the closed invocations that `keep` does not keep: those whose tasks all exited, so
+    /// that no guest call of theirs can start anymore.
+    pub fn retain_closed(&mut self, keep: impl Fn(InvocationKey) -> bool) {
+        self.closed.retain(|key, _| keep(*key));
     }
 
     /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
@@ -949,22 +1035,6 @@ impl Invocations {
             return self.entries.get_mut(&InvocationKey::AgentLevel);
         }
         self.entries.get_mut(&attributed)
-    }
-
-    /// Every entry, for changes to state that every invocation derives from the agent's wallet.
-    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut InvocationExecutionState> {
-        self.entries.values_mut()
-    }
-
-    pub fn entries(&self) -> impl Iterator<Item = (&InvocationKey, &InvocationExecutionState)> {
-        self.entries.iter()
-    }
-
-    /// The entry of exactly `key`, which must live.
-    pub fn entry_mut(&mut self, key: InvocationKey) -> &mut InvocationExecutionState {
-        self.entries
-            .get_mut(&key)
-            .expect("the entry was read from the map")
     }
 
     /// The entry of the loop's invocation, for the invocation loop's own code.
@@ -1296,6 +1366,98 @@ mod tests {
             upper_negative: Vec::new(),
             expires_at: None,
         }
+    }
+
+    #[test]
+    fn work_of_a_closed_invocation_never_has_the_scope_card_of_an_invocation() {
+        let mut invocations = Invocations::default();
+        let alice = invocation();
+        let bob = invocation();
+        let alices_card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
+        let bobs_card = scope_card(vec![CardId(uuid::Uuid::from_u128(2))]);
+        let install = |invocations: &mut Invocations, card: &ScopeCard| {
+            let authority = &mut invocations.loop_entry_mut().authority;
+            let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        };
+        let admitted = |invocations: &Invocations, key| {
+            invocations
+                .authority(Some(key))
+                .admitted_scope_card()
+                .cloned()
+        };
+
+        invocations.begin(alice);
+        install(&mut invocations, &alices_card);
+        assert_eq!(admitted(&invocations, alice), Some(alices_card));
+
+        // The end of the call clears the card in the loop's entry only after the close.
+        invocations.close(alice);
+        assert_eq!(admitted(&invocations, alice), None);
+
+        invocations.begin(bob);
+        install(&mut invocations, &bobs_card);
+        assert_eq!(admitted(&invocations, alice), None);
+        assert_eq!(admitted(&invocations, bob), Some(bobs_card));
+
+        // What late work synchronizes is not the state of the running invocation.
+        invocations.authority_mut(Some(alice)).synchronize_at(4);
+        assert_eq!(
+            invocations.authority(Some(alice)).synchronized_generation(),
+            4
+        );
+        assert_eq!(
+            invocations.authority(Some(bob)).synchronized_generation(),
+            0
+        );
+
+        // A change to the agent's wallet still reaches the late work.
+        for authority in invocations.authorities_mut() {
+            authority.invalidate();
+            authority.replace_surface(surface_from(3));
+        }
+        let late = invocations.authority(Some(alice));
+        assert!(!late.is_current_at(true, 4, jiff::Timestamp::now()));
+        assert_eq!(
+            AuthorityView::new(late, true).effective_surface(),
+            &surface_from(3)
+        );
+
+        invocations.close(bob);
+        assert_eq!(admitted(&invocations, alice), None);
+        assert_eq!(admitted(&invocations, bob), None);
+    }
+
+    #[test]
+    fn a_closed_invocation_keeps_its_strictness_and_mint_ordinals_until_its_tasks_exit() {
+        let mut invocations = Invocations::default();
+        let reader = invocation();
+        let writer = invocation();
+
+        invocations.begin(reader);
+        let entry = invocations.loop_entry_mut();
+        entry.start_index = Some(OplogIndex::from_u64(5));
+        entry.strictness = InvocationStrictness::ReadOnly;
+        entry.read_only_method_name = Some("total".to_string());
+        entry.scope_card_mint_ordinal = 2;
+        invocations.close(reader);
+        // The end of the call leaves read-only mode in the loop's entry.
+        invocations.loop_entry_mut().strictness = InvocationStrictness::Normal;
+
+        invocations.begin(writer);
+        invocations.loop_entry_mut().scope_card_mint_ordinal = 7;
+        let closed = invocations.closed(Some(reader)).expect("the reader closed");
+        assert_eq!(closed.strictness, InvocationStrictness::ReadOnly);
+        assert_eq!(closed.read_only_method_name.as_deref(), Some("total"));
+        assert!(invocations.closed(Some(writer)).is_none());
+
+        let mut take = |key| invocations.take_scope_card_mint_ordinal(Some(key));
+        assert_eq!(
+            [take(reader), take(writer), take(reader), take(writer)],
+            [Some(2), Some(7), Some(3), Some(8)]
+        );
+
+        invocations.retain_closed(|key| key != reader);
+        assert!(invocations.closed(Some(reader)).is_none());
     }
 
     #[test]

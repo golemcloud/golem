@@ -529,7 +529,7 @@ impl NativeToolTask {
             let ctx = access.get();
             (
                 ctx.public_state.worker(),
-                ctx.state.get_current_idempotency_key(),
+                ctx.state.originating_invocation_id(),
             )
         });
         let key = key.ok_or_else(|| wasmtime::Error::msg("native tool has no invocation key"))?;

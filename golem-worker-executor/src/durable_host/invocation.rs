@@ -1358,9 +1358,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Call sites should invoke this at the very top of any host function that introduces a
     /// remote side effect (outgoing HTTP, RPC) before any durability machinery runs.
     pub fn check_read_only_allows(&self, host_function: &str) -> Result<(), GolemSpecificWasmTrap> {
-        let state = self.state.invocation_state();
-        if state.strictness == InvocationStrictness::ReadOnly {
-            let method = state.read_only_method_name.clone().unwrap_or_default();
+        let (strictness, method) = self.invocation_strictness_and_method();
+        if strictness == InvocationStrictness::ReadOnly {
+            let method = method.cloned().unwrap_or_default();
             Err(GolemSpecificWasmTrap::WorkerReadOnlyViolation {
                 method,
                 host_function: host_function.to_string(),
@@ -1370,9 +1370,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// Returns the current invocation strictness mode.
+    /// Returns the strictness mode of the invocation the calling code is attributed to.
     pub fn invocation_strictness(&self) -> InvocationStrictness {
-        self.state.invocation_state().strictness
+        self.invocation_strictness_and_method().0
+    }
+
+    /// The strictness of the invocation the calling code is attributed to, with the method that a
+    /// read-only one runs. The work of a closed invocation keeps that invocation's strictness.
+    fn invocation_strictness_and_method(&self) -> (InvocationStrictness, Option<&String>) {
+        match self.state.closed_invocation() {
+            Some(closed) => (closed.strictness, closed.read_only_method_name.as_ref()),
+            None => {
+                let state = self.state.invocation_state();
+                (state.strictness, state.read_only_method_name.as_ref())
+            }
+        }
     }
 
     /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
@@ -1393,9 +1405,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is
-    /// attributed to.
+    /// attributed to. The operator authorizes a batch only while it runs, so never the work of a
+    /// closed invocation.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {
-        self.state.invocation_state().operator_authorized()
+        !self
+            .state
+            .invocations
+            .is_closed(self.state.attribution.resolve())
+            && self.state.invocation_state().operator_authorized()
     }
 
     /// Whether a completed invocation with `result` can change the state of the agent. Every

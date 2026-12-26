@@ -157,7 +157,7 @@ impl<Ctx: WorkerCtx> CallerStreamsContext<Ctx> {
     pub fn capture(ctx: &DurableWorkerCtx<Ctx>) -> Result<Self, Error> {
         Ok(Self {
             worker: ctx.public_state.worker(),
-            parent_key: ctx.state.get_current_idempotency_key().ok_or_else(|| {
+            parent_key: ctx.state.originating_invocation_id().ok_or_else(|| {
                 anyhow::anyhow!("durable streaming RPC requires a caller invocation key")
             })?,
             entity_parent_start_index: ctx.entity_parent_start_index(),

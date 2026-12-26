@@ -49,8 +49,9 @@ pub(crate) struct PreparedReplayApplication {
     update: Option<Arc<RevisionUpdate>>,
     event: ReplayEvent,
     finalized_update: bool,
-    scope: Option<ScopeCard>,
-    live_scope_roots: Option<BTreeMap<CardId, StoredCard>>,
+    /// The live roots of every scope card that was installed when the end of the replay was
+    /// reserved, once the card service checked them.
+    live_scope_roots: Option<Vec<(ScopeCard, BTreeMap<CardId, StoredCard>)>>,
 }
 
 /// Transfer the entire published batch while holding the owner's short reservation mutex. Every
@@ -114,7 +115,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
         let worker = ctx.public_state.worker();
         let baseline_role = ctx.state.baseline_role.clone();
         let linear_memory = ctx.linear_memory_tracker();
-        let scope = installed_invocation_scope_card(ctx);
+        let scopes = installed_invocation_scope_cards(ctx);
         let interest = ctx.state.card_interest_index.clone();
         let cards = ctx.state.card_service.clone();
         // Registration captures the exact generation before this work becomes independently
@@ -295,7 +296,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                     let mut ids = captured_owner
                         .registry_card_ids(&captured_owner.snapshot().cards)
                         .collect::<Vec<_>>();
-                    if let Some(scope) = &scope {
+                    for scope in &scopes {
                         ids.extend(scope.root_card_ids.iter().copied());
                     }
                     ids.sort_unstable();
@@ -304,8 +305,13 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                         None
                     } else {
                         let states = cards.check_cards(ids).await?;
-                        let roots =
-                            super::live_scope_root_cards_from_states(scope.as_ref(), &states)?;
+                        let roots = scopes
+                            .into_iter()
+                            .map(|scope| {
+                                super::live_scope_root_cards_from_states(Some(&scope), &states)
+                                    .map(|roots| (scope, roots))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         let revoked = states
                             .into_iter()
                             .filter_map(|(id, state)| {
@@ -324,7 +330,6 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                     update,
                     event,
                     finalized_update,
-                    scope,
                     live_scope_roots,
                 }))
             }
@@ -394,20 +399,25 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
     Ok(())
 }
 
-/// The scope card installed for the Store's current invocation: the primary Store's admitted
-/// scope, also while the export's return hides it from the calls made after it, or the scope an
-/// entity Store inherited. A replay application maintains the roots of the installed card for
-/// every call, so it must not depend on which call applies it.
-fn installed_invocation_scope_card<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
-) -> Option<ScopeCard> {
+/// The scope cards installed in the Store: those that the invocations of the primary Store were
+/// admitted with, also while an export's return hides one from the calls made after it, or the
+/// scope an entity Store inherited. A replay application maintains the roots of every installed
+/// card, so it does not depend on which call reserves or applies it.
+fn installed_invocation_scope_cards<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Vec<ScopeCard> {
     match &ctx.runtime {
-        OwnerRuntime::Agent => ctx.state.authority().admitted_scope_card().cloned(),
+        OwnerRuntime::Agent => ctx
+            .state
+            .invocations
+            .authorities()
+            .filter_map(|authority| authority.admitted_scope_card())
+            .cloned()
+            .collect(),
         OwnerRuntime::Entity(_) => ctx
             .state
             .inherited_invocation_scope
-            .as_ref()
-            .map(|scope| scope.card.clone()),
+            .iter()
+            .map(|scope| scope.card.clone())
+            .collect(),
     }
 }
 
@@ -444,12 +454,32 @@ pub(super) fn apply<Ctx: WorkerCtx>(
     if prepared.finalized_update {
         ctx.state.automatic_update_unsettled = false;
     }
-    if installed_invocation_scope_card(ctx) == prepared.scope
-        && let Some(roots) = &prepared.live_scope_roots
-    {
-        let authority = ctx.state.authority_mut();
-        authority.replace_scope_root_cards(roots.clone());
-        authority.invalidate();
+    if let Some(checked) = &prepared.live_scope_roots {
+        // A card installed since the reservation keeps its roots until its own boundary checks
+        // them.
+        let roots_of = |installed: Option<&ScopeCard>| match installed {
+            None => Some(BTreeMap::new()),
+            Some(installed) => checked
+                .iter()
+                .find(|(card, _)| card == installed)
+                .map(|(_, roots)| roots.clone()),
+        };
+        match &ctx.runtime {
+            OwnerRuntime::Agent => {
+                for authority in ctx.state.invocations.authorities_mut() {
+                    if let Some(roots) = roots_of(authority.admitted_scope_card()) {
+                        authority.replace_scope_root_cards(roots);
+                    }
+                }
+            }
+            OwnerRuntime::Entity(_) => {
+                let inherited = ctx.state.inherited_invocation_scope.as_ref();
+                if let Some(roots) = roots_of(inherited.map(|scope| &scope.card)) {
+                    ctx.state.authority_mut().replace_scope_root_cards(roots);
+                }
+            }
+        }
+        ctx.state.invalidate_authority();
     }
     ctx.rederive_agent_effective_surface_from_wallet();
     ctx.state.replay_applications.pop_front();

@@ -471,6 +471,7 @@ dependencies = [
 name = "golem_it_host_api_tests"
 version = "0.0.1"
 dependencies = [
+ "futures",
  "futures-concurrency",
  "golem-rust",
  "log",

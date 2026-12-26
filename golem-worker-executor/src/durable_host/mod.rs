@@ -367,7 +367,7 @@ pub(crate) struct LiveAuthorizationPermit {
 }
 
 /// The inputs from which [`Self::derive`] derives the idempotency key of one durable call once its
-/// `Start` index is known: the current invocation key, and the logical position that an entity
+/// `Start` index is known: the invocation the call belongs to, and the logical position that an entity
 /// Store assigns to the call. Without a logical position the key derives from the `Start` index,
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
@@ -740,7 +740,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         IdempotencyKeyPosition {
             parent: self
                 .state
-                .get_current_idempotency_key()
+                .originating_invocation_id()
                 .unwrap_or_else(|| Uuid::new_v4().into()),
             logical,
         }
@@ -1774,7 +1774,21 @@ impl PrivateDurableWorkerState {
         !self.is_live()
     }
 
-    /// The idempotency key of the invocation the running host code belongs to.
+    /// The invocation that the running host code belongs to, for the identities that the code
+    /// builds and the ownership that it checks. The work of a closed invocation, also a host task
+    /// that outlives its last guest task, still belongs to that invocation, so the answer does not
+    /// depend on the invocation the loop runs. Unattributed work counts as the loop's invocation,
+    /// and agent-level work as none.
+    pub fn originating_invocation_id(&self) -> Option<golem_common::model::InvocationId> {
+        self.attribution
+            .resolve()
+            .unwrap_or(self.invocations.loop_key())
+            .invocation_id()
+    }
+
+    /// The idempotency key of the invocation whose entry the running host code reads. Work of a
+    /// closed invocation reads the loop's entry; an identity or an ownership check takes
+    /// [`Self::originating_invocation_id`].
     pub fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {
         self.attributed_key().invocation_id()
     }
@@ -1836,16 +1850,15 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// reads the entry of the invocation the loop runs. Forgets the numbering of the closed
-    /// invocations whose tasks all exited.
+    /// has the agent's own authority, which no return cuts off. Forgets what the closed
+    /// invocations keep once their tasks all exited.
     fn retain_open_export_returns(&mut self) {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
         let running = self.attribution.task_group_keys();
-        self.invocations
-            .retain_closed_numbering(|key| running.contains(&key));
+        self.invocations.retain_closed(|key| running.contains(&key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
@@ -1899,22 +1912,54 @@ impl PrivateDurableWorkerState {
     /// final outcome hides (see [`execution_state::AuthorityView`]).
     pub fn authority(&self) -> execution_state::AuthorityView<'_> {
         let attributed = self.attribution.resolve();
-        let key = self.invocations.key(attributed);
         execution_state::AuthorityView::new(
-            &self.invocations.get(attributed).authority,
-            attributed == Some(key) && self.attribution.issued_before_cut_off(),
+            self.invocations.authority(attributed),
+            attributed.is_some() && self.attribution.issued_before_cut_off(),
         )
     }
 
     pub fn authority_mut(&mut self) -> &mut execution_state::InvocationAuthority {
-        &mut self.invocation_state_mut().authority
+        let attributed = self.attribution.resolve();
+        self.invocations.authority_mut(attributed)
+    }
+
+    /// What the invocation the calling code is attributed to keeps, once its entry closed; see
+    /// [`execution_state::ClosedInvocation`].
+    pub fn closed_invocation(&self) -> Option<&execution_state::ClosedInvocation> {
+        self.invocations.closed(self.attribution.resolve())
+    }
+
+    /// The delivery of the cancel request of the invocation the calling code is attributed to.
+    /// Closing an invocation closes its delivery, so the work of a closed one has none.
+    pub fn cancel_delivery(&self) -> Option<&Arc<cancel_delivery::CancelDelivery>> {
+        let attributed = self.attribution.resolve();
+        if self.invocations.is_closed(attributed) {
+            None
+        } else {
+            self.invocations.get(attributed).cancel_delivery()
+        }
+    }
+
+    /// Takes the mint ordinal of the next scope card that the calling code derives; see
+    /// [`execution_state::Invocations::take_scope_card_mint_ordinal`].
+    pub fn take_scope_card_mint_ordinal(&mut self) -> Option<u64> {
+        let attributed = self.attribution.resolve();
+        self.invocations.take_scope_card_mint_ordinal(attributed)
+    }
+
+    /// Forgets a scope-card handle that the guest dropped or the host took back. The calling code
+    /// can belong to another invocation than the one that holds the handle.
+    pub fn forget_scope_handle(&mut self, rep: u32) {
+        for authority in self.invocations.authorities_mut() {
+            authority.forget_scope_handle(rep);
+        }
     }
 
     /// Marks the authority of every invocation as not synchronized, after a change to the
     /// agent's wallet.
     pub fn invalidate_authority(&mut self) {
-        for entry in self.invocations.entries_mut() {
-            entry.authority.invalidate();
+        for authority in self.invocations.authorities_mut() {
+            authority.invalidate();
         }
     }
 

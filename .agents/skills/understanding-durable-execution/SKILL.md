@@ -3144,7 +3144,7 @@ invocation the loop acts on now: before the loop continues an invocation in flig
 export's return, or ends its call, it focuses that invocation (`focus_invocation`).
 `get_current_idempotency_key` returns the key of the entry the running code reads.
 `Invocations::key` falls back to the loop's key for unattributed work and work of a closed
-invocation; agent-level work reads the agent-level entry, never the entry of the invocation the
+invocation, except for what that work may do (next paragraph); agent-level work reads the agent-level entry, never the entry of the invocation the
 loop focuses. Host work that the event loop polls outside any task, such as the consumption
 observer of a native stream read, is unattributed: it runs as the invocation the loop runs. `own_mut` gives no entry to
 unattributed work or to a replaced invocation, for state only the invocation's own work may write.
@@ -3156,6 +3156,29 @@ replay opens it before it begins the invocation; `begin` clears the replayed ter
 entry and gives it its own copy of the ordinals.
 Loop-owned writers write the loop's entry explicitly. Custom-durability maps stay Store-level,
 keyed by start index and scope ID, and each record names its owner key.
+
+A task that resumes after its invocation closed still belongs to it, so no other invocation decides
+what it may do. `Invocations::authority` gives the work of every closed invocation one shared
+authority with the agent's own cards: the scope cards of an invocation end with it, so none is ever
+installed there. While a task group of the invocation lives, `ClosedInvocation` keeps its anchor and
+import ordinals, its strictness with the read-only method's name, its invocation ID for its own
+cancel request (`cancel_scope`), and its next scope-card mint ordinal. An operator never authorizes
+closed work, and closed work has no cancel delivery. A decision to lend a scope card or to derive
+from one refuses a handle of another or of a closed invocation (`current_scope_owner`). A wallet-wide
+change loops over `authorities_mut()`, which includes the closed authority.
+
+The identities that late work builds also belong to its own invocation.
+`originating_invocation_id` answers from the attribution alone, so it also holds for a retained host
+task that outlives the last guest task of its invocation. It gives the parent of every durable
+call's idempotency key (`idempotency_key_position`), the parent of a streaming RPC and of an entity
+call, the invocation that consumes an attachment, and the invocation of a derived, installed or lent
+card. `create`, `upsert` and native calls derive their key again when replay repairs them, so a
+parent taken from the loop could send a repaired call under another key. A scope card that late work
+derives is retired at once, because its invocation ended. Tests:
+`non_serial.rs::{a_call_of_a_settled_invocations_task_has_a_key_of_that_invocation,
+a_repaired_call_of_a_settled_invocations_task_keeps_the_key_of_that_invocation}` and
+`scope_cards.rs::{a_task_of_a_settled_invocation_derives_and_installs_cards_under_its_own_invocation,
+a_task_of_a_settled_invocation_cannot_lend_as_the_invocation_that_wakes_it}`.
 
 - **Tail work.** Each entry counts the activities of trackers obtained while it was attributed
   (`tail_work_tracker()` returns a tracker `counting_on` the entry's count, `tail_work.rs`). A task
@@ -5539,7 +5562,7 @@ first. A repaired incomplete decision decides at its own `Start`. Tests:
 | "Equal return values prove deduplication." | Deterministic echoes are equal even with duplicate execution; count side effects. | Counter-based RPC tests |
 | "A snapshot load is just a fast-forwarded replay, so its host calls are recorded/consumed like any other." | Snapshotting mode (`durability_is_suppressed`) neither appends nor consumes; the loaded state replaces skipped history from a revision-scoped baseline. | `tests/hot_update.rs::{auto_update_invalidates_snapshot_from_previous_revision, automatic_snapshot_invalid_entry_fallback_recreates_replay_context}` |
 | "A start from a snapshot can run the core initializer with durability suppressed, because the snapshot restores the state anyway." | The initializer runs before the load, and the application snapshot does not hold the state that the initializer derived from its durable inputs (seeds, clocks, environment); with durability suppressed, those calls would run unrecorded and get fresh values. Recovery replays the bootstrap range that the restore point names on a bootstrap cursor; a snapshot-based update target records and replays its own block, and a snapshot-assisted one replays the selected record's block. | `tests/durability.rs::automatic_snapshot_every_2nd_invocation`, `tests/hot_update/initializer.rs::{a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_snapshot, a_snapshot_assisted_update_replays_the_source_initializer_block_for_its_target}` |
-| "The Store has one current invocation, so host code can read the invocation from Store fields." | Host code reads the entry of the invocation its task is attributed to (task group, then Golem's scoped value); only unattributed work, agent-level work and work of a replaced invocation fall back to the loop's entry. One exception is the caller: `caller()` and the outgoing calls of a task of a settled invocation use the caller that invocation was called with, which `InvocationCallers` keeps while one of its task groups lives; the `invocation-id()` and authority of that task still come from the loop's entry. The guest never names its invocation. | `invocation_context.rs::a_spawned_guest_future_reads_its_method_invocation_live_and_after_restart`, `scope_cards.rs::card_decisions_survive_reconstruction`, `non_serial.rs::the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invocation` |
+| "The Store has one current invocation, so host code can read the invocation from Store fields." | Host code reads the entry of the invocation its task is attributed to (task group, then Golem's scoped value); only unattributed work, agent-level work and work of a replaced invocation fall back to the loop's entry. One exception is the caller: `caller()` and the outgoing calls of a task of a settled invocation use the caller that invocation was called with, which `InvocationCallers` keeps while one of its task groups lives. Another is what the task may do: it has the agent's own authority and the strictness and cancel request of its own invocation (`Invocations::authority`, `ClosedInvocation`). Its `invocation-id()` still comes from the loop's entry. The guest never names its invocation. | `invocation_context.rs::a_spawned_guest_future_reads_its_method_invocation_live_and_after_restart`, `scope_cards.rs::card_decisions_survive_reconstruction`, `non_serial.rs::the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invocation`, `scope_cards.rs::a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation_that_wakes_it` |
 | "Spawned continuations can live in Store memory after the invocation finished." | Store memory is disposable; only oplog-backed work survives. | Restart tests after `AgentInvocationFinished` |
 | "The result waits for background work, so `Finished` is the invocation's last entry." | The result is recorded and published at the export's return (`task.return`). Background work drains after it, unbounded by the invocation and tail-work limits, and its `Start`/`End` entries follow `Finished` until `AgentInvocationSettled`; the next invocation starts after that. Authority, not attribution, ends at the return. | `background_work.rs::{the_result_arrives_before_the_background_work_ends, a_restart_after_the_result_completes_the_pending_background_work, the_invocation_and_tail_work_limits_do_not_bound_the_drain}` |
 | "Rewinding the cursor recreates the worker." | Only the outer loop recreates metadata/revision context. | `tests/hot_update/snapshot_assisted.rs::snapshot_after_auto_update_recovers_with_updated_component_context` |

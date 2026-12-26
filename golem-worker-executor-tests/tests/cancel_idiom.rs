@@ -1664,6 +1664,77 @@ async fn a_request_cancels_one_invocation_of_a_non_serial_agent_and_not_the_othe
     Ok(())
 }
 
+/// A leaves a task that waits on in-guest state, and settles. B waits for its own cancel request,
+/// wakes the task and keeps running. The task still belongs to A (1.2 Rules 8 and 18), so it
+/// observes no request, neither by asking nor through the cancel future. A restart replays it.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_request_to_the_waking_invocation_does_not_reach_a_task_of_a_settled_one(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SharedTally", "idiom-late-task");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "leave_worker",
+            data_value!("read-cancel", ""),
+        )
+        .await?;
+
+    let key_b = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent_id,
+            &key_b,
+            "wake_after_cancel",
+            data_value!(),
+        )
+        .await?;
+    let invocation_b = executor
+        .external_invocation_key(&worker_id.agent_id, &key_b, "wake_after_cancel")
+        .await?;
+    wait_until_started(&executor, &worker_id, &invocation_b).await?;
+    assert!(
+        executor
+            .cancel_invocation(&worker_id, &invocation_b)
+            .await?
+    );
+    assert_eq!(
+        wait_for_outcome(&executor, &worker_id, invocation_b).await?,
+        InvocationLifecycleState::Completed,
+        "B wakes the task only after its own request reached it"
+    );
+
+    let task_reports = async |executor: &TestWorkerExecutor| {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "probe_reports", data_value!())
+            .await?
+            .into_typed::<Vec<String>>()
+    };
+    let no_request = vec!["requested=false delivered=false".to_string()];
+    assert_eq!(task_reports(&executor).await?, no_request);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_eq!(task_reports(&executor).await?, no_request);
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
