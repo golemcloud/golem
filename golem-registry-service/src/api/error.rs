@@ -35,6 +35,7 @@ use crate::services::http_api_deployment::HttpApiDeploymentError;
 use crate::services::mcp_deployment::McpDeploymentError;
 use crate::services::mcp_import::McpImportResolverError;
 use crate::services::mcp_oauth::McpOAuthError;
+use crate::services::oauth_secret::OAuthSecretError;
 use crate::services::oauth2::OAuth2Error;
 use crate::services::permission_share::PermissionShareError;
 use crate::services::plan::PlanError;
@@ -52,6 +53,7 @@ use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::error::{ErrorBody, ErrorsBody, ForbiddenErrorBody};
 use golem_common::model::security_scheme::SecuritySchemeId;
 use golem_common::{IntoAnyhow, SafeDisplay};
+use golem_mcp_import::transport::TransportError;
 use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::model::auth::denial::{
     DenialRenderer, FORBIDDEN_MESSAGE, SELF_TARGET_MESSAGE, UnknownId,
@@ -153,6 +155,12 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         }
         DeployValidationError::AgentSecretNotCompatibleWithEnvironmentSecret { .. } => {
             api::error_code::deployment_validation::AGENT_SECRET_NOT_COMPATIBLE
+        }
+        DeployValidationError::OAuthSecretNotCompatible { .. } => {
+            api::error_code::deployment_validation::OAUTH_SECRET_NOT_COMPATIBLE
+        }
+        DeployValidationError::OAuthClientSecretNotFound { .. } => {
+            api::error_code::deployment_validation::OAUTH_CLIENT_SECRET_NOT_FOUND
         }
         DeployValidationError::AgentSecretTypeConflict { .. } => {
             api::error_code::deployment_validation::AGENT_SECRET_TYPE_CONFLICT
@@ -326,6 +334,7 @@ impl ApiErrorDetails for ApiError {
                 api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE
                     | api::error_code::MCP_IMPORT_UPSTREAM_REJECTED
                     | api::error_code::MCP_IMPORT_PROJECTION_FAILED
+                    | api::error_code::OAUTH_SERVER_REQUEST_FAILED
             ),
             Self::ServiceUnavailable(..) => false,
             Self::Forbidden(_) => true,
@@ -1699,6 +1708,10 @@ impl From<AgentSecretError> for ApiError {
             AgentSecretError::AgentSecretValueDoesNotMatchType { .. } => {
                 Self::bad_request(api::error_code::AGENT_SECRET_VALUE_TYPE_MISMATCH, error)
             }
+            AgentSecretError::InvalidOAuthSecret(_)
+            | AgentSecretError::OAuthClientSecretCycle { .. } => {
+                Self::bad_request(api::error_code::AGENT_SECRET_INVALID_OAUTH, error)
+            }
             AgentSecretError::AgentSecretNotFound(_)
             | AgentSecretError::AgentSecretByPathNotFound { .. } => {
                 Self::not_found(api::error_code::AGENT_SECRET_NOT_FOUND, error)
@@ -1712,6 +1725,40 @@ impl From<AgentSecretError> for ApiError {
                 code: api::error_code::INTERNAL_UNKNOWN.to_string(),
                 cause: Some(value.into_anyhow()),
             })),
+        }
+    }
+}
+
+impl From<OAuthSecretError> for ApiError {
+    fn from(value: OAuthSecretError) -> Self {
+        let error: String = value.to_safe_string();
+        match value {
+            OAuthSecretError::NotOAuth(_)
+            | OAuthSecretError::ClientSecretUnavailable(_)
+            | OAuthSecretError::ClientSecretDestination(_) => {
+                Self::bad_request(api::error_code::AGENT_SECRET_INVALID_OAUTH, error)
+            }
+            OAuthSecretError::InvalidCallback
+            | OAuthSecretError::ConsentDenied
+            | OAuthSecretError::Transport(
+                TransportError::Configuration(_)
+                | TransportError::InvalidInput(_)
+                | TransportError::OAuthGrantRejected,
+            ) => Self::bad_request(api::error_code::INVALID_OAUTH_SESSION, error),
+            OAuthSecretError::Changed => Self::conflict(api::error_code::CONCURRENT_UPDATE, error),
+            OAuthSecretError::ConsentRequired => {
+                Self::conflict(api::error_code::INVALID_OAUTH_SESSION, error)
+            }
+            OAuthSecretError::Secret(inner) => inner.into(),
+            OAuthSecretError::AccountUsage(inner) => inner.into(),
+            OAuthSecretError::Transport(_) => {
+                Self::internal(api::error_code::OAUTH_SERVER_REQUEST_FAILED, error, None)
+            }
+            OAuthSecretError::InternalError(_) => Self::internal(
+                api::error_code::INTERNAL_UNKNOWN,
+                error,
+                Some(value.into_anyhow()),
+            ),
         }
     }
 }
@@ -2281,6 +2328,10 @@ mod tests {
                 api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE,
             ),
             (
+                McpOAuthError::Transport(TransportError::Unreachable).into(),
+                api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE,
+            ),
+            (
                 McpOAuthError::Transport(TransportError::Network).into(),
                 api::error_code::MCP_IMPORT_UPSTREAM_UNAVAILABLE,
             ),
@@ -2310,6 +2361,16 @@ mod tests {
                 other => panic!("expected server-side error, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn failed_oauth_server_of_a_secret_is_not_a_registry_failure() {
+        use golem_mcp_import::transport::TransportError;
+
+        let failed = ApiError::from(OAuthSecretError::Transport(TransportError::Unreachable));
+        assert!(failed.is_expected());
+        let internal = ApiError::from(OAuthSecretError::InternalError(anyhow::anyhow!("private")));
+        assert!(!internal.is_expected());
     }
 
     #[test]

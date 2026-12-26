@@ -1265,6 +1265,12 @@ impl DeploymentContext {
             }
         }
 
+        let used_oauth_secrets: Vec<&AgentSecret> = declared_secrets
+            .keys()
+            .filter_map(|path| env_secrets.get(path).copied())
+            .filter(|secret| secret.oauth.is_some())
+            .collect();
+
         for (canonical_agent_secret_path, (config_secret_schema, required)) in declared_secrets {
             if let Some(environment_agent_secret_declaration) =
                 env_secrets.get(&canonical_agent_secret_path)
@@ -1276,7 +1282,12 @@ impl DeploymentContext {
                     &config_secret_schema,
                     &config_secret_schema.root,
                 ) {
-                    if replace_incompatible_agent_secrets {
+                    if environment_agent_secret_declaration.oauth.is_some() {
+                        // A replacement holds a plain value, which would drop the OAuth definition.
+                        errors.push(DeployValidationError::OAuthSecretNotCompatible {
+                            path: canonical_agent_secret_path.clone(),
+                        });
+                    } else if replace_incompatible_agent_secrets {
                         let agent_secret_default = defaults.get(&canonical_agent_secret_path);
 
                         let agent_secret_value = ok_or_continue!(
@@ -1312,7 +1323,10 @@ impl DeploymentContext {
 
                 // declaration exists in environment but has no value.
                 // if default was provided as part of deployment we can set it now.
-                if environment_agent_secret_declaration.secret_value.is_none() {
+                // An OAuth-backed secret gets its value only by consent.
+                if environment_agent_secret_declaration.secret_value.is_none()
+                    && environment_agent_secret_declaration.oauth.is_none()
+                {
                     let agent_secret_default = defaults.get(&canonical_agent_secret_path);
 
                     let agent_secret_value = ok_or_continue!(
@@ -1357,6 +1371,34 @@ impl DeploymentContext {
                     secret_type: config_secret_schema,
                     secret_value: agent_secret_value,
                 });
+            }
+        }
+
+        // A client secret can itself be OAuth-backed.
+        let mut checked = HashSet::new();
+        for secret in used_oauth_secrets {
+            let mut current = Some(secret);
+            while let Some(AgentSecret {
+                path,
+                oauth: Some(oauth),
+                ..
+            }) = current
+                && checked.insert(path)
+            {
+                let Ok(Some(client_secret)) = oauth.definition.client_secret_path() else {
+                    break;
+                };
+                current = env_secrets.get(&client_secret).copied();
+                if current.is_none()
+                    && !creations
+                        .iter()
+                        .any(|creation| creation.path == client_secret)
+                {
+                    errors.push(DeployValidationError::OAuthClientSecretNotFound {
+                        path: path.clone(),
+                        client_secret,
+                    });
+                }
             }
         }
 

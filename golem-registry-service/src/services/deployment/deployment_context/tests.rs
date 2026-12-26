@@ -2,7 +2,10 @@ use super::*;
 use crate::repo::model::deployment::{CompiledMcpData, DeploymentCompiledMcpRecord};
 use golem_common::model::account::{AccountEmail, AccountId, AccountSummary};
 use golem_common::model::agent::{AgentFileContentHash, AgentMode, Snapshotting};
-use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath, AgentSecretRevision};
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretPath, AgentSecretRevision, OAuthDefinition, OAuthSecretStatus,
+    SecretSelector,
+};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::component::{
     AgentFilePath, AgentFilePermissions, ComponentId, ComponentName, ComponentRevision,
@@ -38,6 +41,7 @@ use golem_common::schema::tool::{
 use golem_schema::Empty;
 use golem_service_base::custom_api::{MountBehaviour, MountFileSource, MountTarget};
 use golem_service_base::mcp::CompiledMcp;
+use golem_service_base::model::agent_secret::AgentSecretOAuth;
 use golem_service_base::repo::Blob;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -1817,6 +1821,7 @@ fn stored_agent_secret(
         revision: AgentSecretRevision::INITIAL,
         secret_type,
         secret_value,
+        oauth: None,
     }
 }
 
@@ -4596,6 +4601,126 @@ fn optional_secret_declaration_accepts_existing_stored_plaintext_schema() {
     assert_eq!(creations.len(), 0);
     assert_eq!(updates.len(), 0);
     assert_eq!(replacements.len(), 0);
+}
+
+#[test]
+fn oauth_secrets_are_never_filled_or_replaced_and_need_their_client_secret() {
+    let string = || SchemaGraph::anonymous(SchemaType::string());
+    let oauth_secret = |path: &str, client_secret: Option<&str>| AgentSecret {
+        oauth: Some(AgentSecretOAuth {
+            definition: OAuthDefinition {
+                authorization_server: "https://login.example.com".into(),
+                client_id: "client".into(),
+                client_secret: client_secret.map(|path| SecretSelector { path: path.into() }),
+                scopes: vec![],
+                resource: "https://api.example.com".into(),
+            },
+            status: OAuthSecretStatus::PendingConsent,
+            access_expires_at: None,
+            refusal: None,
+        }),
+        ..stored_agent_secret(&[path.to_string()], string(), None)
+    };
+    let plain_secret = |path: &str| stored_agent_secret(&[path.to_string()], string(), None);
+    let default = |path: &str, value: serde_json::Value| DeploymentAgentSecretDefault {
+        path: AgentSecretPath(vec![path.to_string()]),
+        secret_value: value,
+    };
+    // Validates agents that use the given secrets, with replacement of incompatible ones on.
+    let validate = |used: &[(&str, SchemaType)], stored, defaults| {
+        let name = AgentTypeName("vault".into());
+        let mut agent_type =
+            agent_type_with_secret_config(name.clone(), vec![], SchemaType::string());
+        let declaration = agent_type.config[0].clone();
+        agent_type.config = used
+            .iter()
+            .map(|(path, inner)| AgentConfigDeclarationSchema {
+                path: vec![path.to_string()],
+                value_type: SchemaType::secret(SecretSpec {
+                    inner: Box::new(inner.clone()),
+                    category: None,
+                }),
+                ..declaration.clone()
+            })
+            .collect();
+        let context = DeploymentContext {
+            environment: test_environment(),
+            executable_revisions: BTreeMap::new(),
+            components: BTreeMap::new(),
+            http_api_deployments: BTreeMap::new(),
+            mcp_deployments: BTreeMap::new(),
+            registered_agent_types: HashMap::from([(
+                name,
+                InProgressDeployedRegisteredAgentType {
+                    agent_type,
+                    implemented_by: test_implementer(),
+                    webhook_domain_and_segments: None,
+                },
+            )]),
+        };
+        let mut errors = Vec::new();
+        let (creations, updates, replacements) = context
+            .deployment_agent_secret_creations_and_updates(stored, defaults, true, &mut errors);
+        assert!(updates.is_empty());
+        assert!(replacements.is_empty());
+        (creations.len(), errors)
+    };
+    let missing =
+        |path: &str, client_secret: &str| DeployValidationError::OAuthClientSecretNotFound {
+            path: CanonicalAgentSecretPath(vec![path.to_string()]),
+            client_secret: CanonicalAgentSecretPath(vec![client_secret.to_string()]),
+        };
+    let github = ("github", SchemaType::string());
+    let only_github = [github.clone()];
+
+    // A pending secret is accepted, and a default never becomes its value.
+    let result = validate(
+        &only_github,
+        vec![oauth_secret("github", None)],
+        vec![default("github", json!("s3cr3t"))],
+    );
+    assert_eq!(result, (0, vec![]));
+
+    let (_, errors) = validate(
+        &[("github", SchemaType::bool())],
+        vec![oauth_secret("github", None)],
+        vec![default("github", json!(true))],
+    );
+    assert!(matches!(
+        &errors[..],
+        [DeployValidationError::OAuthSecretNotCompatible { .. }]
+    ));
+
+    let github_with_client = || oauth_secret("github", Some("client"));
+    let result = validate(&only_github, vec![github_with_client()], vec![]);
+    assert_eq!(result, (0, vec![missing("github", "client")]));
+    let stored = vec![github_with_client(), plain_secret("client")];
+    assert_eq!(validate(&only_github, stored, vec![]), (0, vec![]));
+    let chain = vec![github_with_client(), oauth_secret("client", Some("root"))];
+    assert_eq!(
+        validate(&only_github, chain.clone(), vec![]),
+        (0, vec![missing("client", "root")])
+    );
+    // Both used secrets lead to the same missing client secret, which is reported once.
+    let both = [github.clone(), ("client", SchemaType::string())];
+    assert_eq!(
+        validate(&both, chain, vec![]),
+        (0, vec![missing("client", "root")])
+    );
+
+    // This deployment creates the client secret, because the agent uses it too.
+    let result = validate(
+        &[github, ("client", SchemaType::string())],
+        vec![github_with_client()],
+        vec![default("client", json!("s3cr3t"))],
+    );
+    assert_eq!(result, (1, vec![]));
+
+    // No agent uses the secret, so it does not block the deployment.
+    assert_eq!(
+        validate(&[], vec![github_with_client()], vec![]),
+        (0, vec![])
+    );
 }
 
 #[test]

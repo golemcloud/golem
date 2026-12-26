@@ -291,6 +291,7 @@ fn secret_dto(
         secret_type,
         has_value: value.is_some(),
         destinations: Vec::new(),
+        oauth: None,
     }
 }
 

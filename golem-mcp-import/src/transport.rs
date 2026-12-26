@@ -106,6 +106,10 @@ pub enum TransportError {
     Denied,
     #[error("MCP HTTP quota exhausted")]
     QuotaExhausted,
+    /// No connection was made, so the server did not receive the request.
+    #[error("MCP server cannot be reached")]
+    Unreachable,
+    /// The connection failed, and the server may have received the request.
     #[error("MCP network request failed")]
     Network,
     #[error("MCP operation timed out")]

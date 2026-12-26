@@ -282,6 +282,7 @@ pub struct RegistryServiceConfig {
     pub resource_grants: ResourceGrantsConfig,
     #[serde(default)]
     pub security_scheme: SecuritySchemeConfig,
+    /// Limits of the OAuth requests of MCP imports and OAuth-backed secrets.
     pub mcp_oauth: golem_mcp_import::oauth::Limits,
     #[serde(default)]
     pub mcp_import: McpImportResolverConfig,

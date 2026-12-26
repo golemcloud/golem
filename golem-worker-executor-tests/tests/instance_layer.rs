@@ -455,6 +455,7 @@ fn owner_secret(
         revision: AgentSecretRevision::INITIAL,
         secret_type,
         secret_value: Some(secret_value),
+        oauth: None,
     })
 }
 

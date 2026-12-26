@@ -49,6 +49,8 @@ pub mod mcp_oauth;
 pub mod native_tool_catalog;
 pub mod oauth2;
 pub mod oauth2_github_client;
+pub mod oauth_flow;
+pub mod oauth_secret;
 pub mod permission_share;
 pub mod plan;
 pub mod plugin_registration;

@@ -227,6 +227,7 @@ pub async fn prepare_consumer(
                 path: AgentSecretPath(vec!["secret".to_string()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(external(SchemaValue::String(spec.secret.to_string()))),
+                oauth: None,
             },
         )
         .await?;

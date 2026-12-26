@@ -890,6 +890,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
                 path: AgentSecretPath(path.0.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(SchemaValue::String("original".to_string())),
+                oauth: None,
             },
             vec!["HTTPS://A.EXAMPLE.COM.:443/".parse().unwrap(), a.clone()],
             &auth,
@@ -953,6 +954,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
             AgentSecretUpdate {
                 current_revision: r2.revision,
                 secret_value: OptionalFieldUpdate::Set(SchemaValue::String("rotated".to_string())),
+                oauth: None,
             },
             None,
             &auth,
@@ -966,6 +968,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
             AgentSecretUpdate {
                 current_revision: r3.revision,
                 secret_value: OptionalFieldUpdate::Set(SchemaValue::String("combined".to_string())),
+                oauth: None,
             },
             Some(vec![a.clone()]),
             &writer,
@@ -1087,7 +1090,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
         );
         assert!(matches!(service.update(id, AgentSecretUpdate {
             current_revision: AgentSecretRevision::INITIAL,
-            secret_value: OptionalFieldUpdate::Unset,
+            secret_value: OptionalFieldUpdate::Unset, oauth: None,
         }, None, &auth).await, Err(AgentSecretError::AgentSecretNotFound(found)) if found == id));
         assert!(
             matches!(service.update_destinations(id, AgentSecretRevision::INITIAL, vec![], &auth).await,
@@ -1155,6 +1158,173 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
                 .unwrap()
                 .is_none()
         );
+    }
+    join_set.abort_all();
+}
+
+#[test]
+#[timeout("120s")]
+async fn agent_secret_grpc_returns_oauth_refusals_as_data() {
+    use golem_common::model::agent_secret::{
+        AgentSecretCreation, AgentSecretOwner, AgentSecretPath, AgentSecretReadMode,
+        AgentSecretRevisionSelector, CanonicalAgentSecretPath, OAuthDefinition, OAuthSecretStatus,
+    };
+    use golem_common::model::application::{ApplicationCreation, ApplicationName};
+    use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+    use golem_mcp_import::oauth::AuthorizationServerMetadata;
+    use golem_registry_service::repo::model::oauth_secret::{
+        OAuthSecretConsent, OAuthSecretGrant, OAuthSecretToken,
+    };
+    use golem_registry_service::repo::oauth_secret::{DbOAuthSecretRepo, OAuthSecretRepo};
+    use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
+    use golem_service_base::model::agent_secret::OAuthSecretRefusal;
+    use golem_service_base::model::auth::AuthCtx;
+    use golem_service_base::repo::SqlDateTime;
+
+    let (_temp_dir, config, services, mut join_set, port) = start_secret_test_registry().await;
+    let client = registry_client(port);
+    let DbConfig::Sqlite(db_config) = &config.db else {
+        unreachable!()
+    };
+    let auth = AuthCtx::system();
+    let account_id = config.initial_accounts["root"].id;
+    let application = ApplicationCreation {
+        name: ApplicationName("oauth-secrets".to_string()),
+    };
+    let application = services
+        .application_service
+        .create(account_id, application, &auth)
+        .await
+        .unwrap();
+    let environment = EnvironmentCreation {
+        name: EnvironmentName("test".to_string()),
+        compatibility_check: false,
+        tool_compatibility_mode: Default::default(),
+        version_check: false,
+        security_overrides: false,
+    };
+    let environment = services
+        .environment_service
+        .create(application.id, environment, &auth)
+        .await
+        .unwrap();
+    // Nothing listens here, so no token request reaches a server.
+    let issuer = "https://127.0.0.1:1";
+    let creation = AgentSecretCreation {
+        path: AgentSecretPath(vec!["github".to_string()]),
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: None,
+        oauth: Some(OAuthDefinition {
+            authorization_server: issuer.to_string(),
+            client_id: "client".to_string(),
+            client_secret: None,
+            scopes: vec![],
+            resource: "https://api.example.com".to_string(),
+        }),
+    };
+    let secret = services
+        .agent_secret_service
+        .create(environment.id, creation, vec![], &auth)
+        .await
+        .unwrap();
+    let read = async |selector, mode| {
+        client
+            .get_agent_secret_revision(
+                environment.id,
+                AgentSecretOwner::Environment,
+                secret.id,
+                CanonicalAgentSecretPath(vec!["github".to_string()]),
+                selector,
+                mode,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let current = AgentSecretRevisionSelector::Current;
+    let live = AgentSecretReadMode::Live;
+    let pending = read(current, live).await;
+    assert_eq!(pending.secret_value, None);
+    assert_eq!(
+        pending.oauth.unwrap().refusal,
+        Some(OAuthSecretRefusal::ConsentPending)
+    );
+
+    let repo = DbOAuthSecretRepo::new(SqlitePool::configured(db_config).await.unwrap());
+    let server = AuthorizationServerMetadata {
+        issuer: issuer.to_string(),
+        authorization_endpoint: format!("{issuer}/authorize"),
+        token_endpoint: format!("{issuer}/token"),
+        response_types_supported: vec!["code".to_string()],
+        code_challenge_methods_supported: Some(vec!["S256".to_string()]),
+        token_endpoint_auth_methods_supported: Some(vec!["none".to_string()]),
+        authorization_response_iss_parameter_supported: false,
+    };
+    let consent = OAuthSecretConsent {
+        authorized_by: account_id.0,
+        server: server.clone(),
+        scopes: vec![],
+        redirect_url: "https://callback.example.com".to_string(),
+        pkce_verifier: "verifier".to_string(),
+    };
+    let grant = OAuthSecretGrant {
+        authorized_by: account_id.0,
+        server,
+        scopes: vec![],
+        refresh_token: Some("refresh".to_string()),
+    };
+    let token = OAuthSecretToken {
+        access_token: "access".to_string(),
+        expires_at: None,
+    };
+    let id = secret.id.0;
+    let definition_id = repo.load(id).await.unwrap().unwrap().definition_id;
+    let now = jiff::Timestamp::now();
+    let expiry = (now + jiff::SignedDuration::from_mins(5)).into();
+    assert!(
+        repo.begin_consent(id, definition_id, vec![1], expiry, consent)
+            .await
+            .unwrap()
+    );
+    let claim = repo.claim_consent(id, &[1], SqlDateTime::now()).await;
+    let consent_id = claim.unwrap().unwrap().consent_id;
+    let completed = repo.complete_consent(id, consent_id, grant, token).await;
+    assert!(
+        completed
+            .unwrap()
+            .signal_new_events_available(&services.registry_change_notifier)
+    );
+    let granted = read(current, live).await;
+    let access = Some(SchemaValue::String("access".to_string()));
+    assert_eq!(granted.secret_value, access);
+    let oauth = granted.oauth.unwrap();
+    assert_eq!((oauth.access_expires_at, oauth.refusal), (None, None));
+
+    // A report on an older revision does nothing.
+    client
+        .report_agent_secret_unauthorized(secret.id, secret.revision)
+        .await
+        .unwrap();
+    assert_eq!(read(current, live).await.secret_value, access);
+    client
+        .report_agent_secret_unauthorized(secret.id, granted.revision)
+        .await
+        .unwrap();
+    // The server never receives the refresh token, so each read tries again.
+    for _ in 0..2 {
+        let refused = read(current, live).await;
+        assert_eq!(refused.secret_value, None);
+        let oauth = refused.oauth.unwrap();
+        assert_eq!(oauth.refusal, Some(OAuthSecretRefusal::TokenEndpoint));
+        assert_eq!(oauth.status, OAuthSecretStatus::Granted);
+    }
+    // Resends and replay read the recorded revision, which never refreshes.
+    let fixed = AgentSecretRevisionSelector::Fixed(granted.revision);
+    for mode in [live, AgentSecretReadMode::Historical] {
+        let read = read(fixed, mode).await;
+        assert_eq!(read.secret_value, access);
+        assert_eq!(read.oauth.unwrap().refusal, None);
     }
     join_set.abort_all();
 }

@@ -917,6 +917,7 @@ impl SecretDefaultTest {
                     path: AgentSecretPath(secret_path()),
                     secret_type,
                     secret_value,
+                    oauth: None,
                 },
             )
             .await?;

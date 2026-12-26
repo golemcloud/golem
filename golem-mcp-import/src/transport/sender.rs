@@ -4,6 +4,7 @@ use super::{HttpSend, TransportError};
 use bytes::Bytes;
 use http::{Request, Response, Uri};
 use std::future::Future;
+use std::time::Duration;
 
 pub trait HttpPolicy: Send {
     type Error: From<TransportError> + Send;
@@ -34,6 +35,20 @@ impl HttpClient {
         certificate: reqwest::Certificate,
     ) -> Result<Self, TransportError> {
         Self::build(reqwest::Client::builder().add_root_certificate(certificate))
+    }
+
+    /// A server that does not accept a connection within `timeout` is `Unreachable`. Without
+    /// this limit, only the limit of the whole operation ends the attempt, and its result is
+    /// unknown.
+    pub fn with_connect_timeout(
+        timeout: Duration,
+        root_certificate: Option<reqwest::Certificate>,
+    ) -> Result<Self, TransportError> {
+        let builder = reqwest::Client::builder().connect_timeout(timeout);
+        Self::build(match root_certificate {
+            Some(certificate) => builder.add_root_certificate(certificate),
+            None => builder,
+        })
     }
 
     fn build(builder: reqwest::ClientBuilder) -> Result<Self, TransportError> {
@@ -81,12 +96,13 @@ impl<P: HttpPolicy> HttpSend for HttpSender<P> {
         let request = reqwest::Request::try_from(request)
             .map_err(|_| TransportError::InvalidInput("invalid HTTP request".into()))?;
         self.policy.admit(&target).await?;
-        let response = self
-            .client
-            .0
-            .execute(request)
-            .await
-            .map_err(|_| TransportError::Network)?;
+        let response = self.client.0.execute(request).await.map_err(|error| {
+            if error.is_connect() {
+                TransportError::Unreachable
+            } else {
+                TransportError::Network
+            }
+        })?;
         Ok(response.into())
     }
 }

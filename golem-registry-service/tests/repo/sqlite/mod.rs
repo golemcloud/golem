@@ -30,6 +30,7 @@ use golem_registry_service::repo::http_api_deployment::DbHttpApiDeploymentRepo;
 use golem_registry_service::repo::installation::DbInstallationRepo;
 use golem_registry_service::repo::mcp_deployment::DbMcpDeploymentRepo;
 use golem_registry_service::repo::model::new_repo_uuid;
+use golem_registry_service::repo::oauth_secret::DbOAuthSecretRepo;
 use golem_registry_service::repo::plan::DbPlanRepo;
 use golem_registry_service::repo::plan_storage::DbPlanStorageRepo;
 use golem_registry_service::repo::plugin::DbPluginRepo;
@@ -132,6 +133,7 @@ async fn deps(db: &SqliteDb) -> Deps {
         account_tree_repo: std::sync::Arc::new(DbAccountTreeRepo::logged(db.pool.clone())),
         plan_storage_repo: std::sync::Arc::new(DbPlanStorageRepo::logged(db.pool.clone())),
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(db.pool.clone())),
+        oauth_secret_repo: Box::new(DbOAuthSecretRepo::new(db.pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(db.pool.clone())),
         audit_staging_repo: Box::new(DbAuditStagingRepo::logged(db.pool.clone())),
         application_repo: Box::new(DbApplicationRepo::logged(db.pool.clone())),
@@ -1047,4 +1049,54 @@ async fn test_tree_purge_releases_plan_records(deps: &Deps) {
 async fn test_account_tree_cache_keeps_newer_install_over_delayed_load(deps: &Deps) {
     crate::repo::account_tree::test_account_tree_cache_keeps_newer_install_over_delayed_load(deps)
         .await;
+}
+
+#[test]
+async fn oauth_secret_consent_is_single_use_and_keeps_a_working_grant(deps: &Deps) {
+    crate::repo::oauth_secret::consent_is_single_use_and_keeps_a_working_grant(deps).await;
+}
+
+#[test]
+async fn oauth_secret_refresh_claims_are_fenced_and_save_once(deps: &Deps) {
+    crate::repo::oauth_secret::refresh_claims_are_fenced_and_save_once(deps).await;
+}
+
+#[test]
+async fn oauth_secret_reports_expire_only_the_current_unexpired_revision(deps: &Deps) {
+    crate::repo::oauth_secret::reports_expire_only_the_current_unexpired_revision(deps).await;
+}
+
+#[test]
+async fn oauth_secret_ended_grants_fence_running_refreshes(deps: &Deps) {
+    crate::repo::oauth_secret::ended_grants_fence_running_refreshes(deps).await;
+}
+
+#[test]
+async fn oauth_secret_refresh_races_with_secret_changes(deps: &Deps) {
+    crate::repo::oauth_secret::refresh_races_with_secret_changes(deps).await;
+}
+
+#[test]
+async fn oauth_secret_redefinition_races_with_ended_grants(deps: &Deps) {
+    crate::repo::oauth_secret::redefinition_races_with_ended_grants(deps).await;
+}
+
+#[test]
+async fn oauth_secret_reads_carry_the_oauth_state(deps: &Deps) {
+    crate::repo::oauth_secret::secret_reads_carry_the_oauth_state(deps).await;
+}
+
+#[test]
+async fn oauth_secret_service_manages_definitions(deps: &Deps) {
+    crate::repo::oauth_secret::service_manages_definitions(deps).await;
+}
+
+#[test]
+async fn oauth_secret_client_secret_cycles_are_rejected(deps: &Deps) {
+    crate::repo::oauth_secret::client_secret_cycles_are_rejected(deps).await;
+}
+
+#[test]
+async fn oauth_secret_deleted_environment_keeps_the_grant(deps: &Deps) {
+    crate::repo::oauth_secret::deleted_environment_keeps_the_grant(deps).await;
 }

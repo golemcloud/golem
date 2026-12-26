@@ -436,6 +436,7 @@ registry_service! {
         get_current_environment_state(GetCurrentEnvironmentStateRequest) -> GetCurrentEnvironmentStateResponse;
         get_environment_owner(GetEnvironmentOwnerRequest) -> GetEnvironmentOwnerResponse;
         get_agent_secret_revision(GetAgentSecretRevisionRequest) -> GetAgentSecretRevisionResponse;
+        report_agent_secret_unauthorized(ReportAgentSecretUnauthorizedRequest) -> ReportAgentSecretUnauthorizedResponse;
         get_resource_definition_by_id(GetResourceDefinitionByIdRequest) -> GetResourceDefinitionByIdResponse;
         get_resource_definition_by_name(GetResourceDefinitionByNameRequest) -> GetResourceDefinitionByNameResponse;
         batch_get_existing_cards(BatchGetExistingCardsRequest) -> BatchGetExistingCardsResponse;

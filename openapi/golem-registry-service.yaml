@@ -2481,6 +2481,263 @@ paths:
       - Cookie: []
       - Token: []
       operationId: delete_agent_secret
+  /v1/agent-secrets/{agent_secret_id}/oauth/authorize:
+    post:
+      tags:
+      - RegistryService
+      - AgentSecrets
+      summary: Start the OAuth consent of an OAuth-backed agent secret.
+      description: A working grant stays in use until the consent completes.
+      parameters:
+      - name: agent_secret_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/AgentSecretAuthorizationRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AgentSecretAuthorization'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: authorize_agent_secret
+  /v1/agent-secrets/{agent_secret_id}/oauth/complete:
+    post:
+      tags:
+      - RegistryService
+      - AgentSecrets
+      summary: Complete the OAuth consent of an OAuth-backed agent secret.
+      description: |-
+        The request carries the values that the redirect URL received. The account that started the
+        consent must complete it.
+      parameters:
+      - name: agent_secret_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/AgentSecretAuthorizationCallback'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AgentSecretDto'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: complete_agent_secret_authorization
+  /v1/agent-secrets/{agent_secret_id}/oauth/disconnect:
+    post:
+      tags:
+      - RegistryService
+      - AgentSecrets
+      summary: End the OAuth grant of an OAuth-backed agent secret.
+      description: New requests cannot use any earlier access token.
+      parameters:
+      - name: agent_secret_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AgentSecretDto'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: disconnect_agent_secret
   /v1/accounts/{account_id}/apps:
     post:
       tags:
@@ -15439,6 +15696,42 @@ components:
             - SystemVariable
           value:
             $ref: '#/components/schemas/SystemVariableSegment'
+    AgentSecretAuthorization:
+      type: object
+      title: AgentSecretAuthorization
+      required:
+      - authorizationUrl
+      properties:
+        authorizationUrl:
+          type: string
+          description: The page of the authorization server where the operator gives the consent.
+    AgentSecretAuthorizationCallback:
+      type: object
+      title: AgentSecretAuthorizationCallback
+      description: The query parameters that the authorization server added to the redirect URL.
+      required:
+      - state
+      properties:
+        state:
+          type: string
+        issuer:
+          type: string
+          description: The `iss` parameter.
+        code:
+          type: string
+        error:
+          type: string
+    AgentSecretAuthorizationRequest:
+      type: object
+      title: AgentSecretAuthorizationRequest
+      required:
+      - redirectUrl
+      properties:
+        redirectUrl:
+          type: string
+          description: |-
+            Receives the result of the consent: an HTTPS URL, or an HTTP URL on the loopback
+            interface. It must be registered with the OAuth client.
     AgentSecretCreation:
       type: object
       title: AgentSecretCreation
@@ -15460,6 +15753,15 @@ components:
           default: []
           items:
             type: string
+        oauth:
+          description: |-
+            Makes the secret OAuth-backed. It then has no `secretValue`: an operator's consent and
+            later refreshes set its value.
+          allOf:
+          - $ref: '#/components/schemas/OAuthDefinition'
+          - description: |-
+              Makes the secret OAuth-backed. It then has no `secretValue`: an operator's consent and
+              later refreshes set its value.
     AgentSecretDto:
       type: object
       title: AgentSecretDto
@@ -15490,10 +15792,28 @@ components:
           $ref: '#/components/schemas/SchemaGraph'
         hasValue:
           type: boolean
+          description: '`true` for every OAuth-backed secret, also while its consent is pending.'
         destinations:
           type: array
           items:
             type: string
+        oauth:
+          $ref: '#/components/schemas/AgentSecretOAuthDto'
+    AgentSecretOAuthDto:
+      type: object
+      title: AgentSecretOAuthDto
+      required:
+      - definition
+      - status
+      properties:
+        definition:
+          $ref: '#/components/schemas/OAuthDefinition'
+        status:
+          $ref: '#/components/schemas/OAuthSecretStatus'
+        accessExpiresAt:
+          type: string
+          format: date-time
+          description: When the current access token expires, if the authorization server told.
     AgentSecretUpdate:
       type: object
       title: AgentSecretUpdate
@@ -15512,6 +15832,15 @@ components:
           type: array
           items:
             type: string
+        oauth:
+          description: |-
+            Replaces the definition of an OAuth-backed secret. A different definition ends the
+            current grant.
+          allOf:
+          - $ref: '#/components/schemas/OAuthDefinition'
+          - description: |-
+              Replaces the definition of an OAuth-backed secret. A different definition ends the
+              current grant.
     AgentTypeInitialPermissions:
       type: object
       title: AgentTypeInitialPermissions
@@ -21020,6 +21349,35 @@ components:
             - Cli
             example: Cli
       - $ref: '#/components/schemas/OAuth2WebflowStartCli'
+    OAuthDefinition:
+      type: object
+      title: OAuthDefinition
+      required:
+      - authorizationServer
+      - clientId
+      - scopes
+      - resource
+      properties:
+        authorizationServer:
+          type: string
+        clientId:
+          type: string
+        clientSecret:
+          $ref: '#/components/schemas/SecretSelector'
+        scopes:
+          type: array
+          items:
+            type: string
+        resource:
+          type: string
+    OAuthSecretStatus:
+      type: string
+      enum:
+      - pending-consent
+      - granted
+      - refreshing
+      - reauthorization-required
+      - disconnected
     OplogProcessorConfigDeclaration:
       type: object
       title: OplogProcessorConfigDeclaration
@@ -24079,6 +24437,14 @@ components:
             - tool
           toolName:
             type: string
+    SecretSelector:
+      type: object
+      title: SecretSelector
+      required:
+      - $secret
+      properties:
+        $secret:
+          type: string
     SecretSpec:
       type: object
       properties:

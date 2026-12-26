@@ -395,7 +395,7 @@ impl Fixture {
             .mcp_oauth_service
             .complete_operator(
                 &self.source,
-                crate::services::mcp_oauth::McpOAuthCallback {
+                crate::services::oauth_flow::OAuthCallback {
                     state,
                     issuer: Some(issuer),
                     code: Some("code".into()),

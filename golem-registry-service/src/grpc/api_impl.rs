@@ -94,10 +94,12 @@ use golem_api_grpc::proto::golem::registry::v1::{
 };
 use golem_api_grpc::proto::golem::registry::v1::{
     GetMcpRuntimeCredentialRequest, GetMcpRuntimeCredentialResponse, McpRuntimeBasicCredential,
-    McpRuntimeCredential, ReportMcpResourceUnauthorizedRequest,
+    McpRuntimeCredential, ReportAgentSecretUnauthorizedRequest,
+    ReportAgentSecretUnauthorizedResponse, ReportMcpResourceUnauthorizedRequest,
     ReportMcpResourceUnauthorizedResponse, ResolveMcpImportRequest, ResolveMcpImportResponse,
     get_mcp_runtime_credential_response, mcp_runtime_credential,
-    report_mcp_resource_unauthorized_response, resolve_mcp_import_response,
+    report_agent_secret_unauthorized_response, report_mcp_resource_unauthorized_response,
+    resolve_mcp_import_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{
     RecordAuditRequest, RecordAuditResponse, record_audit_response,
@@ -1049,6 +1051,23 @@ impl RegistryServiceGrpcApi {
         Ok(GetAgentSecretRevisionSuccessResponse {
             agent_secret: agent_secret.map(TryInto::try_into).transpose()?,
         })
+    }
+
+    async fn report_agent_secret_unauthorized_internal(
+        &self,
+        request: ReportAgentSecretUnauthorizedRequest,
+    ) -> Result<EmptySuccessResponse, GrpcApiError> {
+        let agent_secret_id = AgentSecretId(
+            request
+                .agent_secret_id
+                .ok_or("missing agent_secret_id field")?
+                .into(),
+        );
+        let revision = AgentSecretRevision::try_from(request.revision)?;
+        self.environment_state_service
+            .report_agent_secret_unauthorized(agent_secret_id, revision)
+            .await?;
+        Ok(EmptySuccessResponse {})
     }
 
     async fn get_resource_definition_by_id_internal(
@@ -2088,6 +2107,32 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
         };
 
         Ok(Response::new(GetAgentSecretRevisionResponse {
+            result: Some(response),
+        }))
+    }
+
+    async fn report_agent_secret_unauthorized(
+        &self,
+        request: Request<ReportAgentSecretUnauthorizedRequest>,
+    ) -> Result<Response<ReportAgentSecretUnauthorizedResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "report_agent_secret_unauthorized",
+            agent_secret_id = format!("{:?}", request.agent_secret_id.map(uuid::Uuid::from)),
+            revision = request.revision,
+        );
+
+        let response = match self
+            .report_agent_secret_unauthorized_internal(request)
+            .instrument(record.span.clone())
+            .await
+            .apply(|r| record.result(r))
+        {
+            Ok(result) => report_agent_secret_unauthorized_response::Result::Success(result),
+            Err(error) => report_agent_secret_unauthorized_response::Result::Error(error.into()),
+        };
+
+        Ok(Response::new(ReportAgentSecretUnauthorizedResponse {
             result: Some(response),
         }))
     }

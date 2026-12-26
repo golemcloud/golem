@@ -36,12 +36,12 @@ use golem_api_grpc::proto::golem::registry::v1::{
     GetDeployedComponentMetadataRequest, GetMcpRuntimeCredentialRequest,
     GetResourceDefinitionByIdRequest, GetResourceDefinitionByNameRequest, GetResourceLimitsRequest,
     GetToolDeploymentStateAtRevisionRequest, GetToolDeploymentStateRequest,
-    ReportMcpResourceUnauthorizedRequest, ResolveAgentTypeByNamesRequest, ResolveComponentRequest,
-    ResolveMcpImportRequest, ResolveTypeIdRequest, RevokeCardRequest, RuntimeCardData,
-    UpdateWorkerConnectionLimitRequest, authenticate_token_response,
-    authorize_environment_response, batch_get_cards_response, batch_get_existing_cards_response,
-    batch_update_resource_usage_response, create_runtime_card_response,
-    download_component_response, get_active_mcp_for_domain_response,
+    ReportAgentSecretUnauthorizedRequest, ReportMcpResourceUnauthorizedRequest,
+    ResolveAgentTypeByNamesRequest, ResolveComponentRequest, ResolveMcpImportRequest,
+    ResolveTypeIdRequest, RevokeCardRequest, RuntimeCardData, UpdateWorkerConnectionLimitRequest,
+    authenticate_token_response, authorize_environment_response, batch_get_cards_response,
+    batch_get_existing_cards_response, batch_update_resource_usage_response,
+    create_runtime_card_response, download_component_response, get_active_mcp_for_domain_response,
     get_active_routes_for_domain_response, get_agent_secret_revision_response,
     get_agent_type_response, get_all_agent_types_response,
     get_all_deployed_component_revisions_response, get_component_metadata_response,
@@ -49,9 +49,9 @@ use golem_api_grpc::proto::golem::registry::v1::{
     get_deployed_component_metadata_response, get_mcp_runtime_credential_response,
     get_resource_definition_by_id_response, get_resource_definition_by_name_response,
     get_resource_limits_response, get_tool_deployment_state_response, mcp_runtime_credential,
-    report_mcp_resource_unauthorized_response, resolve_agent_type_by_names_response,
-    resolve_component_response, resolve_mcp_import_response, resolve_type_id_response,
-    revoke_card_response, update_worker_connection_limit_response,
+    report_agent_secret_unauthorized_response, report_mcp_resource_unauthorized_response,
+    resolve_agent_type_by_names_response, resolve_component_response, resolve_mcp_import_response,
+    resolve_type_id_response, revoke_card_response, update_worker_connection_limit_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{
     GetEnvironmentOwnerRequest, get_environment_owner_response,
@@ -68,8 +68,8 @@ use golem_common::model::agent::{
     ResolvedAgentType,
 };
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
-    CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
@@ -465,6 +465,18 @@ pub trait RegistryService: Send + Sync {
     ) -> Result<Option<AgentSecret>, RegistryServiceError> {
         Err(RegistryServiceError::internal_client_error(
             "get_agent_secret_revision is not supported by this registry service",
+        ))
+    }
+
+    /// Marks the access token of an OAuth-backed secret expired after a resource answered 401
+    /// to it. Does nothing when `revision` is no longer current.
+    async fn report_agent_secret_unauthorized(
+        &self,
+        _agent_secret_id: AgentSecretId,
+        _revision: AgentSecretRevision,
+    ) -> Result<(), RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "report_agent_secret_unauthorized is not supported by this registry service",
         ))
     }
 
@@ -1882,6 +1894,31 @@ impl RegistryService for GrpcRegistryService {
                 .transpose()
                 .map_err(Into::into),
             Some(get_agent_secret_revision_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn report_agent_secret_unauthorized(
+        &self,
+        agent_secret_id: AgentSecretId,
+        revision: AgentSecretRevision,
+    ) -> Result<(), RegistryServiceError> {
+        let request = ReportAgentSecretUnauthorizedRequest {
+            agent_secret_id: Some(agent_secret_id.0.into()),
+            revision: revision.into(),
+        };
+        let response = self
+            .client
+            .call("report_agent_secret_unauthorized", move |client| {
+                Box::pin(client.report_agent_secret_unauthorized(request))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(report_agent_secret_unauthorized_response::Result::Success(_)) => Ok(()),
+            Some(report_agent_secret_unauthorized_response::Result::Error(error)) => {
+                Err(error.into())
+            }
         }
     }
 

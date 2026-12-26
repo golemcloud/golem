@@ -2370,6 +2370,19 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
         ),
         has_value: true,
         destinations: vec!["https://example.com".to_string()],
+        oauth: Some(golem_common::model::agent_secret::AgentSecretOAuthDto {
+            definition: golem_common::model::agent_secret::OAuthDefinition {
+                authorization_server: "https://login.example.com".to_string(),
+                client_id: "client".to_string(),
+                client_secret: Some(golem_common::model::agent_secret::SecretSelector {
+                    path: "clientSecret".to_string(),
+                }),
+                scopes: vec!["read".to_string()],
+                resource: "https://api.example.com".to_string(),
+            },
+            status: golem_common::model::agent_secret::OAuthSecretStatus::Granted,
+            access_expires_at: Some("2030-01-01T00:00:00Z".parse().unwrap()),
+        }),
     };
 
     let outputs = vec![
@@ -10974,9 +10987,18 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
         arb_small_u64(),
         arb_secret_type_and_value(),
         proptest::collection::vec(arb_small_string(), 0..4),
+        proptest::option::of(arb_secret_oauth()),
     )
         .prop_map(
-            |(id, environment_id, path, revision, (secret_type, secret_value), destinations)| {
+            |(
+                id,
+                environment_id,
+                path,
+                revision,
+                (secret_type, secret_value),
+                destinations,
+                oauth,
+            )| {
                 golem_client::model::AgentSecretDto {
                     id: golem_common::model::agent_secret::AgentSecretId(id),
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
@@ -10984,9 +11006,42 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
                     revision: golem_common::model::agent_secret::AgentSecretRevision::new(revision)
                         .expect("generated revision should be valid"),
                     secret_type,
-                    has_value: secret_value.is_some(),
+                    has_value: secret_value.is_some() || oauth.is_some(),
                     destinations,
+                    oauth,
                 }
+            },
+        )
+        .boxed()
+}
+
+fn arb_secret_oauth() -> BoxedStrategy<golem_common::model::agent_secret::AgentSecretOAuthDto> {
+    use golem_common::model::agent_secret::{
+        AgentSecretOAuthDto, OAuthDefinition, OAuthSecretStatus, SecretSelector,
+    };
+    (
+        proptest::option::of(arb_small_string()),
+        proptest::collection::vec(arb_small_string(), 0..3),
+        prop_oneof![
+            Just(OAuthSecretStatus::PendingConsent),
+            Just(OAuthSecretStatus::Granted),
+            Just(OAuthSecretStatus::Refreshing),
+            Just(OAuthSecretStatus::ReauthorizationRequired),
+            Just(OAuthSecretStatus::Disconnected),
+        ],
+        proptest::option::of(arb_datetime()),
+    )
+        .prop_map(
+            |(client_secret, scopes, status, access_expires_at)| AgentSecretOAuthDto {
+                definition: OAuthDefinition {
+                    authorization_server: "https://login.example.com".to_string(),
+                    client_id: "client".to_string(),
+                    client_secret: client_secret.map(|path| SecretSelector { path }),
+                    scopes,
+                    resource: "https://api.example.com".to_string(),
+                },
+                status,
+                access_expires_at,
             },
         )
         .boxed()

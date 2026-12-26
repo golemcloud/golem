@@ -356,6 +356,7 @@ async fn start_secret_tool_owner(
         revision: AgentSecretRevision::INITIAL,
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String("not-revealed".to_string())),
+        oauth: None,
     });
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(environment_state.clone()),
