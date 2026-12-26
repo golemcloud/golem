@@ -533,6 +533,15 @@ impl ReplayState {
         &self,
         root: OplogIndex,
     ) -> Result<(), WorkerExecutorError> {
+        self.await_tool_attachment_reconstruction_before(root, None)
+            .await
+    }
+
+    pub(crate) async fn await_tool_attachment_reconstruction_before(
+        &self,
+        root: OplogIndex,
+        before: Option<OplogIndex>,
+    ) -> Result<(), WorkerExecutorError> {
         loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
@@ -548,7 +557,7 @@ impl ReplayState {
                 .tool_attachment_reconstruction
                 .lock()
                 .unwrap()
-                .pending_under(root)
+                .pending_under(root, before)
             {
                 return Ok(());
             }
