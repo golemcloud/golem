@@ -105,6 +105,16 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
     registry_entry!("CardGetView", "card.get", arb_card_get_result),
     registry_entry!("CardListView", "card.list", arb_card_list_result),
     registry_entry!("CardRevokeView", "card.revoke", arb_card_revoke_result),
+    registry_entry!(
+        "DeploymentInitialCardsView",
+        "card.list.deployment",
+        arb_card_list_deployment_result
+    ),
+    registry_entry!(
+        "AgentInitialCardAtCreationView",
+        "card.list.at-creation",
+        arb_card_list_at_creation_result
+    ),
     registry_entry!("AgentTypeView", "agent-type.get", arb_agent_type_get_result),
     registry_entry!(
         "AgentTypeListView",
@@ -7192,6 +7202,84 @@ fn arb_card_revoke_result() -> OutputDocumentStrategy {
         proptest::collection::vec(arb_uuid(), 0..5)
             .prop_map(|revoked_card_ids| crate::model::card::CardRevokeView { revoked_card_ids }),
     )
+}
+
+fn arb_card_list_deployment_result() -> OutputDocumentStrategy {
+    serialized_output(
+        (
+            0u64..1000,
+            proptest::collection::vec(arb_declared_initial_card(), 0..4),
+        )
+            .prop_map(|(deployment_revision, cards)| {
+                crate::model::card::DeploymentInitialCardsView::new(deployment_revision, cards)
+            }),
+    )
+}
+
+fn arb_card_list_at_creation_result() -> OutputDocumentStrategy {
+    serialized_output(
+        (
+            arb_uuid(),
+            proptest::bool::ANY,
+            0u64..1000,
+            proptest::collection::vec(
+                (arb_timestamp(), 0u64..1000).prop_map(|(timestamp, target_revision)| {
+                    crate::model::card::ActorRevisionUpdate {
+                        timestamp,
+                        target_revision,
+                    }
+                }),
+                0..3,
+            ),
+            arb_declared_initial_card(),
+        )
+            .prop_map(
+                |(agent_id, forked, current_revision, successful_updates, card)| {
+                    crate::model::card::AgentInitialCardAtCreationView::new(
+                        agent_id,
+                        forked,
+                        current_revision,
+                        successful_updates,
+                        card,
+                    )
+                },
+            ),
+    )
+}
+
+fn arb_declared_initial_card() -> BoxedStrategy<crate::model::card::DeclaredInitialCard> {
+    (
+        arb_small_string(),
+        arb_small_string(),
+        arb_uuid(),
+        0u64..1000,
+        proptest::collection::vec(arb_small_string(), 0..4),
+        proptest::collection::vec(arb_small_string(), 0..4),
+        proptest::collection::vec(arb_small_string(), 0..4),
+        proptest::collection::vec(arb_small_string(), 0..4),
+    )
+        .prop_map(
+            |(
+                agent_type,
+                component_name,
+                component_id,
+                component_revision,
+                lower_positive,
+                lower_negative,
+                upper_positive,
+                upper_negative,
+            )| crate::model::card::DeclaredInitialCard {
+                agent_type,
+                component_name,
+                component_id,
+                component_revision,
+                lower_positive,
+                lower_negative,
+                upper_positive,
+                upper_negative,
+            },
+        )
+        .boxed()
 }
 
 fn arb_stored_card() -> BoxedStrategy<golem_client::model::StoredCard> {

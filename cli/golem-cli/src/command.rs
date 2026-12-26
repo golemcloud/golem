@@ -3681,18 +3681,47 @@ pub mod card {
     use crate::model::agent::RawAgentId;
     use clap::Subcommand;
     use golem_common::model::card::CardId;
+    use golem_common::model::deployment::DeploymentRevision;
 
     #[derive(Debug, Subcommand)]
     pub enum CardSubcommand {
-        /// List cards owned by an account, or cards in an actor's wallet with --actor.
+        /// List cards owned by an account, or cards in an actor's wallet with --actor. With
+        /// --deployment or --at-creation, list the initial cards that past component revisions
+        /// declared instead.
         #[command(after_help = crate::command_examples::CARD_LIST)]
         List {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// List cards in an actor's wallet instead of account-owned cards. Activates the actor if not already active.
+            /// List cards in an actor's wallet instead of account-owned cards. Activates the actor if not already active, except with --at-creation.
             #[arg(long = "actor", alias = "agent", value_name = "ACTOR", conflicts_with_all = ["account", "account_id"])]
             agent: Option<RawAgentId>,
+
+            /// List the initial card that each actor type got from this deployment of the
+            /// selected environment, instead of cards that somebody holds. Only components that
+            /// you may view are listed.
+            #[arg(
+                long,
+                value_name = "REVISION",
+                conflicts_with_all = [
+                    "agent",
+                    "account",
+                    "account_id",
+                    "at_creation",
+                    "include_root",
+                    "include_permission_shares",
+                    "include_environment_defaults",
+                    "include_agent_initials",
+                ]
+            )]
+            deployment: Option<DeploymentRevision>,
+
+            /// With --actor: show the initial card of the component revision that the actor was
+            /// created with, instead of its current wallet. Shows the initial card only, not
+            /// cards that the actor got later. Reads the actor's metadata and oplog, and does not
+            /// activate the actor.
+            #[arg(long, requires = "agent")]
+            at_creation: bool,
 
             /// Include account root cards. If no include flags are set, all account card kinds are included.
             #[arg(long, conflicts_with = "agent")]
@@ -4355,6 +4384,79 @@ mod test {
                 clap::error::ErrorKind::ArgumentConflict,
                 "{args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn card_list_history_flags_conflict_with_the_other_card_list_scopes() {
+        for args in [
+            vec!["card", "list", "--deployment", "3", "--actor", "Counter(1)"],
+            vec!["card", "list", "--deployment", "3", "--agent", "Counter(1)"],
+            vec!["card", "list", "--deployment", "3", "--account", "a@b.c"],
+            vec![
+                "card",
+                "list",
+                "--deployment",
+                "3",
+                "--account-id",
+                "8fd5e4a2-9cab-4f8e-9d3a-1c2e4f567890",
+            ],
+            vec!["card", "list", "--deployment", "3", "--include-root"],
+            vec![
+                "card",
+                "list",
+                "--deployment",
+                "3",
+                "--include-permission-shares",
+            ],
+            vec![
+                "card",
+                "list",
+                "--deployment",
+                "3",
+                "--include-environment-defaults",
+            ],
+            vec![
+                "card",
+                "list",
+                "--deployment",
+                "3",
+                "--include-actor-initials",
+            ],
+            vec!["card", "list", "--deployment", "3", "--at-creation"],
+            vec![
+                "card",
+                "list",
+                "--actor",
+                "Counter(1)",
+                "--at-creation",
+                "--include-root",
+            ],
+        ] {
+            let error =
+                GolemCliCommand::try_parse_from(["golem"].into_iter().chain(args.iter().copied()))
+                    .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
+
+        let error = GolemCliCommand::try_parse_from(["golem", "card", "list", "--at-creation"])
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        for args in [
+            vec!["card", "list", "--deployment", "3"],
+            vec!["card", "list", "--actor", "Counter(1)", "--at-creation"],
+            vec!["card", "list", "--agent", "Counter(1)", "--at-creation"],
+        ] {
+            GolemCliCommand::try_parse_from(["golem"].into_iter().chain(args.iter().copied()))
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"));
         }
     }
 

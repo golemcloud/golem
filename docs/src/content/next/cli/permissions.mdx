@@ -169,3 +169,25 @@ Permission-share cards, environment-default cards, and system cards cannot be re
   The CLI does not derive, transfer, or install cards. Applications perform those operations through
   the `golem:permissions` guest interfaces. Do not substitute API tokens for runtime permission cards.
 </Callout>
+
+### Look at past cards
+
+`golem card list --actor` shows the cards that an actor holds now. Two flags show past initial cards instead: what a component revision declared, not what an actor holds.
+
+```shell copy
+golem card list --deployment <revision>
+golem card list --actor <agent-reference> --at-creation
+```
+
+- `--deployment <revision>` lists, by actor type, the initial card that each component of that deployment of the selected environment declared. It needs `view-deployment` on the environment. Only the components that you may view are listed: the server leaves out the others without a sign, so a short or empty list does not mean that the deployment declared no other cards.
+- `--at-creation` shows the initial card that the component revision declared which the actor was created with. It also shows the revision that the actor runs now and its successful updates, because an update gives the actor the initial card of the new revision. It reads the actor's metadata and its first oplog entry, and does not activate the actor. You need `view` on the component and `read` on the actor's oplog; without them, the command fails and shows no grants.
+
+A fork starts with a copy of the first oplog entry of the original actor. For a fork, `--at-creation` shows the revision that the original actor was created with, and the output says that the actor is a fork.
+
+| Command | Shows |
+| -- | -- |
+| `golem card list --deployment <revision>` | What each component of one deployment declared |
+| `golem card list --actor <agent-reference> --at-creation` | What the revision that the actor was created with declared |
+| `golem card list --actor <agent-reference>` | The cards that the actor holds now |
+
+The past views show the initial card only. Cards that an actor got after its creation, for example installed or derived cards, are only in its current wallet. `--deployment` cannot be combined with `--actor`, account scope or include flags.
