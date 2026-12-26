@@ -153,6 +153,7 @@ harness = false
 [[bench]]
 name = "oplog_read"
 harness = false
+required-features = ["test-utils"]
 
 [dev-dependencies]
 assert2 = { workspace = true }
