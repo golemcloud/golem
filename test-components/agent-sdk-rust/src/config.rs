@@ -570,6 +570,8 @@ pub trait SecretHandleAgent {
         &self,
         requests: Vec<OutgoingRequest>,
     ) -> Vec<Result<SentResponse, SendFailure>>;
+
+    async fn send_url(&self, url: String) -> Result<SentResponse, SendFailure>;
 }
 
 /// The final response to one request of `SecretHandleAgent::send_requests`.
@@ -785,6 +787,24 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         requests: Vec<OutgoingRequest>,
     ) -> Vec<Result<SentResponse, SendFailure>> {
         futures::future::join_all(requests.into_iter().map(send_http_request)).await
+    }
+
+    async fn send_url(&self, url: String) -> Result<SentResponse, SendFailure> {
+        use golem_rust::http;
+        let request = http::Request::get(url).body(Vec::new()).unwrap();
+        let result = async {
+            let response = http::send(request).await?;
+            let status = response.status().as_u16();
+            let body = http::response_text(response).await?;
+            Ok::<_, http::Error>(SentResponse { status, body })
+        }
+        .await;
+        result.map_err(|error| match error {
+            http::Error::Wasi(error) => SendFailure::of(&error),
+            error => SendFailure::Other {
+                error: format!("{error:?}"),
+            },
+        })
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {

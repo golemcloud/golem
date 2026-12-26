@@ -496,7 +496,10 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
             let io = Box::into_pin(io);
             let io_task = tokio::task::spawn(async move {
                 let result = io.await;
-                debug!(?result, "re-issued p3 HTTP request I/O future finished");
+                debug!(
+                    failed = result.is_err(),
+                    "re-issued p3 HTTP request I/O future finished"
+                );
             });
             ResendOutcome::Sent {
                 response,
