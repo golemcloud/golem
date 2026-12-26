@@ -64,6 +64,7 @@ func (HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	for name, values := range req.Header {
 		for _, v := range values {
 			if r := headers.Append(name, []byte(v)); r.IsErr() {
+				headers.Drop()
 				return nil, fmt.Errorf("golem/http: invalid header %q: %v", name, headerErr(r.Err()))
 			}
 		}
@@ -86,7 +87,11 @@ func (HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	request, _ := httptypes.RequestNew(
+	// The transport does not read the request's transmission future. It drops
+	// it once Send has taken the request, so the read end does not stay
+	// pending in the component after the call. An unread transmission future
+	// records nothing on the host.
+	request, transmission := httptypes.RequestNew(
 		headers,
 		contents,
 		trailersR,
@@ -105,15 +110,18 @@ func (HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Blocking from Go's view; a goroutine writing the request body yields to
 	// the component-model event loop while the host drains the stream.
 	res := httpclient.Send(request)
+	transmission.Drop()
 	if res.IsErr() {
 		return nil, fmt.Errorf("golem/http: %s %s: %s", req.Method, req.URL, errorCodeString(res.Err()))
 	}
 	resp := res.Ok()
 
 	header := http.Header{}
-	for _, kv := range resp.GetHeaders().CopyAll() {
+	respHeaders := resp.GetHeaders()
+	for _, kv := range respHeaders.CopyAll() {
 		header.Add(kv.F0, string(kv.F1))
 	}
+	respHeaders.Drop()
 
 	status := int(resp.GetStatusCode())
 
