@@ -44,6 +44,7 @@ pub mod context;
 pub mod error;
 pub mod fs;
 pub mod fuzzy;
+pub mod invocation_retry;
 pub mod log;
 pub mod model;
 pub mod oplog_diff;
