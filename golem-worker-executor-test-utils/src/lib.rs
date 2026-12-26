@@ -185,7 +185,7 @@ use golem_worker_executor::services::key_value::{DefaultKeyValueService, KeyValu
 use golem_worker_executor::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
     OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, TEST_READ, UnreadableOplog,
+    ReservedRawStartBuilder, RetainedSnapshot, TEST_READ, UnreadableOplog,
 };
 use golem_worker_executor::services::promise::PromiseService;
 use golem_worker_executor::services::quota::QuotaService;
@@ -8046,7 +8046,7 @@ impl Oplog for TestOplog {
         agent_id: &AgentId,
         status: &AgentStatusRecord,
         oplog_index: OplogIndex,
-    ) -> Result<Option<(OplogPayload<Vec<u8>>, String)>, UnreadableOplog> {
+    ) -> Result<Option<RetainedSnapshot>, UnreadableOplog> {
         let Some((mut data, mime)) = self
             .oplog
             .retained_snapshot(agent_id, status, oplog_index)?
