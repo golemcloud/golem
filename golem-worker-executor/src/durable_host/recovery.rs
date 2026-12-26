@@ -739,15 +739,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Err(error);
         }
 
-        debug!("Replaying function {}", &full_function_name);
         debug!(
-            "Replay state: {:?}",
-            store
+            function = %full_function_name,
+            oplog_index = %oplog_index,
+            replay_target = %store
                 .as_context_mut()
                 .exclusive_ref()?
                 .durable_ctx()
                 .state
                 .replay_state
+                .replay_target(),
+            "Replaying function"
         );
         let span = span!(
             Level::INFO,

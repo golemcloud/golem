@@ -776,9 +776,12 @@ impl ToolAttachmentReconstruction {
         Ok(())
     }
 
-    fn pending_under(&self, root: OplogIndex) -> bool {
-        self.accepted.keys().any(|start| {
-            if self.completed.contains(start) || self.custom_subtree_members.contains(start) {
+    fn pending_under(&self, root: OplogIndex, before: Option<OplogIndex>) -> bool {
+        self.accepted.iter().any(|(start, end)| {
+            if before.is_some_and(|marker| *end >= marker)
+                || self.completed.contains(start)
+                || self.custom_subtree_members.contains(start)
+            {
                 return false;
             }
             let mut current = Some(*start);
