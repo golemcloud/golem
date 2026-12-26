@@ -67,21 +67,47 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, simulates_crash: bool) -> InterruptDecision {
+/// Whether `status` is `Idle` with due pending invocations. The status says `Idle` until the
+/// invocation loop commits the `AgentInvocationStarted` of the invocation it took, and that
+/// invocation stays among the pending invocations until then: `start_pending_invocation` rechecks
+/// it and commits `Started` under the instance lock that a cancellation also takes. Both inputs
+/// come from one status snapshot, because `Started` moves the status to `Running` and removes the
+/// pending entry in the same fold. A pending manual update is not such an invocation: an interrupt
+/// of an idle agent whose only due entry is a manual update stays ignored.
+pub(in crate::worker) fn idle_with_due_invocations(status: &AgentStatusRecord) -> bool {
+    let now = Timestamp::now_utc();
+    status.status == AgentStatus::Idle
+        && status
+            .pending_invocations
+            .iter()
+            .any(|pending| !pending.is_manual_update() && pending.is_due(now))
+}
+
+/// `has_work` is whether an `Idle` agent has due pending invocations, including one the
+/// invocation loop has taken but not yet started.
+fn interrupt_decision(
+    status: &AgentStatus,
+    has_work: bool,
+    simulates_crash: bool,
+) -> InterruptDecision {
     match status {
+        AgentStatus::Idle if !has_work => InterruptDecision::Ignore,
         AgentStatus::Exited
-        | AgentStatus::Idle
         | AgentStatus::Failed
         | AgentStatus::Interrupted
         | AgentStatus::Sandboxed => InterruptDecision::Ignore,
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle
             if simulates_crash =>
         {
             InterruptDecision::Restart
         }
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying => {
-            InterruptDecision::Interrupt
-        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle => InterruptDecision::Interrupt,
     }
 }
 
@@ -303,8 +329,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
+        // A start that replays the history of an idle agent without due invocations is not
+        // such work and stays ignored.
         let decision = interrupt_decision(
             &metadata.last_known_status.status,
+            idle_with_due_invocations(&metadata.last_known_status),
             crash_requester.is_some(),
         );
         if decision == InterruptDecision::Ignore {
@@ -324,6 +353,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if decision == InterruptDecision::Interrupt {
             match metadata.last_known_status.status {
                 AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
+                AgentStatus::Idle => debug!("Interrupting idle worker with work in progress"),
                 AgentStatus::Retrying => {
                     debug!("Marking worker scheduled to be retried as interrupted")
                 }
@@ -987,6 +1017,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_manual_update_alone_is_not_work_for_an_idle_interrupt() {
+        use golem_common::model::PendingInvocationRef;
+        use golem_common::model::oplog::OplogIndex;
+
+        let now = Timestamp::now_utc();
+        let pending = |manual_update: bool, not_before: Option<Timestamp>| PendingInvocationRef {
+            timestamp: now,
+            not_before,
+            oplog_index: OplogIndex::INITIAL,
+            idempotency_key: (!manual_update).then(|| uuid::Uuid::new_v4().into()),
+            manual_update_target_revision: manual_update.then_some(ComponentRevision::INITIAL),
+            operation: None,
+            ancestors_here: Default::default(),
+            caller_waits: true,
+        };
+        let mut status = AgentStatusRecord {
+            status: AgentStatus::Idle,
+            pending_invocations: vec![pending(true, None)],
+            ..AgentStatusRecord::default()
+        };
+        assert!(!idle_with_due_invocations(&status));
+        let later = Timestamp::from(now.to_millis() + 3_600_000);
+        status.pending_invocations.push(pending(false, Some(later)));
+        assert!(!idle_with_due_invocations(&status));
+        status.pending_invocations.push(pending(false, None));
+        assert!(idle_with_due_invocations(&status));
+        status.status = AgentStatus::Running;
+        assert!(!idle_with_due_invocations(&status));
+    }
+
+    #[test]
     fn interrupt_policy_covers_every_status() {
         let expected = [
             InterruptDecision::Interrupt,
@@ -1012,8 +1073,22 @@ mod tests {
         for ((status, expected), expected_recovering) in
             STATUSES.iter().zip(expected).zip(expected_recovering)
         {
-            assert_eq!(interrupt_decision(status, false), expected);
-            assert_eq!(interrupt_decision(status, true), expected_recovering);
+            assert_eq!(interrupt_decision(status, false, false), expected);
+            assert_eq!(interrupt_decision(status, false, true), expected_recovering);
+        }
+
+        // Work in progress changes only the decision for an idle status.
+        for status in STATUSES {
+            let (expected, expected_recovering) = if status == AgentStatus::Idle {
+                (InterruptDecision::Interrupt, InterruptDecision::Restart)
+            } else {
+                (
+                    interrupt_decision(&status, false, false),
+                    interrupt_decision(&status, false, true),
+                )
+            };
+            assert_eq!(interrupt_decision(&status, true, false), expected);
+            assert_eq!(interrupt_decision(&status, true, true), expected_recovering);
         }
     }
 

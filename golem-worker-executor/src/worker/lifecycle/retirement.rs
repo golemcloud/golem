@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::idle_with_due_invocations;
 use crate::worker::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,10 +382,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         pending.establishment.wait().await;
         let status = self.get_last_known_status().await;
-        if !matches!(
-            status.status,
-            AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Suspended
-        ) {
+        // An agent stopped without a resident invocation loop can still be idle with due pending
+        // invocations; its `Interrupted` entry keeps them from running before a resume, and their
+        // waiters are told as for an interrupt of a running agent.
+        let idle_with_work = matches!(pending.kind, InterruptKind::Interrupt(_))
+            && idle_with_due_invocations(&status);
+        if !idle_with_work
+            && !matches!(
+                status.status,
+                AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Suspended
+            )
+        {
             return Ok(());
         }
         let entry = match pending.kind {
@@ -420,6 +428,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         &TrapType::Interrupt(pending.kind),
                     )
                     .await;
+                } else if idle_with_work {
+                    self.store_queued_invocation_failures(None, &TrapType::Interrupt(pending.kind))
+                        .await;
                 }
                 Ok(())
             }

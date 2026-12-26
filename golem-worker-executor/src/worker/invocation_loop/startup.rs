@@ -99,6 +99,8 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 }
             }
             InterruptKind::Interrupt(_) => {
+                let idle_with_work =
+                    idle_with_due_invocations(&*self.parent.get_last_known_status().await);
                 if self
                     .parent
                     .add_and_commit_oplog(OplogEntry::interrupted())
@@ -107,6 +109,13 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 {
                     self.stop_startup_retired().await;
                     return StartupStep::Stop;
+                }
+                // The waiters of the due pending invocations are told as when the retiring owner
+                // claims the stop of an idle agent (`commit_pending_terminal_stop`).
+                if idle_with_work {
+                    self.parent
+                        .store_queued_invocation_failures(None, &TrapType::Interrupt(kind))
+                        .await;
                 }
                 self.parent.complete_startup(
                     self.start_attempt,

@@ -92,6 +92,14 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 self.parent
                     .store_queued_invocation_failures(Some(&settling), &TrapType::Interrupt(kind))
                     .await;
+            } else if matches!(kind, InterruptKind::Interrupt(_))
+                && idle_with_due_invocations(&status)
+            {
+                // The same notification as when the retiring owner claims the stop of an idle
+                // agent with due pending invocations (`commit_pending_terminal_stop`).
+                self.parent
+                    .store_queued_invocation_failures(None, &TrapType::Interrupt(kind))
+                    .await;
             }
         }
         match decision {

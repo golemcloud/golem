@@ -10,6 +10,7 @@ use pretty_assertions::assert_eq;
 use test_r::test;
 use tokio::sync::broadcast::error::TryRecvError;
 
+mod pickup;
 mod retained_terminal;
 
 /// Spins until `worker` has an eviction class: its invocation released the idle permit.
