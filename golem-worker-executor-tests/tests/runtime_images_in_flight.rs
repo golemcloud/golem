@@ -17,8 +17,12 @@
 
 use crate::Tracing;
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::Path;
-use axum::routing::get;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{any, get};
+use futures::StreamExt;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::agent::{
     ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget, SnapshotKind,
@@ -163,6 +167,84 @@ impl BlobStorageDecorator for ImageStorage {
 /// How often the peer got each request.
 type Requests = Arc<Mutex<BTreeMap<String, u32>>>;
 
+/// The bytes that the peer sends at once in a slow body, and the pause before each of them.
+const BODY_CHUNK: usize = 1000;
+const BODY_PAUSE: Duration = Duration::from_millis(400);
+
+/// The bytes of a slow body. No two chunks of it are equal.
+fn slow_body_bytes(chunks: usize) -> Vec<u8> {
+    (0..chunks * BODY_CHUNK)
+        .map(|index| (index as u32).wrapping_mul(2_654_435_761).to_be_bytes()[0])
+        .collect()
+}
+
+/// Sends a slow body, and counts the request by the offset that a `Range` header asks for. The
+/// body starts there if the peer honors the header, else at its first byte.
+fn slow_body(
+    chunks: usize,
+    honors_range: bool,
+    headers: &HeaderMap,
+    requests: &Requests,
+) -> Response {
+    let offset = headers.get(header::RANGE).map(|range| {
+        range
+            .to_str()
+            .ok()
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.strip_suffix('-'))
+            .and_then(|offset| offset.parse::<usize>().ok())
+            .expect("an open range of bytes")
+    });
+    *requests
+        .lock()
+        .unwrap()
+        .entry(format!("slow-body@{}", offset.unwrap_or(0)))
+        .or_default() += 1;
+    let offset = offset.filter(|_| honors_range);
+    let body = Bytes::from(slow_body_bytes(chunks));
+    let length = body.len();
+    let rest = body.slice(offset.unwrap_or(0)..);
+    let parts = (0..rest.len())
+        .step_by(BODY_CHUNK)
+        .map(|start| rest.slice(start..rest.len().min(start + BODY_CHUNK)))
+        .collect::<Vec<_>>();
+    let parts = futures::stream::iter(parts).then(|part| async move {
+        tokio::time::sleep(BODY_PAUSE).await;
+        Ok::<_, std::convert::Infallible>(part)
+    });
+    let response = match offset {
+        None => Response::builder(),
+        Some(offset) => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {offset}-{}/{length}", length - 1),
+            ),
+    };
+    response.body(Body::from_stream(parts)).unwrap()
+}
+
+/// The result of `read_body_slowly` for a slow body.
+fn slow_body_result(chunks: usize) -> String {
+    let body = slow_body_bytes(chunks);
+    let checksum = body.iter().fold(0, |sum: u64, byte| {
+        sum.wrapping_mul(1_099_511_628_211)
+            .wrapping_add(u64::from(*byte) + 1)
+    });
+    format!("{} {} {checksum:x}", heap_checksum(1), body.len())
+}
+
+/// How long the peer waits before a slow answer.
+const ANSWER_PAUSE: Duration = Duration::from_secs(3);
+
+/// Answers a question late, and counts it by its idempotency key.
+async fn slow_answer(headers: HeaderMap, question: String, requests: Requests) -> String {
+    let key = headers["idempotency-key"].to_str().unwrap().to_string();
+    *requests.lock().unwrap().entry(key).or_default() += 1;
+    tokio::time::sleep(ANSWER_PAUSE).await;
+    format!("<{question}>")
+}
+
 /// What an executor of the fixture starts with.
 #[derive(Clone)]
 struct ExecutorSettings {
@@ -206,6 +288,14 @@ fn frequent_images(config: &mut GolemConfig) {
     config.oplog.default_snapshotting = SnapshotPolicy::Periodic {
         period: IMAGE_PERIOD,
     };
+}
+
+/// The period of [`images_each_second`].
+const SECOND: Duration = Duration::from_secs(1);
+
+/// A period next to which the time that one image takes is short.
+fn images_each_second(config: &mut GolemConfig) {
+    config.oplog.default_snapshotting = SnapshotPolicy::Periodic { period: SECOND };
 }
 
 /// As [`frequent_images`], but only between the invocations.
@@ -265,15 +355,50 @@ async fn start_limited_fixture(
 ) -> anyhow::Result<InFlightFixture> {
     let requests = Requests::default();
     let counted = requests.clone();
-    let peer = LocalHttpServer::serve(Router::new().route(
-        "/{tag}",
-        get(move |Path(tag): Path<String>| async move {
-            let mut counted = counted.lock().unwrap();
-            let count = counted.entry(tag.clone()).or_default();
-            *count += 1;
-            format!("[{tag}#{count}]")
-        }),
-    ))
+    let slow_bodies = requests.clone();
+    let whole_bodies = requests.clone();
+    let slow_answers = requests.clone();
+    let peer = LocalHttpServer::serve(
+        Router::new()
+            .route(
+                "/pause/{millis}",
+                get(|Path(millis): Path<u64>| async move {
+                    tokio::time::sleep(Duration::from_millis(millis)).await;
+                    "paused"
+                }),
+            )
+            .route(
+                "/slow-answer",
+                any(move |headers: HeaderMap, question: String| {
+                    slow_answer(headers, question, slow_answers)
+                }),
+            )
+            .route(
+                "/{tag}",
+                get(move |Path(tag): Path<String>| async move {
+                    let mut counted = counted.lock().unwrap();
+                    let count = counted.entry(tag.clone()).or_default();
+                    *count += 1;
+                    format!("[{tag}#{count}]")
+                }),
+            )
+            .route(
+                "/slow-body/{chunks}",
+                get(
+                    move |Path(chunks): Path<usize>, headers: HeaderMap| async move {
+                        slow_body(chunks, true, &headers, &slow_bodies)
+                    },
+                ),
+            )
+            .route(
+                "/slow-body-without-range/{chunks}",
+                get(
+                    move |Path(chunks): Path<usize>, headers: HeaderMap| async move {
+                        slow_body(chunks, false, &headers, &whole_bodies)
+                    },
+                ),
+            ),
+    )
     .await?;
     let context = TestContext::new(last_unique_id);
     let image_storage = Arc::new(ImageStorage::default());
@@ -349,17 +474,123 @@ impl InFlightFixture {
 
     /// Waits for an image with one invocation that waits for a timer, and gives its index.
     async fn image_in_timer(&self) -> anyhow::Result<OplogIndex> {
-        let holds_timer = |oplog: &[PublicOplogEntryWithIndex]| {
-            oplog.iter().find_map(|image| {
+        self.image_in_call_after(OplogIndex::NONE, "monotonic-clock")
+            .await
+    }
+
+    /// Waits for an image after `index` that holds a call of `function`, and gives its index.
+    async fn image_in_call_after(
+        &self,
+        index: OplogIndex,
+        function: &str,
+    ) -> anyhow::Result<OplogIndex> {
+        let holds_call = |oplog: &[PublicOplogEntryWithIndex]| {
+            oplog
+                .iter()
+                .filter(|image| image.oplog_index > index)
+                .find_map(|image| {
+                    let calls = &open_entries(image)?.calls;
+                    oplog
+                        .iter()
+                        .any(|entry| {
+                            calls.contains(&entry.oplog_index)
+                                && matches!(&entry.entry, PublicOplogEntry::Start(start)
+                                    if start.function_name.contains(function))
+                        })
+                        .then_some(image.oplog_index)
+                })
+        };
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                format!("an image that holds a call of {function}"),
+                |oplog| holds_call(oplog).is_some(),
+            )
+            .await?;
+        Ok(holds_call(&oplog).expect("the awaited image"))
+    }
+
+    /// Waits for an image with one invocation that waits for no host call, and gives its index.
+    async fn image_without_calls(&self) -> anyhow::Result<OplogIndex> {
+        let image = |oplog: &[PublicOplogEntryWithIndex]| {
+            oplog
+                .iter()
+                .find(|entry| {
+                    open_entries(entry)
+                        .is_some_and(|open| open.invocations.len() == 1 && open.calls.is_empty())
+                })
+                .map(|entry| entry.oplog_index)
+        };
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                "an image with an invocation and no call",
+                |oplog| image(oplog).is_some(),
+            )
+            .await?;
+        Ok(image(&oplog).expect("the awaited image"))
+    }
+
+    /// Waits until the agent suspended `suspensions` times and is suspended.
+    async fn suspended(&self, suspensions: usize) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                format!("suspension {suspensions}"),
+                |oplog| {
+                    oplog
+                        .iter()
+                        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
+                        .count()
+                        >= suspensions
+                },
+            )
+            .await?;
+        self.executor
+            .wait_for_status(&self.worker_id, AgentStatus::Suspended, IMAGE_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// Waits for an image that holds an open response body, and gives its index. The guest has at
+    /// least `chunks` chunks. It waits for the next one, or it waits for a timer and read less
+    /// than `reads_per_chunk` pieces of its last one.
+    async fn image_in_body_read(
+        &self,
+        chunks: usize,
+        reads_per_chunk: Option<usize>,
+    ) -> anyhow::Result<OplogIndex> {
+        let holds_body = |oplog: &[PublicOplogEntryWithIndex]| {
+            let starts = |entry: &PublicOplogEntryWithIndex, function: &str| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                    if start.function_name.ends_with(function))
+            };
+            oplog.iter().enumerate().find_map(|(position, image)| {
                 let calls = &open_entries(image)?.calls;
-                oplog
+                let is_open = oplog[..position].iter().any(|entry| {
+                    calls.contains(&entry.oplog_index) && starts(entry, "consume-body")
+                });
+                let (waiting, read) = oplog[..position]
                     .iter()
-                    .any(|entry| {
-                        calls.contains(&entry.oplog_index)
-                            && matches!(&entry.entry, PublicOplogEntry::Start(start)
-                                if start.function_name.contains("monotonic-clock"))
-                    })
-                    .then_some(image.oplog_index)
+                    .filter(|entry| starts(entry, "consume-body-chunk"))
+                    .partition::<Vec<_>, _>(|entry| calls.contains(&entry.oplog_index));
+                let is_wanted = match (reads_per_chunk, read.last()) {
+                    (None, _) => waiting.len() == 1,
+                    // A timer follows each read.
+                    (Some(reads), Some(last)) => {
+                        let timers = oplog[..position].iter().filter(|entry| {
+                            entry.oplog_index > last.oplog_index && starts(entry, "wait-for")
+                        });
+                        waiting.is_empty() && (1..reads).contains(&timers.count())
+                    }
+                    (Some(_), None) => false,
+                };
+                (is_open && read.len() >= chunks && is_wanted).then_some(image.oplog_index)
             })
         };
         let oplog = self
@@ -367,11 +598,11 @@ impl InFlightFixture {
             .wait_for_oplog(
                 &self.worker_id,
                 IMAGE_TIMEOUT,
-                "an image that holds a timer",
-                |oplog| holds_timer(oplog).is_some(),
+                "an image in the read of a response body",
+                |oplog| holds_body(oplog).is_some(),
             )
             .await?;
-        Ok(holds_timer(&oplog).expect("the awaited image"))
+        Ok(holds_body(&oplog).expect("the awaited image"))
     }
 
     async fn oplog(&self) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
@@ -450,8 +681,10 @@ impl InFlightFixture {
     }
 
     /// Damages every image of the settled agent and restarts the executor, so that the agent
-    /// replays its whole history. Checks that this replay accepts the entries that the starts from
-    /// images wrote, and gives the results `finished`. Returns the fixture with the replayed agent.
+    /// replays its whole history. The start can restore only an image from before the first one with
+    /// an invocation in flight: an agent without a heap has images in the oplog itself. Checks that
+    /// this replay accepts the entries that the starts from images wrote, and gives the results
+    /// `finished`. Returns the fixture with the replayed agent.
     async fn assert_full_replay_gives(self, finished: &[String]) -> anyhow::Result<Self> {
         let configure = self.settings.configure;
         self.assert_full_replay_with(configure, finished).await
@@ -464,6 +697,12 @@ impl InFlightFixture {
         finished: &[String],
     ) -> anyhow::Result<Self> {
         self.assert_settled().await?;
+        let first_in_flight = self
+            .oplog()
+            .await?
+            .iter()
+            .find(|entry| open_entries(entry).is_some_and(|open| !open.invocations.is_empty()))
+            .map(|entry| entry.oplog_index);
         self.image_storage.damaged.store(true, Ordering::SeqCst);
         self.settings.configure = configure;
         self.executor = self
@@ -474,8 +713,12 @@ impl InFlightFixture {
         assert_eq!(self.finished().await?, finished);
         let recoveries = recoveries(&mut events);
         assert!(
-            !recoveries.is_empty() && recoveries.iter().all(|(_, error)| error.is_some()),
-            "the start tried an image, and restored none of the damaged ones: {recoveries:?}"
+            (first_in_flight.is_none() || recoveries.iter().any(|(_, error)| error.is_some()))
+                && recoveries.iter().all(|(index, error)| {
+                    error.is_some() || first_in_flight.is_none_or(|first| *index < first)
+                }),
+            "the start tried the images, and restored none with an invocation in flight: \
+             {recoveries:?}"
         );
         Ok(self)
     }
@@ -794,31 +1037,10 @@ async fn a_wait_for_a_promise_continues_from_one_image_over_several_suspensions(
         )
         .await?;
     let waiting = fixture.spawn("wait_for_gate", data_value!(gate.clone(), 40u64));
-    let suspended = async |suspensions: usize| {
-        fixture
-            .executor
-            .wait_for_oplog(
-                &fixture.worker_id,
-                IMAGE_TIMEOUT,
-                format!("suspension {suspensions}"),
-                |oplog| {
-                    oplog
-                        .iter()
-                        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
-                        .count()
-                        >= suspensions
-                },
-            )
-            .await?;
-        fixture
-            .executor
-            .wait_for_status(&fixture.worker_id, AgentStatus::Suspended, IMAGE_TIMEOUT)
-            .await
-    };
-    suspended(1).await?;
+    fixture.suspended(1).await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.resume(&fixture.worker_id, false).await?;
-    suspended(2).await?;
+    fixture.suspended(2).await?;
     let images = images_in_flight(&fixture.oplog().await?);
     assert_eq!(
         images.len(),
@@ -1397,6 +1619,480 @@ async fn the_http_call_limit_holds_after_a_start_from_an_image(
     Ok(())
 }
 
+/// The invocation reads a response body in `pieces` bytes with a pause of `millis` when the image
+/// is taken. After the crash it reads the rest of the body from a new request, which starts after
+/// the bytes that the guest has, and gets every byte once.
+async fn assert_body_continues_from_an_image(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    path: &str,
+    piece: u32,
+    millis: u64,
+    await_transmission: bool,
+) -> anyhow::Result<()> {
+    const CHUNKS: usize = 12;
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn(
+        "read_body_slowly",
+        data_value!(
+            format!("{path}/{CHUNKS}"),
+            piece,
+            millis,
+            await_transmission
+        ),
+    );
+    let reads_per_chunk = (millis > 0).then(|| BODY_CHUNK.div_ceil(piece as usize));
+    let image = fixture.image_in_body_read(3, reads_per_chunk).await?;
+
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let result = read.await??.into_typed::<String>()?;
+    assert_eq!(result, slow_body_result(CHUNKS));
+    assert!(
+        first_recovery(&mut events).await? >= image,
+        "the start after the crash used an image taken while the body was open"
+    );
+    let requests = fixture.requests.lock().unwrap().clone();
+    let resumed = requests
+        .iter()
+        .filter(|(tag, _)| *tag != "slow-body@0")
+        .map(|(tag, count)| {
+            let offset = tag.trim_start_matches("slow-body@").parse::<usize>();
+            (offset.unwrap(), *count)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(requests.get("slow-body@0"), Some(&1));
+    assert!(
+        matches!(resumed[..], [(offset, 1)] if offset >= 3 * BODY_CHUNK),
+        "one request continues the body after the bytes that the guest has: {resumed:?}"
+    );
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// The guest waits for the next chunk of the body when the image is taken.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_body_read_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_body_continues_from_an_image(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "slow-body",
+        4096,
+        0,
+        false,
+    )
+    .await
+}
+
+/// The peer sends the whole body again, and the host skips the bytes that the guest has.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_body_read_continues_from_an_image_when_the_peer_ignores_the_range(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_body_continues_from_an_image(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "slow-body-without-range",
+        4096,
+        0,
+        false,
+    )
+    .await
+}
+
+/// The guest waits for a timer and has only a part of a chunk when the image is taken. It also
+/// waits for the transmission of the request.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_partly_read_body_chunk_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_body_continues_from_an_image(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "slow-body",
+        300,
+        300,
+        true,
+    )
+    .await
+}
+
+/// The guest waits with an unread transmission future whose result no entry has. A replay does not
+/// transmit the request again, and takes the result from how the guest ended the request body. An
+/// image that keeps the result of the network would give the guest another one, so there is none
+/// of this wait.
+async fn assert_unread_transmission_is_as_in_a_replay(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    https: bool,
+    failed_trailers: bool,
+    is_success: bool,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let run = fixture.spawn(
+        "await_transmission_after_timer",
+        data_value!(https, failed_trailers, 4000u64),
+    );
+    let sent = |oplog: &[PublicOplogEntryWithIndex]| {
+        let send = oplog.iter().find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.function_name.contains("client::send"))
+        })?;
+        oplog
+            .iter()
+            .find(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::End(end)
+                    if end.start_index == send.oplog_index)
+            })
+            .map(|entry| entry.oplog_index)
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the end of the send",
+            |oplog| sent(oplog).is_some(),
+        )
+        .await?;
+    let sent = sent(&oplog).expect("the awaited end of the send");
+    // Several images are due in this time.
+    tokio::time::sleep(IMAGE_PERIOD * 6).await;
+    let oplog = fixture.oplog().await?;
+    let images_of_the_wait = oplog
+        .iter()
+        .filter(|entry| entry.oplog_index > sent && open_entries(entry).is_some())
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    assert_eq!(images_of_the_wait, []);
+    assert!(!run.is_finished(), "the crash interrupts the wait");
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(result, format!("{} {is_success}", heap_checksum(1)));
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_unread_transmission_error_does_not_come_back_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_unread_transmission_is_as_in_a_replay(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        true,
+        false,
+        true,
+    )
+    .await
+}
+
+/// The peer got the request, but the guest ended its body with an error that is not sent.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_unread_transmission_success_does_not_hide_an_error_of_the_body(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_unread_transmission_is_as_in_a_replay(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        false,
+        true,
+        false,
+    )
+    .await
+}
+
+/// The host does not send the contents of a `GET`. It takes one write of them, and the guest's
+/// second one waits until the request is over.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn contents_that_are_not_sent_hold_the_guest_back(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let result = fixture
+        .spawn(
+            "write_unsent_contents",
+            data_value!("slow-answer".to_string(), 1000u64),
+        )
+        .await??
+        .into_typed::<String>()?;
+    assert_eq!(result, format!("{} 1 <>", heap_checksum(1)));
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// The invocation waits for the response of a send when the image is taken. After the crash the
+/// recorded request goes out again, with its body and its idempotency key.
+async fn assert_waiting_send_continues_from_an_image(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    question: Option<&str>,
+    has_length: bool,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let ask = fixture.spawn(
+        "ask",
+        data_value!(
+            "slow-answer".to_string(),
+            question.map(str::to_string),
+            has_length
+        ),
+    );
+    let image = fixture
+        .image_in_call_after(OplogIndex::NONE, "client::send")
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let result = ask.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} <{}>", heap_checksum(1), question.unwrap_or_default())
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    let fixture = fixture.assert_full_replay_gives(&[result]).await?;
+    assert_eq!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .values()
+            .collect::<Vec<_>>(),
+        [&2],
+        "the peer got the request again with the same key, and no third time"
+    );
+    Ok(())
+}
+
+/// An invocation that sends requests without a pause does not keep the image of a longer wait
+/// from being taken: images come at about their period.
+#[test]
+#[timeout("240s")]
+#[tracing::instrument]
+async fn requests_without_a_pause_do_not_hold_up_images(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        images_each_second,
+    )
+    .await?;
+    const WALK: Duration = Duration::from_secs(14);
+    let walk = fixture.spawn(
+        "walk",
+        data_value!("slow", 1u64, WALK.as_millis() as u64, 1u32),
+    );
+    let requests = fixture
+        .spawn(
+            "requests_until_a_walk_finished",
+            data_value!("pause/30".to_string()),
+        )
+        .await??
+        .into_typed::<u32>()?;
+    walk.await??;
+    let oplog = fixture.oplog().await?;
+    let images = oplog
+        .iter()
+        .filter(|entry| open_entries(entry).is_some_and(|open| open.invocations.len() == 2))
+        .count();
+    println!("{images} images with both invocations in {WALK:?}, with {requests} requests");
+    assert!(
+        images as u64 >= WALK.as_secs() / SECOND.as_secs() / 2,
+        "{images} images in {WALK:?}, with {requests} requests"
+    );
+    Ok(())
+}
+
+/// The guest dropped the future of the transmission.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_request_without_a_response_is_sent_again_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_waiting_send_continues_from_an_image(deps, last_unique_id, host_api_tests, None, false)
+        .await
+}
+
+/// The HTTP client stops reading a request body after the length in its header.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_request_body_with_a_length_is_sent_again_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_waiting_send_continues_from_an_image(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Some("a question"),
+        true,
+    )
+    .await
+}
+
+/// The guest awaits the transmission beside the response.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_request_body_is_sent_again_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_waiting_send_continues_from_an_image(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Some("a question"),
+        false,
+    )
+    .await
+}
+
+/// One image holds an unread response and an unread transmission future, and a later one holds an
+/// unread trailers future. The agent crashes after each of them.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn unread_http_futures_continue_from_images_after_crashes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn("read_in_stages", data_value!("stages".to_string(), 3000u64));
+    let response = fixture.image_in_timer().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert!(first_recovery(&mut events).await? >= response);
+
+    let consumes_body = |entry: &&PublicOplogEntryWithIndex| {
+        matches!(&entry.entry, PublicOplogEntry::Start(start)
+            if start.function_name.ends_with("consume-body"))
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the consume-body call",
+            |oplog| oplog.iter().any(|entry| consumes_body(&entry)),
+        )
+        .await?;
+    let consumed = oplog.iter().find(consumes_body).unwrap().oplog_index;
+    let trailers = fixture
+        .image_in_call_after(consumed, "monotonic-clock")
+        .await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert!(first_recovery(&mut events).await? >= trailers);
+
+    let result = read.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} [stages#2]", heap_checksum(1)),
+        "the restored response is requested again when the guest reads it"
+    );
+    let fixture = fixture.assert_full_replay_gives(&[result]).await?;
+    assert_eq!(
+        *fixture.requests.lock().unwrap(),
+        BTreeMap::from([("stages".to_string(), 2)]),
+        "the body from before the second image is not requested again"
+    );
+    Ok(())
+}
+
 /// Spawns `method` and gives the ID of its invocation too.
 async fn spawn_cancellable(
     fixture: &InFlightFixture,
@@ -1491,6 +2187,87 @@ async fn a_cancel_request_from_before_the_image_stays_delivered(
     assert_eq!(cancel_deliveries(&fixture).await, delivered);
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
+}
+
+/// The guest waits for the cancel request when the image is taken, and gets it after the crash.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_wait_for_a_cancel_request_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let (waiting, invocation) =
+        spawn_cancellable(&fixture, "wait_for_cancel_around_timer", 300).await?;
+    let image = fixture.image_without_calls().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_cancel_ends_the_wait(fixture, waiting, invocation).await
+}
+
+/// Cancels the invocation `waiting` of `wait_for_cancel_around_timer`, which then finishes after
+/// one delivery.
+async fn assert_cancel_ends_the_wait(
+    fixture: InFlightFixture,
+    waiting: JoinHandle<anyhow::Result<AgentResult>>,
+    invocation: InvocationId,
+) -> anyhow::Result<()> {
+    assert_eq!(cancel_deliveries(&fixture).await, []);
+    assert!(
+        fixture
+            .executor
+            .cancel_invocation(&fixture.worker_id, &invocation)
+            .await?
+    );
+    let result = waiting.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} cancelled around the timer", heap_checksum(1))
+    );
+    assert_eq!(cancel_deliveries(&fixture).await.len(), 1);
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// The agent suspends while the guest waits for the cancel request, also after a start from the
+/// image of its suspension.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_wait_for_a_cancel_request_suspends_again_after_a_start_from_its_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        images_at_suspension,
+    )
+    .await?;
+    let (waiting, invocation) =
+        spawn_cancellable(&fixture, "wait_for_cancel_around_timer", 300).await?;
+    fixture.suspended(1).await?;
+    let image = fixture.image_without_calls().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.resume(&fixture.worker_id, false).await?;
+    fixture.suspended(2).await?;
+    assert_eq!(first_recovery(&mut events).await?, image);
+    assert_cancel_ends_the_wait(fixture, waiting, invocation).await
 }
 
 /// The cancel request comes after the image and before the crash. The restored invocation gets it

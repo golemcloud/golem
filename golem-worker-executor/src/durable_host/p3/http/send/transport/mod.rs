@@ -56,21 +56,36 @@ impl<Ctx: WorkerCtx> PhysicalSendRequest<Ctx> {
             }
         };
 
-        let sent = match &self.pool {
-            Some(pool) => pool
-                .send_request(request, self.options)
-                .await
-                .map(|(response, io, connection)| (response, io, Some(connection))),
-            None => match wasmtime_wasi_http::default_send_request(request, self.options).await {
-                Ok((response, io)) => Ok((
-                    response.map(http_body_util::BodyExt::boxed_unsync),
-                    Box::new(io)
-                        as Box<dyn Future<Output = Result<(), wasmtime_wasi_http::Error>> + Send>,
-                    None,
-                )),
-                Err(error) => Err(error),
-            },
+        let send = async {
+            match &self.pool {
+                Some(pool) => pool
+                    .send_request(request, self.options)
+                    .await
+                    .map(|(response, io, connection)| (response, io, Some(connection))),
+                None => {
+                    let (response, io) =
+                        wasmtime_wasi_http::default_send_request(request, self.options).await?;
+                    Ok((
+                        response.map(http_body_util::BodyExt::boxed_unsync),
+                        Box::new(io)
+                            as Box<
+                                dyn Future<Output = Result<(), wasmtime_wasi_http::Error>> + Send,
+                            >,
+                        None,
+                    ))
+                }
+            }
         };
+        tokio::pin!(send);
+        // A failed attempt leaves its unread body as it was for the next one.
+        let sent = std::future::poll_fn(|cx| {
+            let sent = send.as_mut().poll(cx);
+            if !matches!(sent, std::task::Poll::Ready(Err(_))) {
+                self.body.poll_unread_end(cx);
+            }
+            sent
+        })
+        .await;
         let (response, io, connection) =
             sent.map_err(|error| redact(self.hooks.clone().transport_error_to_p3(&error)))?;
         let mut body_hooks = self.hooks.clone();

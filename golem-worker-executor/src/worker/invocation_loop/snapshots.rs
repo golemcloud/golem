@@ -628,6 +628,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         links_per_full,
                         in_flight.host_futures(),
                         |group| in_flight.start(attribution.key_of_group(group)),
+                        in_flight.unread_bytes(),
                         gc_heap_capacity,
                         |bytes| {
                             let admission = admission.clone();

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::CallTrees;
+use super::{CallTrees, FeedingCall};
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
@@ -74,11 +74,19 @@ fn find(
     entries: impl IntoIterator<Item = (u64, OplogEntry)>,
     ids: &[DurableInvocationId],
 ) -> Result<CallTrees, String> {
+    find_feeding(entries, ids, &[])
+}
+
+fn find_feeding(
+    entries: impl IntoIterator<Item = (u64, OplogEntry)>,
+    ids: &[DurableInvocationId],
+    feeding: &[FeedingCall],
+) -> Result<CallTrees, String> {
     let entries = entries
         .into_iter()
         .map(|(at, entry)| (index(at), entry))
         .collect::<BTreeMap<_, _>>();
-    CallTrees::find(&entries, ids).map_err(|postponed| postponed.reason)
+    CallTrees::find(&entries, ids, feeding).map_err(|postponed| postponed.reason)
 }
 
 fn custom() -> HostFunctionName {
@@ -132,6 +140,92 @@ fn an_open_call_that_no_guest_task_waits_for_is_refused() {
 fn a_call_that_cannot_run_again_is_refused_although_its_result_is_recorded() {
     let error = find([(3, call(custom(), 0)), (4, end(3))], &[id(0)]).unwrap_err();
     assert!(error.contains("is in flight"), "{error}");
+}
+
+fn body() -> OplogEntry {
+    call(HostFunctionName::P3HttpClientConsumeBody, 0)
+}
+
+fn chunk(parent: u64) -> OplogEntry {
+    start(
+        HostFunctionName::P3HttpClientConsumeBodyChunk,
+        Some(id(0)),
+        Some(parent),
+        None,
+    )
+}
+
+#[test]
+fn a_body_keeps_only_its_start_and_the_chunk_that_the_guest_has_not_received() {
+    let trees = find_feeding(
+        [
+            (3, body()),
+            (4, chunk(3)),
+            (5, end(4)),
+            (6, timer(1)),
+            (7, chunk(3)),
+            (8, end(7)),
+        ],
+        &[id(1)],
+        &[FeedingCall {
+            start: index(3),
+            undelivered: Some(index(7)),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        trees,
+        CallTrees {
+            // The body is no call that a guest task waits for.
+            roots: vec![index(6)],
+            entries: [3, 6, 7, 8].map(index).to_vec(),
+        }
+    );
+}
+
+#[test]
+fn a_finished_body_whose_trailers_are_unread_keeps_its_result() {
+    let trees = find_feeding(
+        [(3, body()), (4, chunk(3)), (5, end(4)), (6, end(3))],
+        &[],
+        &[FeedingCall {
+            start: index(3),
+            undelivered: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(trees.entries, [3, 6].map(index).to_vec());
+}
+
+#[test]
+fn a_body_with_an_open_chunk_that_its_task_does_not_name_is_refused() {
+    let error = find_feeding(
+        [(3, body()), (4, chunk(3))],
+        &[],
+        &[FeedingCall {
+            start: index(3),
+            undelivered: None,
+        }],
+    )
+    .unwrap_err();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+}
+
+#[test]
+fn a_body_that_started_before_the_replayed_entries_is_refused() {
+    let error = find_feeding(
+        [(6, timer(1))],
+        &[id(1)],
+        &[FeedingCall {
+            start: index(3),
+            undelivered: None,
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("at 3 that feeds the guest is not in the replayed entries"),
+        "{error}"
+    );
 }
 
 #[test]

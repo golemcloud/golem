@@ -347,8 +347,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     suspended::restore(
         &mut context,
         instance,
-        &last.store().guest_tasks,
-        &last.store().invocations,
+        last.store(),
         recorded_calls,
         &host_reps,
     )
@@ -415,17 +414,12 @@ async fn read_open_calls<Ctx: WorkerCtx>(
         ))));
     }
     let store_image = image.store();
-    suspended::recorded_calls(
-        &oplog,
-        &store_image.guest_tasks,
-        &store_image.invocations,
-        &entries,
-    )
-    .await
-    .map_err(|error| match error {
-        ReadCallsError::Miss(miss) => RestoreFailure::Miss(miss),
-        ReadCallsError::Unavailable(reason) => RestoreFailure::Unavailable(reason),
-    })
+    suspended::recorded_calls(&oplog, store_image, &entries)
+        .await
+        .map_err(|error| match error {
+            ReadCallsError::Miss(miss) => RestoreFailure::Miss(miss),
+            ReadCallsError::Unavailable(reason) => RestoreFailure::Unavailable(reason),
+        })
 }
 
 fn read_failure(error: &UnreadableOplog, reason: String) -> RestoreFailure {
@@ -612,6 +606,10 @@ async fn read_chain<Ctx: WorkerCtx>(
             .map_err(|error| RestoreFailure::Miss(ImageMiss::Decode(error.to_string())))?
             as u64;
     }
+    // The restored streams copy their unread data from the last image.
+    held += chain
+        .last()
+        .map_or(0, |(_, image)| image.store().unread_bytes()) as u64;
     let missing = held.saturating_sub(grant.bytes());
     if missing > 0 {
         let more = admission.try_acquire(missing).await.ok_or_else(|| {

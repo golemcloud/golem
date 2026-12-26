@@ -1051,6 +1051,24 @@ async fn an_agent_holding_a_stream_at_idle_uses_it_after_a_start_from_its_image(
     #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    assert_held_ends_survive(
+        deps,
+        last_unique_id,
+        snapshot_decline,
+        "hold_stream",
+        "use_stream",
+    )
+    .await
+}
+
+/// `hold` keeps both ends until `use_held`, which gives the count when they are still connected.
+async fn assert_held_ends_survive(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    snapshot_decline: &PrecompiledComponent,
+    hold: &str,
+    use_held: &str,
+) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
         deps,
@@ -1070,7 +1088,7 @@ async fn an_agent_holding_a_stream_at_idle_uses_it_after_a_start_from_its_image(
     // The initialization is the first of the two invocations before the image.
     assert_eq!(
         executor
-            .invoke_and_await_typed::<u32>(&component, &agent_id, "hold_stream", data_value!())
+            .invoke_and_await_typed::<u32>(&component, &agent_id, hold, data_value!())
             .await?,
         0
     );
@@ -1078,7 +1096,7 @@ async fn an_agent_holding_a_stream_at_idle_uses_it_after_a_start_from_its_image(
         .wait_for_oplog(
             &worker_id,
             SNAPSHOT_TIMEOUT,
-            "the runtime image of the agent that holds the stream",
+            "the runtime image of the agent that holds both ends",
             |oplog| !image_records(oplog).is_empty(),
         )
         .await?;
@@ -1090,12 +1108,10 @@ async fn an_agent_holding_a_stream_at_idle_uses_it_after_a_start_from_its_image(
         1
     );
 
-    let executor = executor.restart(Teardown::Drop).await?;
-    let mut events = executor.capture_output(&worker_id).await?;
-    executor.resume(&worker_id, false).await?;
+    let (executor, mut events) = restart_and_resume(executor, &worker_id).await?;
     assert_eq!(
         executor
-            .invoke_and_await_typed::<u32>(&component, &agent_id, "use_stream", data_value!())
+            .invoke_and_await_typed::<u32>(&component, &agent_id, use_held, data_value!())
             .await?,
         1
     );
@@ -1103,105 +1119,24 @@ async fn an_agent_holding_a_stream_at_idle_uses_it_after_a_start_from_its_image(
     assert_settled(&executor, &worker_id).await
 }
 
-/// An agent that holds both ends of a Component Model future at idle cannot be imaged: the
-/// capture declines, so no record is written while it holds the future, and the next interval
-/// after it drops the future captures again. A restart restores that image.
+/// As for a stream, with a Component Model future.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn an_agent_holding_a_future_at_idle_declines_the_capture_until_it_drops_it(
+async fn an_agent_holding_a_future_at_idle_uses_it_after_a_start_from_its_image(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(
+    assert_held_ends_survive(
         deps,
-        &context,
-        TestExecutorOverrides::configured(|config| {
-            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
-            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
-        }),
+        last_unique_id,
+        snapshot_decline,
+        "hold_future",
+        "use_future",
     )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, snapshot_decline)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotDecline");
-    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
-    let call = async |method: &str| -> anyhow::Result<u32> {
-        executor
-            .invoke_and_await_typed::<u32>(&component, &agent_id, method, data_value!())
-            .await
-    };
-
-    assert_eq!(call("increment").await?, 1);
-    assert_eq!(call("increment").await?, 2);
-    executor
-        .wait_for_oplog(
-            &worker_id,
-            SNAPSHOT_TIMEOUT,
-            "the full runtime image after the second invocation",
-            |oplog| image_records(oplog).len() == 1,
-        )
-        .await?;
-    // The fourth and the fifth invocation end while the agent holds the future, so both
-    // intervals decline.
-    assert_eq!(call("hold_future").await?, 2);
-    assert_eq!(call("increment").await?, 3);
-    assert_eq!(call("increment").await?, 4);
-    assert_eq!(call("release_future").await?, 4);
-    let oplog = executor
-        .wait_for_oplog(
-            &worker_id,
-            SNAPSHOT_TIMEOUT,
-            "the runtime image after the agent drops the future",
-            |oplog| image_records(oplog).len() == 2,
-        )
-        .await?;
-    let started = |method: &str| {
-        oplog
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
-                    PublicAgentInvocation::AgentMethodInvocation(invocation)
-                        if invocation.method_name == method =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("the oplog has the {method} invocation"))
-    };
-    let images = image_records(&oplog);
-    assert!(
-        images[0].0 < started("hold_future"),
-        "the first image is from before the hold"
-    );
-    assert!(
-        images[1].0 > started("release_future"),
-        "no image is written while the agent holds the future: {images:?}"
-    );
-
-    let executor = executor.restart(Teardown::Drop).await?;
-    let mut events = executor.capture_output(&worker_id).await?;
-    executor.resume(&worker_id, false).await?;
-    assert_eq!(
-        executor
-            .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
-            .await?,
-        4
-    );
-    assert_eq!(
-        kept_recovery(&mut events).await,
-        images[1].0,
-        "the start restores the image after the release"
-    );
-    assert_settled(&executor, &worker_id).await
+    .await
 }
 
 /// An agent type without a declared kind takes the kind of the server default. When an operator

@@ -78,6 +78,8 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
             host_resources: vec![],
             guest_tasks: Default::default(),
             invocations: vec![],
+            bodies: vec![],
+            transmissions: vec![],
         }],
         host_state: HostState::default(),
     }
@@ -244,7 +246,7 @@ fn populated() -> RuntimeImage {
             }],
             streams: vec![GuestStream {
                 instance: 1,
-                ty: 2,
+                ty: TransmitType::Stream(2),
                 write: StreamEnd {
                     handle: 7,
                     set: None,
@@ -260,6 +262,61 @@ fn populated() -> RuntimeImage {
                     count: 64,
                 }),
             }],
+            host_ends: vec![
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Stream(3),
+                    end: StreamEnd {
+                        handle: 10,
+                        set: Some(4),
+                    },
+                    state: HostEndState::Readable {
+                        pending: Some(StreamRead {
+                            task: 0,
+                            options: 2,
+                            address: 4096,
+                            count: 128,
+                        }),
+                    },
+                    host: Some(HostPart::BodyStream(0)),
+                },
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Future(1),
+                    end: StreamEnd {
+                        handle: 11,
+                        set: None,
+                    },
+                    state: HostEndState::Writable {
+                        pending: Some(StreamWrite {
+                            options: 5,
+                            address: 512,
+                            count: 1,
+                        }),
+                    },
+                    host: Some(HostPart::BodyResult),
+                },
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Future(2),
+                    end: StreamEnd {
+                        handle: 12,
+                        set: None,
+                    },
+                    state: HostEndState::ReadableDone,
+                    host: None,
+                },
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Future(1),
+                    end: StreamEnd {
+                        handle: 13,
+                        set: Some(4),
+                    },
+                    state: HostEndState::Readable { pending: None },
+                    host: Some(HostPart::Transmission(0)),
+                },
+            ],
         },
         invocations: vec![InvocationImage {
             start: OplogIndex::from_u64(20),
@@ -271,6 +328,24 @@ fn populated() -> RuntimeImage {
             spans: vec![],
             current_span_id: SpanId::from_string("00f067aa0ba902b7").unwrap(),
             cancel_delivered: true,
+        }],
+        bodies: vec![ResponseBodyImage {
+            invocation: OplogIndex::from_u64(20),
+            start: OplogIndex::from_u64(23),
+            id: DurableInvocationId::new(OplogIndex::from_u64(20), 4),
+            delivered: vec![BodySegmentImage {
+                bytes: 700,
+                digest: Hash::new(blake3::hash(b"delivered")),
+            }],
+            buffered: vec![7, 8, 9],
+            send: None,
+        }],
+        transmissions: vec![TransmissionImage {
+            send: OplogIndex::from_u64(24),
+            id: Some(DurableInvocationId::new(OplogIndex::from_u64(20), 5)),
+            start: Some(OplogIndex::from_u64(26)),
+            demanded: true,
+            transmitted: true,
         }],
     };
     RuntimeImage {
@@ -763,4 +838,15 @@ fn a_retry_policy_node_fits_the_bound_of_the_host_state() {
         // An allocation of a node adds at most 16 bytes of allocator overhead.
         assert!(node + 16 <= POLICY_NODE_BYTES, "a node of {node} bytes");
     }
+}
+
+#[test]
+fn the_held_bytes_count_the_unread_stream_data_once() {
+    const MORE: usize = 1 << 20;
+    let mut image = populated();
+    let before = image.held_bytes().unwrap();
+    image.store_mut().bodies[0].buffered = pattern(MORE, 1);
+    let more = image.held_bytes().unwrap() - before;
+    // The length of the data takes a few bytes too.
+    assert!((MORE - 16..MORE + 16).contains(&more), "{more}");
 }

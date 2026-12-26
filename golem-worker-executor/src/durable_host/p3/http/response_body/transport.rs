@@ -68,36 +68,92 @@ pub(in crate::durable_host::p3::http) enum SkipBodyPrefixError {
     Read(ErrorCode),
 }
 
-/// Reads and discards the first `prefix` bytes of a fresh body, verifying that
-/// they are exactly the bytes already delivered to the guest (whose digest the
-/// consume-body task accumulates in `delivered`), and returns the remainder of
-/// a data frame that straddled the prefix boundary, if any.
-pub(in crate::durable_host::p3::http) async fn skip_body_prefix(
-    body: &mut UnsyncBoxBody<Bytes, ErrorCode>,
-    prefix: u64,
-    delivered: &blake3::Hasher,
-) -> Result<Option<Bytes>, SkipBodyPrefixError> {
-    let mut remaining = prefix;
-    let mut fresh = blake3::Hasher::new();
-    let mut leftover = None;
-    while remaining > 0 {
-        match read_http_body_frame(body).await {
-            HttpBodyFrame::Data(mut data) => {
-                if (data.len() as u64) > remaining {
-                    leftover = Some(data.split_off(remaining as usize));
-                }
-                remaining -= data.len() as u64;
-                fresh.update(&data);
-            }
-            HttpBodyFrame::End(_) => return Err(SkipBodyPrefixError::BodyTooShort),
-            HttpBodyFrame::Error(code) => return Err(SkipBodyPrefixError::Read(code)),
-            HttpBodyFrame::Cancelled => {
-                unreachable!("read_http_body_frame never produces Cancelled")
-            }
+/// A run of body bytes that the guest received, by length and digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::durable_host::p3::http) struct BodySegment {
+    pub(in crate::durable_host::p3::http) bytes: u64,
+    pub(in crate::durable_host::p3::http) digest: blake3::Hash,
+}
+
+/// The body bytes that the guest received so far: the resume offset for `Range` requests, and
+/// the digests that a re-sent full response must reproduce before its remainder may continue the
+/// stream.
+///
+/// The state of an unfinished digest cannot be stored, so a body that continues from a runtime
+/// image keeps the finished segments of the image and starts a new one.
+#[derive(Clone, Default)]
+pub(in crate::durable_host::p3::http) struct DeliveredBody {
+    restored: Vec<BodySegment>,
+    current: blake3::Hasher,
+    current_bytes: u64,
+}
+
+impl DeliveredBody {
+    pub(in crate::durable_host::p3::http) fn restored(segments: Vec<BodySegment>) -> Self {
+        Self {
+            restored: segments,
+            ..Default::default()
         }
     }
-    if fresh.finalize() != delivered.finalize() {
-        return Err(SkipBodyPrefixError::Mismatch);
+
+    pub(in crate::durable_host::p3::http) fn add(&mut self, bytes: &[u8]) {
+        self.current.update(bytes);
+        self.current_bytes += bytes.len() as u64;
+    }
+
+    pub(in crate::durable_host::p3::http) fn bytes(&self) -> u64 {
+        self.restored
+            .iter()
+            .map(|segment| segment.bytes)
+            .sum::<u64>()
+            + self.current_bytes
+    }
+
+    /// All received bytes in their order, as finished segments.
+    pub(in crate::durable_host::p3::http) fn segments(&self) -> Vec<BodySegment> {
+        let mut segments = self.restored.clone();
+        if self.current_bytes > 0 {
+            segments.push(BodySegment {
+                bytes: self.current_bytes,
+                digest: self.current.finalize(),
+            });
+        }
+        segments
+    }
+}
+
+/// Reads and discards the first bytes of a fresh body, verifying that they are exactly the bytes
+/// already delivered to the guest, and returns the remainder of a data frame that straddled the
+/// end of that prefix, if any.
+pub(in crate::durable_host::p3::http) async fn skip_body_prefix(
+    body: &mut UnsyncBoxBody<Bytes, ErrorCode>,
+    delivered: &DeliveredBody,
+) -> Result<Option<Bytes>, SkipBodyPrefixError> {
+    let mut leftover: Option<Bytes> = None;
+    for segment in delivered.segments() {
+        let mut remaining = segment.bytes;
+        let mut fresh = blake3::Hasher::new();
+        while remaining > 0 {
+            let mut data = match leftover.take() {
+                Some(data) => data,
+                None => match read_http_body_frame(body).await {
+                    HttpBodyFrame::Data(data) => data,
+                    HttpBodyFrame::End(_) => return Err(SkipBodyPrefixError::BodyTooShort),
+                    HttpBodyFrame::Error(code) => return Err(SkipBodyPrefixError::Read(code)),
+                    HttpBodyFrame::Cancelled => {
+                        unreachable!("read_http_body_frame never produces Cancelled")
+                    }
+                },
+            };
+            if (data.len() as u64) > remaining {
+                leftover = Some(data.split_off(remaining as usize));
+            }
+            remaining -= data.len() as u64;
+            fresh.update(&data);
+        }
+        if fresh.finalize() != segment.digest {
+            return Err(SkipBodyPrefixError::Mismatch);
+        }
     }
     Ok(leftover)
 }
@@ -137,15 +193,14 @@ pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
 >(
     accessor: &impl HttpSendAccess<Ctx, U>,
     resend: &P3HttpSendRebuild,
-    delivered_bytes: u64,
-    delivered: &blake3::Hasher,
+    delivered: &DeliveredBody,
 ) -> ResumeOutcome {
     let guest_range =
         has_guest_range_header(resend.request.headers.iter().map(|(name, _)| name.as_str()));
     let range_headers = if guest_range {
         Vec::new()
     } else {
-        resume_range_headers(delivered_bytes)
+        resume_range_headers(delivered.bytes())
     };
     match resend_recorded_request::<Ctx, U>(accessor, resend, &range_headers).await {
         ResendOutcome::RecoveryRequired(error) => ResumeOutcome::RecoveryRequired(error),
@@ -160,7 +215,7 @@ pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
                 ));
             }
             let mut body = response.into_body();
-            let skipped = skip_body_prefix(&mut body, delivered_bytes, delivered).await;
+            let skipped = skip_body_prefix(&mut body, delivered).await;
             if let Some(error) = io_guard.1.error() {
                 return ResumeOutcome::RecoveryRequired(error);
             }
@@ -193,7 +248,7 @@ pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
             match classify_resume_response(
                 status,
                 content_range_start,
-                delivered_bytes,
+                delivered.bytes(),
                 Some(resend.recorded_status),
             ) {
                 ResumeResponseAction::Resume => ResumeOutcome::Resumed {
@@ -207,7 +262,7 @@ pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
                 ),
                 ResumeResponseAction::SkipPrefix => {
                     let mut body = response.into_body();
-                    let skipped = skip_body_prefix(&mut body, delivered_bytes, delivered).await;
+                    let skipped = skip_body_prefix(&mut body, delivered).await;
                     if let Some(error) = io_guard.1.error() {
                         return ResumeOutcome::RecoveryRequired(error);
                     }
@@ -240,3 +295,6 @@ pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -3964,7 +3964,7 @@ own memory, so each part is reserved with memory admission (`ActiveAgents::try_a
 it is allocated. Instance creation plans the kept bases with one pagemap read
 (`AgentImages::plan_initial`) and reserves what the plan copies. A capture reserves a bound of the
 state copy (the store's GC heap capacity, the table entries and a fixed allowance,
-`state::copy_bound`) before it copies the state, then a bound of the encoded pages and of the pages
+`state::copy_bound`) and the unread stream data of the image before it copies the state, then a bound of the encoded pages and of the pages
 a full image adds to the bases before it encodes, and shrinks to what the image holds
 (`RuntimeImage::held_bytes`); the encoder writes into a buffer of `compress_bound` plus
 `ENCODE_SLACK`, so it never grows. It reserves a bound of the host resource records before the
@@ -4003,12 +4003,14 @@ oplog has work after the record that the next start would select, so an agent th
 writes one image over many suspensions. The loop runs the Store until the guest blocks, then
 captures the guest tasks through the fork's `capture_suspended` together with the state above. An
 image in flight also covers a snapshot that the queue already holds, so the loop removes that one.
-The capture carries a stream whose two ends the guest holds, also at idle; it declines a future, a
-guest subtask and a stream whose other end is in the host.
+The capture carries a stream or future whose two ends the guest holds, also at idle, and one whose
+other end is in the host when the executor can make that end again (see below). It declines a guest
+subtask.
 
 Every durable call in flight must be one that a start can issue again from its recorded `Start`:
-timers, promise `get`, `invoke-and-await` and the `await` of an invocation handle (`is_reissued`).
-Any other open call, such as HTTP or a running tool, postpones the image until its retry time
+timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, and an HTTP
+`client.send` (`is_reissued`). Any other open call, such as a running tool, postpones the image
+until its retry time
 passed and the oplog has a new entry; `golem_runtime_image_postponed_total` counts these by
 function. An agent that is ready to suspend does not wait for the retry time: the loop makes one
 attempt when the oplog has a new entry, and then the agent may suspend with or without an image
@@ -4022,6 +4024,26 @@ replay would: it takes a terminal that lies after the record, or runs again live
 a call therefore can lie after a `Snapshot` that lies after its `Start`. HTTP and RPC call counts
 of an invocation start at zero after a restore, as in a full replay. A new kind of reissued call
 must keep its identity in its `Start`, and must not depend on host state outside the image.
+
+The executor gives an identifier to each host end of a stream or future that the guest gets and an
+image can hold (`HostEnds` in `p3/http/in_flight.rs`, `set_host_end_id`). A capture turns each
+identifier into a `HostPart`, and an end without one, or a Store task that belongs to no such end,
+postpones the image. A restore makes new producers, and the task behind them starts when replay
+begins the invocation that owned it (`start_tasks` in `InvocationCall::begin`):
+
+- A send without a response needs its whole request body in the oplog. It goes out again from its
+  record, with the same idempotency key, as a crash repair does (`send_again`).
+- An open response body keeps how many bytes the guest has and their digest, not the chunks. The
+  record names the consume-body `Start` and at most the one chunk that the guest has not received
+  (`FeedingCall`), so it does not grow with the body. The task asks for the rest with `Range`, and
+  checks the digest when the server sends the whole body.
+- A transmission future is wired to the send that runs again, or its task restarts and claims its
+  recorded `Start`. An image that does not know the result takes it as a success, because the whole
+  request body was sent. A replay does not send the request again: it takes the result from how
+  the guest ended the body. So a transmission that failed postpones the image, and so does one of a
+  request body without a known clean end.
+- A `cancel-requested` future waits for the delivery of its invocation, which that gives when it
+  continues (`image_cancel_deliveries`).
 
 `decide_start` reads the head of the update queue and gives one `StartDecision`:
 

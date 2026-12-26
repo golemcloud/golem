@@ -443,6 +443,12 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     /// The state of each invocation of the restored runtime image that replay did not begin yet, by
     /// its `AgentInvocationStarted`.
     pub(crate) image_invocations: BTreeMap<OplogIndex, runtime_image::codec::InvocationImage>,
+    /// The cancel deliveries that futures of the restored image wait for, by the start of their
+    /// invocation. Each is set when that invocation continues.
+    pub(crate) image_cancel_deliveries: BTreeMap<
+        OplogIndex,
+        tokio::sync::watch::Sender<Option<Arc<cancel_delivery::CancelDelivery>>>,
+    >,
     _store_alive_guard: StoreAliveGuard,
 }
 
@@ -1205,6 +1211,9 @@ struct PrivateDurableWorkerState {
     /// Transmission wiring and future identities for P3 HTTP bodies. Host transfers preserve
     /// their recorded result while the recipient owns any later guest delivery boundary.
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
+
+    /// The host's parts of the HTTP streams and futures that the guest holds an end of.
+    pub(crate) host_ends: crate::durable_host::p3::http::in_flight::HostEnds,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.

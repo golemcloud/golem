@@ -1,0 +1,575 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The HTTP streams and futures that a guest holds an end of, in a runtime image.
+//!
+//! The host's part of each is a producer that a task of the Store feeds. An image cannot hold
+//! the task. It holds what the task needs to start again: which consume-body call it runs, how
+//! far the guest has read, and how to send the request again. A restore makes new producers for
+//! the guest's ends, and the task starts when replay begins the invocation that opened the body.
+//! It claims its recorded `Start`, and continues the body after the bytes that the guest has.
+
+use super::request_body::{
+    DurableRequestBody, OpenTransmission, RestoredTransmission, TransmissionWiring,
+    sent_transmission_task,
+};
+use super::response_body::{BodyTask, HttpTrailersFutureProducer, OpenBody, RestoredBody};
+use super::send::HttpSendAccess;
+use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::attribution::InvocationKey;
+use crate::durable_host::concurrent::InvocationIdSource;
+use crate::durable_host::golem::agent_invocation_context::restored_cancel_requested;
+use crate::durable_host::p3::{DurableP3, durable_p3_view, durable_worker_ctx};
+use crate::durable_host::runtime_image::codec::{
+    Decline, GuestTasks, HostPart, ResponseBodyImage, TransmissionImage,
+};
+use crate::durable_host::runtime_image::suspended::FeedingCall;
+use crate::workerctx::WorkerCtx;
+use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
+use golem_common::model::oplog::{DurableInvocationId, OplogEntry, OplogIndex};
+use http_body_util::{BodyExt, Empty};
+use std::collections::{BTreeMap, HashMap};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use tokio::sync::oneshot;
+use wasmtime::component::{Accessor, FutureConsumer, Resource, Source};
+use wasmtime::snapshot::{HostEnd, HostEndImage};
+use wasmtime::{AsContextMut, StoreContextMut};
+use wasmtime_wasi_http::p3::bindings::http::client;
+use wasmtime_wasi_http::p3::bindings::http::types::{ErrorCode, Response};
+
+/// The identifier of every future that a guest gives to `consume-body`. The host does the same
+/// with each of them, so they need no identity of their own.
+pub(super) const BODY_RESULT_ID: u64 = 0;
+
+/// The identifier of every future between the HTTP machinery of Wasmtime and the host's own
+/// transmission task. The host has both ends of these.
+pub(crate) const RAW_TRANSMISSION_ID: u64 = u64::MAX;
+
+/// The host's parts of the HTTP streams and futures that the guest holds an end of, and the sends
+/// that have no response yet.
+#[derive(Default)]
+pub(crate) struct HostEnds {
+    last_id: u64,
+    parts: HashMap<u64, OpenPart>,
+    tasks: Arc<AtomicUsize>,
+    /// The restored tasks, by the invocation that starts them.
+    restored: BTreeMap<OplogIndex, Vec<RestoredTask>>,
+    /// The wiring of the restored transmission futures of sends that run again, by the `Start`
+    /// of the send.
+    restored_wiring: BTreeMap<OplogIndex, TransmissionWiring>,
+    sends: Sends,
+    /// The request resources that [`send_again`] made.
+    sent_again: HashMap<u32, SentAgain>,
+}
+
+enum RestoredTask {
+    Body(BodyTask),
+    Transmission(TransmissionWiring, DurableInvocationId),
+}
+
+/// A request that an image sends again.
+pub(super) struct SentAgain {
+    /// Takes the result of the transmission, if the guest holds its future.
+    pub(super) transmission: Option<oneshot::Sender<Result<(), ErrorCode>>>,
+}
+
+type Sends = Arc<Mutex<HashMap<OplogIndex, DurableRequestBody>>>;
+
+/// Keeps a send registered until it is dropped.
+pub(super) struct PendingSend {
+    sends: Sends,
+    start: OplogIndex,
+}
+
+impl Drop for PendingSend {
+    fn drop(&mut self) {
+        self.sends
+            .lock()
+            .expect("pending HTTP sends lock poisoned")
+            .remove(&self.start);
+    }
+}
+
+enum OpenPart {
+    BodyStream(Weak<OpenBody>),
+    BodyTrailers(Weak<OpenBody>),
+    Transmission(Weak<OpenTransmission>),
+    CancelRequested(Weak<OplogIndex>),
+}
+
+impl OpenPart {
+    fn is_open(&self) -> bool {
+        match self {
+            Self::BodyStream(body) | Self::BodyTrailers(body) => body.strong_count() > 0,
+            Self::CancelRequested(invocation) => invocation.strong_count() > 0,
+            Self::Transmission(transmission) => transmission
+                .upgrade()
+                .is_some_and(|transmission| transmission.has_reader()),
+        }
+    }
+}
+
+/// Counts a task of the Store until it is dropped.
+pub(super) struct LiveTask(Arc<AtomicUsize>);
+
+impl Drop for LiveTask {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl HostEnds {
+    fn add(&mut self, part: OpenPart) -> u64 {
+        self.parts.retain(|_, part| part.is_open());
+        self.last_id += 1;
+        self.parts.insert(self.last_id, part);
+        self.last_id
+    }
+
+    /// The identifier of the stream that gives `body` to the guest.
+    pub(super) fn body_stream(&mut self, body: &Arc<OpenBody>) -> u64 {
+        self.add(OpenPart::BodyStream(Arc::downgrade(body)))
+    }
+
+    /// The identifier of the future that gives the trailers of `body` to the guest.
+    pub(super) fn body_trailers(&mut self, body: &Arc<OpenBody>) -> u64 {
+        self.add(OpenPart::BodyTrailers(Arc::downgrade(body)))
+    }
+
+    /// The identifier of a future that tells of the cancel request of the invocation with the
+    /// `AgentInvocationStarted` `invocation`. The producer keeps `invocation`.
+    pub(crate) fn cancel_requested(&mut self, invocation: &Arc<OplogIndex>) -> u64 {
+        self.add(OpenPart::CancelRequested(Arc::downgrade(invocation)))
+    }
+
+    /// Counts a task that is about to be spawned in the Store.
+    pub(super) fn task(&self) -> LiveTask {
+        self.tasks.fetch_add(1, Ordering::AcqRel);
+        LiveTask(self.tasks.clone())
+    }
+
+    /// The identifier of the transmission future that the guest gets.
+    pub(super) fn transmission(&mut self, transmission: &Arc<OpenTransmission>) -> u64 {
+        self.add(OpenPart::Transmission(Arc::downgrade(transmission)))
+    }
+
+    /// Takes the transmission future `id` out, if the guest still held it.
+    pub(super) fn take_transmission(&mut self, id: u64) -> Option<Arc<OpenTransmission>> {
+        let Some(OpenPart::Transmission(transmission)) = self.parts.get(&id) else {
+            return None;
+        };
+        let transmission = transmission
+            .upgrade()
+            .filter(|transmission| transmission.has_reader());
+        self.parts.remove(&id);
+        transmission
+    }
+
+    /// Registers the send at `start`, whose request body is `body`, while it has no response.
+    pub(super) fn send(&self, start: OplogIndex, body: DurableRequestBody) -> PendingSend {
+        self.sends
+            .lock()
+            .expect("pending HTTP sends lock poisoned")
+            .insert(start, body);
+        PendingSend {
+            sends: self.sends.clone(),
+            start,
+        }
+    }
+
+    /// Whether the send at `start` can run again from its record alone: its whole request body is
+    /// in the oplog.
+    pub(crate) fn can_send_again(&self, start: OplogIndex) -> bool {
+        self.sends
+            .lock()
+            .expect("pending HTTP sends lock poisoned")
+            .get(&start)
+            .is_some_and(DurableRequestBody::is_recorded_to_its_end)
+    }
+
+    /// What [`send_again`] keeps for the request resource `rep`, if it made that.
+    pub(super) fn take_sent_again(&mut self, rep: u32) -> Option<SentAgain> {
+        self.sent_again.remove(&rep)
+    }
+
+    /// A bound of the bytes that the guest has not read of the open streams. A body counts once for
+    /// each end that the guest can hold.
+    pub(crate) fn unread_bytes(&self) -> usize {
+        self.parts
+            .values()
+            .map(|part| match part {
+                OpenPart::BodyStream(body) | OpenPart::BodyTrailers(body) => {
+                    body.upgrade().map_or(0, |body| body.unread_bytes())
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// The HTTP tasks in the Store.
+    pub(crate) fn live_tasks(&self) -> usize {
+        self.tasks.load(Ordering::Acquire)
+    }
+}
+
+/// The HTTP part of an image.
+#[derive(Default)]
+pub(crate) struct OpenHttp {
+    /// What the host does at each end, in the order of the ends.
+    pub(crate) parts: Vec<Option<HostPart>>,
+    pub(crate) bodies: Vec<ResponseBodyImage>,
+    pub(crate) transmissions: Vec<TransmissionImage>,
+    /// The durable calls of the bodies and transmissions.
+    pub(crate) feeding: Vec<FeedingCall>,
+}
+
+/// Records the host's parts of the guest's `ends`, whose identifiers are `ids`. Declines when one
+/// of them, or a live HTTP task, cannot be in an image. `start_of` gives the
+/// `AgentInvocationStarted` of an invocation in flight.
+pub(crate) fn record<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    ends: &[HostEndImage],
+    ids: &[Option<u64>],
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    start_of: impl Fn(Option<InvocationKey>) -> Option<OplogIndex>,
+    is_in_flight: impl Fn(OplogIndex) -> bool,
+) -> Result<OpenHttp, Decline> {
+    let http = &ctx.state.host_ends;
+    let mut open = OpenHttp::default();
+    let mut positions = HashMap::new();
+    let mut tasks = 0;
+    for (end, id) in ends.iter().zip(ids) {
+        if end.state.is_done() {
+            open.parts.push(None);
+            continue;
+        }
+        let id = id.ok_or_else(|| Decline("the host's part of a stream is unknown".to_string()))?;
+        if id == BODY_RESULT_ID {
+            open.parts.push(Some(HostPart::BodyResult));
+            continue;
+        }
+        let part = http
+            .parts
+            .get(&id)
+            .ok_or_else(|| Decline("a stream of the guest has no open host part".to_string()))?;
+        let body = match part {
+            OpenPart::BodyStream(body) | OpenPart::BodyTrailers(body) => body,
+            OpenPart::CancelRequested(invocation) => {
+                let invocation = invocation
+                    .upgrade()
+                    .filter(|start| is_in_flight(**start))
+                    .ok_or_else(|| {
+                        Decline("a cancel future belongs to no invocation in flight".to_string())
+                    })?;
+                open.parts
+                    .push(Some(HostPart::CancelRequested(*invocation)));
+                continue;
+            }
+            OpenPart::Transmission(transmission) => {
+                let transmission = transmission
+                    .upgrade()
+                    .ok_or_else(|| Decline("an HTTP transmission is gone".to_string()))?;
+                let (image, feeding) = transmission.record(&is_in_flight)?;
+                open.parts.push(Some(
+                    HostPart::Transmission(open.transmissions.len() as u32),
+                ));
+                open.transmissions.push(image);
+                open.feeding.extend(feeding);
+                tasks += usize::from(transmission.has_task());
+                continue;
+            }
+        };
+        let body = body
+            .upgrade()
+            .ok_or_else(|| Decline("the task of an HTTP body is gone".to_string()))?;
+        let position = match positions.get(&Arc::as_ptr(&body)) {
+            Some(position) => *position,
+            None => {
+                let (image, feeding) = body.record(ctx, entries, &start_of)?;
+                let position = open.bodies.len() as u32;
+                open.bodies.push(image);
+                open.feeding.push(feeding);
+                positions.insert(Arc::as_ptr(&body), position);
+                tasks += usize::from(body.has_task());
+                position
+            }
+        };
+        open.parts.push(Some(match part {
+            OpenPart::BodyStream(_) => HostPart::BodyStream(position),
+            _ => HostPart::BodyTrailers(position),
+        }));
+    }
+    if http.live_tasks() != tasks {
+        return Err(Decline(format!(
+            "{} HTTP tasks run, and {tasks} of them are for what the guest holds",
+            http.live_tasks()
+        )));
+    }
+    // Without the stream the task is about to end the body, and a new task cannot know how.
+    for (position, body) in open.bodies.iter().enumerate() {
+        if body.send.is_some()
+            && !open
+                .parts
+                .contains(&Some(HostPart::BodyStream(position as u32)))
+        {
+            return Err(Decline(format!(
+                "the HTTP response body at {} is being closed",
+                body.start
+            )));
+        }
+    }
+    Ok(open)
+}
+
+/// Makes the host's parts of the ends of `guest` again. Keeps their tasks until [`start_tasks`],
+/// and the wiring of a transmission whose send runs again until [`send_again`]. `images` are the
+/// ends in the form that Wasmtime takes.
+pub(crate) fn restore<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    images: &[HostEndImage],
+    guest: &GuestTasks,
+    bodies: &[ResponseBodyImage],
+    transmissions: &[TransmissionImage],
+) -> Result<Vec<HostEnd>, String> {
+    let hook = store.data().p3_http_body_producer_hook();
+    let mut restored = bodies
+        .iter()
+        .map(|body| {
+            let activity = store.data().durable_ctx().tail_work_tracker().activity();
+            RestoredBody::new(body, hook.clone(), activity)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut transmissions = transmissions.iter().map(Some).collect::<Vec<_>>();
+    let mut host_ends = Vec::with_capacity(guest.host_ends.len());
+    for (image, end) in images.iter().zip(&guest.host_ends) {
+        host_ends.push(match end.host {
+            None if image.state.is_done() => continue,
+            None => return Err("an open end of the image has no host part".to_string()),
+            Some(HostPart::BodyStream(body)) => {
+                let body = body_at(&mut restored, body)?;
+                let producer = body
+                    .stream
+                    .take()
+                    .ok_or_else(|| "two ends of the image read the same body".to_string())?;
+                let id = store
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .state
+                    .host_ends
+                    .body_stream(&body.open);
+                image.produce_stream(store.as_context_mut(), producer, move |store, reader| {
+                    reader.set_host_end_id(store, id)
+                })
+            }
+            Some(HostPart::BodyTrailers(body)) => {
+                let body = body_at(&mut restored, body)?;
+                let (trailers, guard) = body
+                    .trailers
+                    .take()
+                    .ok_or_else(|| "two ends of the image read the same trailers".to_string())?;
+                let id = store
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .state
+                    .host_ends
+                    .body_trailers(&body.open);
+                // As in `consume-body`: the body stays open after its task has ended.
+                let observed_body = body.open.clone();
+                image.produce_future(
+                    store.as_context_mut(),
+                    HttpTrailersFutureProducer::<Ctx, Ctx>::new(trailers),
+                    move |mut store, reader| {
+                        reader.set_host_end_id(store.as_context_mut(), id)?;
+                        reader.register_terminal_observer(store, move |consumption| {
+                            let _body = observed_body;
+                            guard.observe(consumption);
+                        })
+                    },
+                )
+            }
+            Some(HostPart::Transmission(position)) => {
+                let transmission = transmissions
+                    .get_mut(position as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| format!("no transmission {position} for an end of the image"))?;
+                restore_transmission(store, guest, image, transmission)?
+            }
+            Some(HostPart::CancelRequested(invocation)) => {
+                restored_cancel_requested(store, image, invocation)
+            }
+            Some(HostPart::BodyResult) => image.consume_future::<Ctx, Result<(), ErrorCode>>(
+                store.as_context_mut(),
+                |mut store, mut reader| {
+                    reader.set_host_end_id(store.as_context_mut(), BODY_RESULT_ID)?;
+                    reader.pipe(store, DiscardedBodyResult)
+                },
+            ),
+        });
+    }
+    let tasks = &mut store.data_mut().durable_ctx_mut().state.host_ends.restored;
+    for (body, image) in restored.into_iter().zip(bodies) {
+        tasks
+            .entry(image.invocation)
+            .or_default()
+            .push(RestoredTask::Body(body.into_task()));
+    }
+    Ok(host_ends)
+}
+
+fn restore_transmission<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    guest: &GuestTasks,
+    end: &HostEndImage,
+    image: &TransmissionImage,
+) -> Result<HostEnd, String> {
+    let RestoredTransmission {
+        open,
+        producer,
+        guard,
+        wiring,
+    } = RestoredTransmission::new(image);
+    let ends = &mut store.data_mut().durable_ctx_mut().state.host_ends;
+    let id = ends.transmission(&open);
+    if guest.calls.iter().any(|call| call.start == image.send) {
+        ends.restored_wiring.insert(image.send, wiring);
+    } else {
+        let id = image
+            .id
+            .ok_or_else(|| format!("the send at {} does not run again", image.send))?;
+        ends.restored
+            .entry(id.anchor)
+            .or_default()
+            .push(RestoredTask::Transmission(wiring, id));
+    }
+    Ok(end.produce_future(
+        store.as_context_mut(),
+        producer,
+        move |mut store, reader| {
+            reader.set_host_end_id(store.as_context_mut(), id)?;
+            reader.register_terminal_observer(store, move |consumption| guard.observe(consumption))
+        },
+    ))
+}
+
+fn body_at(bodies: &mut [RestoredBody], position: u32) -> Result<&mut RestoredBody, String> {
+    bodies
+        .get_mut(position as usize)
+        .ok_or_else(|| format!("an end of the image names the missing body {position}"))
+}
+
+/// Starts the restored tasks of the invocation of the loop. The state of the image must be in the
+/// invocation already, because the tasks close spans of it.
+pub(crate) fn start_tasks<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+) -> wasmtime::Result<()> {
+    let ctx = store.data_mut().durable_ctx_mut();
+    let Some(tasks) = ctx
+        .state
+        .invocations
+        .loop_entry_mut()
+        .start_index
+        .and_then(|start| ctx.state.host_ends.restored.remove(&start))
+    else {
+        return Ok(());
+    };
+    let key = ctx.invocation_key();
+    for task in tasks {
+        let ctx = store.data_mut().durable_ctx_mut();
+        let attribution = ctx.attribution.clone();
+        let captured = attribution.with_scope(Some(key), || attribution.capture());
+        match task {
+            RestoredTask::Body(task) => {
+                let live = (ctx.state.host_ends.task(), task.presence());
+                let task = task.start::<Ctx>(ctx).map_err(wasmtime::Error::msg)?;
+                store.as_context_mut().spawn(async move |accessor| {
+                    let _live = live;
+                    let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
+                    captured.run(task.run(&accessor)).await
+                })?;
+            }
+            RestoredTask::Transmission(wiring, id) => {
+                let (task, live) = sent_transmission_task(
+                    ctx,
+                    wiring.pending,
+                    None,
+                    InvocationIdSource::Reserved(Some(id)),
+                );
+                store.as_context_mut().spawn(async move |accessor| {
+                    let _live = live;
+                    let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
+                    captured.run(task.run(&accessor)).await
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes the `client.send` call at `start` again. `request` is the recorded head. The guest wrote
+/// the request body before the image, so the new request has none: the send reads the body from
+/// its recorded frames, as it does when it repairs a send without a response.
+pub(crate) async fn send_again<Ctx: WorkerCtx>(
+    accessor: &Accessor<Ctx, DurableP3<Ctx>>,
+    start: OplogIndex,
+    request: SerializableP3HttpClientSend,
+) -> wasmtime::Result<Result<Resource<Response>, ErrorCode>> {
+    let body = Empty::new()
+        .map_err(|never: std::convert::Infallible| match never {})
+        .boxed_unsync();
+    let request = accessor.rebuild_request(&request, &[], &[], body)?;
+    accessor.with(|mut access| {
+        let state = &mut durable_worker_ctx::<Ctx, Ctx>(access.data_mut()).state;
+        let transmission = state
+            .host_ends
+            .restored_wiring
+            .remove(&start)
+            .and_then(|wiring| {
+                state
+                    .p3_http_transmissions
+                    .requests
+                    .insert(request.rep(), wiring.pending);
+                wiring.raw
+            });
+        state
+            .host_ends
+            .sent_again
+            .insert(request.rep(), SentAgain { transmission });
+    });
+    match <DurableP3<Ctx> as client::HostWithStore<Ctx>>::send(accessor, request).await {
+        Ok(response) => Ok(Ok(response)),
+        Err(error) => error.downcast().map(Err),
+    }
+}
+
+/// Takes the result that the guest gives to `consume-body`. The connection of a restored body
+/// is gone, so nothing waits for the result.
+struct DiscardedBodyResult;
+
+impl<U: 'static> FutureConsumer<U> for DiscardedBodyResult {
+    type Item = Result<(), ErrorCode>;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: StoreContextMut<U>,
+        mut source: Source<'_, Self::Item>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<()>> {
+        source.read(store, &mut None)?;
+        Poll::Ready(Ok(()))
+    }
+}

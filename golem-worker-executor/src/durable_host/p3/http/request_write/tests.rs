@@ -112,6 +112,7 @@ async fn write_observer_records_delivery_but_not_store_teardown() -> anyhow::Res
                     HttpRequestWriteInterceptor {
                         demands: demands.clone(),
                         state: WriteState::Idle,
+                        started: Default::default(),
                         delivery: None,
                         identify: |_, _| {
                             Ok(WriteContext {

@@ -28,15 +28,18 @@
 
 use super::agent::PendingImage;
 use super::codec::{
-    Decline, GuestStream, GuestTaskImage, GuestTasks, HostCallImage, ImageMiss, InvocationImage,
-    LentHandle, RetryScopeImage, StreamEnd, StreamRead, WaitableSet,
+    Decline, GuestStream, GuestTaskImage, GuestTasks, HostCallImage, HostEndRecord, HostEndState,
+    ImageMiss, InvocationImage, LentHandle, RetryScopeImage, StoreImage, StreamEnd, StreamRead,
+    StreamWrite, TransmissionImage, TransmitType, WaitableSet,
 };
+use super::open_entries;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InvocationKey;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
 use crate::durable_host::execution_state::InvocationExecutionState;
 use crate::durable_host::golem::recipe::{record_chain, restore_chain};
 use crate::durable_host::golem::v1x::GetPromiseResultEntry;
+use crate::durable_host::p3::http::in_flight as http;
 use crate::durable_host::p3::{DurableP3, durable_p3_view};
 use crate::durable_host::rpc::WasmRpcEntry;
 use crate::preview2::golem::agent::host::{HostInvocationWithStore, HostWasmRpcWithStore};
@@ -46,6 +49,7 @@ use crate::worker::owner_lane::OwnerInvocationId;
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
 use golem_common::model::oplog::{DurableInvocationId, HostRequest, OplogEntry, OplogIndex};
 use golem_schema::schema::wit::encode_value;
 use golem_schema::schema::wit::wire::SchemaValueTree;
@@ -59,6 +63,7 @@ use wasmtime_wasi::p3::bindings::clocks::monotonic_clock::HostWithStore;
 
 /// The recorded host call that a call of an image makes again.
 pub(crate) struct RecordedCall {
+    start: OplogIndex,
     id: DurableInvocationId,
     function: HostFunctionName,
     again: CallAgain,
@@ -75,6 +80,7 @@ enum CallAgain {
         method_name: String,
         input: SchemaValueTree,
     },
+    SendRequest(Box<SerializableP3HttpClientSend>),
 }
 
 impl CallAgain {
@@ -105,6 +111,9 @@ impl CallAgain {
                     .map_err(|error| format!("the input of the call: {error}"))?,
                 method_name: request.method_name,
             }),
+            (HostFunctionName::P3HttpClientSend, HostRequest::P3HttpClientSend(request)) => {
+                Ok(Self::SendRequest(Box::new(request.request)))
+            }
             (function, _) => Err(format!(
                 "the recorded request of {function} cannot run again from an image"
             )),
@@ -122,12 +131,12 @@ pub(crate) enum ReadCallsError {
 /// and reads what each call has to do again. `entries` are the open entries.
 pub(crate) async fn recorded_calls(
     oplog: &Arc<dyn Oplog>,
-    guest: &GuestTasks,
-    invocations: &[InvocationImage],
+    image: &StoreImage,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<Vec<RecordedCall>, ReadCallsError> {
-    check_entries(guest, invocations, entries)
+    check_entries(image, entries)
         .map_err(|reason| ReadCallsError::Miss(ImageMiss::Shape(reason)))?;
+    let guest = &image.guest_tasks;
     let mut calls = Vec::with_capacity(guest.calls.len());
     for call in &guest.calls {
         let Some(OplogEntry::Start {
@@ -163,6 +172,7 @@ pub(crate) async fn recorded_calls(
         let again = CallAgain::of(function_name, request)
             .map_err(|reason| ReadCallsError::Miss(ImageMiss::Shape(reason)))?;
         calls.push(RecordedCall {
+            start: call.start,
             id: *id,
             function: function_name.clone(),
             again,
@@ -172,10 +182,16 @@ pub(crate) async fn recorded_calls(
 }
 
 fn check_entries(
-    guest: &GuestTasks,
-    invocations: &[InvocationImage],
+    image: &StoreImage,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<(), String> {
+    let StoreImage {
+        guest_tasks: guest,
+        invocations,
+        bodies,
+        transmissions,
+        ..
+    } = image;
     let started = entries
         .iter()
         .filter(|(_, entry)| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
@@ -194,6 +210,8 @@ fn check_entries(
         .calls
         .iter()
         .map(|call| call.start)
+        .chain(bodies.iter().map(|body| body.start))
+        .chain(transmissions.iter().filter_map(|open| open.start))
         .collect::<Vec<_>>();
     roots.sort_unstable();
     let recorded = entries.iter().filter_map(|(index, entry)| match entry {
@@ -206,7 +224,63 @@ fn check_entries(
     if !recorded.eq(roots) {
         return Err("the record names other calls than the image".to_string());
     }
+    for body in bodies {
+        let id = match entries.get(&body.start) {
+            Some(OplogEntry::Start { invocation_id, .. }) => *invocation_id,
+            _ => None,
+        };
+        if id != Some(body.id) || !invocations.iter().any(|open| open.start == body.invocation) {
+            return Err(format!(
+                "the HTTP response body at {} is not the recorded one",
+                body.start
+            ));
+        }
+    }
+    for transmission in transmissions {
+        check_transmission(transmission, image, entries)?;
+    }
     Ok(())
+}
+
+/// Checks that the transmission belongs to a send that runs again, or to an invocation in flight
+/// whose recorded call it continues.
+fn check_transmission(
+    transmission: &TransmissionImage,
+    image: &StoreImage,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> Result<(), String> {
+    let TransmissionImage {
+        send, id, start, ..
+    } = transmission;
+    let runs_again = image
+        .guest_tasks
+        .calls
+        .iter()
+        .any(|call| call.start == *send);
+    let is_in_flight = id.is_some_and(|id| {
+        image
+            .invocations
+            .iter()
+            .any(|invocation| invocation.start == id.anchor)
+    });
+    if !runs_again && !is_in_flight {
+        return Err(format!(
+            "the transmission of the send at {send} belongs to nothing in flight"
+        ));
+    }
+    let Some(start) = start else {
+        return Ok(());
+    };
+    match entries.get(start) {
+        Some(OplogEntry::Start {
+            function_name: HostFunctionName::P3HttpClientRequestBodyTransmission,
+            invocation_id,
+            ..
+        }) if invocation_id == id => Ok(()),
+        _ => Err(format!(
+            "the transmission call at {start} is not the recorded one"
+        )),
+    }
 }
 
 /// Whether [`reissue`] can run a call of `function` again.
@@ -218,6 +292,7 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
             | HostFunctionName::GolemApiGetPromiseResult
             | HostFunctionName::GolemRpcInvocationAwait
             | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+            | HostFunctionName::P3HttpClientSend
     )
 }
 
@@ -228,11 +303,11 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
 pub(crate) fn restore<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     instance: &Instance,
-    guest: &GuestTasks,
-    invocations: &[InvocationImage],
+    saved: &StoreImage,
     recorded: Vec<RecordedCall>,
     host_reps: &HashMap<(u32, u32), u32>,
 ) -> Result<(), String> {
+    let guest = &saved.guest_tasks;
     let image = SuspendedImage::try_from(guest)?;
     let contexts = guest
         .tasks
@@ -270,10 +345,18 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             .collect::<Result<Vec<_>, _>>()?;
         calls.push(reissue(store, call, recorded, &borrowed)?);
     }
+    let host_ends = http::restore(
+        store,
+        &image.host_ends,
+        guest,
+        &saved.bodies,
+        &saved.transmissions,
+    )?;
     instance
-        .restore_suspended(&mut *store, &image, contexts, calls)
+        .restore_suspended(&mut *store, &image, contexts, calls, host_ends)
         .map_err(|error| format!("{error:#}"))?;
-    store.data_mut().durable_ctx_mut().image_invocations = invocations
+    store.data_mut().durable_ctx_mut().image_invocations = saved
+        .invocations
         .iter()
         .map(|invocation| (invocation.start, invocation.clone()))
         .collect();
@@ -318,6 +401,11 @@ pub(crate) fn continue_invocation<Ctx: WorkerCtx>(
     {
         delivery.restore_delivered();
     }
+    if let Some(delivery) = entry.cancel_delivery()
+        && let Some(slot) = ctx.image_cancel_deliveries.remove(&saved.start)
+    {
+        slot.send_replace(Some(delivery.clone()));
+    }
     let context = &mut entry.invocation_context;
     let mut held = Vec::with_capacity(saved.spans.len());
     for chain in saved.spans {
@@ -338,6 +426,7 @@ fn reissue<Ctx: WorkerCtx>(
     borrowed: &[u32],
 ) -> Result<ReissuedCall, String> {
     let RecordedCall {
+        start,
         id,
         function,
         again,
@@ -423,6 +512,14 @@ fn reissue<Ctx: WorkerCtx>(
                 })
             }))
         }
+        (CallAgain::SendRequest(request), []) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
+                    Ok((http::send_again(&accessor, start, *request).await?,))
+                })
+            }))
+        }
         (_, borrowed) => Err(format!(
             "the call of {function} borrows {} resources",
             borrowed.len()
@@ -458,11 +555,22 @@ impl TryFrom<&GuestTasks> for SuspendedImage {
 
     fn try_from(guest: &GuestTasks) -> Result<Self, String> {
         use wasmtime::snapshot::{
-            StreamEndImage, StreamImage, StreamReadImage, TaskImage, WaitableSetImage,
+            HostEndImage, StreamEndImage, StreamImage, StreamReadImage, StreamWriteImage,
+            TaskImage, WaitableSetImage,
         };
         let end = |end: &super::codec::StreamEnd| StreamEndImage {
             handle: end.handle,
             set: end.set,
+        };
+        let ty = |ty: TransmitType| match ty {
+            TransmitType::Stream(ty) => wasmtime::snapshot::TransmitType::Stream(ty),
+            TransmitType::Future(ty) => wasmtime::snapshot::TransmitType::Future(ty),
+        };
+        let read = |read: &StreamRead| StreamReadImage {
+            task: read.task,
+            options: read.options,
+            address: read.address,
+            count: read.count,
         };
         Ok(SuspendedImage {
             tasks: guest
@@ -497,15 +605,41 @@ impl TryFrom<&GuestTasks> for SuspendedImage {
                 .iter()
                 .map(|stream| StreamImage {
                     instance: stream.instance,
-                    ty: stream.ty,
+                    ty: ty(stream.ty),
                     write: end(&stream.write),
                     read: end(&stream.read),
-                    pending_read: stream.pending_read.as_ref().map(|read| StreamReadImage {
-                        task: read.task,
-                        options: read.options,
-                        address: read.address,
-                        count: read.count,
-                    }),
+                    pending_read: stream.pending_read.as_ref().map(read),
+                })
+                .collect(),
+            host_ends: guest
+                .host_ends
+                .iter()
+                .map(|host| HostEndImage {
+                    instance: host.instance,
+                    ty: ty(host.ty),
+                    end: end(&host.end),
+                    state: match &host.state {
+                        HostEndState::Readable { pending } => {
+                            wasmtime::snapshot::HostEndState::Readable {
+                                pending: pending.as_ref().map(read),
+                            }
+                        }
+                        HostEndState::Writable { pending } => {
+                            wasmtime::snapshot::HostEndState::Writable {
+                                pending: pending.as_ref().map(|write| StreamWriteImage {
+                                    options: write.options,
+                                    address: write.address,
+                                    count: write.count,
+                                }),
+                            }
+                        }
+                        HostEndState::ReadableDone => {
+                            wasmtime::snapshot::HostEndState::ReadableDone
+                        }
+                        HostEndState::WritableDone => {
+                            wasmtime::snapshot::HostEndState::WritableDone
+                        }
+                    },
                 })
                 .collect(),
         })
@@ -518,13 +652,21 @@ pub(crate) struct InFlight {
     /// Their state, in the order they started.
     invocations: Vec<InvocationImage>,
     starts: HashMap<InvocationKey, OplogIndex>,
+    /// The HTTP tasks in the Store.
+    http_tasks: usize,
+    /// The stream data that the guest has not read, which the image copies.
+    unread_bytes: usize,
 }
 
 impl InFlight {
     /// Reads the invocations in flight in the Store of `ctx`, whose event loop does not run.
     /// Declines when one of them has state that an image does not hold.
     pub(crate) fn of<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Result<InFlight, Decline> {
-        let mut in_flight = InFlight::default();
+        let mut in_flight = InFlight {
+            http_tasks: ctx.state.host_ends.live_tasks(),
+            unread_bytes: ctx.state.host_ends.unread_bytes(),
+            ..Default::default()
+        };
         for (key, entry) in ctx.state.invocations.entries() {
             if !entry.in_flight() {
                 continue;
@@ -540,9 +682,13 @@ impl InFlight {
     }
 
     /// The futures that the executor has in the Store for these invocations: the task that
-    /// drives each export call.
+    /// drives each export call, and the HTTP tasks that an image can hold.
     pub(crate) fn host_futures(&self) -> usize {
-        self.invocations.len()
+        self.invocations.len() + self.http_tasks
+    }
+
+    pub(crate) fn unread_bytes(&self) -> usize {
+        self.unread_bytes
     }
 
     /// The `AgentInvocationStarted` of the invocation `key`, which orders its guest task.
@@ -657,12 +803,43 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         .collect::<Option<Vec<_>>>()
         .filter(|ids| ids.len() == guest.calls.len())
         .ok_or_else(|| Decline("a host call in flight has no durable identity".to_string()))?;
-    let trees = CallTrees::find(entries, &ids).map_err(|postponed| {
+    let ends = &ctx.state.host_ends;
+    // The guest holds the transmission future that such a raw one decides, which `record` checks,
+    // or nobody waits for its result.
+    if !locals
+        .host_pairs
+        .iter()
+        .all(|id| *id == http::RAW_TRANSMISSION_ID)
+    {
+        return Err(Decline(
+            "the host holds both ends of a stream or future".to_string(),
+        ));
+    }
+    let http = http::record(
+        ctx,
+        &guest.host_ends,
+        &locals.host_ends,
+        entries,
+        |key| in_flight.start(key),
+        |start| in_flight.invocations.iter().any(|open| open.start == start),
+    )?;
+    let trees = CallTrees::find(entries, &ids, &http.feeding).map_err(|postponed| {
         if let Some(function) = &postponed.by {
             crate::metrics::workers::record_runtime_image_postponed(function);
         }
         Decline(postponed.reason)
     })?;
+    for start in &trees.roots {
+        if let Some(OplogEntry::Start { function_name, .. }) = entries.get(start)
+            && *function_name == HostFunctionName::P3HttpClientSend
+            && !ends.can_send_again(*start)
+        {
+            crate::metrics::workers::record_runtime_image_postponed(function_name);
+            return Err(Decline(format!(
+                "the request body of the send at {start} is still being recorded"
+            )));
+        }
+    }
     let mut tasks = Vec::with_capacity(guest.tasks.len());
     for (task, context) in guest.tasks.iter().zip(&locals.contexts) {
         let retry_scopes = match context {
@@ -691,6 +868,16 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     let end = |end: &wasmtime::snapshot::StreamEndImage| StreamEnd {
         handle: end.handle,
         set: end.set,
+    };
+    let ty = |ty: wasmtime::snapshot::TransmitType| match ty {
+        wasmtime::snapshot::TransmitType::Stream(ty) => TransmitType::Stream(ty),
+        wasmtime::snapshot::TransmitType::Future(ty) => TransmitType::Future(ty),
+    };
+    let read = |read: &wasmtime::snapshot::StreamReadImage| StreamRead {
+        task: read.task,
+        options: read.options,
+        address: read.address,
+        count: read.count,
     };
     let guest_tasks = GuestTasks {
         tasks,
@@ -729,19 +916,43 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             .iter()
             .map(|stream| GuestStream {
                 instance: stream.instance,
-                ty: stream.ty,
+                ty: ty(stream.ty),
                 write: end(&stream.write),
                 read: end(&stream.read),
-                pending_read: stream.pending_read.as_ref().map(|read| StreamRead {
-                    task: read.task,
-                    options: read.options,
-                    address: read.address,
-                    count: read.count,
-                }),
+                pending_read: stream.pending_read.as_ref().map(read),
+            })
+            .collect(),
+        host_ends: guest
+            .host_ends
+            .iter()
+            .zip(http.parts)
+            .map(|(host, part)| HostEndRecord {
+                instance: host.instance,
+                ty: ty(host.ty),
+                end: end(&host.end),
+                state: match &host.state {
+                    wasmtime::snapshot::HostEndState::Readable { pending } => {
+                        HostEndState::Readable {
+                            pending: pending.as_ref().map(read),
+                        }
+                    }
+                    wasmtime::snapshot::HostEndState::Writable { pending } => {
+                        HostEndState::Writable {
+                            pending: pending.as_ref().map(|write| StreamWrite {
+                                options: write.options,
+                                address: write.address,
+                                count: write.count,
+                            }),
+                        }
+                    }
+                    wasmtime::snapshot::HostEndState::ReadableDone => HostEndState::ReadableDone,
+                    wasmtime::snapshot::HostEndState::WritableDone => HostEndState::WritableDone,
+                },
+                host: part,
             })
             .collect(),
     };
-    pending.image.open_entries = RuntimeImageOpenEntries {
+    let open_entries = RuntimeImageOpenEntries {
         invocations: in_flight
             .invocations
             .iter()
@@ -749,21 +960,37 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             .collect(),
         calls: trees.entries,
     };
+    // A body can outlive the invocation that opened it, and then no start could use the record.
+    open_entries::check(&open_entries, entries).map_err(Decline)?;
+    pending.image.open_entries = open_entries;
     pending.image.open_entries_through = entries
         .last_key_value()
         .map_or(OplogIndex::NONE, |(index, _)| *index);
     let store = pending.image.store_mut();
     store.guest_tasks = guest_tasks;
     store.invocations = in_flight.invocations;
+    store.bodies = http.bodies;
+    store.transmissions = http.transmissions;
     Ok(())
+}
+
+/// The durable call of a host task that feeds a future or stream which the guest reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeedingCall {
+    /// The `Start` of the call.
+    pub(crate) start: OplogIndex,
+    /// The `Start` of its child whose item the guest has not received. The guest received the
+    /// items of all other children, so replay needs none of them.
+    pub(crate) undelivered: Option<OplogIndex>,
 }
 
 /// The entries of the host calls that the guest has not received yet.
 #[derive(Debug, PartialEq, Eq)]
 struct CallTrees {
-    /// The `Start` of each call.
+    /// The `Start` of each call that a guest task waits for.
     roots: Vec<OplogIndex>,
-    /// The entries of the calls and of the calls that they made, ascending.
+    /// The entries of the calls and of the calls that they made, ascending. Of a feeding call,
+    /// only the undelivered child is among them.
     entries: Vec<OplogIndex>,
 }
 
@@ -782,12 +1009,23 @@ impl From<String> for Postponed {
 }
 
 impl CallTrees {
-    /// Finds the calls `ids` in `entries`. Fails when one of them cannot run again from an image,
-    /// or when another durable call is open.
+    /// Finds the calls `ids` and `feeding` in `entries`. Fails when one of `ids` cannot run again
+    /// from an image, or when another durable call is open.
     fn find(
         entries: &BTreeMap<OplogIndex, OplogEntry>,
         ids: &[DurableInvocationId],
+        feeding: &[FeedingCall],
     ) -> Result<CallTrees, Postponed> {
+        for call in feeding {
+            for start in [Some(call.start), call.undelivered].into_iter().flatten() {
+                if !matches!(entries.get(&start), Some(OplogEntry::Start { .. })) {
+                    return Err(format!(
+                        "the call at {start} that feeds the guest is not in the replayed entries"
+                    )
+                    .into());
+                }
+            }
+        }
         let mut roots = vec![None; ids.len()];
         let mut members = BTreeSet::new();
         // The calls outside the trees that have no terminal yet.
@@ -803,7 +1041,11 @@ impl CallTrees {
                     ..
                 } => {
                     let member = match parent_start_index {
-                        Some(parent) => members.contains(parent),
+                        Some(parent) => match feeding.iter().find(|call| call.start == *parent) {
+                            Some(call) => call.undelivered == Some(*index),
+                            None => members.contains(parent),
+                        },
+                        None if feeding.iter().any(|call| call.start == *index) => true,
                         None => {
                             let position = invocation_id
                                 .and_then(|id| ids.iter().position(|call| *call == id));

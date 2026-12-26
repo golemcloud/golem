@@ -327,6 +327,8 @@ With `oplog.runtime_images_in_flight`, runtime images are also taken while invoc
 (`runtime_image/suspended.rs`). A new durable call postpones such an image unless
 `is_reissued` names it; name it only when a start can issue the call again from its recorded
 `Start` alone, and test it with a crash after the image and with a full replay of the same oplog.
+A stream or future that a host import gives to the guest postpones the image too, until its host
+end has an identifier and a `HostPart` (`p3/http/in_flight.rs`).
 Automatic snapshots are revision-scoped baselines chosen at instance creation
 (`worker/snapshot_selection.rs`): the last usable entry, else the previous usable entry that the
 status fold keeps. A deterministic load failure or divergent replay suffix rejects exactly that

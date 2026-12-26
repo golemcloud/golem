@@ -81,11 +81,13 @@ use wasmtime_wasi_http::{WasiHttp, WasiHttpView};
 
 mod consumer;
 mod native;
+mod open_body;
 mod producer;
 mod transport;
 
 pub(super) use consumer::*;
 pub use native::consume_native;
+pub(super) use open_body::*;
 pub(super) use producer::*;
 pub(super) use transport::*;
 
@@ -216,7 +218,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
     fn consume_body(
         mut store: Access<U, Self>,
         res: Resource<Response>,
-        fut: FutureReader<Result<(), ErrorCode>>,
+        mut fut: FutureReader<Result<(), ErrorCode>>,
     ) -> wasmtime::Result<(
         StreamReader<u8>,
         FutureReader<Result<Option<Resource<Trailers>>, ErrorCode>>,
@@ -224,7 +226,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
         // The pipe of `fut` waits on its producer: a future the guest owns, or one whose I/O
         // keeps its own work active.
         let _relays = relays::<Ctx, U>(&mut store);
-        let (fut, host_input) = transfer_transmission_to_host::<Ctx, U>(&mut store, fut)?;
+        let host_input = transfer_transmission_to_host::<Ctx, U>(&mut store, &fut)?;
+        if fut.is_guest_produced(store.as_context_mut())? {
+            fut.set_host_end_id(store.as_context_mut(), super::in_flight::BODY_RESULT_ID)?;
+        }
         let pending = {
             let mut access = store.as_context_mut();
             durable_worker_ctx::<Ctx, U>(access.data_mut())
@@ -308,6 +313,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
         // producer keeps at most one demand in flight at a time.
         let (demand_tx, demand_rx) = demand_channel();
         let demand_signal = Arc::new(HttpBodyDemandSignal::default());
+        let (open_body, stream_id, trailers_id) = {
+            let mut store_ctx = store.as_context_mut();
+            let ctx = durable_worker_ctx::<Ctx, U>(store_ctx.data_mut());
+            let open_body = OpenBody::new(ctx.attributed_invocation(), response_state.as_ref());
+            let ends = &mut ctx.state.host_ends;
+            let stream_id = ends.body_stream(&open_body);
+            let trailers_id = ends.body_trailers(&open_body);
+            (open_body, stream_id, trailers_id)
+        };
         let (trailers_tx, trailers_rx) = oneshot::channel();
         let trailers_delivery = HttpFutureDelivery::new();
         let producer_hook = {
@@ -322,7 +336,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
         // handle construction fails.
         let mut stream = StreamReader::new(
             &mut store,
-            DurableHttpBodyProducer::new(demand_tx, demand_signal.clone(), producer_hook),
+            DurableHttpBodyProducer::new(
+                demand_tx,
+                demand_signal.clone(),
+                producer_hook,
+                open_body.clone(),
+            ),
         )?;
         let mut trailers = match FutureReader::new(
             &mut store,
@@ -335,9 +354,16 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
             }
         };
         let delivery_guard = HttpFutureDeliveryGuard::new(trailers_delivery.clone());
-        if let Err(err) = trailers.register_terminal_observer(&mut store, move |consumption| {
-            delivery_guard.observe(consumption);
-        }) {
+        // The observer keeps the body open for an image after its task has ended.
+        let observed_body = open_body.clone();
+        let registered = trailers
+            .register_terminal_observer(&mut store, move |consumption| {
+                let _body = observed_body;
+                delivery_guard.observe(consumption);
+            })
+            .and_then(|()| stream.set_host_end_id(store.as_context_mut(), stream_id))
+            .and_then(|()| trailers.set_host_end_id(store.as_context_mut(), trailers_id));
+        if let Err(err) = registered {
             let _ = trailers.close(store.as_context_mut());
             let _ = stream.close(store.as_context_mut());
             return Err(err);
@@ -349,6 +375,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
                 .tail_work_tracker()
                 .activity()
         };
+        let present = open_body.task();
         let task = HttpConsumeBodyTask::<Ctx>::new(
             body,
             demand_rx,
@@ -358,15 +385,20 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
             response_state,
             invocation_id,
             activity,
+            open_body,
         );
-        let captured = {
+        let (captured, live) = {
             let mut store_ctx = store.as_context_mut();
-            durable_worker_ctx::<Ctx, U>(store_ctx.data_mut())
-                .attribution
-                .capture()
+            let ctx = durable_worker_ctx::<Ctx, U>(store_ctx.data_mut());
+            (
+                ctx.attribution.capture(),
+                (ctx.state.host_ends.task(), present),
+            )
         };
-        if let Err(err) = store.spawn(async move |accessor| captured.run(task.run(accessor)).await)
-        {
+        if let Err(err) = store.spawn(async move |accessor| {
+            let _live = live;
+            captured.run(task.run(accessor)).await
+        }) {
             let _ = trailers.close(store.as_context_mut());
             let _ = stream.close(store.as_context_mut());
             return Err(err);

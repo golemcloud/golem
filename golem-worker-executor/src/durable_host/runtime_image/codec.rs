@@ -27,6 +27,7 @@
 //! An image holds a list of Stores ([`StoreImage`]). It has exactly one, the agent's own.
 
 use crate::durable_host::golem::recipe::SpanChainRecord;
+use crate::durable_host::p3::http::ResendRecord;
 use desert_rust::{
     BinaryCodec, BinaryDeserializer, BinaryInput, BinarySerializer, DeserializationContext, Options,
 };
@@ -34,7 +35,7 @@ use golem_common::base_model::diff::Hash;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::SpanId;
-use golem_common::model::oplog::OplogIndex;
+use golem_common::model::oplog::{DurableInvocationId, OplogIndex};
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::{AgentFingerprint, AgentId};
 use std::collections::BTreeMap;
@@ -44,7 +45,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -470,6 +471,7 @@ pub struct GuestTasks {
     pub sets: Vec<WaitableSet>,
     pub calls: Vec<HostCallImage>,
     pub streams: Vec<GuestStream>,
+    pub host_ends: Vec<HostEndRecord>,
 }
 
 /// A waiting guest task, as `wasmtime::snapshot::TaskImage`, with its context slot.
@@ -519,11 +521,115 @@ pub struct LentHandle {
     pub table: u32,
 }
 
-/// A stream with both ends in the guest, as `wasmtime::snapshot::StreamImage`.
+/// As `wasmtime::snapshot::TransmitType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum TransmitType {
+    Stream(u32),
+    Future(u32),
+}
+
+/// The guest's end of a stream or future whose other end is not in the guest, as
+/// `wasmtime::snapshot::HostEndImage`, with what the host does at the other end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct HostEndRecord {
+    pub instance: u32,
+    pub ty: TransmitType,
+    pub end: StreamEnd,
+    pub state: HostEndState,
+    /// `None` exactly for an end that is done.
+    pub host: Option<HostPart>,
+}
+
+/// As `wasmtime::snapshot::HostEndState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum HostEndState {
+    Readable { pending: Option<StreamRead> },
+    Writable { pending: Option<StreamWrite> },
+    ReadableDone,
+    WritableDone,
+}
+
+/// As `wasmtime::snapshot::StreamWriteImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StreamWrite {
+    pub options: u32,
+    pub address: u32,
+    pub count: u32,
+}
+
+/// What the host does at its end of a stream or future.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum HostPart {
+    /// Produces the bytes of the HTTP response body at this position in [`StoreImage::bodies`].
+    BodyStream(u32),
+    /// Produces the trailers of that body.
+    BodyTrailers(u32),
+    /// Produces the result of the request transmission at this position in
+    /// [`StoreImage::transmissions`].
+    Transmission(u32),
+    /// Takes the result that the guest gives to `consume-body`, and discards it.
+    BodyResult,
+    /// Tells the guest that the invocation with this `AgentInvocationStarted` has a cancel
+    /// request.
+    CancelRequested(OplogIndex),
+}
+
+/// An HTTP response body that the guest has not read to its end, or whose trailers future it
+/// still holds.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct ResponseBodyImage {
+    /// The `AgentInvocationStarted` of the invocation that opened the body.
+    pub invocation: OplogIndex,
+    /// The `Start` of the consume-body call, and the identity it recorded.
+    pub start: OplogIndex,
+    pub id: DurableInvocationId,
+    /// The runs of bytes that the guest received, in their order.
+    pub delivered: Vec<BodySegmentImage>,
+    /// The last delivered bytes that are not in guest memory yet.
+    pub buffered: Vec<u8>,
+    /// The send that gave the response. `None` when the consume-body call has its result, which
+    /// replay then gives to the guest without the send.
+    pub(crate) send: Option<BodySendImage>,
+}
+
+/// An HTTP request whose transmission future the guest holds.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct TransmissionImage {
+    /// The `Start` of the send.
+    pub send: OplogIndex,
+    /// The identity of the durable call that records the result, once the send has its own
+    /// result.
+    pub id: Option<DurableInvocationId>,
+    /// The `Start` of that call.
+    pub start: Option<OplogIndex>,
+    /// Whether the guest read the future. A guest that did can still have cancelled the read.
+    pub demanded: bool,
+    /// Whether the request is transmitted. An image has no transmission that failed.
+    pub transmitted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct BodySegmentImage {
+    pub bytes: u64,
+    pub digest: Hash,
+}
+
+/// The send of an open response body: its span, and how to send its request again.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub(crate) struct BodySendImage {
+    pub span: SpanChainRecord,
+    pub persisted: bool,
+    pub send_start_index: OplogIndex,
+    pub method: String,
+    pub uri: String,
+    pub resend: ResendRecord,
+}
+
+/// A stream or future with both ends in the guest, as `wasmtime::snapshot::StreamImage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct GuestStream {
     pub instance: u32,
-    pub ty: u32,
+    pub ty: TransmitType,
     pub write: StreamEnd,
     pub read: StreamEnd,
     pub pending_read: Option<StreamRead>,
@@ -631,6 +737,10 @@ pub struct StoreImage {
     /// The invocations of those tasks, in the order they started, which is the order of the
     /// tasks.
     pub invocations: Vec<InvocationImage>,
+    /// The HTTP response bodies that the guest holds an end of.
+    pub bodies: Vec<ResponseBodyImage>,
+    /// The HTTP requests whose transmission future the guest holds.
+    pub transmissions: Vec<TransmissionImage>,
 }
 
 /// Twice the serialized length of `value`, which bounds the memory of its maps, lists and strings.
@@ -641,8 +751,14 @@ fn twice_serialized<T: BinarySerializer>(value: &T) -> Result<usize, EncodeError
 }
 
 impl StoreImage {
-    /// The bytes that the buffers of the Store hold, by their capacity. The guest tasks and the
-    /// invocations are counted as twice their serialized length.
+    /// The bytes of the streams that a restore copies out of the image.
+    pub fn unread_bytes(&self) -> usize {
+        self.bodies.iter().map(|body| body.buffered.len()).sum()
+    }
+
+    /// The bytes that the buffers of the Store hold, by their capacity. The parts of the work in
+    /// flight are counted as twice their serialized length, except the unread stream data, which
+    /// is one buffer.
     fn held_bytes(&self) -> Result<usize, EncodeError> {
         use std::mem::size_of;
         let capacity = |len: usize, element: usize| len * element;
@@ -680,7 +796,11 @@ impl StoreImage {
                     + capacity(record.depends.capacity(), size_of::<u32>())
             })
             .sum();
-        let in_flight = twice_serialized(&self.guest_tasks)? + twice_serialized(&self.invocations)?;
+        let in_flight = twice_serialized(&self.guest_tasks)?
+            + twice_serialized(&self.invocations)?
+            + twice_serialized(&self.bodies)?
+            + twice_serialized(&self.transmissions)?
+            - self.unread_bytes();
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())
             + capacity(self.globals.capacity(), size_of::<GlobalImage>())

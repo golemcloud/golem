@@ -426,6 +426,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             file_locks: None,
             runtime_images: None,
             image_invocations: Default::default(),
+            image_cancel_deliveries: Default::default(),
             _store_alive_guard: store_alive_guard,
         })
     }
@@ -625,6 +626,7 @@ impl PrivateDurableWorkerState {
             next_custom_invocation_scope_id: 1,
             open_p3_http_responses: HashMap::new(),
             p3_http_transmissions: Default::default(),
+            host_ends: Default::default(),
             open_filesystem_output_streams: HashMap::new(),
             open_filesystem_input_streams: HashMap::new(),
             resolved_names,

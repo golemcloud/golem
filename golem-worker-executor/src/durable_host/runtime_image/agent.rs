@@ -276,12 +276,15 @@ impl AgentImages {
     /// fewer than `links_per_full` links follow it and its last link holds fewer page bytes than
     /// it, and a full image otherwise. `binding` names what the image restores into.
     ///
+    /// `unread_bytes` is the length of the unread stream data that the caller adds to the image. The
+    /// grant holds memory for it from before the first copy.
+    ///
     /// `acquire` gives executor memory, and the capture declines when it gives none. Before the
     /// state is copied, the capture takes a bound of the copy and of the candidate page lists,
     /// from `gc_heap_capacity`, the capacity of the store's GC heap, and the table sizes. Before
     /// the pages are encoded, it takes a bound of the encoded pages and of the pages its full
-    /// image adds to the bases. After the encoding, the grant shrinks to what the image holds.
-    /// The caller reserves the stored copies with [`PendingImage::reserve_write`].
+    /// image adds to the bases. After the encoding, the grant shrinks to what the image holds and
+    /// the unread data. The caller reserves the stored copies with [`PendingImage::reserve_write`].
     pub(crate) async fn capture<
         T: Send + 'static,
         K: Ord,
@@ -294,6 +297,7 @@ impl AgentImages {
         links_per_full: u32,
         host_futures: usize,
         rank: impl FnMut(TaskGroupId) -> K,
+        unread_bytes: usize,
         gc_heap_capacity: usize,
         mut acquire: impl FnMut(u64) -> A,
     ) -> Result<PendingImage, Decline> {
@@ -301,7 +305,8 @@ impl AgentImages {
             .iter()
             .map(|(_, _, memory)| memory.data_size(&*store) / PAGE * 4)
             .sum();
-        let copy = state::copy_bound(store, instance, gc_heap_capacity) + candidate_lists;
+        let copy =
+            state::copy_bound(store, instance, gc_heap_capacity) + candidate_lists + unread_bytes;
         let mut grant = acquire(copy as u64).await.ok_or_else(|| {
             Decline(format!(
                 "the executor has no memory for the {copy} bytes that copying the state may take"
@@ -385,6 +390,8 @@ impl AgentImages {
                     host_resources: Vec::new(),
                     guest_tasks: GuestTasks::default(),
                     invocations: Vec::new(),
+                    bodies: Vec::new(),
+                    transmissions: Vec::new(),
                 }],
                 host_state: HostState::default(),
             },
@@ -394,7 +401,7 @@ impl AgentImages {
             guest_locals: captured.guest_locals,
         };
         let resident = pending.resident_bytes()?;
-        pending.grant.shrink_to(resident);
+        pending.grant.shrink_to(resident + unread_bytes as u64);
         Ok(pending)
     }
 
