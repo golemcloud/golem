@@ -18,6 +18,7 @@ struct ScopeRecord {
 pub struct ClaimDelta {
     starts: BTreeMap<OplogIndex, RecordedStart>,
     deleted: BTreeMap<OplogIndex, RecordedStart>,
+    pub replaced: HashMap<RecordedStart, OplogIndex>,
     scopes: BTreeMap<OplogIndex, ScopeRecord>,
     positional: Vec<(Option<OplogIndex>, OplogIndex)>,
     cancellations: BTreeSet<OplogIndex>,
@@ -25,13 +26,6 @@ pub struct ClaimDelta {
 }
 
 impl ClaimDelta {
-    /// Below the snapshot floor only the identity of a deleted attempt survives.
-    pub fn record_deleted_start(&mut self, index: OplogIndex, entry: &OplogEntry) {
-        if let Some(start) = RecordedStart::of(entry) {
-            self.deleted.insert(index, start);
-        }
-    }
-
     pub fn record(
         &mut self,
         index: OplogIndex,
@@ -40,7 +34,9 @@ impl ClaimDelta {
         history: &mut ReplayHistory,
     ) -> Result<(), WorkerExecutorError> {
         if deleted {
-            self.record_deleted_start(index, entry);
+            if let Some(start) = RecordedStart::of(entry) {
+                self.deleted.insert(index, start);
+            }
             if let Some(event) = commit::wallet_event(entry) {
                 history.charge_evidence(index, entry)?;
                 self.wallet.insert(index, event);
@@ -131,7 +127,12 @@ impl ClaimFacts {
             }
             self.starts.insert(index, start);
         }
-        for (index, start) in delta.deleted {
+        for (index, start) in delta.deleted.into_iter().chain(
+            delta
+                .replaced
+                .into_iter()
+                .map(|(start, index)| (index, start)),
+        ) {
             self.deleted.insert(index, start.clone());
             self.deleted_starts.insert(index, start);
         }
@@ -190,6 +191,23 @@ impl ClaimFacts {
         if let Some(start) = self.starts.get(&index) {
             self.ahead.remove(index, start);
         }
+    }
+
+    pub fn retire_consumed(&mut self) {
+        // Retained calls carry their own identity. Deleted identities and the children
+        // of incomplete scopes remain evidence for live repair.
+        self.ahead = Candidates::default();
+        self.starts.clear();
+        for start in self.scopes.values().filter_map(|record| record.terminal) {
+            self.children.remove(&start);
+        }
+        self.children.shrink_to_fit();
+        self.scopes.clear();
+        self.positional = HashMap::new();
+        self.cancellations.clear();
+        self.invocation_terminals = HashMap::new();
+        self.observations.clear();
+        self.observations_by_parent = HashMap::new();
     }
 
     pub fn has_descendant(&self, root: OplogIndex) -> bool {

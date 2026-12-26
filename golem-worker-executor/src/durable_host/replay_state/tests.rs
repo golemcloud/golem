@@ -1205,7 +1205,7 @@ fn inline_response(payload: OplogPayload<HostResponse>) -> HostResponse {
     }
 }
 
-fn end_for(start_index: u64, nanos: u64) -> OplogEntry {
+pub fn end_for(start_index: u64, nanos: u64) -> OplogEntry {
     OplogEntry::End {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),
@@ -1235,7 +1235,7 @@ fn fork_start() -> OplogEntry {
     }
 }
 
-async fn replay_state_over(entries: Vec<OplogEntry>) -> ReplayState {
+pub async fn replay_state_over(entries: Vec<OplogEntry>) -> ReplayState {
     replay_state_and_oplog_over(entries).await.0
 }
 
@@ -1739,7 +1739,7 @@ async fn replay_state_and_oplog_over(
     (rs, oplog)
 }
 
-fn replay_linear_memory() -> crate::services::linear_memory::LinearMemoryTracker {
+pub fn replay_linear_memory() -> crate::services::linear_memory::LinearMemoryTracker {
     let now = std::time::Instant::now();
     let memory = crate::services::linear_memory::LinearMemoryTracker::new(
         2,
@@ -11639,7 +11639,7 @@ enum CallKind {
     Incomplete,
 }
 
-fn cancelled_for(start_index: u64) -> OplogEntry {
+pub fn cancelled_for(start_index: u64) -> OplogEntry {
     OplogEntry::Cancelled {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),

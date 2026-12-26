@@ -12,7 +12,7 @@ pub use metadata::ReplayRead;
 
 pub(super) use commit::is_auto_skippable_hint;
 pub use facts::{ClaimDelta, ClaimFacts};
-pub use history::{FrameRef, FrameStore, ReplayHistory};
+pub use history::{AttachmentSlot, CallPin, FrameRef, FrameStore, ReplayHistory};
 #[cfg(test)]
 pub use metadata::read_error_tests::{append, open_primary_oplog};
 use retained::host_internal_calls_are_replay_inert;

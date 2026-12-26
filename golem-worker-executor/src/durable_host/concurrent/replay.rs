@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::replay_state::CallPin;
 use crate::worker::owner_wallet::OwnerWallet;
 use std::collections::HashSet;
 use std::sync::{Mutex, Weak};
@@ -126,6 +127,7 @@ pub(crate) struct ReconstructionClaimState {
 #[derive(Clone, Debug)]
 pub struct HistoricalReconstruction {
     inner: Arc<HistoricalReconstructionInner>,
+    _pin: Option<Arc<CallPin>>,
 }
 
 #[derive(Debug)]
@@ -176,6 +178,7 @@ impl ReconstructionClaimState {
             "Registered resolver-owned historical entity reconstruction"
         );
         HistoricalReconstruction {
+            _pin: None,
             inner: Arc::new(HistoricalReconstructionInner {
                 state: self.clone(),
                 start_index,
@@ -302,6 +305,7 @@ impl Drop for HistoricalReconstructionInner {
 pub struct ReplayCallHandle {
     start_idx: OplogIndex,
     resolution: ReplayCallResolution,
+    pin: Option<Arc<CallPin>>,
 }
 
 pub type RetainedReplayResolution = futures::future::Shared<
@@ -328,6 +332,7 @@ impl ReplayCallHandle {
     ) -> Self {
         Self {
             start_idx,
+            pin: None,
             resolution: ReplayCallResolution::Cursor {
                 receiver,
                 historical_reconstruction: None,
@@ -336,11 +341,12 @@ impl ReplayCallHandle {
         }
     }
 
-    pub fn with_buffered_bytes(mut self, charge: ReplayCallBytes) -> Self {
+    pub fn with_buffered_bytes(mut self, charge: ReplayCallBytes, pin: Arc<CallPin>) -> Self {
         let ReplayCallResolution::Cursor { buffered_bytes, .. } = &mut self.resolution else {
             unreachable!("only a newly registered cursor claim reserves bytes")
         };
         *buffered_bytes = Some(charge);
+        self.pin = Some(pin);
         self
     }
 
@@ -360,7 +366,7 @@ impl ReplayCallHandle {
 
     pub(crate) fn attach_historical_reconstruction(
         &mut self,
-        reconstruction: HistoricalReconstruction,
+        mut reconstruction: HistoricalReconstruction,
     ) {
         let ReplayCallResolution::Cursor {
             historical_reconstruction,
@@ -369,6 +375,7 @@ impl ReplayCallHandle {
         else {
             panic!("historical reconstruction must precede resolver retention");
         };
+        reconstruction._pin = self.pin.clone();
         assert!(
             historical_reconstruction.replace(reconstruction).is_none(),
             "replay call at {} received two historical reconstruction claims",
@@ -393,6 +400,7 @@ impl ReplayCallHandle {
     ) -> (Self, RetainedReplayResolution) {
         use futures::FutureExt;
         let start_idx = self.start_idx;
+        let pin = self.pin.clone();
         let resolution = async move {
             replay
                 .await_resolution_outcome_for_drop(self, Some(&activity))
@@ -403,6 +411,7 @@ impl ReplayCallHandle {
         (
             Self {
                 start_idx,
+                pin,
                 resolution: ReplayCallResolution::Retained(resolution.clone()),
             },
             resolution,

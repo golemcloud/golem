@@ -60,6 +60,7 @@ pub(crate) struct HttpSpanCleanupRecorder {
     persisted: bool,
     parent: Option<OplogIndex>,
     send_start_index: OplogIndex,
+    pin: Option<Arc<crate::durable_host::replay_state::CallPin>>,
     sink: UnboundedSender<DropEvent>,
 }
 
@@ -76,6 +77,7 @@ impl HttpSpanCleanupRecorder {
             persisted: persisted && !ctx.state.snapshotting_mode,
             parent: ctx.entity_parent_start_index(),
             send_start_index,
+            pin: ctx.state.replay_state.pin_call(send_start_index),
             sink: ctx
                 .state
                 .dropped_call_event_sender()
@@ -85,6 +87,7 @@ impl HttpSpanCleanupRecorder {
 
     pub(crate) fn for_start(mut self, send_start_index: OplogIndex) -> Self {
         self.send_start_index = send_start_index;
+        self.pin = self.replay.pin_call(send_start_index);
         self
     }
 
@@ -96,6 +99,7 @@ impl HttpSpanCleanupRecorder {
         let recorder = self.clone();
         let closed = finished.clone();
         let progress = async move {
+            let _pin = recorder.pin;
             if live && recorder.persisted {
                 if let Some(
                     OplogEntry::End {
@@ -1049,6 +1053,7 @@ pub(super) mod tests {
                 persisted,
                 parent: None,
                 send_start_index: OplogIndex::from_u64(17),
+                pin: None,
                 sink,
             },
             receiver,

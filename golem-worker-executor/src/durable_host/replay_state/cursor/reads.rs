@@ -896,6 +896,8 @@ impl ReplayState {
         &self,
         start_index: OplogIndex,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
+        // Publication must not invalidate the lookup while the page is loading.
+        let _pin = self.pin_call(start_index);
         loop {
             let terminal = {
                 let state = self.cursor.state.lock().await;

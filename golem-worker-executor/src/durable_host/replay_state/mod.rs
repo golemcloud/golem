@@ -199,7 +199,7 @@ mod starts;
 
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
-pub use cursor::{FrameRef, FrameStore, ReplayRead};
+pub use cursor::{CallPin, FrameRef, FrameStore, ReplayRead};
 pub use http::{HttpFrameIndex, HttpRequestFrames};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
@@ -523,6 +523,7 @@ struct AttachmentStartOwnership {
     parent: Option<OplogIndex>,
     observational_owner: Option<OplogIndex>,
     custom_root: bool,
+    retained: Option<Arc<cursor::AttachmentSlot>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -569,6 +570,41 @@ struct ToolAttachmentReconstruction {
 }
 
 impl ToolAttachmentReconstruction {
+    fn retain_attachment_owners(
+        &mut self,
+        history: &cursor::ReplayHistory,
+    ) -> Result<(), WorkerExecutorError> {
+        // Only attachment operations and their ancestors need ownership after replay.
+        // Stage their slots before publication, while reservation can still fail.
+        let mut pending: Vec<_> = self
+            .requests
+            .keys()
+            .chain(self.terminal_requests.keys())
+            .copied()
+            .collect();
+        for control in self.history.controls.values() {
+            pending.extend(control.producer_start);
+            pending.extend(control.entity_parent_start);
+        }
+        while let Some(index) = pending.pop() {
+            if let Some(owner) = self.starts.get_mut(&index)
+                && owner.retained.is_none()
+            {
+                owner.retained = Some(history.attachment_slot()?);
+                pending.extend(owner.parent);
+                pending.extend(owner.observational_owner);
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_unreferenced_owners(&mut self) {
+        self.starts.retain(|_, owner| owner.retained.is_some());
+        self.custom_subtree_members
+            .retain(|index| self.starts.contains_key(index));
+        self.custom_subtree_members.shrink_to_fit();
+    }
+
     fn retain(&mut self, visible: impl Fn(OplogIndex) -> bool) {
         self.crossed_controls.retain(|index| visible(*index));
         self.boundaries.retain(|index| visible(*index));
@@ -933,6 +969,10 @@ impl Drop for TerminalReadInProgress {
 }
 
 impl ReplayState {
+    pub fn pin_call(&self, start: OplogIndex) -> Option<Arc<CallPin>> {
+        self.cursor.history.pin_call(start)
+    }
+
     pub async fn entity_root_request(
         &self,
         index: OplogIndex,
@@ -1172,6 +1212,7 @@ impl ReplayBuffer {
 #[derive(Debug)]
 struct RetainedStart {
     entry: OplogEntry,
+    pin: Arc<CallPin>,
     buffered_bytes: Arc<std::sync::Mutex<tokio::sync::OwnedSemaphorePermit>>,
     /// Entity membership at this Start's position, independent of later route retirement.
     enclosing_entities: Vec<OplogIndex>,

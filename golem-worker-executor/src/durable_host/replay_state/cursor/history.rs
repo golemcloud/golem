@@ -2,7 +2,7 @@ use super::{DeletedRegions, OplogEntry, OplogIndex, ReplayCursor, WorkerExecutor
 use crate::durable_host::concurrent::ReplayCallBytes;
 use crate::services::agent_filesystem::ReplayScratch;
 use golem_common::serialization::{SERIALIZATION_VERSION_V3, deserialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -358,12 +358,86 @@ struct Directory {
     records: BTreeMap<OplogIndex, Record>,
     // Keep duplicates in physical order. A cancellation without a partial result is inert.
     terminals: BTreeMap<(OplogIndex, OplogIndex), TerminalKind>,
+    pins: BTreeMap<OplogIndex, usize>,
+    entity_requests: BTreeSet<OplogIndex>,
+    retired: Option<OplogIndex>,
+}
+
+/// A retained Start, its resolver and delayed cleanup can all need the same terminal
+/// after publication. Keep the lookup as well as the bytes until the last owner leaves.
+#[derive(Debug)]
+pub struct CallPin {
+    directory: Weak<RwLock<Directory>>,
+    start: OplogIndex,
+}
+
+impl Drop for CallPin {
+    fn drop(&mut self) {
+        let Some(directory) = self.directory.upgrade() else {
+            return;
+        };
+        let mut directory = directory.write().unwrap();
+        let count = directory.pins.get_mut(&self.start).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            directory.pins.remove(&self.start);
+            if let Some(through) = directory.retired
+                && self.start <= through
+            {
+                while let Some((&(_, end), _)) = directory
+                    .terminals
+                    .range((self.start, self.start)..=(self.start, through))
+                    .next()
+                {
+                    directory.terminals.remove(&(self.start, end));
+                    directory.remove_call_records(self.start, end);
+                }
+                if directory.entity_requests.contains(&self.start) {
+                    directory.retire_entity_requests();
+                }
+            }
+        }
+    }
+}
+
+impl Directory {
+    fn remove_call_records(&mut self, start: OplogIndex, end: OplogIndex) {
+        self.records.remove(&end);
+        if !self.entity_requests.contains(&start) && self.records.remove(&start).is_some() {
+            self.evidence.remove(&start);
+        }
+    }
+
+    fn retire_entity_requests(&mut self) {
+        // A descendant's payload can name an earlier root, even in a skipped region.
+        // The reference is opaque until the descendant loads its request.
+        if self
+            .pins
+            .keys()
+            .any(|start| self.entity_requests.contains(start))
+        {
+            return;
+        }
+        self.entity_requests.retain(|index| {
+            if self.retired.is_some_and(|through| *index <= through) {
+                self.records.remove(index);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+#[derive(Debug)]
+pub struct AttachmentSlot {
+    _charge: Charge,
 }
 
 #[derive(Debug)]
 pub struct ReplayHistory {
     store: FrameStore,
-    directory: RwLock<Directory>,
+    directory: Arc<RwLock<Directory>>,
 }
 
 impl ReplayHistory {
@@ -373,12 +447,52 @@ impl ReplayHistory {
         store.tail = Default::default();
         Self {
             store,
-            directory: RwLock::default(),
+            directory: Default::default(),
         }
     }
 
     pub fn frame_store(&self) -> FrameStore {
         self.store.clone()
+    }
+
+    pub fn attachment_slot(&self) -> Result<Arc<AttachmentSlot>, WorkerExecutorError> {
+        Ok(Arc::new(AttachmentSlot {
+            _charge: Charge::new(&self.store.directory, &DIRECTORY, 1, "attachment ownership")?,
+        }))
+    }
+
+    fn staged_directory(directory: &mut Arc<RwLock<Directory>>) -> &mut Directory {
+        Arc::get_mut(directory)
+            .expect("staged history has no published pins")
+            .get_mut()
+            .unwrap()
+    }
+
+    pub fn pin_call(&self, start: OplogIndex) -> Option<Arc<CallPin>> {
+        let mut directory = self.directory.write().unwrap();
+        if !directory.records.contains_key(&start) {
+            return None;
+        }
+        *directory.pins.entry(start).or_default() += 1;
+        Some(Arc::new(CallPin {
+            directory: Arc::downgrade(&self.directory),
+            start,
+        }))
+    }
+
+    pub fn retire_calls(&self, through: OplogIndex) {
+        let mut directory = self.directory.write().unwrap();
+        directory.retired = Some(through);
+        let mut terminals = std::mem::take(&mut directory.terminals);
+        terminals.retain(|&(start, end), _| {
+            if end > through || directory.pins.contains_key(&start) {
+                return true;
+            }
+            directory.remove_call_records(start, end);
+            false
+        });
+        directory.terminals = terminals;
+        directory.retire_entity_requests();
     }
 
     pub fn frame(&self, index: OplogIndex) -> Result<FrameRef, WorkerExecutorError> {
@@ -400,7 +514,18 @@ impl ReplayHistory {
             OplogEntry::Start { .. } => 0,
             _ => desert_rust::serialized_size(entry).map_err(failure)?,
         };
-        self.charge_metadata(index, bytes)
+        // A visible custom name retires with its Start. Deleted identities and
+        // wallet events survive the retirement of the block that contained them.
+        let shares_start = matches!(
+            entry,
+            OplogEntry::Start {
+                function_name: super::HostFunctionName::Custom(_),
+                ..
+            }
+        ) && Self::staged_directory(&mut self.directory)
+            .records
+            .contains_key(&index);
+        self.reserve_metadata(index, bytes, shares_start)
     }
 
     pub fn charge_metadata(
@@ -408,10 +533,17 @@ impl ReplayHistory {
         index: OplogIndex,
         bytes: usize,
     ) -> Result<(), WorkerExecutorError> {
-        let directory = self.directory.get_mut().unwrap();
-        let slot = if directory.records.contains_key(&index)
-            || directory.positional.contains_key(&index)
-        {
+        self.reserve_metadata(index, bytes, false)
+    }
+
+    fn reserve_metadata(
+        &mut self,
+        index: OplogIndex,
+        bytes: usize,
+        shares_start: bool,
+    ) -> Result<(), WorkerExecutorError> {
+        let directory = Self::staged_directory(&mut self.directory);
+        let slot = if shares_start {
             None
         } else {
             Some(Charge::new(
@@ -439,7 +571,7 @@ impl ReplayHistory {
         floor: OplogIndex,
         skipped: &DeletedRegions,
     ) -> Result<(), WorkerExecutorError> {
-        let directory = self.directory.get_mut().unwrap();
+        let directory = Self::staged_directory(&mut self.directory);
         let _builder = reserve(&WORK, BLOCK, "partial block bytes")?;
         let mut bytes = Vec::new();
         let mut ranges = Vec::new();
@@ -453,7 +585,7 @@ impl ReplayHistory {
                         function_name: super::HostFunctionName::GolemEntityInvoke,
                         request: Some(_),
                         ..
-                    } => {}
+                    } if index >= floor => {}
                     OplogEntry::ToolAttachmentRead { .. } | OplogEntry::HostStreamFrame { .. }
                         if index >= floor => {}
                     _ => continue,
@@ -500,6 +632,16 @@ impl ReplayHistory {
                     | OplogEntry::ToolAttachmentRead { .. }
             );
             ranges.push((index, start..bytes.len(), positional));
+            if matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: super::HostFunctionName::GolemEntityInvoke,
+                    request: Some(_),
+                    ..
+                }
+            ) {
+                directory.entity_requests.insert(index);
+            }
             if !hidden
                 && let Some(owner) = super::terminal_start_index(entry)
                 && owner < index
@@ -536,10 +678,14 @@ impl ReplayHistory {
 
     pub fn extend(&self, suffix: Self) {
         let mut current = self.directory.write().unwrap();
-        let suffix = suffix.directory.into_inner().unwrap();
+        let suffix = Arc::into_inner(suffix.directory)
+            .unwrap()
+            .into_inner()
+            .unwrap();
         current.positional.extend(suffix.positional);
         current.records.extend(suffix.records);
         current.terminals.extend(suffix.terminals);
+        current.entity_requests.extend(suffix.entity_requests);
         current.evidence.extend(suffix.evidence);
     }
 
@@ -566,6 +712,8 @@ impl ReplayHistory {
         current.positional.retain(|idx, _| *idx <= target);
         current.records.retain(|idx, _| *idx <= target);
         current.terminals.retain(|(_, idx), _| *idx <= target);
+        current.entity_requests.retain(|idx| *idx <= target);
+        current.retired = current.retired.map(|through| through.min(target));
         current.evidence.retain(|idx, _| *idx <= target);
     }
 
@@ -794,7 +942,10 @@ impl ReplayCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::durable_host::replay_state::tests::pending_spill_fixture;
+    use crate::durable_host::replay_state::tests::{
+        cancelled_for, end_for, pending_spill_fixture, replay_linear_memory, replay_state_over,
+        start_named,
+    };
     use golem_common::model::Timestamp;
     use golem_common::model::oplog::host_functions::HostFunctionName;
     use golem_common::model::oplog::{DurableFunctionType, HostStreamKind, OplogPayload};
@@ -810,6 +961,132 @@ mod tests {
                 cached: None,
             },
         }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn publishing_live_reuses_the_completed_call_block() {
+        let replay = replay_state_over(vec![
+            OplogEntry::grow_memory(1),
+            start_named(HostFunctionName::MonotonicClockNow),
+            end_for(2, 42),
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+        ])
+        .await;
+        let history = &replay.cursor.history;
+        let store = history.frame_store();
+        let _pressure = reserve(&store.directory, RECORDS - 4, "slots").unwrap();
+        assert_eq!(store.directory.available_permits(), 0);
+        let handle = replay
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        replay.await_resolution(handle).await.unwrap();
+        replay.await_natural_tail_end(None).await.unwrap();
+        replay
+            .publish_primary_live(&replay_linear_memory())
+            .await
+            .unwrap();
+
+        assert_eq!(store.directory.available_permits(), 4);
+        assert_eq!(store.resident.available_permits(), RESIDENT);
+        assert!(history.directory.read().unwrap().terminals.is_empty());
+        assert!(
+            replay
+                .cursor
+                .tool_attachment_reconstruction
+                .lock()
+                .unwrap()
+                .starts
+                .is_empty()
+        );
+        let replacement = store.store_frame(&frame(64)).await.unwrap();
+        assert_eq!(replacement.load().await.unwrap(), frame(64));
+        assert!(replay.is_live_published());
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn a_routed_cancellation_stays_readable_until_its_live_claim_is_released() {
+        let replay = replay_state_over(vec![
+            OplogEntry::grow_memory(1),
+            start_named(HostFunctionName::MonotonicClockNow),
+            cancelled_for(2),
+        ])
+        .await;
+        let history = &replay.cursor.history;
+        let store = history.frame_store();
+        let handle = replay
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        let start = handle.start_idx();
+        replay.drain_awaited_terminals().await.unwrap();
+        replay
+            .publish_primary_live(&replay_linear_memory())
+            .await
+            .unwrap();
+
+        assert!(replay.is_live_published());
+        assert!(
+            matches!(replay.visible_terminal_entry(start).await.unwrap(),
+            Some(OplogEntry::Cancelled { start_index, .. }) if start_index == start)
+        );
+        let terminal = history
+            .terminal(start, &DeletedRegions::default())
+            .unwrap()
+            .unwrap();
+        drop(handle);
+        assert!(history.find(start).is_none());
+        assert!(history.directory.read().unwrap().terminals.is_empty());
+        assert!(
+            matches!(terminal.load().await.unwrap(), OplogEntry::Cancelled { start_index, .. } if start_index == start)
+        );
+        assert_eq!(store.directory.available_permits(), RECORDS - 3);
+        drop(terminal);
+        assert_eq!(store.directory.available_permits(), RECORDS);
+    }
+
+    #[test]
+    async fn a_descendant_pin_preserves_the_root_request_during_repair() {
+        let store = FrameStore::memory_only();
+        let mut history = ReplayHistory::new(store.clone());
+        let root = OplogIndex::INITIAL;
+        let descendant = root.next();
+        let end = descendant.next();
+        let root_request = start_named(HostFunctionName::GolemEntityInvoke);
+        let entries = BTreeMap::from([
+            (root, root_request),
+            (descendant, start_named(HostFunctionName::GolemEntityInvoke)),
+            (end, end_for(descendant.as_u64(), 42)),
+        ]);
+        let skipped = DeletedRegions::from_regions([super::super::OplogRegion::from_index_range(
+            root..=root,
+        )]);
+        history.ingest(&entries, root, &skipped).await.unwrap();
+        history.charge_evidence(root, &entries[&root]).unwrap();
+        let pin = history.pin_call(descendant).unwrap();
+        history.retire_calls(end);
+        assert!(matches!(
+            history.start(root).await.unwrap(),
+            OplogEntry::Start {
+                function_name: HostFunctionName::GolemEntityInvoke,
+                request: Some(_),
+                ..
+            }
+        ));
+        drop(pin);
+        assert_eq!(store.directory.available_permits(), RECORDS - 1);
+        drop(history);
+        assert_eq!(store.directory.available_permits(), RECORDS);
     }
 
     #[test]
@@ -1018,7 +1295,6 @@ mod tests {
         use super::super::{
             OplogRegion, ReplayState, ToolAttachmentReconstruction, append, open_primary_oplog,
         };
-        use crate::durable_host::replay_state::tests::start_named;
         use golem_common::model::oplog::attachment::{
             ToolAttachmentControl, ToolAttachmentId, ToolAttachmentSlot,
         };
@@ -1048,7 +1324,7 @@ mod tests {
             &oplog,
             &owner.agent_id,
             OplogIndex::INITIAL,
-            end,
+            OplogIndex::INITIAL,
             end,
             &skipped,
             &mut ToolAttachmentReconstruction::default(),

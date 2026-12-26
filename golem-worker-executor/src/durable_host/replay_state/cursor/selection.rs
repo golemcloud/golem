@@ -591,7 +591,11 @@ impl CursorTx<'_> {
                     .ahead
                     .first_of(invocation_id, self.cursor.last_replayed_index().next())
             })?;
-        Some((index, self.st.facts.starts.get(&index)?.clone()))
+        let start = match self.st.starts.get_retained(&index) {
+            Some(retained) => RecordedStart::of(&retained.entry)?,
+            None => self.st.facts.starts.get(&index)?.clone(),
+        };
+        Some((index, start))
     }
 
     /// Whether `entry` is an `End`/`Cancelled` whose `start_index` currently has a registered

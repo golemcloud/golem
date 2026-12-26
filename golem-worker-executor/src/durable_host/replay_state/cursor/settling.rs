@@ -22,6 +22,11 @@ impl ReplayCursor {
     }
 
     pub(super) fn publish_live(&self) {
+        self.tool_attachment_reconstruction
+            .lock()
+            .unwrap()
+            .retire_unreferenced_owners();
+        self.history.retire_calls(self.last_replayed_index());
         self.transition_phase.publish_live();
         self.quota_credit.lock().unwrap().publish_live();
         self.progress.notify_waiters();
@@ -40,6 +45,11 @@ impl ReplayCursor {
     }
 
     fn end_replay(&self) {
+        self.tool_attachment_reconstruction
+            .lock()
+            .unwrap()
+            .retire_unreferenced_owners();
+        self.history.retire_calls(self.last_replayed_index());
         self.transition_phase.end_replay();
         self.progress.notify_waiters();
     }
@@ -146,6 +156,7 @@ impl CursorTx<'_> {
         let never_live = self.cursor.never_live;
         if owner_tool_operations.commit_if_owner_open(|| {
             self.exhaust_replay_prefix();
+            self.st.facts.retire_consumed();
             if never_live {
                 self.cursor.end_replay();
             } else {

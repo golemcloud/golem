@@ -223,17 +223,7 @@ impl ReplayState {
         } else {
             OplogIndex::NONE
         };
-        let ScannedRecoveryMetadata {
-            history,
-            completion_markers,
-            ordering_points,
-            cancel_deliveries,
-            stream_observations,
-            transaction_markers,
-            claim_delta,
-            invocation_boundaries,
-            http_frames,
-        } = Self::scan_completion_markers(
+        let metadata = Self::scan_completion_markers(
             FrameStore::new(scratch),
             None,
             &oplog,
@@ -246,6 +236,17 @@ impl ReplayState {
             (bootstrap.is_none() && !never_live).then_some((&open_calls, installation_horizon)),
         )
         .await?;
+        let ScannedRecoveryMetadata {
+            history,
+            completion_markers,
+            ordering_points,
+            cancel_deliveries,
+            stream_observations,
+            transaction_markers,
+            claim_delta,
+            invocation_boundaries,
+            http_frames,
+        } = metadata;
         crate::metrics::workers::record_replay_metadata_scan(
             if metadata_floor == OplogIndex::INITIAL {
                 "initial"
@@ -390,6 +391,26 @@ impl ReplayState {
             history.ingest(&entries, from, skipped_regions).await?;
             for (marker_idx, entry) in entries {
                 let deleted = skipped_regions.is_in_deleted_region(marker_idx);
+                if marker_idx < from {
+                    // The snapshot replaced whole calls. Only a claim without a link to
+                    // the closed execution can match again. Charge its identity once.
+                    if deleted
+                        && matches!(
+                            entry,
+                            OplogEntry::Start {
+                                parent_start_index: None,
+                                observational_owner: None,
+                                invocation_id: None,
+                                ..
+                            }
+                        )
+                        && let Some(start) = RecordedStart::of(&entry)
+                        && claim_delta.replaced.insert(start, marker_idx).is_none()
+                    {
+                        history.charge_evidence(marker_idx, &entry)?;
+                    }
+                    continue;
+                }
                 if (deleted && matches!(entry, OplogEntry::Start { .. }))
                     || matches!(
                         entry,
@@ -400,12 +421,6 @@ impl ReplayState {
                     )
                 {
                     history.charge_evidence(marker_idx, &entry)?;
-                }
-                if marker_idx < from {
-                    if deleted {
-                        claim_delta.record_deleted_start(marker_idx, &entry);
-                    }
-                    continue;
                 }
                 if deleted && matches!(entry, OplogEntry::ToolAttachmentControl { .. }) {
                     history.charge_evidence(marker_idx, &entry)?;
@@ -546,6 +561,7 @@ impl ReplayState {
                                 observational_owner,
                                 custom_root: matches!(function_name, HostFunctionName::Custom(_))
                                     && invocation_id.is_some(),
+                                retained: None,
                             },
                         );
                         None
@@ -594,9 +610,7 @@ impl ReplayState {
                                 "invalid output write chronology",
                             ));
                         }
-                        if deleted {
-                            history.charge_metadata(marker_idx, 0)?;
-                        }
+                        history.charge_metadata(marker_idx, 0)?;
                         attachments.history.writes.insert(marker_idx, metadata);
                         if response.outcome == golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome::HostResourceExhausted {
                             use golem_common::model::oplog::attachment::{ToolAttachmentControlMetadata, ToolAttachmentControl, ToolAttachmentTerminal};
@@ -650,13 +664,9 @@ impl ReplayState {
                             .map_err(WorkerExecutorError::runtime)?;
                         if let ToolAttachmentTerminalOutcome::Selected(terminal) = response.outcome
                         {
-                            if deleted {
-                                let bytes =
-                                    desert_rust::serialized_size(&terminal).map_err(|error| {
-                                        WorkerExecutorError::runtime(error.to_string())
-                                    })?;
-                                history.charge_metadata(marker_idx, bytes)?;
-                            }
+                            let bytes = desert_rust::serialized_size(&terminal)
+                                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                            history.charge_metadata(marker_idx, bytes)?;
                             attachments.history.controls.insert(
                                 marker_idx,
                                 ToolAttachmentControlMetadata {
@@ -909,6 +919,7 @@ impl ReplayState {
                 WorkerExecutorError::runtime(format!("invalid attachment history: {error:?}"))
             })?;
         attachments.index_logical_observations();
+        attachments.retain_attachment_owners(&history)?;
         Ok(ScannedRecoveryMetadata {
             history,
             completion_markers: markers,
@@ -1287,6 +1298,7 @@ impl ReplayCursor {
 #[cfg(test)]
 pub(super) mod read_error_tests {
     use super::*;
+    use crate::durable_host::replay_state::tests::start_named;
     use crate::services::oplog::tests::{
         default_execution_status, default_last_known_status, make_agent_metadata,
     };
@@ -1295,7 +1307,9 @@ pub(super) mod read_error_tests {
     use golem_common::model::account::AccountId;
     use golem_common::model::agent::AgentMode;
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::oplog::OplogPayload;
+    use golem_common::model::oplog::{
+        HostResponse, HostResponseMonotonicClockTimestamp, OplogPayload,
+    };
     use golem_common::model::{RetryConfig, Timestamp};
     use golem_service_base::error::worker_executor::OplogFailure;
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
@@ -1364,6 +1378,72 @@ pub(super) mod read_error_tests {
             details.contains("unknown serialization version: 255"),
             "the error does not name the version byte: {details}"
         );
+    }
+
+    #[test]
+    async fn a_snapshot_prefix_charges_only_the_latest_unanchored_start_per_identity() {
+        let (owner, oplog) = open_primary_oplog("snapshot-start-pressure").await;
+        let mut entries = vec![OplogEntry::grow_memory(1)];
+        let mut latest = OplogIndex::NONE;
+        for ordinal in 0..128 {
+            let mut start = start_named(HostFunctionName::Custom("clock".into()));
+            let start_index = OplogIndex::from_u64(entries.len() as u64 + 1);
+            if ordinal % 2 == 0 {
+                latest = start_index;
+            } else if let OplogEntry::Start { invocation_id, .. } = &mut start {
+                *invocation_id = Some(DurableInvocationId::new(OplogIndex::INITIAL, ordinal));
+            }
+            entries.push(start);
+            entries.push(OplogEntry::End {
+                timestamp: Timestamp::now_utc(),
+                start_index,
+                response: Some(OplogPayload::Inline(Box::new(
+                    HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
+                        nanos: ordinal,
+                    }),
+                ))),
+                forced_commit: false,
+                span_finished: None,
+                span_attributes: None,
+            });
+        }
+        let snapshot = OplogIndex::from_u64(entries.len() as u64);
+        let skipped = DeletedRegions::from_regions([OplogRegion::from_index_range(
+            OplogIndex::INITIAL.next()..=snapshot,
+        )]);
+        entries.push(start_named(HostFunctionName::MonotonicClockNow));
+        append(&oplog, entries).await;
+
+        // Leave enough evidence bytes for one custom name but not a second copy.
+        let store = FrameStore::memory_only();
+        let mut pressure = ReplayHistory::new(store.clone());
+        pressure
+            .charge_metadata(OplogIndex::INITIAL, 64 * 1024 * 1024 - 10)
+            .unwrap();
+        let metadata = ReplayState::scan_completion_markers(
+            store,
+            None,
+            &oplog,
+            &owner.agent_id,
+            OplogIndex::INITIAL,
+            recovery_metadata_floor(&skipped, Some(snapshot)),
+            snapshot.next(),
+            &skipped,
+            &mut ToolAttachmentReconstruction::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(metadata.claim_delta.replaced.len(), 1);
+        assert_eq!(metadata.claim_delta.replaced.values().next(), Some(&latest));
+        assert!(matches!(
+            metadata.history.start(snapshot.next()).await.unwrap(),
+            OplogEntry::Start {
+                function_name: HostFunctionName::MonotonicClockNow,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -140,6 +140,7 @@ impl CursorTx<'_> {
             idx,
             RetainedStart {
                 entry: entry.clone(),
+                pin: self.cursor.history.pin_call(idx).expect("reserved Start"),
                 buffered_bytes,
                 enclosing_entities,
                 terminal: None,
@@ -377,7 +378,7 @@ impl RetainedClaims<'_> {
                     *self.resolved_retained_claim = Some(idx);
                     *self.notify_progress = true;
                     ReplayCallHandle::new(idx, receiver)
-                        .with_buffered_bytes(retained.buffered_bytes)
+                        .with_buffered_bytes(retained.buffered_bytes, retained.pin)
                 }
                 None => {
                     self.register_claimed_start(
@@ -551,7 +552,12 @@ impl RetainedClaims<'_> {
             });
         }
         *self.notify_progress = true;
-        Ok(ReplayCallHandle::new(start_idx, receiver).with_buffered_bytes(buffered_bytes))
+        let pin = self
+            .cursor
+            .history
+            .pin_call(start_idx)
+            .expect("reserved Start");
+        Ok(ReplayCallHandle::new(start_idx, receiver).with_buffered_bytes(buffered_bytes, pin))
     }
 }
 
