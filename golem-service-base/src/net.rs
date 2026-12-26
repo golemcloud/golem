@@ -27,6 +27,8 @@ const LISTEN_BACKLOG: i32 = 128;
 /// (`::ffff:a.b.c.d`); use [`std::net::IpAddr::to_canonical`] where a peer address identifies a
 /// client.
 ///
+/// Accepted connections have `TCP_NODELAY` set.
+///
 /// Must be called within a Tokio runtime.
 pub fn bind_tcp_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
     bind(addr).map_err(|err| io::Error::new(err.kind(), format!("failed to bind {addr}: {err}")))
@@ -43,6 +45,9 @@ fn bind(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
         socket.set_only_v6(false)?;
     }
     platform::configure_reuse(&socket)?;
+    // Accepted connections inherit this. Without it, the end of a streamed HTTP response, which is
+    // written separately, waits for the delayed ACK of the client.
+    socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(LISTEN_BACKLOG)?;
@@ -100,6 +105,21 @@ mod tests {
     async fn accepts_from(listener: &tokio::net::TcpListener, client_ip: std::net::IpAddr) {
         let peer = connect_from(listener, client_ip).await;
         assert_eq!(peer.ip().to_canonical(), client_ip);
+    }
+
+    #[test]
+    async fn accepted_connections_have_nodelay() {
+        let listener = bind_tcp_listener(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).unwrap();
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("accept timed out")
+            .expect("accept failed");
+
+        assert!(accepted.nodelay().unwrap());
     }
 
     #[test]
