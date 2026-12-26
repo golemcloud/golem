@@ -1661,6 +1661,65 @@ async fn guest_trap_preserves_an_observed_same_tool_sibling_future(
     .await
 }
 
+/// The owner drops an HTTP send, whose transmission result it still reads, and traps at once. Its
+/// Store is polled again to settle the open tool call. The result of the dropped send must not
+/// enter the trapped guest: the invocation fails with the owner's own trap, and the tool settles.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn an_owner_trap_after_a_dropped_http_send_settles_its_open_tool(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| config.retry = fast_retry(1)),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
+    // The listener never accepts, so the send stays open until the guest drops it.
+    let silent_peer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "trap-after-dropped-http-send");
+    let worker_id = executor
+        .start_agent(&fixture.caller.id, agent_id.clone())
+        .await?;
+    let error = within(
+        SETTLE_TIMEOUT,
+        "the owner's trap to settle its open tool",
+        executor.invoke_and_await_agent(
+            &fixture.caller,
+            &agent_id,
+            "trap_after_dropped_http_send",
+            data_value!(silent_peer.local_addr()?.port()),
+        ),
+    )
+    .await?
+    .expect_err("the owner traps");
+    // A guest panic has no typed cause, only its message.
+    assert!(
+        format!("{error:#}").contains("trap after the dropped send"),
+        "the owner must fail with its own trap: {error:#}"
+    );
+    assert_no_active_tool_work(executor, &worker_id).await;
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let sends = oplog.starts_of("http::client::send");
+    assert_eq!(sends.len(), 1, "{}", oplog.describe());
+    OplogRules::of(&oplog)
+        .calls(Calls::named("http::client::send"))
+        .each_has(Terminals::exactly(1).cancelled_only())
+        .check();
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]

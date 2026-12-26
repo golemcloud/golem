@@ -1322,11 +1322,19 @@ pub(super) fn interpose_transmission<Ctx: WorkerCtx, U: Send + 'static>(
     let (resolution_tx, resolution_rx) = oneshot::channel();
     let (demand_tx, demand_rx) = oneshot::channel();
     let delivery = HttpFutureDelivery::new();
+    let runtime = {
+        let mut access = store.as_context_mut();
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .runtime_suspension
+            .clone()
+    };
     let mut transmission = FutureReader::new(
         store.as_context_mut(),
         HttpTransmissionFutureProducer {
             rx: resolution_rx,
             demand_tx: Some(demand_tx),
+            delivery: delivery.clone(),
+            runtime,
         },
     )?;
     let guard = HttpFutureDeliveryGuard::new(delivery.clone());
@@ -1429,9 +1437,14 @@ where
 /// a one-shot demand: the durable recording task gates its oplog entries on
 /// it. Guest reads and host pipes both demand results; only actual guest consumption
 /// records a delivery marker. Undemanded transmissions record nothing.
+///
+/// Once the guest stopped, a guest read gets nothing: the resolution can be in the channel before
+/// the guest traps, and the Store is polled after the trap to settle its tool children.
 pub(super) struct HttpTransmissionFutureProducer {
     rx: oneshot::Receiver<HttpTransmissionResolution>,
     demand_tx: Option<oneshot::Sender<()>>,
+    delivery: Arc<HttpFutureDelivery>,
+    runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
 }
 
 impl<U> FutureProducer<U> for HttpTransmissionFutureProducer
@@ -1447,6 +1460,18 @@ where
         finish: bool,
     ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
         let this = self.get_mut();
+        if this.delivery.has_reader()
+            && this
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.guest_stopped())
+        {
+            return if finish {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Pending
+            };
+        }
         if !finish && let Some(demand_tx) = this.demand_tx.take() {
             // The send fails silently when the owning task is a
             // non-recording passthrough (which drops `demand_rx`) or is gone.
@@ -2649,6 +2674,8 @@ mod tests {
         let mut producer = HttpTransmissionFutureProducer {
             rx,
             demand_tx: Some(demand_tx),
+            delivery: HttpFutureDelivery::new(),
+            runtime: None,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -2681,6 +2708,49 @@ mod tests {
         );
     }
 
+    /// A resolution can be in the channel when the guest traps, and the Store is polled after
+    /// the trap to settle its tool children. The guest's read then gets no value. A host pipe
+    /// that took the future over does not enter the guest, so it still gets the outcome.
+    #[test]
+    fn transmission_future_producer_gives_a_stopped_guest_nothing() {
+        let engine = Engine::default();
+        let mut store = Store::new(&engine, TestHttpCtx::default());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let runtime = crate::worker::suspension::RuntimeStore::new(
+            crate::worker::suspension::OwnerSuspension::new(),
+        );
+        let (tx, rx) = oneshot::channel();
+        let delivery = HttpFutureDelivery::new();
+        let mut producer = HttpTransmissionFutureProducer {
+            rx,
+            demand_tx: None,
+            delivery: delivery.clone(),
+            runtime: Some(runtime.clone()),
+        };
+        assert!(
+            tx.send(HttpTransmissionResolution::Outcome(Err(
+                ErrorCode::ConnectionTerminated
+            )))
+            .is_ok()
+        );
+        runtime.stop_guest();
+
+        assert!(matches!(
+            Pin::new(&mut producer).poll_produce(&mut cx, store.as_context_mut(), false),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut producer).poll_produce(&mut cx, store.as_context_mut(), true),
+            Poll::Ready(Ok(None))
+        ));
+
+        delivery.transfer_to_host().unwrap();
+        assert!(matches!(
+            Pin::new(&mut producer).poll_produce(&mut cx, store.as_context_mut(), false),
+            Poll::Ready(Ok(Some(Err(ErrorCode::ConnectionTerminated))))
+        ));
+    }
+
     /// A cancellation-only poll (`finish == true` while pending) must not fire
     /// the recording demand: a guest that never really reads the transmission
     /// future must leave no durable trace.
@@ -2693,6 +2763,8 @@ mod tests {
         let mut producer = HttpTransmissionFutureProducer {
             rx,
             demand_tx: Some(demand_tx),
+            delivery: HttpFutureDelivery::new(),
+            runtime: None,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -2722,6 +2794,8 @@ mod tests {
         let mut trap_producer = HttpTransmissionFutureProducer {
             rx: trap_rx,
             demand_tx: None,
+            delivery: HttpFutureDelivery::new(),
+            runtime: None,
         };
         assert!(
             trap_tx
@@ -2746,6 +2820,8 @@ mod tests {
         let mut closed_producer = HttpTransmissionFutureProducer {
             rx: closed_rx,
             demand_tx: None,
+            delivery: HttpFutureDelivery::new(),
+            runtime: None,
         };
         assert!(
             matches!(

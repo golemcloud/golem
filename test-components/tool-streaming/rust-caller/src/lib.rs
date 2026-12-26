@@ -949,6 +949,9 @@ pub trait ToolStreamingCaller {
     async fn overlapping_incomplete_calls(&self, http_port: u16, peer: String);
     /// Waits ten minutes on a P3 clock.
     async fn wait_long(&self);
+    /// Panics right after it drops a P3 HTTP request to `127.0.0.1:http_port`, while it still
+    /// reads the transmission result of the request and a tool call runs for three seconds.
+    async fn trap_after_dropped_http_send(&self, http_port: u16);
     async fn aggregate_clocks_through_tool_entities(&self) -> Vec<String>;
     async fn local_clocks_then_tool_clocks(&self, local_reads: u32, tool_calls: u32) -> u32;
     async fn filesystem_tool_roundtrip(&self) -> Vec<String>;
@@ -3607,6 +3610,43 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn wait_long(&self) {
         golem_rust::wasip3::clocks::monotonic_clock::wait_for(600 * 1_000_000_000).await;
+    }
+
+    async fn trap_after_dropped_http_send(&self, http_port: u16) {
+        use golem_rust::wasip3::http::{client, types};
+        use golem_rust::wasip3::{clocks::monotonic_clock, wit_future};
+
+        let tool = ClockRaceClient::new();
+        let mut tool_call = std::pin::pin!(tool.race_p3_sleeps(vec![3]));
+        let (trailers, trailers_reader) = wit_future::new(|| Ok(None));
+        let (request, transmission) =
+            types::Request::new(types::Fields::new(), None, trailers_reader, None);
+        drop(trailers);
+        request
+            .set_scheme(Some(&types::Scheme::Http))
+            .expect("set the scheme");
+        request
+            .set_authority(Some(&format!("127.0.0.1:{http_port}")))
+            .expect("set the authority");
+        request
+            .set_path_with_query(Some("/"))
+            .expect("set the path");
+        let mut transmission = std::pin::pin!(async move { transmission.await });
+        let send = async {
+            let _ = client::send(request).await;
+            panic!("the send returned before its drop");
+        };
+        let transmitted = async {
+            let _ = transmission.as_mut().await;
+            panic!("the transmission resolved before the drop of the send");
+        };
+        let tool_result = async {
+            let _ = tool_call.as_mut().await;
+            panic!("the tool returned before the drop of the send");
+        };
+        let cancel = monotonic_clock::wait_for(500_000_000);
+        (tool_result, send, transmitted, cancel).race().await;
+        panic!("trap after the dropped send");
     }
 
     async fn local_clocks_then_tool_clocks(&self, local_reads: u32, tool_calls: u32) -> u32 {

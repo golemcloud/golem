@@ -590,7 +590,10 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
     match drained {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => errors.push(error),
-        Err(error) => errors.push(error.into()),
+        Err(error) => {
+            stop_guest(store.data());
+            errors.push(error.into());
+        }
     }
 
     drive_tool_finalization(
@@ -598,6 +601,7 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
         async { Ok(()) },
         errors,
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
 }
@@ -622,7 +626,10 @@ pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
     match drained {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => errors.push(error),
-        Err(error) => errors.push(error.into()),
+        Err(error) => {
+            stop_guest(store.data());
+            errors.push(error.into());
+        }
     }
 
     let execution = store.data().durable_ctx().owner_execution.clone();
@@ -637,6 +644,7 @@ pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
         },
         errors,
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
 }
@@ -666,8 +674,17 @@ pub(crate) async fn settle_tool_children<Ctx: WorkerCtx>(
         settlement,
         Vec::new(),
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
+}
+
+/// Records that a run of the Store's event loop failed (see
+/// [`crate::worker::suspension::RuntimeStore::guest_stopped`]).
+pub(super) fn stop_guest<Ctx: WorkerCtx>(ctx: &Ctx) {
+    if let Some(runtime) = &ctx.durable_ctx().runtime_suspension {
+        runtime.stop_guest();
+    }
 }
 
 fn classify_driver_failure<Ctx: WorkerCtx>(
@@ -685,6 +702,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
     finalization: impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
     mut errors: Vec<anyhow::Error>,
     mut classify: impl FnMut(&T, &anyhow::Error) -> futures::future::BoxFuture<'static, ()> + Send,
+    run_failed: impl Fn(&T) + Send,
 ) -> Vec<anyhow::Error> {
     use futures::FutureExt;
 
@@ -720,6 +738,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
             // Cancelling an entity interrupts its guest; its accepted children still have to
             // resolve their own cancellation inside this Store before the parent settles.
             Err(error) => {
+                run_failed(store.data());
                 let error = error.into();
                 classifications.push(classify(store.data(), &error).shared());
                 errors.push(error);
@@ -1047,6 +1066,7 @@ mod finalization_tests {
                             classified.await;
                         })
                     },
+                    |_| {},
                 )
                 .await;
                 assert_eq!(errors.len(), 3);
@@ -1243,6 +1263,7 @@ mod finalization_tests {
                         }
                     })
                 },
+                |_| {},
             )
             .await;
             assert_eq!(
@@ -1306,6 +1327,7 @@ mod finalization_tests {
             ),
             DurableCallTrapContext { retry_from: child },
         );
+        let failed_runs = std::sync::atomic::AtomicUsize::new(0);
         let errors = drive_tool_finalization(
             &mut store.as_context_mut(),
             async move {
@@ -1335,9 +1357,17 @@ mod finalization_tests {
                     classified.await;
                 })
             },
+            |_| {
+                failed_runs.fetch_add(1, Ordering::Relaxed);
+            },
         )
         .await;
         assert_eq!(errors.len(), 2);
+        assert_eq!(
+            failed_runs.load(Ordering::Relaxed),
+            1,
+            "only the Store task failed a run; the drain error came from before"
+        );
         assert!(matches!(
             errors[0].root_cause().downcast_ref::<WorkerExecutorError>(),
             Some(WorkerExecutorError::UnexpectedOplogEntry { .. })

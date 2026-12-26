@@ -818,7 +818,7 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                 )
                 .await
         } else {
-            store
+            let finished = store
                 .as_context_mut()
                 .run_concurrent(async move |accessor| {
                     attribution
@@ -833,8 +833,11 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                         )
                         .await
                 })
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                .await;
+            if finished.is_err() {
+                super::execution::stop_guest(store.data());
+            }
+            finished.map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
         };
     }
     drop(cancellation_epoch);

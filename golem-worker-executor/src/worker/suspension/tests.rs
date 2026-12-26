@@ -217,6 +217,27 @@ async fn a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work
     assert!(start.as_mut().now_or_never().is_some());
 }
 
+#[test]
+async fn only_a_failed_run_stops_the_guest() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    runtime
+        .drive(async { Ok(()) }, None, None, false)
+        .await
+        .unwrap();
+    assert!(!runtime.guest_stopped());
+
+    runtime
+        .drive(
+            async { Err::<(), _>(wasmtime::Trap::UnreachableCodeReached.into()) },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(runtime.guest_stopped());
+}
+
 /// Drives a run that blocks at every poll, with deadlock detection, after `kinds` started.
 fn drive_blocked_with(kinds: &[RuntimeActivityKind]) -> Option<wasmtime::Result<()>> {
     drive_blocked(&RuntimeStore::new(OwnerSuspension::new()), kinds)
