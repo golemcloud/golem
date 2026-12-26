@@ -173,7 +173,7 @@ async fn get_or_create_application(
     auth: &AuthCtx,
 ) -> anyhow::Result<Application> {
     match application_service
-        .get_in_account(account_id, app_name, auth)
+        .get_in_account(account_id, app_name, &AuthCtx::System)
         .await
     {
         Ok(app) => Ok(app),
@@ -190,7 +190,7 @@ async fn get_or_create_application(
             {
                 Ok(app) => Ok(app),
                 Err(ApplicationError::ApplicationWithNameAlreadyExists) => application_service
-                    .get_in_account(account_id, app_name, auth)
+                    .get_in_account(account_id, app_name, &AuthCtx::System)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!("Failed to re-read application '{app_name}': {e}")
@@ -213,7 +213,7 @@ async fn get_or_create_environment(
     auth: &AuthCtx,
 ) -> anyhow::Result<Environment> {
     match environment_service
-        .get_in_application(app_id, env_name, auth)
+        .get_in_application(app_id, env_name, &AuthCtx::System)
         .await
     {
         Ok(env) => Ok(env),
@@ -234,7 +234,7 @@ async fn get_or_create_environment(
             {
                 Ok(env) => Ok(env),
                 Err(EnvironmentError::EnvironmentWithNameAlreadyExists) => environment_service
-                    .get_in_application(app_id, env_name, auth)
+                    .get_in_application(app_id, env_name, &AuthCtx::System)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!("Failed to re-read environment '{env_name}': {e}")
@@ -260,73 +260,80 @@ async fn upload_or_update_component(
     auth: &AuthCtx,
 ) -> anyhow::Result<Component> {
     let artifact_wasm_hash = diff::Hash::new(blake3::hash(wasm_bytes));
+    let read_failed = |error: ComponentError| {
+        anyhow::anyhow!("Failed to get existing component '{component_name}': {error}")
+    };
 
-    match component_write_service
-        .create(
-            env_id,
-            ComponentCreation {
-                package_metadata: None,
-                component_name: component_name.clone(),
-                component_provision_config: Default::default(),
-                agent_types: Vec::new(),
-                oplog_processor_config: oplog_processor_config.clone(),
-                agent_type_provision_configs: BTreeMap::new(),
-                tools: Vec::new(),
-                tool_deployment_configs: BTreeMap::new(),
-                tool_middlewares: Vec::new(),
-                tool_middleware_provision_configs: BTreeMap::new(),
-            },
-            wasm_bytes.to_vec(),
-            None,
-            auth,
-        )
+    // A start with an unchanged component creates nothing: the create is a change of the
+    // built-in owner, with its own audit record.
+    let existing = match component_service
+        .get_staged_component_by_name(env_id, component_name, &AuthCtx::System)
         .await
     {
-        Ok(component) => Ok(component),
-        Err(ComponentError::ComponentWithNameAlreadyExists(_)) => {
-            let existing = component_service
-                .get_staged_component_by_name(env_id, component_name, auth)
+        Ok(component) => component,
+        Err(ComponentError::ComponentByNameNotFound(_)) => match component_write_service
+            .create(
+                env_id,
+                ComponentCreation {
+                    package_metadata: None,
+                    component_name: component_name.clone(),
+                    component_provision_config: Default::default(),
+                    agent_types: Vec::new(),
+                    oplog_processor_config: oplog_processor_config.clone(),
+                    agent_type_provision_configs: BTreeMap::new(),
+                    tools: Vec::new(),
+                    tool_deployment_configs: BTreeMap::new(),
+                    tool_middlewares: Vec::new(),
+                    tool_middleware_provision_configs: BTreeMap::new(),
+                },
+                wasm_bytes.to_vec(),
+                None,
+                auth,
+            )
+            .await
+        {
+            Ok(component) => return Ok(component),
+            // Another start created it first.
+            Err(ComponentError::ComponentWithNameAlreadyExists(_)) => component_service
+                .get_staged_component_by_name(env_id, component_name, &AuthCtx::System)
                 .await
-                .map_err(|e| {
-                    anyhow::anyhow!("Failed to get existing component '{component_name}': {e}")
-                })?;
-
-            if existing.wasm_hash == artifact_wasm_hash {
-                tracing::info!(
-                    "Component '{component_name}' is already up to date, skipping update"
-                );
-                Ok(existing)
-            } else {
-                tracing::info!("Component '{component_name}' has changed, updating");
-                component_write_service
-                    .update(
-                        existing.id,
-                        ComponentUpdate {
-                            package_metadata: None,
-                            current_revision: existing.revision,
-                            component_provision_config: None,
-                            agent_types: None,
-                            oplog_processor_config,
-                            agent_type_provision_config_updates: None,
-                            tools: None,
-                            tool_deployment_config_updates: None,
-                            tool_middlewares: None,
-                            tool_middleware_provision_config_updates: None,
-                            allow_incompatible_config: false,
-                        },
-                        Some(wasm_bytes.to_vec()),
-                        None,
-                        auth,
-                    )
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to update component '{component_name}': {e}")
-                    })
+                .map_err(read_failed)?,
+            Err(other) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to create component '{component_name}': {other}"
+                ));
             }
-        }
-        Err(other) => Err(anyhow::anyhow!(
-            "Failed to create component '{component_name}': {other}"
-        )),
+        },
+        Err(other) => return Err(read_failed(other)),
+    };
+
+    if existing.wasm_hash == artifact_wasm_hash {
+        tracing::info!("Component '{component_name}' is already up to date, skipping update");
+        Ok(existing)
+    } else {
+        tracing::info!("Component '{component_name}' has changed, updating");
+        component_write_service
+            .update(
+                existing.id,
+                ComponentUpdate {
+                    package_metadata: None,
+                    current_revision: existing.revision,
+                    component_provision_config: None,
+                    agent_types: None,
+                    oplog_processor_config,
+                    agent_type_provision_config_updates: None,
+                    tools: None,
+                    tool_deployment_config_updates: None,
+                    tool_middlewares: None,
+                    tool_middleware_provision_config_updates: None,
+                    allow_incompatible_config: false,
+                },
+                Some(wasm_bytes.to_vec()),
+                None,
+                auth,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to update component '{component_name}': {e}"))
     }
 }
 
@@ -337,7 +344,7 @@ async fn deploy_environment(
     auth: &AuthCtx,
 ) {
     let plan = match deployment_service
-        .get_current_deployment_plan(env_id, auth)
+        .get_current_deployment_plan(env_id, &AuthCtx::System)
         .await
     {
         Ok(plan) => plan,

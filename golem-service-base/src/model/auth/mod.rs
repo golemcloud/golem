@@ -24,7 +24,7 @@ mod self_target;
 pub mod surface;
 pub mod tool_invocation;
 
-pub use compatibility::{CompatibilityAuthorizer, decide_with_todays_checks};
+pub use compatibility::{CompatibilityAuthorizer, any_alternative, decide_with_todays_checks};
 pub use self_target::RefuseSelfTarget;
 
 use async_trait::async_trait;

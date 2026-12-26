@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::audit_staging::AuditStaging;
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::api::error_code;
+use golem_common::model::authority::CatalogOperation;
 use golem_common::model::base64::Base64;
 use golem_common::model::plugin_registration::{
     OplogProcessorPluginSpec, PluginRegistrationCreation, PluginSpecDto,
@@ -126,6 +128,50 @@ async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow
         assert_api_error(&result, 404, error_code::PLUGIN_REGISTRATION_NOT_FOUND);
     }
 
+    Ok(())
+}
+
+/// Plugin registration reads the revision of its processor component with today's check, which
+/// writes no audit record.
+#[test]
+#[tracing::instrument]
+async fn registering_an_oplog_processor_plugin_writes_no_audit_record(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
+    let component = user
+        .component(&env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let staging = AuditStaging::connect(deps).await?;
+    let revision_reads = async || {
+        anyhow::Ok(
+            staging
+                .rows_of(env.id, CatalogOperation::ViewComponentRevision)
+                .await?
+                .len(),
+        )
+    };
+    let before = revision_reads().await?;
+
+    client
+        .create_plugin(
+            &user.account_id.0,
+            &PluginRegistrationCreation {
+                name: "audited-processor".to_string(),
+                version: "1.0.0".to_string(),
+                description: "description".to_string(),
+                icon: Base64(Vec::new()),
+                homepage: "https://golem.cloud".to_string(),
+                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
+                    component_id: component.id,
+                    component_revision: component.revision,
+                }),
+            },
+        )
+        .await?;
+
+    assert_eq!(revision_reads().await?, before);
     Ok(())
 }
 

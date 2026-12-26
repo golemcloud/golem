@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::DeployValidationError;
-use super::authorize_environment_permission;
 use super::deployment_context::DeploymentContext;
 use super::router_file_index::prepare_router_file_indexes;
 use crate::repo::deployment::DeploymentRepo;
@@ -24,7 +23,7 @@ use crate::repo::model::deployment::{
 use crate::services::agent_secret::{AgentSecretError, AgentSecretService};
 use crate::services::card::prepare_initial_card_for_minting;
 use crate::services::component::{ComponentError, ComponentService, ComponentWriteService};
-use crate::services::decision::{Decisions, environment_target};
+use crate::services::decision::Decisions;
 use crate::services::deployment::deploy_validation_error::format_validation_errors;
 use crate::services::deployment::environment_check;
 use crate::services::environment::{EnvironmentError, EnvironmentService};
@@ -53,7 +52,7 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::schema_evolution::{
     SchemaEvolutionError, constructor_key_schema, validate_constructor_evolution,
 };
-use golem_common::model::authority::{CatalogOperation, Operation, Resource};
+use golem_common::model::authority::{CatalogOperation, Resource};
 use golem_common::model::card::EnvironmentVerb;
 use golem_common::model::component::{InstalledPlugin, PluginInstallationId};
 use golem_common::model::deployment::{CurrentDeployment, DeploymentRevision, DeploymentRollback};
@@ -254,7 +253,7 @@ impl DeploymentWriteService {
                 },
                 || async {
                     self.environment_service
-                        .get(environment_id, false, auth)
+                        .get_unchecked(environment_id)
                         .await
                         .map_err(|err| match err {
                             EnvironmentError::EnvironmentNotFound(environment_id) => {
@@ -270,18 +269,13 @@ impl DeploymentWriteService {
         )?;
 
         self.decisions
-            .decide(
+            .decide_in_environment(
                 auth,
-                Operation::single(
-                    CatalogOperation::DeployEnvironment,
-                    Resource::None,
-                    environment_target(
-                        environment.owner_account_id,
-                        environment.application_id,
-                        environment.id,
-                    ),
-                ),
-                environment_check(&environment, EnvironmentVerb::Deploy),
+                CatalogOperation::DeployEnvironment,
+                Resource::None,
+                &environment,
+                vec![environment_check(&environment, EnvironmentVerb::Deploy)],
+                || DeploymentWriteError::ParentEnvironmentNotFound(environment_id),
             )
             .await?;
 
@@ -434,7 +428,7 @@ impl DeploymentWriteService {
             });
 
         let latest_deployment = self
-            .get_latest_deployment_for_environment(&environment, &AuthCtx::System)
+            .get_latest_deployment_for_environment(&environment)
             .await?;
 
         let compatibility_check_enabled = environment.compatibility_check;
@@ -1127,7 +1121,7 @@ impl DeploymentWriteService {
                 },
                 || async {
                     self.environment_service
-                        .get(environment_id, false, auth)
+                        .get_unchecked(environment_id)
                         .await
                         .map_err(|err| match err {
                             EnvironmentError::EnvironmentNotFound(environment_id) => {
@@ -1142,7 +1136,17 @@ impl DeploymentWriteService {
             DeploymentWriteError::ParentEnvironmentNotFound(environment_id),
         )?;
 
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::Deploy)?;
+        // Today's code checks a rollback as a deploy.
+        self.decisions
+            .decide_in_environment(
+                auth,
+                CatalogOperation::RollbackEnvironment,
+                Resource::None,
+                &environment,
+                vec![environment_check(&environment, EnvironmentVerb::Deploy)],
+                || DeploymentWriteError::ParentEnvironmentNotFound(environment_id),
+            )
+            .await?;
 
         let current_deployment = environment
             .current_deployment
@@ -1265,10 +1269,7 @@ impl DeploymentWriteService {
     async fn get_latest_deployment_for_environment(
         &self,
         environment: &Environment,
-        auth: &AuthCtx,
     ) -> Result<Option<Deployment>, DeploymentWriteError> {
-        authorize_environment_permission(auth, environment, EnvironmentVerb::ViewDeployment)?;
-
         let deployment: Option<Deployment> = self
             .deployment_repo
             .get_latest_revision(environment.id.0)

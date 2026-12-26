@@ -16,8 +16,13 @@ use super::DesignatedKind;
 use crate::base_model::account::AccountId;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::application::ApplicationId;
+use crate::base_model::component::ComponentName;
+use crate::base_model::domain_registration::Domain;
 use crate::base_model::durable_stream::StreamId;
 use crate::base_model::environment::EnvironmentId;
+use crate::base_model::http_api_deployment::HttpApiDeploymentId;
+use crate::base_model::mcp_deployment::McpDeploymentId;
+use crate::base_model::quota::{ResourceDefinitionId, ResourceName};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId};
 use serde::{Deserialize, Serialize};
@@ -45,6 +50,10 @@ pub enum Target {
     Application(ApplicationTarget),
     Environment(EnvironmentTarget),
     AgentType(AgentTypeTarget),
+    Component(ComponentTarget),
+    HttpApiDeployment(HttpApiDeploymentTarget),
+    McpDeployment(McpDeploymentTarget),
+    ResourceDefinition(ResourceDefinitionTarget),
 }
 
 /// The kind of a [`Target`], without its value.
@@ -63,6 +72,10 @@ pub enum TargetKind {
     Application,
     Environment,
     AgentType,
+    Component,
+    HttpApiDeployment,
+    McpDeployment,
+    ResourceDefinition,
 }
 
 impl Target {
@@ -81,6 +94,10 @@ impl Target {
             Target::Application(_) => TargetKind::Application,
             Target::Environment(_) => TargetKind::Environment,
             Target::AgentType(_) => TargetKind::AgentType,
+            Target::Component(_) => TargetKind::Component,
+            Target::HttpApiDeployment(_) => TargetKind::HttpApiDeployment,
+            Target::McpDeployment(_) => TargetKind::McpDeployment,
+            Target::ResourceDefinition(_) => TargetKind::ResourceDefinition,
         }
     }
 
@@ -99,7 +116,11 @@ impl Target {
             | Target::Account(_)
             | Target::Application(_)
             | Target::Environment(_)
-            | Target::AgentType(_) => None,
+            | Target::AgentType(_)
+            | Target::Component(_)
+            | Target::HttpApiDeployment(_)
+            | Target::McpDeployment(_)
+            | Target::ResourceDefinition(_) => None,
         }
     }
 }
@@ -161,7 +182,11 @@ impl TargetKind {
             | TargetKind::Account
             | TargetKind::Application
             | TargetKind::Environment
-            | TargetKind::AgentType => None,
+            | TargetKind::AgentType
+            | TargetKind::Component
+            | TargetKind::HttpApiDeployment
+            | TargetKind::McpDeployment
+            | TargetKind::ResourceDefinition => None,
         }
     }
 }
@@ -309,4 +334,53 @@ pub struct EnvironmentTarget {
 pub struct AgentTypeTarget {
     pub environment_id: EnvironmentId,
     pub agent_type: AgentTypeName,
+}
+
+/// A component of an environment, by name. A part on one revision of the component names the
+/// revision as its resource.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentTarget {
+    pub environment: EnvironmentTarget,
+    pub component_name: ComponentName,
+}
+
+/// An HTTP API deployment of an environment, by its ID, with its domain as its label. A part on
+/// one revision of the deployment names the revision as its resource.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct HttpApiDeploymentTarget {
+    pub environment: EnvironmentTarget,
+    pub http_api_deployment_id: HttpApiDeploymentId,
+    pub domain: Domain,
+}
+
+/// An MCP deployment of an environment, by its ID, with its domain as its label. A part on one
+/// revision of the deployment names the revision as its resource.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct McpDeploymentTarget {
+    pub environment: EnvironmentTarget,
+    pub mcp_deployment_id: McpDeploymentId,
+    pub domain: Domain,
+}
+
+/// A resource definition of an environment, by its ID, with its name as its label. A part on one
+/// revision of the definition names the revision as its resource. A definition that is created
+/// again under the name of a deleted definition has a new ID and starts at the first revision
+/// again, so only the ID tells the two definitions apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceDefinitionTarget {
+    pub environment: EnvironmentTarget,
+    pub resource_definition_id: ResourceDefinitionId,
+    pub resource_name: ResourceName,
 }

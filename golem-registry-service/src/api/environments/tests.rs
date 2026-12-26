@@ -15,11 +15,16 @@
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
+use crate::services::application::ApplicationError;
+use crate::services::deployment::DeploymentError;
+use crate::services::environment::EnvironmentError;
+use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
+use golem_common::model::card::EffectiveSurface;
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
-use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::http::StatusCode;
 use poem::test::TestClient;
@@ -33,7 +38,7 @@ struct Fixture {
     bearer: String,
     account_email: String,
     _tasks: JoinSet<anyhow::Result<()>>,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 async fn fixture() -> Fixture {
@@ -92,7 +97,47 @@ async fn fixture() -> Fixture {
         bearer: format!("Bearer {}", root.token.as_ref().unwrap().secret()),
         account_email: root.email.as_str().to_string(),
         _tasks: tasks,
-        _directory: directory,
+        directory,
+    }
+}
+
+impl Fixture {
+    /// The registry's database, beside the registry's own connections.
+    async fn database(&self) -> sqlx::SqlitePool {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "sqlite://{}",
+                self.directory.path().join("registry.db").display()
+            ))
+            .await
+            .unwrap()
+    }
+
+    /// The operations of the audit records that the registry wrote since the last call, sorted.
+    async fn take_audit_operations(&self) -> Vec<String> {
+        let database = self.database().await;
+        let mut operations: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_staging")
+            .fetch_all(&database)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM audit_staging")
+            .execute(&database)
+            .await
+            .unwrap();
+        database.close().await;
+        operations.sort();
+        operations
+    }
+
+    /// Removes the table of the registry's audit sink, so that no audit record can be written.
+    async fn break_audit(&self) {
+        let database = self.database().await;
+        sqlx::query("DROP TABLE audit_staging")
+            .execute(&database)
+            .await
+            .unwrap();
+        database.close().await;
     }
 }
 
@@ -173,6 +218,547 @@ async fn unknown_tool_middleware_name_is_a_client_error_and_the_registry_keeps_s
         .await;
     list.assert_status_is_ok();
     list.assert_json(json!({ "values": [] })).await;
+}
+
+/// A request reads its parent account or environment behind today's view check, without a
+/// decision: it writes the records of its own decisions only. When no audit record can be
+/// written, a listing of tokens or of deletion holds answers 503, not "account not found", and an
+/// empty listing of agent secrets, which decides nothing, still answers.
+#[test]
+#[timeout("120s")]
+async fn a_parent_read_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let account_id = RegistryServiceConfig::default().initial_accounts["root"].id;
+    let account = format!("/v1/accounts/{account_id}");
+    let tokens = format!("/v1/accounts/{account_id}/tokens");
+    let holds = format!("/v1/accounts/{account_id}/deletion-holds");
+    let application_id = fixture
+        .services
+        .environment_service
+        .get_unchecked(fixture.environment_id)
+        .await
+        .unwrap()
+        .application_id;
+    let application = format!("/v1/apps/{application_id}");
+    let environment = format!("/v1/envs/{}", fixture.environment_id);
+    let secrets = format!("/v1/envs/{}/agent-secrets", fixture.environment_id);
+    fixture.take_audit_operations().await;
+
+    for (path, operations) in [
+        (&account, vec!["view-account"]),
+        (&tokens, vec!["list-api-tokens"]),
+        (&holds, vec!["list-account-deletion-holds"]),
+        (&application, vec!["view-application"]),
+        (&environment, vec!["view-environment"]),
+        (&secrets, vec![]),
+    ] {
+        api.get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await
+            .assert_status_is_ok();
+        assert_eq!(fixture.take_audit_operations().await, operations, "{path}");
+    }
+
+    fixture.break_audit().await;
+    for (path, status) in [
+        (&tokens, StatusCode::SERVICE_UNAVAILABLE),
+        (&holds, StatusCode::SERVICE_UNAVAILABLE),
+        (&environment, StatusCode::SERVICE_UNAVAILABLE),
+        (&secrets, StatusCode::OK),
+    ] {
+        let response = api
+            .get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await;
+        assert_eq!(response.0.status(), status, "{path}");
+    }
+}
+
+/// A read by name of an application or an environment that does not exist makes no decision, and
+/// its parent's read answers: a caller that may not see the parent finds no parent, as it does
+/// for a name that exists, so it does not learn that the name is free, and a caller that may see
+/// the parent finds no row of that name. A read of a name that exists makes a decision.
+#[test]
+#[timeout("120s")]
+async fn a_read_of_a_missing_name_answers_as_its_parent_and_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let owner = fixture
+        .services
+        .auth_service
+        .authenticate_token(root.token.unwrap())
+        .await
+        .unwrap();
+    let stranger = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("stranger@test.invalid"),
+        EffectiveSurface::default(),
+    );
+    let applications = &fixture.services.application_service;
+    let environments = &fixture.services.environment_service;
+    let environment = environments
+        .get_unchecked(fixture.environment_id)
+        .await
+        .unwrap();
+    let application_id = environment.application_id;
+    let missing_application = ApplicationName("missing".into());
+    let missing_environment = EnvironmentName("missing".into());
+    fixture.take_audit_operations().await;
+
+    assert!(matches!(
+        applications
+            .get_in_account(root.id, &missing_application, &stranger)
+            .await,
+        Err(ApplicationError::ParentAccountNotFound(id)) if id == root.id
+    ));
+    assert!(matches!(
+        applications
+            .get_in_account(root.id, &missing_application, &owner)
+            .await,
+        Err(ApplicationError::ApplicationByNameNotFound(name)) if name == missing_application
+    ));
+    assert!(matches!(
+        environments
+            .get_in_application(application_id, &missing_environment, &stranger)
+            .await,
+        Err(EnvironmentError::ParentApplicationNotFound(id)) if id == application_id
+    ));
+    assert!(matches!(
+        environments
+            .get_in_application(application_id, &missing_environment, &owner)
+            .await,
+        Err(EnvironmentError::EnvironmentByNameNotFound(name)) if name == missing_environment
+    ));
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    assert!(matches!(
+        applications
+            .get_in_account(root.id, &environment.application_name, &stranger)
+            .await,
+        Err(ApplicationError::ParentAccountNotFound(id)) if id == root.id
+    ));
+    assert!(matches!(
+        environments
+            .get_in_application(application_id, &environment.name, &stranger)
+            .await,
+        Err(EnvironmentError::ParentApplicationNotFound(id)) if id == application_id
+    ));
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        vec!["view-application", "view-environment"]
+    );
+}
+
+/// A read of one target that does not exist answers "not found" to a caller that may read it,
+/// and writes no audit record, because it reads nothing. So it answers "not found" also when no
+/// audit record can be written. This holds for a missing deployment, a missing row in a
+/// deployment that exists, and a missing name in an environment or an account.
+#[test]
+#[timeout("120s")]
+async fn a_read_of_a_missing_target_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let account_id = RegistryServiceConfig::default().initial_accounts["root"].id;
+    let environment = fixture.environment_id;
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let missing = deployment + 100;
+
+    let mut paths = vec![
+        format!("/v1/envs/{environment}/components/missing"),
+        format!("/v1/envs/{environment}/http-api-deployments/missing.example.com"),
+        format!("/v1/envs/{environment}/mcp-deployments/missing.example.com"),
+        format!("/v1/envs/{environment}/retry-policies/missing"),
+        format!("/v1/envs/{environment}/security-schemes/missing"),
+        format!("/v1/envs/{environment}/resources/missing"),
+        format!("/v1/envs/{environment}/domain-registrations/missing.example.com"),
+        format!("/v1/accounts/{account_id}/permission-shares/missing"),
+        format!("/v1/envs/{environment}/deployments/{missing}/summary"),
+    ];
+    for revision in [deployment, missing] {
+        for row in [
+            "agent-types/Missing",
+            "tools/missing",
+            "components/missing",
+            "http-api-deployments/missing.example.com",
+            "mcp-deployments/missing.example.com",
+            "mcp-imports/0/tools",
+        ] {
+            paths.push(format!(
+                "/v1/envs/{environment}/deployments/{revision}/{row}"
+            ));
+        }
+    }
+    for listing in [
+        "agent-types",
+        "tools",
+        "tool-middlewares",
+        "components",
+        "http-api-deployments",
+        "mcp-deployments",
+    ] {
+        paths.push(format!(
+            "/v1/envs/{environment}/deployments/{missing}/{listing}"
+        ));
+    }
+    fixture.take_audit_operations().await;
+
+    for path in &paths {
+        let response = api
+            .get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await;
+        assert_eq!(response.0.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            fixture.take_audit_operations().await,
+            Vec::<String>::new(),
+            "{path}"
+        );
+    }
+
+    let share = api
+        .get(format!(
+            "/v1/accounts/{account_id}/permission-shares/missing"
+        ))
+        .header("Authorization", &fixture.bearer)
+        .send()
+        .await;
+    let share: Value = share.0.into_body().into_json().await.unwrap();
+    assert_eq!(
+        share["error"],
+        "Permission share for name missing not found"
+    );
+
+    fixture.break_audit().await;
+    for path in &paths {
+        let response = api
+            .get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await;
+        assert_eq!(response.0.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// A read inside a deployment looks the deployment up before the read's own check, as today's
+/// code does. A caller who may view the deployments of an environment, but not its agent types,
+/// gets "deployment not found" for a missing deployment, and the refusal of the agent types for
+/// a deployment that exists.
+#[test]
+#[timeout("120s")]
+async fn a_missing_deployment_is_not_found_before_the_refusal_of_the_read() {
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::deployment::DeploymentRevision;
+
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let email = AccountEmail::new("bob@test.invalid");
+    let grants = [
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view : *",
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view-deployment : *",
+    ]
+    .map(|grant| parse_permission(grant).unwrap());
+    let bob = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email.clone(),
+        EffectiveSurface::from_grants(
+            &grants,
+            &[],
+            &[],
+            &[],
+            &RecipientPattern::Account { account: email },
+        )
+        .unwrap(),
+    );
+    let read = async |revision: u64| {
+        fixture
+            .services
+            .deployment_service
+            .get_deployment_agent_type(
+                fixture.environment_id,
+                DeploymentRevision::new(revision).unwrap(),
+                &AgentTypeName("Missing".into()),
+                &bob,
+            )
+            .await
+    };
+
+    let missing = read(deployment + 100).await;
+    assert!(
+        matches!(missing, Err(DeploymentError::DeploymentNotFound(_))),
+        "{missing:?}"
+    );
+    let existing = read(deployment).await;
+    assert!(
+        matches!(
+            existing,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ),
+        "{existing:?}"
+    );
+}
+
+/// The deployment plan and the summary of a deployment take today's checks: the environment's
+/// view and `view-deployment-plan`, without `view-deployment`. A caller with exactly these two
+/// grants reads both, and a caller without `view-deployment-plan` gets a 403 for both.
+#[test]
+#[timeout("120s")]
+async fn the_plan_and_the_summary_take_the_view_and_the_deployment_plan_view() {
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::deployment::DeploymentRevision;
+
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let deployment = DeploymentRevision::new(deployment).unwrap();
+    let caller = |grants: &[&str]| {
+        let email = AccountEmail::new("bob@test.invalid");
+        let grants: Vec<_> = grants
+            .iter()
+            .map(|grant| parse_permission(grant).unwrap())
+            .collect();
+        AuthCtx::agent_with_effective_surface(
+            AccountId::new(),
+            email.clone(),
+            EffectiveSurface::from_grants(
+                &grants,
+                &[],
+                &[],
+                &[],
+                &RecipientPattern::Account { account: email },
+            )
+            .unwrap(),
+        )
+    };
+    let view =
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view : *";
+    let plan_view = "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view-deployment-plan : *";
+    let planner = caller(&[view, plan_view]);
+    let viewer = caller(&[view]);
+    let deployments = &fixture.services.deployment_service;
+
+    deployments
+        .get_current_deployment_plan(fixture.environment_id, &planner)
+        .await
+        .unwrap();
+    deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &planner)
+        .await
+        .unwrap();
+
+    let plan = deployments
+        .get_current_deployment_plan(fixture.environment_id, &viewer)
+        .await;
+    assert!(
+        matches!(
+            plan,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ),
+        "{plan:?}"
+    );
+    let summary = deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &viewer)
+        .await;
+    assert!(
+        matches!(
+            summary,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ),
+        "{summary:?}"
+    );
+}
+
+/// A read of a deployment loads the deployment's data only after its decision allows the read.
+/// With the table of the deployment's MCP imports gone, so that loading the summary or the tool
+/// state fails, a caller that the checks refuse still gets its refusal, and the owner gets the
+/// failure of the load.
+#[test]
+#[timeout("120s")]
+async fn a_refused_deployment_read_answers_before_the_deployment_data_loads() {
+    use golem_common::model::card::parse_permission;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::deployment::DeploymentRevision;
+
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let (deployment, _) = deploy_empty_environment(&api, &fixture).await;
+    let deployment = DeploymentRevision::new(deployment).unwrap();
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let owner = fixture
+        .services
+        .auth_service
+        .authenticate_token(root.token.unwrap())
+        .await
+        .unwrap();
+    let email = AccountEmail::new("bob@test.invalid");
+    let grants = [
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view : *",
+        "environment(initial@user/tool-middleware-lookup/test) @ bob@test.invalid : view-deployment : *",
+    ]
+    .map(|grant| parse_permission(grant).unwrap());
+    let bob = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email.clone(),
+        EffectiveSurface::from_grants(
+            &grants,
+            &[],
+            &[],
+            &[],
+            &RecipientPattern::Account { account: email },
+        )
+        .unwrap(),
+    );
+    let deployments = &fixture.services.deployment_service;
+    let database = fixture.database().await;
+    sqlx::query("DROP TABLE deployment_mcp_imports")
+        .execute(&database)
+        .await
+        .unwrap();
+    database.close().await;
+
+    fn refused<T>(result: &Result<T, DeploymentError>) -> bool {
+        matches!(
+            result,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        )
+    }
+    let summary = deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &bob)
+        .await;
+    assert!(refused(&summary), "{summary:?}");
+    let middlewares = deployments
+        .list_deployment_registered_tool_middlewares(fixture.environment_id, deployment, &bob)
+        .await;
+    assert!(refused(&middlewares), "{middlewares:?}");
+
+    let summary = deployments
+        .get_deployment_summary(fixture.environment_id, deployment, &owner)
+        .await;
+    assert!(
+        summary.is_err() && !refused(&summary),
+        "the owner's read loads the summary: {summary:?}"
+    );
+    let middlewares = deployments
+        .list_deployment_registered_tool_middlewares(fixture.environment_id, deployment, &owner)
+        .await;
+    assert!(
+        middlewares.is_err() && !refused(&middlewares),
+        "the owner's read loads the tool state: {middlewares:?}"
+    );
+}
+
+/// The worker service asks the registry over gRPC whether a caller may view an environment. The
+/// registry answers with today's check and makes no decision: the answer writes no record, and
+/// it does not change when no audit record can be written.
+#[test]
+#[timeout("120s")]
+async fn the_environment_check_for_the_worker_service_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let owner = fixture
+        .services
+        .auth_service
+        .authenticate_token(root.token.unwrap())
+        .await
+        .unwrap();
+    let stranger = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("stranger@test.invalid"),
+        EffectiveSurface::default(),
+    );
+    let deployments = &fixture.services.deployment_service;
+    let answers = async || {
+        deployments
+            .authorize_environment(fixture.environment_id, &owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            deployments
+                .authorize_environment(fixture.environment_id, &stranger)
+                .await,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ));
+    };
+    fixture.take_audit_operations().await;
+
+    answers().await;
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    fixture.break_audit().await;
+    answers().await;
+}
+
+/// An account that holds the card inspection of another account, as a permission share gives
+/// it, lists the cards of that account. The listing is one decision with one audit record.
+#[test]
+#[timeout("120s")]
+async fn a_listing_of_the_cards_of_another_account_writes_one_audit_record() {
+    use crate::services::card::AccountCardFilter;
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::card::{
+        CardResourcePattern, CardVerb, ClassPermissionPattern, PermissionPattern,
+    };
+
+    let fixture = fixture().await;
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let email = AccountEmail::new("bob@test.invalid");
+    let recipient = RecipientPattern::Account {
+        account: email.clone(),
+    };
+    let inspect = PermissionPattern::Card(ClassPermissionPattern {
+        verb: Some(CardVerb::Inspect),
+        owner: AccountOwnerPattern::Account {
+            account: root.email.clone(),
+        },
+        recipient: recipient.clone(),
+        resource: CardResourcePattern::Any,
+    });
+    let bob = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email,
+        EffectiveSurface::from_grants(&[inspect], &[], &[], &[], &recipient).unwrap(),
+    );
+    fixture.take_audit_operations().await;
+
+    let cards = fixture
+        .services
+        .card_service
+        .list_account_cards(
+            root.id,
+            AccountCardFilter {
+                root: true,
+                permission_share: false,
+                environment_default: false,
+                agent_initial: false,
+            },
+            &bob,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(cards.len(), 1);
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["list-account-cards"]
+    );
 }
 
 async fn body_text(response: poem::test::TestResponse) -> String {

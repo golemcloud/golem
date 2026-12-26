@@ -396,6 +396,7 @@ impl Services {
             repos.permission_share_repo.clone(),
             account_service.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
 
         let auth_service = Arc::new(AuthService::new(
@@ -408,9 +409,9 @@ impl Services {
         let native_tool_catalog = Arc::new(NativeToolCatalog::default());
         let deployment_service = Arc::new(DeploymentService::new(
             environment_service.clone(),
-            application_service.clone(),
             repos.deployment_repo.clone(),
             native_tool_catalog.clone(),
+            decisions.clone(),
         ));
 
         let component_service = Arc::new(ComponentService::new(
@@ -418,6 +419,7 @@ impl Services {
             component_object_store.clone(),
             environment_service.clone(),
             deployment_service.clone(),
+            decisions.clone(),
         ));
 
         let card_store_service = Arc::new(CardStoreService::new(
@@ -495,6 +497,7 @@ impl Services {
             config.component_file_upload.max_concurrent_files,
             config.component_file_upload.max_uncompressed_file_size,
             config.component_file_upload.max_uncompressed_archive_size,
+            decisions.clone(),
         ));
 
         let login_system = LoginSystem::new(
@@ -531,6 +534,7 @@ impl Services {
             environment_service.clone(),
             registry_change_notifier.clone(),
             config.security_scheme.strict_issuer_url_validation,
+            decisions.clone(),
         ));
 
         let mcp_oauth_service = Arc::new(McpOAuthService::new(
@@ -540,6 +544,7 @@ impl Services {
             repos.mcp_oauth_grant_repo.clone(),
             config.mcp_oauth,
             account_usage_service.clone(),
+            decisions.clone(),
         ));
         let mcp_import_resolver = Arc::new(McpImportResolver::new(
             mcp_oauth_service.clone(),
@@ -553,6 +558,7 @@ impl Services {
             environment_service.clone(),
             deployment_service.clone(),
             domain_registration_service.clone(),
+            decisions.clone(),
         ));
 
         let mcp_deployment_service = Arc::new(McpDeploymentService::new(
@@ -561,12 +567,14 @@ impl Services {
             environment_service.clone(),
             deployment_service.clone(),
             domain_registration_service.clone(),
+            decisions.clone(),
         ));
 
         let resource_definition_service = Arc::new(ResourceDefinitionService::new(
             environment_service.clone(),
             repos.resource_definition_repo.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
 
         let agent_secret_service = Arc::new(AgentSecretService::new(
@@ -580,6 +588,7 @@ impl Services {
             repos.retry_policy_repo.clone(),
             environment_service.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
         let volume_service = Arc::new(VolumeService::new(
             repos.volume_repo,

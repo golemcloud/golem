@@ -13,8 +13,11 @@
 // limitations under the License.
 
 use super::deployment::{DeploymentError, DeploymentService};
-use super::domain_registration::{DomainRegistrationError, DomainRegistrationService};
-use super::environment::{EnvironmentError, EnvironmentService};
+use super::domain_registration::{
+    DomainRegistrationError, DomainRegistrationService, domain_registration_check,
+    environment_owner,
+};
+use super::environment::{EnvironmentError, EnvironmentService, environment_view_check};
 use crate::repo::http_api_deployment::HttpApiDeploymentRepo;
 use crate::repo::mcp_deployment::McpDeploymentRepo;
 use crate::repo::model::audit::DeletableRevisionAuditFields;
@@ -22,12 +25,18 @@ use crate::repo::model::http_api_deployment::{
     HttpApiDeploymentAuthExtRevisionRecord, HttpApiDeploymentRepoError,
     HttpApiDeploymentRevisionRecord,
 };
-use golem_common::model::account::AccountEmail;
-use golem_common::model::application::ApplicationName;
+use crate::services::decision::{Decisions, environment_target_of, hide_refusal, refused_check};
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::authority::{
+    CatalogOperation, EnvironmentTarget, HttpApiDeploymentTarget, Operation, OperationShapeError,
+    Resource, Target,
+};
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
-    ClassPermissionTarget, EnvironmentHttpApiDeploymentResourcePattern,
-    EnvironmentHttpApiDeploymentVerb, PermissionTarget,
+    ClassPermissionTarget, EnvironmentDomainRegistrationVerb,
+    EnvironmentHttpApiDeploymentResourcePattern, EnvironmentHttpApiDeploymentVerb,
+    PermissionTarget,
 };
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::domain_registration::Domain;
@@ -76,44 +85,49 @@ pub enum HttpApiDeploymentError {
     InternalError(#[from] anyhow::Error),
 }
 
-fn authorize_http_api_deployment_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-    domain: Option<&Domain>,
-    verb: EnvironmentHttpApiDeploymentVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_http_api_deployment_permission_for_owner(
-        auth,
-        EnvironmentOwnerPattern::Environment {
-            account: environment.owner_account_email.clone(),
-            application: environment.application_name.clone(),
-            environment: environment.name.clone(),
-        },
-        domain,
-        verb,
-    )
-}
-
-fn authorize_http_api_deployment_permission_for_owner(
-    auth: &AuthCtx,
+/// Today's check of `verb` on the HTTP API deployment of `domain` in the environment of `owner`.
+pub(super) fn http_api_deployment_check(
     owner: EnvironmentOwnerPattern,
     domain: Option<&Domain>,
     verb: EnvironmentHttpApiDeploymentVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::EnvironmentHttpApiDeployment(
-        ClassPermissionTarget {
-            verb: Some(verb),
-            owner,
-            resource: domain
-                .map(
-                    |domain| EnvironmentHttpApiDeploymentResourcePattern::DomainPath {
-                        domain: domain.0.clone(),
-                        path_glob: "/**".to_string(),
-                    },
-                )
-                .unwrap_or(EnvironmentHttpApiDeploymentResourcePattern::Any),
-        },
-    ))
+) -> PermissionTarget {
+    PermissionTarget::EnvironmentHttpApiDeployment(ClassPermissionTarget {
+        verb: Some(verb),
+        owner,
+        resource: domain
+            .map(
+                |domain| EnvironmentHttpApiDeploymentResourcePattern::DomainPath {
+                    domain: domain.0.clone(),
+                    path_glob: "/**".to_string(),
+                },
+            )
+            .unwrap_or(EnvironmentHttpApiDeploymentResourcePattern::Any),
+    })
+}
+
+/// The target of a part with `resource` on the HTTP API deployment of `record`. A part on one
+/// revision names the deployment by its ID, so that the same revision of two deployments gives
+/// two targets. Every other part names the deployment's domain as its resource, in the
+/// environment.
+fn target_of_record(
+    record: &HttpApiDeploymentAuthExtRevisionRecord,
+    resource: &Resource,
+) -> Target {
+    let environment = EnvironmentTarget {
+        account_id: AccountId(record.owner_account_id),
+        application_id: ApplicationId(record.application_id),
+        environment_id: EnvironmentId(record.deployment.environment_id),
+    };
+    match resource {
+        Resource::Revision(_) => Target::HttpApiDeployment(HttpApiDeploymentTarget {
+            environment,
+            http_api_deployment_id: HttpApiDeploymentId(
+                record.deployment.revision.http_api_deployment_id,
+            ),
+            domain: Domain(record.deployment.domain.clone()),
+        }),
+        _ => Target::Environment(environment),
+    }
 }
 
 fn environment_owner_from_deployment(
@@ -159,6 +173,7 @@ pub struct HttpApiDeploymentService {
     environment_service: Arc<EnvironmentService>,
     deployment_service: Arc<DeploymentService>,
     domain_registration_service: Arc<DomainRegistrationService>,
+    decisions: Decisions,
 }
 
 impl HttpApiDeploymentService {
@@ -168,6 +183,7 @@ impl HttpApiDeploymentService {
         environment_service: Arc<EnvironmentService>,
         deployment_service: Arc<DeploymentService>,
         domain_registration_service: Arc<DomainRegistrationService>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             http_api_deployment_repo,
@@ -175,7 +191,59 @@ impl HttpApiDeploymentService {
             environment_service,
             deployment_service,
             domain_registration_service,
+            decisions,
         }
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of an HTTP API
+    /// deployment: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, HttpApiDeploymentError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(id) => {
+                    HttpApiDeploymentError::ParentEnvironmentNotFound(id)
+                }
+                other => other.into(),
+            })
+    }
+
+    /// Decides `operation` with `resource` on the HTTP API deployment of `record`: today's view
+    /// check of the deployment, whose refusal is "HTTP API deployment not found", then today's
+    /// check of `verb`, whose refusal keeps its error.
+    async fn decide_on_record(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        resource: Resource,
+        record: &HttpApiDeploymentAuthExtRevisionRecord,
+        verb: Option<EnvironmentHttpApiDeploymentVerb>,
+        http_api_deployment_id: HttpApiDeploymentId,
+    ) -> Result<(), HttpApiDeploymentError> {
+        let owner = environment_owner_from_deployment(record);
+        let domain = Domain(record.deployment.domain.clone());
+        let view = http_api_deployment_check(
+            owner.clone(),
+            Some(&domain),
+            EnvironmentHttpApiDeploymentVerb::View,
+        );
+        let checks = std::iter::once(view.clone())
+            .chain(verb.map(|verb| http_api_deployment_check(owner, Some(&domain), verb)))
+            .collect();
+        let target = target_of_record(record, &resource);
+        self.decisions
+            .decide_checks(auth, Operation::single(operation, resource, target), checks)
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    HttpApiDeploymentError::HttpApiDeploymentNotFound(http_api_deployment_id)
+                })
+            })?;
+        Ok(())
     }
 
     pub async fn create(
@@ -184,26 +252,47 @@ impl HttpApiDeploymentService {
         data: HttpApiDeploymentCreation,
         auth: &AuthCtx,
     ) -> Result<HttpApiDeployment, HttpApiDeploymentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+
+        // Today's checks in today's order: the environment's view, the deployment's create, then
+        // the view of the domain's registration, which a caller needs to deploy on the domain.
+        let environment_view = environment_view_check(&environment);
+        let registration_view = domain_registration_check(
+            environment_owner(&environment),
+            Some(&data.domain),
+            EnvironmentDomainRegistrationVerb::View,
+        );
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    CatalogOperation::CreateHttpApiDeployment,
+                    Resource::Name(data.domain.0.clone()),
+                    environment_target_of(&environment),
+                ),
+                vec![
+                    environment_view.clone(),
+                    http_api_deployment_check(
+                        environment_owner(&environment),
+                        Some(&data.domain),
+                        EnvironmentHttpApiDeploymentVerb::Create,
+                    ),
+                    registration_view.clone(),
+                ],
+            )
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(id) => {
-                    HttpApiDeploymentError::ParentEnvironmentNotFound(id)
+            .map_err(|error| match refused_check(&error) {
+                Some(check) if *check == environment_view => {
+                    HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
                 }
-                other => other.into(),
+                Some(check) if *check == registration_view => {
+                    HttpApiDeploymentError::DomainNotRegistered(data.domain.clone())
+                }
+                _ => error.into(),
             })?;
 
-        authorize_http_api_deployment_permission(
-            auth,
-            &environment,
-            Some(&data.domain),
-            EnvironmentHttpApiDeploymentVerb::Create,
-        )?;
-
         self.domain_registration_service
-            .get_in_environment(&environment, &data.domain, auth)
+            .get_in_environment_unchecked(environment_id, &data.domain)
             .await
             .map_err(|err| match err {
                 DomainRegistrationError::DomainRegistrationByDomainNotFound(domain) => {
@@ -280,24 +369,17 @@ impl HttpApiDeploymentService {
                 http_api_deployment_id,
             ))?;
 
-        let owner = environment_owner_from_deployment(&deployment_record);
-        let domain = Domain(deployment_record.deployment.domain.clone());
-        let mut http_api_deployment: HttpApiDeployment = deployment_record.deployment.try_into()?;
-
-        authorize_http_api_deployment_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner.clone(),
-            Some(&domain),
-            EnvironmentHttpApiDeploymentVerb::View,
+            CatalogOperation::UpdateHttpApiDeployment,
+            Resource::Name(deployment_record.deployment.domain.clone()),
+            &deployment_record,
+            Some(EnvironmentHttpApiDeploymentVerb::Update),
+            http_api_deployment_id,
         )
-        .map_err(|_| HttpApiDeploymentError::HttpApiDeploymentNotFound(http_api_deployment_id))?;
+        .await?;
 
-        authorize_http_api_deployment_permission_for_owner(
-            auth,
-            owner,
-            Some(&domain),
-            EnvironmentHttpApiDeploymentVerb::Update,
-        )?;
+        let mut http_api_deployment: HttpApiDeployment = deployment_record.deployment.try_into()?;
 
         if update.current_revision != http_api_deployment.revision {
             Err(HttpApiDeploymentError::ConcurrentUpdate)?
@@ -353,24 +435,17 @@ impl HttpApiDeploymentService {
                 http_api_deployment_id,
             ))?;
 
-        let owner = environment_owner_from_deployment(&deployment_record);
-        let domain = Domain(deployment_record.deployment.domain.clone());
-        let http_api_deployment: HttpApiDeployment = deployment_record.deployment.try_into()?;
-
-        authorize_http_api_deployment_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner.clone(),
-            Some(&domain),
-            EnvironmentHttpApiDeploymentVerb::View,
+            CatalogOperation::DeleteHttpApiDeployment,
+            Resource::Name(deployment_record.deployment.domain.clone()),
+            &deployment_record,
+            Some(EnvironmentHttpApiDeploymentVerb::Delete),
+            http_api_deployment_id,
         )
-        .map_err(|_| HttpApiDeploymentError::HttpApiDeploymentNotFound(http_api_deployment_id))?;
+        .await?;
 
-        authorize_http_api_deployment_permission_for_owner(
-            auth,
-            owner,
-            Some(&domain),
-            EnvironmentHttpApiDeploymentVerb::Delete,
-        )?;
+        let http_api_deployment: HttpApiDeployment = deployment_record.deployment.try_into()?;
 
         if current_revision != http_api_deployment.revision {
             Err(HttpApiDeploymentError::ConcurrentUpdate)?
@@ -408,19 +483,17 @@ impl HttpApiDeploymentService {
                 http_api_deployment_id,
             ))?;
 
-        let owner = environment_owner_from_deployment(&deployment_record);
-        let domain = Domain(deployment_record.deployment.domain.clone());
-        let http_api_deployment: HttpApiDeployment = deployment_record.deployment.try_into()?;
-
-        authorize_http_api_deployment_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner,
-            Some(&domain),
-            EnvironmentHttpApiDeploymentVerb::View,
+            CatalogOperation::ViewHttpApiDeploymentRevision,
+            Resource::Revision(revision.get()),
+            &deployment_record,
+            None,
+            http_api_deployment_id,
         )
-        .map_err(|_| HttpApiDeploymentError::HttpApiDeploymentNotFound(http_api_deployment_id))?;
+        .await?;
 
-        Ok(http_api_deployment)
+        Ok(deployment_record.deployment.try_into()?)
     }
 
     pub async fn list_staged(
@@ -428,15 +501,15 @@ impl HttpApiDeploymentService {
         environment_id: EnvironmentId,
         auth: &AuthCtx,
     ) -> Result<Vec<HttpApiDeployment>, HttpApiDeploymentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide(auth, list_http_api_deployments(&environment), view.clone())
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
                     HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         self.list_staged_for_environment(&environment, auth).await
@@ -455,18 +528,7 @@ impl HttpApiDeploymentService {
             .map(|r| r.try_into())
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(http_api_deployments
-            .into_iter()
-            .filter(|http_api_deployment| {
-                authorize_http_api_deployment_permission(
-                    auth,
-                    environment,
-                    Some(&http_api_deployment.domain),
-                    EnvironmentHttpApiDeploymentVerb::View,
-                )
-                .is_ok()
-            })
-            .collect())
+        self.visible(environment, http_api_deployments, auth).await
     }
 
     pub async fn list_in_deployment(
@@ -477,17 +539,16 @@ impl HttpApiDeploymentService {
     ) -> Result<Vec<HttpApiDeployment>, HttpApiDeploymentError> {
         let (_, environment) = self
             .deployment_service
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                true,
+                list_http_api_deployments,
+                |_| vec![],
+            )
             .await
-            .map_err(|err| match err {
-                DeploymentError::ParentEnvironmentNotFound(environment_id) => {
-                    HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                DeploymentError::DeploymentNotFound(deployment_revision) => {
-                    HttpApiDeploymentError::DeploymentRevisionNotFound(deployment_revision)
-                }
-                other => other.into(),
-            })?;
+            .map_err(deployment_error)?;
 
         let http_api_deployments: Vec<HttpApiDeployment> = self
             .http_api_deployment_repo
@@ -497,18 +558,37 @@ impl HttpApiDeploymentService {
             .map(|r| r.try_into())
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(http_api_deployments
-            .into_iter()
-            .filter(|http_api_deployment| {
-                authorize_http_api_deployment_permission(
-                    auth,
-                    &environment,
-                    Some(&http_api_deployment.domain),
-                    EnvironmentHttpApiDeploymentVerb::View,
+        self.visible(&environment, http_api_deployments, auth).await
+    }
+
+    /// The deployments of a listing in `environment` that the caller may view. Each one that the
+    /// listing hands out gets its own view decision on its domain; one that the caller may not
+    /// view is left out without a record or a metric.
+    async fn visible(
+        &self,
+        environment: &Environment,
+        http_api_deployments: Vec<HttpApiDeployment>,
+        auth: &AuthCtx,
+    ) -> Result<Vec<HttpApiDeployment>, HttpApiDeploymentError> {
+        let listing = list_http_api_deployments(environment);
+        let mut visible = Vec::with_capacity(http_api_deployments.len());
+        for http_api_deployment in http_api_deployments {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row_with_resource(
+                    environment_target_of(environment),
+                    Resource::Name(http_api_deployment.domain.0.clone()),
                 )
-                .is_ok()
-            })
-            .collect())
+            });
+            let view = http_api_deployment_check(
+                environment_owner(environment),
+                Some(&http_api_deployment.domain),
+                EnvironmentHttpApiDeploymentVerb::View,
+            );
+            if self.decisions.decide_row(auth, row, view).await? {
+                visible.push(http_api_deployment);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn get_staged(
@@ -524,19 +604,17 @@ impl HttpApiDeploymentService {
                 http_api_deployment_id,
             ))?;
 
-        let owner = environment_owner_from_deployment(&deployment_record);
-        let domain = Domain(deployment_record.deployment.domain.clone());
-        let http_api_deployment: HttpApiDeployment = deployment_record.deployment.try_into()?;
-
-        authorize_http_api_deployment_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner,
-            Some(&domain),
-            EnvironmentHttpApiDeploymentVerb::View,
+            CatalogOperation::ViewHttpApiDeployment,
+            Resource::Name(deployment_record.deployment.domain.clone()),
+            &deployment_record,
+            None,
+            http_api_deployment_id,
         )
-        .map_err(|_| HttpApiDeploymentError::HttpApiDeploymentNotFound(http_api_deployment_id))?;
+        .await?;
 
-        Ok(http_api_deployment)
+        Ok(deployment_record.deployment.try_into()?)
     }
 
     pub async fn get_staged_by_domain(
@@ -545,29 +623,40 @@ impl HttpApiDeploymentService {
         domain: &Domain,
         auth: &AuthCtx,
     ) -> Result<HttpApiDeployment, HttpApiDeploymentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_http_api_deployment_permission(
-            auth,
-            &environment,
-            Some(domain),
-            EnvironmentHttpApiDeploymentVerb::View,
-        )
-        .map_err(|_| HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(domain.clone()))?;
-
-        let http_api_deployment: HttpApiDeployment = self
+        let environment = self.parent_environment(environment_id).await?;
+        let record = self
             .http_api_deployment_repo
             .get_staged_by_domain(environment_id.0, &domain.0)
-            .await?
+            .await?;
+        let environment_view = environment_view_check(&environment);
+        let view = http_api_deployment_check(
+            environment_owner(&environment),
+            Some(domain),
+            EnvironmentHttpApiDeploymentVerb::View,
+        );
+        self.decisions
+            .for_target(record.is_some())
+            .decide_checks(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewHttpApiDeployment,
+                    Resource::Name(domain.0.clone()),
+                    environment_target_of(&environment),
+                ),
+                vec![environment_view.clone(), view.clone()],
+            )
+            .await
+            .map_err(|error| match refused_check(&error) {
+                Some(check) if *check == environment_view => {
+                    HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
+                }
+                Some(check) if *check == view => {
+                    HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(domain.clone())
+                }
+                _ => error.into(),
+            })?;
+
+        let http_api_deployment: HttpApiDeployment = record
             .ok_or(HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(
                 domain.clone(),
             ))?
@@ -583,37 +672,70 @@ impl HttpApiDeploymentService {
         domain: &Domain,
         auth: &AuthCtx,
     ) -> Result<HttpApiDeployment, HttpApiDeploymentError> {
-        let (_, environment) = self
-            .deployment_service
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
-            .await
-            .map_err(|err| match err {
-                DeploymentError::ParentEnvironmentNotFound(environment_id) => {
-                    HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                DeploymentError::DeploymentNotFound(deployment_revision) => {
-                    HttpApiDeploymentError::DeploymentRevisionNotFound(deployment_revision)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_http_api_deployment_permission(
-            auth,
-            &environment,
-            Some(domain),
-            EnvironmentHttpApiDeploymentVerb::View,
-        )
-        .map_err(|_| HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(domain.clone()))?;
-
-        let http_api_deployment: HttpApiDeployment = self
+        let record = self
             .http_api_deployment_repo
             .get_in_deployment_by_domain(environment_id.0, deployment_revision.into(), &domain.0)
-            .await?
+            .await?;
+        self.deployment_service
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                record.is_some(),
+                |environment| {
+                    Operation::single(
+                        CatalogOperation::ViewHttpApiDeployment,
+                        Resource::Name(domain.0.clone()),
+                        environment_target_of(environment),
+                    )
+                },
+                |environment| {
+                    vec![http_api_deployment_check(
+                        environment_owner(environment),
+                        Some(domain),
+                        EnvironmentHttpApiDeploymentVerb::View,
+                    )]
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                // The deployment's own checks are hidden already, so a refusal here is the view of
+                // the HTTP API deployment.
+                DeploymentError::Unauthorized(error) if refused_check(&error).is_some() => {
+                    HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(domain.clone())
+                }
+                other => deployment_error(other),
+            })?;
+
+        let http_api_deployment: HttpApiDeployment = record
             .ok_or(HttpApiDeploymentError::HttpApiDeploymentByDomainNotFound(
                 domain.clone(),
             ))?
             .try_into()?;
 
         Ok(http_api_deployment)
+    }
+}
+
+/// The decision's operation for listing the HTTP API deployments of `environment`.
+fn list_http_api_deployments(environment: &Environment) -> Result<Operation, OperationShapeError> {
+    Operation::single(
+        CatalogOperation::ListHttpApiDeployments,
+        Resource::All,
+        environment_target_of(environment),
+    )
+}
+
+/// The error of a deployment read as the HTTP API deployment's.
+fn deployment_error(error: DeploymentError) -> HttpApiDeploymentError {
+    match error {
+        DeploymentError::ParentEnvironmentNotFound(environment_id) => {
+            HttpApiDeploymentError::ParentEnvironmentNotFound(environment_id)
+        }
+        DeploymentError::DeploymentNotFound(deployment_revision) => {
+            HttpApiDeploymentError::DeploymentRevisionNotFound(deployment_revision)
+        }
+        DeploymentError::Unauthorized(error) => HttpApiDeploymentError::Unauthorized(error),
+        other => other.into(),
     }
 }

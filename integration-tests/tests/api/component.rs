@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::audit_staging::AuditStaging;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceClientLive, RegistryServiceCreateComponentError,
     RegistryServiceUpdateComponentError,
@@ -22,6 +23,7 @@ use golem_common::model::agent::{
     Snapshotting,
 };
 use golem_common::model::api::error_code;
+use golem_common::model::authority::CatalogOperation;
 use golem_common::model::base64::Base64;
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
@@ -1585,6 +1587,68 @@ async fn component_installation_update_rejects_invalid_processor_parameters(
             None::<Vec<u8>>,
         )
         .await?;
+    Ok(())
+}
+
+/// An update that installs an oplog processor by its component name reads the processor with
+/// today's view check. That read is part of the update, so the update writes its own audit record
+/// and no record of the processor's view.
+#[test]
+async fn installing_a_processor_by_name_writes_only_the_update_record(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+    let processor = test
+        .user
+        .component(&test.env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_counters_release")
+        .store()
+        .await?;
+    let staging = AuditStaging::connect(deps).await?;
+    let environment_id = test.env.id;
+    let count =
+        async |operation| anyhow::Ok(staging.rows_of(environment_id, operation).await?.len());
+    let views_before = count(CatalogOperation::ViewComponent).await?;
+    let updates_before = count(CatalogOperation::UpdateComponent).await?;
+
+    test.client
+        .update_component(
+            &component.id.0,
+            &ComponentUpdate {
+                component_provision_config: Some(ComponentProvisionConfigCreation {
+                    plugin_installations: vec![PluginInstallation {
+                        installation_name: "audit".into(),
+                        source: PluginInstallationSource::Component(PluginComponentSource {
+                            component_name: processor.component_name.clone(),
+                        }),
+                        priority: PluginPriority(0),
+                        parameters: BTreeMap::from([(
+                            "settings".into(),
+                            json!({"batchLimit": 7, "labels": ["audit"]}).to_string(),
+                        )]),
+                    }],
+                    ..Default::default()
+                }),
+                ..component_update(component.revision)
+            },
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await?;
+
+    assert_eq!(
+        count(CatalogOperation::ViewComponent).await?,
+        views_before,
+        "the read of the processor writes no record"
+    );
+    assert_eq!(
+        count(CatalogOperation::UpdateComponent).await?,
+        updates_before + 1
+    );
     Ok(())
 }
 
