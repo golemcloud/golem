@@ -1965,6 +1965,11 @@ fn attenuation_accepts_fully_denied_ceiling_against_implicit_and_explicit_top() 
             EnvironmentAgentSecretResourcePattern::Any
         ),
         grant!(
+            EnvironmentSharedConfig,
+            EnvironmentOwnerPattern::AnyEnvironments,
+            EnvironmentSharedConfigResourcePattern::Any
+        ),
+        grant!(
             EnvironmentResourceDefinition,
             EnvironmentOwnerPattern::AnyEnvironments,
             EnvironmentResourceDefinitionResourcePattern::Any
@@ -2005,7 +2010,7 @@ fn attenuation_accepts_fully_denied_ceiling_against_implicit_and_explicit_top() 
             AccountPermissionShareResourcePattern::Any
         ),
     ];
-    assert_eq!(universal.len(), 36);
+    assert_eq!(universal.len(), 37);
 
     let implicit_top = card(Vec::new(), Vec::new());
     let implicit_top_surface = DelegationSurface::from_cards(std::slice::from_ref(&implicit_top));
@@ -2530,6 +2535,61 @@ fn wallet_derivation_parent_selection_applies_upper_intersection_after_lower_uni
         Err(CardAlgebraError::NoWalletCardFits { combined, .. })
             if matches!(*combined, CardAlgebraError::UpperBoundTooBroad { .. })
     );
+}
+
+#[test]
+fn shared_config_wildcards_keep_the_rest_of_the_path() {
+    let grant = |path: &str| {
+        parse_permission(&format!(
+            "environment.shared-config(acme/shop/prod) @ * : view : {path}"
+        ))
+        .unwrap()
+    };
+
+    for (pattern, covered, not_covered) in [
+        (
+            "team.*",
+            vec!["team.a", "team.*"],
+            vec!["team", "team.a.b", "other.a", "team.**"],
+        ),
+        (
+            "team.**",
+            vec!["team", "team.a", "team.a.b", "team.*.b", "team.**"],
+            vec!["other", "other.team", "**"],
+        ),
+        (
+            "**.limit",
+            vec!["limit", "team.limit", "team.a.limit"],
+            vec!["team", "limit.a", "team.*", "**"],
+        ),
+        (
+            "team.**.limit",
+            vec!["team.limit", "team.a.b.limit"],
+            vec!["team.a", "other.limit"],
+        ),
+        ("**", vec!["team", "team.a.b", "**"], vec![]),
+    ] {
+        for path in covered {
+            assert!(
+                grant(pattern).subsumes(&grant(path)),
+                "{pattern} covers {path}"
+            );
+            assert!(
+                grant(pattern).subsumes_target(&grant(path).to_target()),
+                "{pattern} covers {path}"
+            );
+        }
+        for path in not_covered {
+            assert!(
+                !grant(pattern).subsumes(&grant(path)),
+                "{pattern} does not cover {path}"
+            );
+            assert!(
+                !grant(pattern).subsumes_target(&grant(path).to_target()),
+                "{pattern} does not cover {path}"
+            );
+        }
+    }
 }
 
 #[test]

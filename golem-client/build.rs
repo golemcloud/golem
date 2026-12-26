@@ -236,6 +236,15 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "AgentSecretUpdate",
                 "golem_common::model::external_agent_secret::AgentSecretUpdate",
             ),
+            // shared config
+            (
+                "SharedConfig",
+                "golem_common::model::shared_config::SharedConfig",
+            ),
+            (
+                "SharedConfigCreation",
+                "golem_common::model::shared_config::SharedConfigCreation",
+            ),
             (
                 "ExternalSchemaValue",
                 "golem_common::schema::ExternalSchemaValue",

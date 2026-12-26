@@ -65,6 +65,7 @@ pub mod retry_policy;
 pub mod sealed_id;
 pub mod security_scheme;
 pub mod shard_lease;
+pub mod shared_config;
 pub mod tool;
 pub mod tool_middleware;
 pub mod tool_middleware_release;

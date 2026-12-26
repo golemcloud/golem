@@ -365,6 +365,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ViewTool
         | ViewHostedTool => true,
         ViewSecret | CreateSecret | UpdateSecret | DeleteSecret | UpdatePrincipalSecret => true,
+        ViewSharedConfig | CreateSharedConfig | UpdateSharedConfig | DeleteSharedConfig => true,
         CreateAccount
         | UpdateAccount
         | ConfigureSignIn

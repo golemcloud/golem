@@ -36,6 +36,7 @@ tags:
 - name: Reports
 - name: Resources
 - name: RetryPolicies
+- name: SharedConfigs
 - name: Token
   description: The token API allows creating custom access tokens for the Golem Cloud REST API to be used by tools and services.
 - name: ToolMiddlewareReleases
@@ -13921,6 +13922,263 @@ paths:
       - Cookie: []
       - Token: []
       operationId: delete_security_scheme
+  /v1/envs/{environment_id}/shared-configs:
+    post:
+      tags:
+      - RegistryService
+      - SharedConfigs
+      - Environment
+      summary: Create a new shared config value
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/SharedConfigCreation'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/SharedConfig'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: create_shared_config
+  /v1/envs/{environment_id}/shared-configs/by-path:
+    get:
+      tags:
+      - RegistryService
+      - SharedConfigs
+      - Environment
+      summary: Get a shared config value in an environment by its path segments.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: path
+        schema:
+          type: array
+          items:
+            type: string
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/SharedConfig'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_environment_shared_config
+  /v1/shared-configs/{shared_config_id}:
+    get:
+      tags:
+      - RegistryService
+      - SharedConfigs
+      summary: Get a shared config value by id.
+      parameters:
+      - name: shared_config_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/SharedConfig'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_shared_config
   /v1/tokens/{token_id}:
     get:
       tags:
@@ -24290,6 +24548,77 @@ components:
         value:
           type: integer
           format: uint64
+    SharedConfig:
+      type: object
+      title: SharedConfig
+      description: A public config value that the environment's agents and tools share.
+      required:
+      - id
+      - environmentId
+      - path
+      - revision
+      - schema
+      properties:
+        id:
+          type: string
+          format: uuid
+        environmentId:
+          type: string
+          format: uuid
+        path:
+          type: array
+          title: |-
+            Shared config path with exact, case-sensitive segments. An environment's secrets use the
+            same paths, so a secret and a shared config value cannot have the same one.
+          items:
+            type: string
+        revision:
+          type: integer
+          format: uint64
+        schema:
+          description: The type of the value. It never changes for this ID.
+          allOf:
+          - $ref: '#/components/schemas/SchemaGraph'
+          - description: The type of the value. It never changes for this ID.
+        value:
+          description: |-
+            The value, or null when it is not initialized. A configured absence is an `option`
+            value without an inner value, not null. A secret in the value is the UUID of the secret.
+          allOf:
+          - $ref: '#/components/schemas/ExternalSchemaValue'
+          - description: |-
+              The value, or null when it is not initialized. A configured absence is an `option`
+              value without an inner value, not null. A secret in the value is the UUID of the secret.
+    SharedConfigCreation:
+      type: object
+      title: SharedConfigCreation
+      required:
+      - path
+      - schema
+      properties:
+        path:
+          type: array
+          title: |-
+            Shared config path with exact, case-sensitive segments. An environment's secrets use the
+            same paths, so a secret and a shared config value cannot have the same one.
+          items:
+            type: string
+        schema:
+          description: The type of the value. It cannot be changed later.
+          allOf:
+          - $ref: '#/components/schemas/SchemaGraph'
+          - description: The type of the value. It cannot be changed later.
+        value:
+          description: |-
+            The initial value. Without it the shared config is created uninitialized. A configured
+            absence is an `option` value without an inner value. A secret in the value is the UUID
+            of the secret.
+          allOf:
+          - $ref: '#/components/schemas/ExternalSchemaValue'
+          - description: |-
+              The initial value. Without it the shared config is created uninitialized. A configured
+              absence is an `option` value without an inner value. A secret in the value is the UUID
+              of the secret.
     Snapshotting:
       type: object
       oneOf:

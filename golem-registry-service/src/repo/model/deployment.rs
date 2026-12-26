@@ -14,7 +14,7 @@
 
 use super::agent_secrets::{
     AgentSecretCreationRecord, AgentSecretDestinations, AgentSecretRepoError,
-    AgentSecretRevisionData, AgentSecretRevisionRecord,
+    AgentSecretRevisionRecord,
 };
 use super::audit::DeletableRevisionAuditFields;
 use super::resource_definition::{ResourceDefinitionCreationArgs, ResourceDefinitionRepoError};
@@ -1441,9 +1441,7 @@ impl DeploymentRevisionCreationRecord {
                     Ok::<_, anyhow::Error>(AgentSecretRevisionRecord {
                         agent_secret_id: r.agent_secret_id.0,
                         revision_id: r.current_revision.next()?.into(),
-                        agent_secret_revision_data: Blob::new(AgentSecretRevisionData {
-                            secret_value: Some(r.new_secret_value),
-                        }),
+                        secret_value: Some(Blob::new(r.new_secret_value)),
                         destinations: AgentSecretDestinations::Copy,
                         audit: DeletableRevisionAuditFields::new(actor.0),
                     })

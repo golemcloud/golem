@@ -17,6 +17,7 @@ use crate::command::account::AccountSubcommand;
 use crate::command::agent_type::AgentTypeSubcommand;
 use crate::command::api::ApiSubcommand;
 use crate::command::api::secret::SecretSubcommand;
+use crate::command::api::shared_config::SharedConfigSubcommand;
 use crate::command::api_token::ApiTokenSubcommand;
 use crate::command::card::CardSubcommand;
 use crate::command::component::ComponentSubcommand;
@@ -1032,6 +1033,11 @@ pub enum GolemCliSubcommand {
     Secret {
         #[clap(subcommand)]
         subcommand: SecretSubcommand,
+    },
+    /// Manage public config values that the environment's agents and tools share
+    SharedConfig {
+        #[clap(subcommand)]
+        subcommand: SharedConfigSubcommand,
     },
     /// Inspect static config resolved from local manifests and built owner schemas
     Config {
@@ -2442,6 +2448,54 @@ pub mod api {
             /// List API deployment for API definition
             #[command(after_help = crate::command_examples::API_DEPLOYMENT_LIST)]
             List,
+        }
+    }
+
+    pub mod shared_config {
+        use crate::args::parse_shared_config_path;
+        use clap::Subcommand;
+        use golem_common::model::agent_config::SharedConfigId;
+        use golem_common::model::shared_config::SharedConfigPath;
+
+        #[derive(Debug, Subcommand)]
+        pub enum SharedConfigSubcommand {
+            /// Create a shared config value in the environment
+            #[command(after_help = crate::command_examples::SHARED_CONFIG_CREATE)]
+            Create {
+                /// Path of the shared config value (dot-separated, e.g. "maxRetries" or
+                /// "limits.maxRetries").
+                ///
+                /// Each segment is case-sensitive. A shared config value and a secret cannot have
+                /// the same path.
+                #[arg(value_parser = parse_shared_config_path)]
+                path: SharedConfigPath,
+                /// Type of the value, in the source language of the current application
+                /// (auto-detected), or a JSON schema graph. It cannot be changed later.
+                #[arg(long = "type")]
+                schema: String,
+                /// Value, in the source language of the current application or as schema value
+                /// JSON. It is public: do not put credentials in it.
+                #[arg(
+                    long,
+                    required_unless_present = "no_value",
+                    conflicts_with = "no_value"
+                )]
+                value: Option<String>,
+                /// Create the shared config value uninitialized
+                #[arg(long)]
+                no_value: bool,
+            },
+
+            /// Get a shared config value by path or ID
+            #[command(after_help = crate::command_examples::SHARED_CONFIG_GET)]
+            Get {
+                /// Path of the shared config value (dot-separated). Mutually exclusive with `--id`.
+                #[arg(value_parser = parse_shared_config_path, required_unless_present = "id", conflicts_with = "id")]
+                path: Option<SharedConfigPath>,
+                /// ID of the shared config value (alternative to path). Mutually exclusive with the positional `<PATH>`.
+                #[arg(long)]
+                id: Option<SharedConfigId>,
+            },
         }
     }
 

@@ -151,25 +151,12 @@ impl SecretCommandHandler {
 
         let clients = self.ctx.golem_clients().await?;
 
-        let source_language = self.guess_source_language().await;
-        // The schema-typed parser returns `(SchemaGraph, SchemaType)` where the
-        // graph's root is the parsed type; the REST DTO carries the secret type
-        // as a schema-native `SchemaGraph` directly.
-        let secret_type: SchemaGraph = match parse_type_for_language(&secret_type, &source_language)
-        {
-            Ok((graph, _ty)) => graph,
-            Err(_) => {
-                // If the detected language parser fails, try all other parsers
-                match parse_type_for_language(&secret_type, &SourceLanguage::Other(String::new())) {
-                    Ok((graph, _ty)) => graph,
-                    Err(_) => match serde_json::from_str::<SchemaGraph>(&secret_type) {
-                        Ok(graph) => graph,
-                        Err(json_err) => {
-                            log_error(format!("Malformed secret type provided: {json_err}"));
-                            bail!(NonSuccessfulExit);
-                        }
-                    },
-                }
+        let source_language = guess_source_language(&self.ctx).await;
+        let secret_type = match parse_type(&secret_type, &source_language) {
+            Ok(graph) => graph,
+            Err(json_err) => {
+                log_error(format!("Malformed secret type provided: {json_err}"));
+                bail!(NonSuccessfulExit);
             }
         };
 
@@ -321,7 +308,7 @@ impl SecretCommandHandler {
                     && err.is_already_exists(api::error_code::AGENT_SECRET_ALREADY_EXISTS)
                 {
                     log_error(format!(
-                        "Secret '{canonical_path}' already exists. Use --update-existing to update its value"
+                        "A secret or a shared config value already exists at '{canonical_path}'. Use --update-existing to update the value of an existing secret"
                     ));
                     bail!(NonSuccessfulExit);
                 }
@@ -356,7 +343,7 @@ impl SecretCommandHandler {
             if !destinations.is_empty() && matches!(&value_input, SecretValueInput::Prompt) {
                 OptionalFieldUpdate::NoChange
             } else {
-                let source_language = self.guess_source_language().await;
+                let source_language = guess_source_language(&self.ctx).await;
                 let secret_value = self.read_secret_value(
                     value_input,
                     &current.path.to_string(),
@@ -421,30 +408,6 @@ impl SecretCommandHandler {
             .log_output(SecretDeleteView::from(SecretView::from(result)))?;
 
         Ok(())
-    }
-
-    async fn guess_source_language(&self) -> SourceLanguage {
-        let app_state = self.ctx.app_context_lock().await;
-        if let Ok(Some(app_ctx)) = app_state.opt() {
-            let app = app_ctx.application();
-            let mut languages: BTreeSet<GuestLanguage> = BTreeSet::new();
-            for name in app.component_names() {
-                if let Some(lang) = app.component(name).guest_language() {
-                    languages.insert(lang);
-                }
-            }
-            if languages.len() == 1 {
-                let lang = languages.into_iter().next().unwrap();
-                return match lang {
-                    GuestLanguage::Rust => SourceLanguage::Rust,
-                    GuestLanguage::TypeScript | GuestLanguage::Effect => SourceLanguage::TypeScript,
-                    GuestLanguage::Scala => SourceLanguage::Scala,
-                    GuestLanguage::MoonBit => SourceLanguage::MoonBit,
-                    GuestLanguage::Go => SourceLanguage::Go,
-                };
-            }
-        }
-        SourceLanguage::Other(String::new())
     }
 
     fn parse_secret_value(
@@ -524,6 +487,43 @@ impl SecretCommandHandler {
 
         Ok(())
     }
+}
+
+/// The source language of the application's components, when they all have the same one.
+pub(super) async fn guess_source_language(ctx: &Context) -> SourceLanguage {
+    let app_state = ctx.app_context_lock().await;
+    if let Ok(Some(app_ctx)) = app_state.opt() {
+        let app = app_ctx.application();
+        let mut languages: BTreeSet<GuestLanguage> = BTreeSet::new();
+        for name in app.component_names() {
+            if let Some(lang) = app.component(name).guest_language() {
+                languages.insert(lang);
+            }
+        }
+        if languages.len() == 1 {
+            let lang = languages.into_iter().next().unwrap();
+            return match lang {
+                GuestLanguage::Rust => SourceLanguage::Rust,
+                GuestLanguage::TypeScript | GuestLanguage::Effect => SourceLanguage::TypeScript,
+                GuestLanguage::Scala => SourceLanguage::Scala,
+                GuestLanguage::MoonBit => SourceLanguage::MoonBit,
+                GuestLanguage::Go => SourceLanguage::Go,
+            };
+        }
+    }
+    SourceLanguage::Other(String::new())
+}
+
+/// Parses a type expression of `source_language`, then of the other supported languages, then a
+/// JSON schema graph. The root of the returned graph is the parsed type.
+pub(super) fn parse_type(
+    input: &str,
+    source_language: &SourceLanguage,
+) -> Result<SchemaGraph, serde_json::Error> {
+    parse_type_for_language(input, source_language)
+        .or_else(|_| parse_type_for_language(input, &SourceLanguage::Other(String::new())))
+        .map(|(graph, _)| graph)
+        .or_else(|_| serde_json::from_str(input))
 }
 
 enum SecretValueInput {

@@ -14,7 +14,6 @@
 
 use crate::Tracing;
 use crate::app::{Output, TestContext, cmd, flag};
-use desert_rust::BinaryCodec;
 use golem_common::schema::{SchemaValue, try_into_schema_graph};
 use sqlx::Connection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -22,7 +21,7 @@ use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
 
-async fn new_rust_app(ctx: &mut TestContext) {
+pub(super) async fn new_rust_app(ctx: &mut TestContext) {
     ctx.start_server().await;
     let output = ctx
         .cli([flag::YES, cmd::NEW, "secrets-app", flag::TEMPLATE, "rust"])
@@ -31,7 +30,7 @@ async fn new_rust_app(ctx: &mut TestContext) {
     ctx.cd("secrets-app");
 }
 
-fn single_json(output: &Output) -> serde_json::Value {
+pub(super) fn single_json(output: &Output) -> serde_json::Value {
     assert!(output.success_or_dump());
     output
         .stdout_json::<serde_json::Value>()
@@ -72,12 +71,6 @@ fn assert_metadata(secret: &serde_json::Value, has_value: bool, destinations: &[
 
 // The management API deliberately has no value read operation. Read the internal revision
 // payload from the test server's SQLite database to verify that updates preserve the value.
-#[derive(BinaryCodec)]
-#[desert(evolution())]
-struct StoredSecretRevision {
-    secret_value: Option<SchemaValue>,
-}
-
 async fn assert_stored_value(
     ctx: &TestContext,
     secret: &serde_json::Value,
@@ -90,16 +83,16 @@ async fn assert_stored_value(
     )
     .await
     .unwrap();
-    let bytes: Vec<u8> = sqlx::query_scalar(
-        "SELECT agent_secret_revision_data FROM agent_secret_revisions WHERE agent_secret_id = ? AND revision_id = ?",
+    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT value_data FROM secret_revision_values WHERE managed_value_id = ? AND revision_id = ?",
     )
     .bind(secret["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap())
     .bind(secret["revision"].as_i64().unwrap())
     .fetch_one(&mut connection)
     .await
     .unwrap();
-    let stored: StoredSecretRevision = desert_rust::deserialize(&bytes).unwrap();
-    assert_eq!(stored.secret_value, expected);
+    let stored: Option<SchemaValue> = bytes.map(|bytes| desert_rust::deserialize(&bytes).unwrap());
+    assert_eq!(stored, expected);
 }
 
 #[test]

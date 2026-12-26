@@ -439,6 +439,15 @@ fn env_agent_secret_segment() -> BoxedStrategy<EnvironmentAgentSecretKeySegmentP
     .boxed()
 }
 
+fn env_shared_config_segment() -> BoxedStrategy<EnvironmentSharedConfigKeySegmentPattern> {
+    prop_oneof![
+        ident().prop_map(EnvironmentSharedConfigKeySegmentPattern::Literal),
+        Just(EnvironmentSharedConfigKeySegmentPattern::Star),
+        Just(EnvironmentSharedConfigKeySegmentPattern::GlobStar),
+    ]
+    .boxed()
+}
+
 fn initial_files_segment() -> BoxedStrategy<EnvironmentInitialFilesPathSegmentPattern> {
     prop_oneof![
         ident().prop_map(EnvironmentInitialFilesPathSegmentPattern::Literal),
@@ -914,6 +923,24 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
                 dot_segments(env_agent_secret_segment()).prop_map(|segments| {
                     EnvironmentAgentSecretResourcePattern::Key(
                         EnvironmentAgentSecretKeyPathPattern { segments },
+                    )
+                })
+            ]
+            .boxed()
+        ),
+        class_permission::<EnvironmentSharedConfigClass>(
+            environment_owner(),
+            option_verb(vec![
+                EnvironmentSharedConfigVerb::View,
+                EnvironmentSharedConfigVerb::Create,
+                EnvironmentSharedConfigVerb::Update,
+                EnvironmentSharedConfigVerb::Delete
+            ]),
+            prop_oneof![
+                Just(EnvironmentSharedConfigResourcePattern::Any),
+                dot_segments(env_shared_config_segment()).prop_map(|segments| {
+                    EnvironmentSharedConfigResourcePattern::Key(
+                        EnvironmentSharedConfigKeyPathPattern { segments },
                     )
                 })
             ]

@@ -591,6 +591,16 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "secret.update",
         arb_secret_update_result
     ),
+    registry_entry!(
+        "SharedConfigCreateView",
+        "shared-config.create",
+        arb_shared_config_create_result
+    ),
+    registry_entry!(
+        "SharedConfigGetView",
+        "shared-config.get",
+        arb_shared_config_get_result
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -10885,6 +10895,53 @@ fn arb_retry_policy() -> BoxedStrategy<golem_common::model::retry_policy::RetryP
                 }
             },
         )
+        .boxed()
+}
+
+fn arb_shared_config_create_result() -> OutputDocumentStrategy {
+    arb_shared_config()
+        .prop_map(|shared_config| {
+            to_structured_output_value(crate::model::shared_config::SharedConfigCreateView(
+                shared_config,
+            ))
+            .expect("generated shared config create should serialize")
+        })
+        .boxed()
+}
+
+fn arb_shared_config_get_result() -> OutputDocumentStrategy {
+    arb_shared_config()
+        .prop_map(|shared_config| {
+            to_structured_output_value(crate::model::shared_config::SharedConfigGetView(
+                shared_config,
+            ))
+            .expect("generated shared config get should serialize")
+        })
+        .boxed()
+}
+
+fn arb_shared_config() -> BoxedStrategy<golem_client::model::SharedConfig> {
+    (
+        arb_uuid(),
+        arb_uuid(),
+        proptest::collection::vec(arb_small_string(), 1..4),
+        arb_small_u64(),
+        arb_secret_type_and_value(),
+    )
+        .prop_map(|(id, environment_id, path, revision, (schema, value))| {
+            golem_client::model::SharedConfig {
+                id: golem_common::model::agent_config::SharedConfigId(id),
+                environment_id: golem_common::model::environment::EnvironmentId(environment_id),
+                path: golem_common::model::shared_config::SharedConfigPath(path),
+                revision: golem_common::model::agent_config::SharedConfigRevision::new(revision)
+                    .expect("generated revision should be valid"),
+                schema,
+                value: value.map(|value| {
+                    golem_common::schema::ExternalSchemaValue::try_from(value)
+                        .expect("generated value should have an external form")
+                }),
+            }
+        })
         .boxed()
 }
 

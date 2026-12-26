@@ -35,6 +35,7 @@ use golem_registry_service::repo::plan_storage::DbPlanStorageRepo;
 use golem_registry_service::repo::plugin::DbPluginRepo;
 use golem_registry_service::repo::registry_change::DbRegistryChangeRepo;
 use golem_registry_service::repo::retry_policy::DbRetryPolicyRepo;
+use golem_registry_service::repo::shared_config::DbSharedConfigRepo;
 use golem_registry_service::repo::tool_middleware_release::DbToolMiddlewareReleaseRepo;
 use golem_registry_service::repo::tool_release::DbToolReleaseRepo;
 use golem_service_base::db;
@@ -132,6 +133,7 @@ async fn deps(db: &SqliteDb) -> Deps {
         account_tree_repo: std::sync::Arc::new(DbAccountTreeRepo::logged(db.pool.clone())),
         plan_storage_repo: std::sync::Arc::new(DbPlanStorageRepo::logged(db.pool.clone())),
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(db.pool.clone())),
+        shared_config_repo: Box::new(DbSharedConfigRepo::logged(db.pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(db.pool.clone())),
         audit_staging_repo: Box::new(DbAuditStagingRepo::logged(db.pool.clone())),
         application_repo: Box::new(DbApplicationRepo::logged(db.pool.clone())),
@@ -574,6 +576,26 @@ async fn test_agent_secret_owner_lookups(deps: &Deps) {
 #[test]
 async fn test_agent_secret_environment_restore(deps: &Deps) {
     crate::repo::common::test_agent_secret_environment_restore(deps).await;
+}
+
+#[test]
+async fn test_shared_config_value_states(deps: &Deps) {
+    crate::repo::common::test_shared_config_value_states(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_expected_revision(deps: &Deps) {
+    crate::repo::common::test_agent_secret_expected_revision(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_writes_exclude_shared_configs(deps: &Deps) {
+    crate::repo::common::test_agent_secret_writes_exclude_shared_configs(deps).await;
+}
+
+#[test]
+async fn test_shared_config_and_secret_share_paths(deps: &Deps) {
+    crate::repo::common::test_shared_config_and_secret_share_paths(deps).await;
 }
 
 #[test]

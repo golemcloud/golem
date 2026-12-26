@@ -45,7 +45,7 @@ use golem_common::model::account_usage::{
     MonthlyUsageModeTransitionSource, ResourceLimitValue, StorageLimitDisabledReason,
     StorageResourceLimitValue,
 };
-use golem_common::model::agent_config::CanonicalAgentConfigPath;
+use golem_common::model::agent_config::{CanonicalAgentConfigPath, SharedConfigId};
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretPath, AgentSecretReadMode, AgentSecretRevision,
     AgentSecretRevisionSelector, CanonicalAgentSecretPath,
@@ -67,6 +67,7 @@ use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::plan::PlanId;
+use golem_common::model::shared_config::SharedConfigPath;
 use golem_common::model::tool::{
     CompiledToolBinding, ConfigKeyScope, HostToolId, RegisteredTool, SecretKeyScope,
     TOOL_METADATA_WIT_VERSION, ToolBindingInput, ToolBindingOwner, ToolDeclarationConfig,
@@ -92,7 +93,7 @@ use golem_common::schema::tool::{
 };
 use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeKind, AgentTypeSchema, InputSchema,
-    NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+    NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue, SecretSpec, TypedSchemaValue,
 };
 use golem_registry_service::config::RegistryServiceConfig;
 use golem_registry_service::repo::account::DbAccountRepo;
@@ -129,7 +130,7 @@ use golem_registry_service::repo::model::account_usage::{
     MonthlyUsageAttribution, UsageTracking, UsageType,
 };
 use golem_registry_service::repo::model::agent_secrets::{
-    AgentSecretCreationRecord, AgentSecretRevisionRecord,
+    AgentSecretCreationRecord, AgentSecretRepoError, AgentSecretRevisionRecord,
 };
 use golem_registry_service::repo::model::application::{
     ApplicationExtRevisionRecord, ApplicationRepoError, ApplicationRevisionRecord,
@@ -158,6 +159,9 @@ use golem_registry_service::repo::model::mcp_deployment::{
 use golem_registry_service::repo::model::new_repo_uuid;
 use golem_registry_service::repo::model::plan::PlanRecord;
 use golem_registry_service::repo::model::plugin::PluginRecord;
+use golem_registry_service::repo::model::shared_config::{
+    SharedConfigCreationRecord, SharedConfigRepoError,
+};
 use golem_registry_service::repo::model::tool_middleware_release::{
     TOOL_RELEASE_LIFECYCLE_DE_PUBLISHED as MIDDLEWARE_RELEASE_LIFECYCLE_DE_PUBLISHED,
     TOOL_RELEASE_LIFECYCLE_PUBLISHED as MIDDLEWARE_RELEASE_LIFECYCLE_PUBLISHED,
@@ -4584,6 +4588,334 @@ fn agent_secret_creation(
     )
 }
 
+fn shared_config_creation(
+    context: &TestAgentSecret,
+    path: &[&str],
+    schema: SchemaGraph,
+    value: Option<SchemaValue>,
+) -> SharedConfigCreationRecord {
+    SharedConfigCreationRecord::new(
+        SharedConfigId::new(),
+        EnvironmentId(context.env.revision.environment_id),
+        SharedConfigPath(path.iter().map(|segment| segment.to_string()).collect()),
+        schema,
+        value,
+        AccountId(context.owner.revision.account_id),
+    )
+}
+
+pub async fn test_shared_config_value_states(deps: &Deps) {
+    let context = create_test_agent_secret(deps).await;
+    let environment_id = context.env.revision.environment_id;
+    let optional = SchemaGraph::anonymous(SchemaType::option(SchemaType::bool()));
+    let list = SchemaGraph::anonymous(SchemaType::list(SchemaType::bool()));
+    let secret_id = SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default()));
+
+    for (name, schema, value) in [
+        ("uninitialized", &optional, None),
+        ("null", &optional, Some(SchemaValue::Option { inner: None })),
+        (
+            "false",
+            &optional,
+            Some(SchemaValue::Option {
+                inner: Some(Box::new(SchemaValue::Bool(false))),
+            }),
+        ),
+        ("uninitializedList", &list, None),
+        (
+            "emptyList",
+            &list,
+            Some(SchemaValue::List { elements: vec![] }),
+        ),
+        (
+            "secretId",
+            &secret_id,
+            Some(SchemaValue::Uuid(context.id.0)),
+        ),
+    ] {
+        let path = vec!["states".to_string(), name.to_string()];
+        let created = deps
+            .shared_config_repo
+            .create(shared_config_creation(
+                &context,
+                &["states", name],
+                schema.clone(),
+                value.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let by_id = deps
+            .shared_config_repo
+            .get_by_id(created.shared_config_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_id.value.map(Blob::into_value), value, "{name}");
+        assert_eq!(by_id.schema_data.value(), schema, "{name}");
+        assert_eq!(by_id.environment_id, environment_id);
+        assert_eq!(by_id.path.0, path);
+        assert_eq!(by_id.revision_id, 0);
+
+        let by_path = deps
+            .shared_config_repo
+            .get_for_environment_and_path(environment_id, path)
+            .await
+            .unwrap();
+        assert_eq!(by_path, Some(created), "{name}");
+    }
+
+    for (environment_id, path) in [
+        (new_repo_uuid(), vec!["states", "null"]),
+        (environment_id, vec!["states", "Null"]),
+        (environment_id, vec!["states.null"]),
+    ] {
+        let path = path.into_iter().map(str::to_string).collect();
+        assert!(
+            deps.shared_config_repo
+                .get_for_environment_and_path(environment_id, path)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// An environment has one live value at a path, public or secret. Each repository finds only the
+/// values of its own kind.
+pub async fn test_shared_config_and_secret_share_paths(deps: &Deps) {
+    let context = create_test_agent_secret(deps).await;
+    let other_environment = create_test_agent_secret(deps).await;
+    let environment_id = context.env.revision.environment_id;
+    let bool_type = SchemaGraph::anonymous(SchemaType::bool());
+    let public = |context: &TestAgentSecret, path: &str| {
+        shared_config_creation(
+            context,
+            &[path],
+            bool_type.clone(),
+            Some(SchemaValue::Bool(true)),
+        )
+    };
+    let secret = |path: &str| agent_secret_creation(&context, AgentSecretOwner::Environment, path);
+
+    // The secret is first.
+    let stored_secret = secret("secretFirst");
+    let secret_id = stored_secret.revision.agent_secret_id;
+    let _ = deps.agent_secret_repo.create(stored_secret).await.unwrap();
+    assert!(matches!(
+        deps.shared_config_repo
+            .create(public(&context, "secretFirst"))
+            .await,
+        Err(SharedConfigRepoError::SharedConfigViolatesUniqueness)
+    ));
+    assert!(
+        deps.shared_config_repo
+            .get_for_environment_and_path(environment_id, vec!["secretFirst".to_string()])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        deps.shared_config_repo
+            .get_by_id(secret_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The public value is first.
+    let stored_public = deps
+        .shared_config_repo
+        .create(public(&context, "publicFirst"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        deps.agent_secret_repo.create(secret("publicFirst")).await,
+        Err(AgentSecretRepoError::SecretViolatesUniqueness)
+    ));
+    assert!(matches!(
+        deps.shared_config_repo
+            .create(public(&context, "publicFirst"))
+            .await,
+        Err(SharedConfigRepoError::SharedConfigViolatesUniqueness)
+    ));
+    assert!(
+        deps.agent_secret_repo
+            .get_for_environment_and_path(environment_id, vec!["publicFirst".to_string()])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        deps.agent_secret_repo
+            .get_by_id(stored_public.shared_config_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Other environments and other secret owners have their own paths.
+    deps.shared_config_repo
+        .create(public(&other_environment, "secretFirst"))
+        .await
+        .unwrap();
+    let _ = deps
+        .agent_secret_repo
+        .create(agent_secret_creation(
+            &context,
+            AgentSecretOwner::Tool {
+                tool_name: ToolName::try_from("search").unwrap(),
+            },
+            "publicFirst",
+        ))
+        .await
+        .unwrap();
+
+    // A deleted secret does not hold its path.
+    let _ = deps
+        .agent_secret_repo
+        .delete(
+            AgentSecretRevisionRecord::delete(
+                AgentSecretId(secret_id),
+                AgentSecretRevision::INITIAL,
+                AccountId(context.owner.revision.account_id),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    deps.shared_config_repo
+        .create(public(&context, "secretFirst"))
+        .await
+        .unwrap();
+}
+
+/// A write names the revision that it follows. The repository refuses it when another write already
+/// moved the secret, and leaves the stored value unchanged.
+pub async fn test_agent_secret_expected_revision(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::AgentSecretDestinations;
+
+    let context = create_test_agent_secret(deps).await;
+    let actor = AccountId(context.owner.revision.account_id);
+    let update = |id: Uuid, revision_id: i64, value: &str| AgentSecretRevisionRecord {
+        agent_secret_id: id,
+        revision_id,
+        secret_value: Some(Blob::new(SchemaValue::String(value.to_string()))),
+        destinations: AgentSecretDestinations::Copy,
+        audit: DeletableRevisionAuditFields::new(actor.0),
+    };
+    let delete = |id: Uuid, current: AgentSecretRevision| {
+        AgentSecretRevisionRecord::delete(AgentSecretId(id), current, actor).unwrap()
+    };
+    let initial = AgentSecretRevision::INITIAL;
+    let first = initial.next().unwrap();
+
+    let creation = agent_secret_creation(&context, AgentSecretOwner::Environment, "expected");
+    let id = creation.revision.agent_secret_id;
+    let _ = deps.agent_secret_repo.create(creation).await.unwrap();
+    let _ = deps
+        .agent_secret_repo
+        .update(update(id, 1, "first"))
+        .await
+        .unwrap();
+
+    for revision_id in [1, 3] {
+        assert!(
+            matches!(
+                deps.agent_secret_repo
+                    .update(update(id, revision_id, "refused"))
+                    .await,
+                Err(AgentSecretRepoError::ConcurrentModification)
+            ),
+            "update to revision {revision_id}"
+        );
+    }
+    assert!(matches!(
+        deps.agent_secret_repo.delete(delete(id, initial)).await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    let stored = deps
+        .agent_secret_repo
+        .get_by_id(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_secret
+        .revision;
+    assert_eq!(stored.revision_id, 1);
+    assert_eq!(
+        stored.secret_value.map(Blob::into_value),
+        Some(SchemaValue::String("first".to_string()))
+    );
+
+    let _ = deps
+        .agent_secret_repo
+        .delete(delete(id, first))
+        .await
+        .unwrap();
+    assert!(matches!(
+        deps.agent_secret_repo
+            .update(update(id, 3, "refused"))
+            .await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    assert!(matches!(
+        deps.agent_secret_repo
+            .delete(delete(id, first.next().unwrap()))
+            .await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+}
+
+/// The secret repository cannot change a shared config value, also at the expected revision.
+pub async fn test_agent_secret_writes_exclude_shared_configs(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::AgentSecretDestinations;
+
+    let context = create_test_agent_secret(deps).await;
+    let actor = AccountId(context.owner.revision.account_id);
+    let stored = deps
+        .shared_config_repo
+        .create(shared_config_creation(
+            &context,
+            &["public"],
+            SchemaGraph::anonymous(SchemaType::bool()),
+            Some(SchemaValue::Bool(true)),
+        ))
+        .await
+        .unwrap();
+    let id = stored.shared_config_id;
+
+    assert!(matches!(
+        deps.agent_secret_repo
+            .update(AgentSecretRevisionRecord {
+                agent_secret_id: id,
+                revision_id: 1,
+                secret_value: Some(Blob::new(SchemaValue::Bool(false))),
+                destinations: AgentSecretDestinations::Set(vec![]),
+                audit: DeletableRevisionAuditFields::new(actor.0),
+            })
+            .await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    assert!(matches!(
+        deps.agent_secret_repo
+            .delete(
+                AgentSecretRevisionRecord::delete(
+                    AgentSecretId(id),
+                    AgentSecretRevision::INITIAL,
+                    actor,
+                )
+                .unwrap()
+            )
+            .await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    assert_eq!(
+        deps.shared_config_repo.get_by_id(id).await.unwrap(),
+        Some(stored)
+    );
+}
+
 pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
     let context = create_test_agent_secret(deps).await;
     let id = context.id.0;
@@ -4599,7 +4931,7 @@ pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
     for (fields, valid) in cases {
         let inserted_id = AgentId::from_parts(7, new_repo_uuid().as_u64_pair().1.into()).0;
         let sql = format!(
-            "INSERT INTO agent_secrets (agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name) SELECT $2, environment_id, $3, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, {fields} FROM agent_secrets WHERE agent_secret_id = $1"
+            "INSERT INTO managed_values (managed_value_id, kind, environment_id, path, schema_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name) SELECT $2, kind, environment_id, $3, schema_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, {fields} FROM managed_values WHERE managed_value_id = $1"
         );
         let result = match &deps.test_db {
             TestDb::Postgres(pool) => pool
@@ -4630,7 +4962,7 @@ pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
         }
     }
     // The DB cannot verify the tag embedded in an issued ID; row decoding must do so.
-    let sql = "UPDATE agent_secrets SET owner_kind = 'agent', agent_id = $2, agent_fingerprint = $2, agent_type = 8 WHERE agent_secret_id = $1";
+    let sql = "UPDATE managed_values SET owner_kind = 'agent', agent_id = $2, agent_fingerprint = $2, agent_type = 8 WHERE managed_value_id = $1";
     match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_rw("test", "mismatched_secret_owner")
@@ -4758,11 +5090,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
         .unwrap();
     revision.revision_id += 1;
     revision.destinations = AgentSecretDestinations::Copy;
-    revision.agent_secret_revision_data = Blob::new(
-        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData {
-            secret_value: Some(SchemaValue::String("changed".to_string())),
-        },
-    );
+    revision.secret_value = Some(Blob::new(SchemaValue::String("changed".to_string())));
     let _ = deps
         .agent_secret_repo
         .update(revision.clone())
@@ -4795,12 +5123,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
                 == AgentSecretDestinations::Set(vec![destination.parse().unwrap()])
         );
         assert!(
-            found
-                .revision
-                .agent_secret_revision_data
-                .value()
-                .secret_value
-                == Some(SchemaValue::String(value.to_string()))
+            found.revision.secret_value == Some(Blob::new(SchemaValue::String(value.to_string())))
         );
     }
     let current = deps
@@ -4863,8 +5186,8 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
         if mode == AgentSecretReadMode::Historical {
             let old = old.unwrap();
             assert_eq!(
-                old.revision.agent_secret_revision_data.value().secret_value,
-                Some(SchemaValue::String("original".to_string()))
+                old.revision.secret_value,
+                Some(Blob::new(SchemaValue::String("original".to_string())))
             );
             assert_eq!(
                 old.revision.destinations,
@@ -4874,10 +5197,10 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
             assert!(old.is_none());
         }
     }
-    let sql = "SELECT destinations FROM agent_secret_revisions WHERE agent_secret_id = $1 AND revision_id = $2";
-    let (destinations,): (sqlx::types::Json<Vec<String>>,) = match &deps.test_db {
+    let sql = "SELECT COUNT(*) FROM secret_revision_values WHERE managed_value_id = $1 AND revision_id = $2";
+    let (payload_rows,): (i64,) = match &deps.test_db {
         TestDb::Postgres(pool) => pool
-            .with_ro("test", "deleted_secret_destinations")
+            .with_ro("test", "deleted_secret_payload")
             .fetch_one_as(
                 sqlx::query_as(sql)
                     .bind(id.0)
@@ -4886,7 +5209,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
             .await
             .unwrap(),
         TestDb::Sqlite(pool) => pool
-            .with_ro("test", "deleted_secret_destinations")
+            .with_ro("test", "deleted_secret_payload")
             .fetch_one_as(
                 sqlx::query_as(sql)
                     .bind(id.0)
@@ -4895,7 +5218,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
             .await
             .unwrap(),
     };
-    assert!(destinations.0.is_empty());
+    assert_eq!(payload_rows, 0);
 }
 
 pub async fn test_agent_secret_owner_lookups(deps: &Deps) {
@@ -5086,12 +5409,8 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
                 if restored || mode == AgentSecretReadMode::Historical {
                     let found = found.unwrap();
                     assert!(
-                        found
-                            .revision
-                            .agent_secret_revision_data
-                            .value()
-                            .secret_value
-                            == Some(SchemaValue::String("original".to_string()))
+                        found.revision.secret_value
+                            == Some(Blob::new(SchemaValue::String("original".to_string())))
                     );
                     assert_eq!(
                         found.revision.destinations,

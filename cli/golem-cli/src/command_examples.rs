@@ -1018,6 +1018,26 @@ pub const SECRET_LIST: &str = "Examples:
   # Include environment ID and secret ID columns in text output
   golem-cli secret list --ids";
 
+// Shared config commands ---------------------------------------------------------------------------
+
+pub const SHARED_CONFIG_CREATE: &str = "Examples:
+  # Create a value (paths are dot-separated)
+  golem-cli shared-config create limits.maxRetries --type u32 --value 3
+
+  # Create the shared config value uninitialized
+  golem-cli shared-config create limits.maxRetries --type u32 --no-value
+
+  # Type and value use the project's language syntax (or JSON):
+  #   --type String   for Rust
+  #   --type string   for TypeScript";
+
+pub const SHARED_CONFIG_GET: &str = "Examples:
+  # Get a value by path
+  golem-cli shared-config get limits.maxRetries
+
+  # Get a value by ID
+  golem-cli shared-config get --id 8fd5e4a2-9cab-4f8e-9d3a-1c2e4f567890";
+
 // Retry policy commands ----------------------------------------------------------------------------
 
 pub const RETRY_POLICY_CREATE: &str = "Examples:

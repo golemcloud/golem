@@ -401,6 +401,12 @@
     },
     {
       "$ref": "#/definitions/secret.update"
+    },
+    {
+      "$ref": "#/definitions/shared-config.create"
+    },
+    {
+      "$ref": "#/definitions/shared-config.get"
     }
   ],
   "definitions": {
@@ -13236,6 +13242,46 @@
       },
       "additionalProperties": false
     },
+    "shared-config.create": {
+      "type": "object",
+      "description": "Single structured output document emitted by `golem shared-config create`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "shared-config create",
+      "required": ["$type", "id", "environmentId", "path", "revision", "schema", "value"],
+      "properties": {
+        "$type": { "const": "shared-config.create" },
+        "id": { "type": "string" },
+        "environmentId": { "type": "string" },
+        "path": { "type": "array", "items": { "type": "string" } },
+        "revision": { "type": "integer", "minimum": 0 },
+        "schema": { "$ref": "#/definitions/SchemaGraph" },
+        "value": {
+          "description": "The public value, or null when it is not initialized. A configured absence is an `option` value whose `inner` is null.",
+          "oneOf": [{ "$ref": "#/definitions/SchemaValue" }, { "type": "null" }]
+        }
+      },
+      "additionalProperties": false
+    },
+    "shared-config.get": {
+      "type": "object",
+      "description": "Single structured output document emitted by `golem shared-config get`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "shared-config get",
+      "required": ["$type", "id", "environmentId", "path", "revision", "schema", "value"],
+      "properties": {
+        "$type": { "const": "shared-config.get" },
+        "id": { "type": "string" },
+        "environmentId": { "type": "string" },
+        "path": { "type": "array", "items": { "type": "string" } },
+        "revision": { "type": "integer", "minimum": 0 },
+        "schema": { "$ref": "#/definitions/SchemaGraph" },
+        "value": {
+          "description": "The public value, or null when it is not initialized. A configured absence is an `option` value whose `inner` is null.",
+          "oneOf": [{ "$ref": "#/definitions/SchemaValue" }, { "type": "null" }]
+        }
+      },
+      "additionalProperties": false
+    },
     "AgentSecret": {
       "type": "object",
       "required": [
@@ -13799,6 +13845,14 @@
     {
       "type": "secret.update",
       "rustType": "SecretUpdateView"
+    },
+    {
+      "type": "shared-config.create",
+      "rustType": "SharedConfigCreateView"
+    },
+    {
+      "type": "shared-config.get",
+      "rustType": "SharedConfigGetView"
     }
   ]
 }

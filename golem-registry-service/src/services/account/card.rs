@@ -33,11 +33,11 @@ use golem_common::model::card::{
     EnvironmentMcpDeploymentResourcePattern, EnvironmentPluginGrantResourcePattern,
     EnvironmentResourceDefinitionResourcePattern, EnvironmentResourcePattern,
     EnvironmentRetryPolicyResourcePattern, EnvironmentSecuritySchemeResourcePattern,
-    EnvironmentToolGrantResourcePattern, EnvironmentToolMiddlewareGrantResourcePattern,
-    EnvironmentVolumeResourcePattern, FilesystemResourcePattern, KvResourcePattern,
-    NetworkResourcePattern, OplogResourcePattern, PermissionPattern, PlanResourcePattern,
-    RdbmsResourcePattern, RdbmsVerb, SecretResourcePattern, SystemResourcePattern, SystemVerb,
-    ToolResourcePattern,
+    EnvironmentSharedConfigResourcePattern, EnvironmentToolGrantResourcePattern,
+    EnvironmentToolMiddlewareGrantResourcePattern, EnvironmentVolumeResourcePattern,
+    FilesystemResourcePattern, KvResourcePattern, NetworkResourcePattern, OplogResourcePattern,
+    PermissionPattern, PlanResourcePattern, RdbmsResourcePattern, RdbmsVerb, SecretResourcePattern,
+    SystemResourcePattern, SystemVerb, ToolResourcePattern,
 };
 
 pub(super) fn account_root_card_record(
@@ -315,6 +315,12 @@ fn add_account_grants(
             owner: environment_owner.clone(),
             recipient: RecipientPattern::Any,
             resource: EnvironmentRetryPolicyResourcePattern::Any,
+        }),
+        PermissionPattern::EnvironmentSharedConfig(ClassPermissionPattern {
+            verb: None,
+            owner: environment_owner.clone(),
+            recipient: RecipientPattern::Any,
+            resource: EnvironmentSharedConfigResourcePattern::Any,
         }),
         PermissionPattern::EnvironmentVolume(ClassPermissionPattern {
             verb: None,
