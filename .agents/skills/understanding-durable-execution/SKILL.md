@@ -3168,6 +3168,17 @@ keyed by start index and scope ID, and each record names its owner key.
   zero and the agent is idle. The tracker's current invocation
   (`set_loop_invocation_start_index`) only tells a parked task that waits for an invocation the
   recorded history did not close (`park_until_invocation`) when one runs.
+- **Span handles.** A guest span belongs to the invocation that started it, not to the code that
+  uses its handle. `start-span` stores the attributed key in the handle's `SpanEntry.owner` and
+  makes the span current in that key's entry (`golem/invocation_context_api.rs`). The handle's
+  `set-attribute`, `set-attributes`, `finish` and drop read and change the invocation context of
+  `invocation_state_of(owner)`. So on an agent that is not serial, another invocation that holds
+  the handle changes the span in the creator's context, and its own current span stays the same.
+  The owner's entry serves these operations while it is open; after it closes, they use the
+  `AgentLevel` entry, as every lookup of a closed key does. The host call itself is still
+  attributed to the calling code, as every host call is: only the span state comes from the
+  owner. `non_serial.rs::another_invocation_sets_attributes_of_a_held_span` covers this, with a
+  restart that replays both invocations.
 - **Retry policy scopes.** `golem:api/retry-scope` `retry-policy-scope` opens a named policy for the
   calling task (`golem/retry_scope.rs`). It lives in the task's `GuestTaskContext`, so subtasks
   created while it is open and host calls started while it is open keep it. Policy resolution

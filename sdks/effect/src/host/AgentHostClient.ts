@@ -35,6 +35,14 @@ export interface AgentHostClientShape {
   readonly getAgentTypeByAgentId: (
     agentId: CoreTypes.AgentId,
   ) => Promise<AgentHost.RegisteredAgentType | undefined>
+  /**
+   * Mirrors `golem:agent/host.lookupAgentId`: the ID of the keyed agent of the type and
+   * constructor input, or `undefined` when it does not exist. It never creates the agent.
+   */
+  readonly lookupAgentId: (
+    agentTypeName: string,
+    input: CoreTypes.SchemaValueTree,
+  ) => Promise<CoreTypes.AgentId | undefined>
   /** Mirrors discovery of every visible agent type. */
   readonly getAllAgentTypes: () => Promise<ReadonlyArray<AgentHost.RegisteredAgentType>>
   /** Mirrors `golem:api/host.getSelfMetadata`. */
@@ -93,6 +101,7 @@ export const AgentHostLive: Layer.Layer<AgentHostClient> = Layer.succeed(
   AgentHostClient.of({
     getAgentType: (name) => AgentHost.getAgentType(name),
     getAgentTypeByAgentId: (agentId) => AgentHost.getAgentTypeByAgentId(agentId),
+    lookupAgentId: (name, input) => AgentHost.lookupAgentId(name, input),
     getAllAgentTypes: () => AgentHost.getAllAgentTypes(),
     getSelfMetadata: () => ApiHost.getSelfMetadata(),
     createWebhook: (promiseId) => AgentHost.createWebhook(promiseId),

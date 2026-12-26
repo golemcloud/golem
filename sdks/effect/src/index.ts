@@ -131,6 +131,8 @@ export * as Element from "./Element.js"
 export * as Function from "./Function.js"
 /** Function reflection. @since 1.6.0 @category modules */
 export * as FunctionReflection from "./FunctionReflection.js"
+/** Effect workflows (`effect/workflow`) on Golem durable agents. @since 2.0.0 @category modules */
+export * as GolemWorkflow from "./GolemWorkflow.js"
 
 /**
  * Declarative HTTP routing metadata exposed via `Http.mount` /
