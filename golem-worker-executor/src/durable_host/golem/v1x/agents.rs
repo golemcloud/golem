@@ -289,13 +289,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
 }
 
 pub struct GetAgentsEntry {
-    agent_type_name: AgentTypeName,
-    filter: Option<golem_common::model::AgentFilter>,
-    precise: bool,
-    count: u64,
+    pub(crate) agent_type_name: AgentTypeName,
+    pub(crate) filter: Option<golem_common::model::AgentFilter>,
+    pub(crate) precise: bool,
+    pub(crate) count: u64,
     /// The cursor of the next page, `None` after the last page. A page read holds it until the
     /// page is delivered, so the pages of one resource are read one at a time.
-    next_cursor: Arc<tokio::sync::Mutex<Option<ScanCursor>>>,
+    pub(crate) next_cursor: Arc<tokio::sync::Mutex<Option<ScanCursor>>>,
 }
 
 impl GetAgentsEntry {

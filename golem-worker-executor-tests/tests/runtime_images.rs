@@ -17,6 +17,9 @@
 
 use crate::Tracing;
 use crate::runtime_image_recipes::wasi::TcpPeer;
+use crate::scope_cards::{
+    ScopeCardAuthority, ScopeCardService, configure_scope_card_root, scope_card_initial_permissions,
+};
 use axum::Router;
 use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
@@ -1227,6 +1230,188 @@ async fn restores_failed_tcp_streams(
     assert!(
         !tcp_peer.has_queued_connection()?,
         "no restore connects to the peer"
+    );
+    assert_settled(&fixture.executor, &fixture.worker_id).await
+}
+
+/// An agent that keeps Golem API resources restarts from its runtime image, twice, and uses them
+/// after each restart. The kept RPC client calls the peer once per use: the peer counts one call
+/// from `hold_golem` and one per use, so no restore repeats a call and none is lost. The kept span
+/// and invocation context find their spans in the agent's invocation context, so the span starts
+/// when it started, an attribute can be set on it, and the next RPC call finds the trace origin
+/// of its connection span. The quota token, which split and merged with live credit before the
+/// first image, takes a fresh lease for its reservation.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_golem_api_resources_an_agent_keeps_from_its_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_golem_api_resources(last_unique_id, deps, host_api_tests, &store).await
+    })
+    .await
+}
+
+async fn restores_the_golem_api_resources(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let mut fixture =
+        HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "golem-restart")
+            .await?;
+    let peer = agent_key!("HeldResources", "golem-restart-peer");
+    let held: Result<(), String> = fixture
+        .call(
+            "hold_golem",
+            data_value!(
+                "golem-restart".to_string(),
+                "golem-restart-peer".to_string()
+            ),
+        )
+        .await?;
+    assert_eq!(held, Ok(()));
+
+    for restart in 1..=2u32 {
+        let image = fixture.image_after_last_invocation().await?;
+        fixture = fixture.restart_from(image).await?;
+
+        let used: Result<(bool, bool, Option<String>, Option<String>), String> =
+            fixture.call("use_held_golem", data_value!()).await?;
+        let (started, context, kept, previous_use) = used.map_err(anyhow::Error::msg)?;
+        assert!(
+            started,
+            "after restart {restart}, the span starts when it started"
+        );
+        assert!(
+            context,
+            "after restart {restart}, the invocation context keeps its trace and span"
+        );
+        assert_eq!(
+            kept.as_deref(),
+            Some("yes"),
+            "after restart {restart}, the context gives the attribute set before the first image"
+        );
+        assert_eq!(
+            previous_use.as_deref(),
+            (restart > 1).then_some("yes"),
+            "after restart {restart}, the context gives the attribute that the use before the \
+             image set, and none before the first use"
+        );
+        let bumps = fixture
+            .executor
+            .invoke_and_await_typed::<u32>(&fixture.component, &peer, "bumps", data_value!())
+            .await?;
+        assert_eq!(
+            bumps,
+            1 + restart,
+            "after restart {restart}, the peer counts the call of hold_golem and one call per use"
+        );
+    }
+
+    let peer_id = fixture
+        .executor
+        .start_agent(&fixture.component.id, peer)
+        .await?;
+    assert_settled(&fixture.executor, &fixture.worker_id).await?;
+    assert_settled(&fixture.executor, &peer_id).await
+}
+
+/// A `HeldResources` agent keeps a scope card that a `ScopeCardAgent` lent to one of its
+/// invocations. During that invocation a derivation from the card is permitted; the cleanup
+/// after the invocation's drain retires the handle, and the retired card lends no authority, so
+/// the derivation is refused. An image records the retired handle, and after a restart from it the
+/// restored card is still refused, as replay leaves it. The restore recreates the card without
+/// the schema value resolver, so no schema value test covers this path.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_retired_scope_card_restored_from_a_runtime_image_lends_no_authority(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            create_card_service: Some(Arc::new({
+                let authority = authority.clone();
+                move || {
+                    Arc::new(ScopeCardService {
+                        authority: authority.clone(),
+                    })
+                }
+            })),
+            ..TestExecutorOverrides::configured(|config| {
+                config.oplog.default_snapshotting = EVERY_INVOCATION;
+                config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+            })
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant("HeldResources", scope_card_initial_permissions())
+        .store()
+        .await?;
+    let lender = agent_key!("ScopeCardAgent", "retired-scope-lender");
+    configure_scope_card_root(&authority, &component, &lender)?;
+    executor.start_agent(&component.id, lender.clone()).await?;
+    let agent_id = agent_key!("HeldResources", "retired-scope-holder");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let mut fixture = HeldResourcesFixture {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        recovery: None,
+    };
+
+    let lent = fixture
+        .executor
+        .invoke_and_await_typed::<Result<bool, String>>(
+            &fixture.component,
+            &lender,
+            "lend_scope_to_held_resources",
+            data_value!("retired-scope-holder".to_string()),
+        )
+        .await?;
+    assert_eq!(
+        lent,
+        Ok(true),
+        "the lent card lends its authority during the lending invocation"
+    );
+    let derivable: Result<bool, String> = fixture
+        .call("derive_from_held_scope_card", data_value!())
+        .await?;
+    assert_eq!(
+        derivable,
+        Ok(false),
+        "the cleanup after the drain retired the kept handle"
+    );
+
+    let image = fixture.image_after_last_invocation().await?;
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let derivable: Result<bool, String> = fixture
+        .call("derive_from_held_scope_card", data_value!())
+        .await?;
+    assert_eq!(
+        derivable,
+        Ok(false),
+        "the restored handle of the retired card lends no authority"
     );
     assert_settled(&fixture.executor, &fixture.worker_id).await
 }
