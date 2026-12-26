@@ -577,8 +577,9 @@ stops and retires the generation, and keeps pending the invocations that its dro
 start (`calculate_pending_invocations`). After the retirement the revert starts the replacing
 generation when that work is due (`AgentStatusRecord::needs_start`, shared with assignment
 recovery: a due pending invocation, a pending update, a promise value sent after the `Suspend` of
-a suspended agent, or a retained running or retrying invocation, but not a webhook delivery alone
-for a failed or exited agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
+a suspended agent, a retained running or retrying invocation, or an unapplied durable-stream
+cancellation intent of an `Idle` agent, but not a webhook delivery alone for a failed or exited
+agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
 update). A rejected cut starts it only when the revert stopped active execution, or when a cancel
 request was recorded after its `Suspend` (`has_undelivered_cancel_request`). The start runs in
 the background behind a scheduled `StartPendingWork` that retries a failed start request. Both

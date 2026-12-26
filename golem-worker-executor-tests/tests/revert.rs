@@ -13,10 +13,15 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::active_agents::{ComponentLoadGate, GatedComponentService};
+use anyhow::Context;
 use futures::StreamExt;
+use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
-    resolve_revert_last_invocations_response, revert_worker_response,
+    CreateStreamSessionRequest, DurableStreamAttachmentControlRequest, ExportStreamControl,
+    ResolveRevertLastInvocationsRequest, RevertWorkerRequest, StreamSessionExpiryPolicy,
+    create_stream_session_response, durable_stream_attachment_control_response,
+    resolve_revert_last_invocations_response, revert_worker_response, stream_session_expiry_policy,
 };
 use golem_common::model::IdempotencyKey;
 use golem_common::model::PromiseId;
@@ -24,25 +29,31 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::agent::{RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginInstallationId};
 use golem_common::model::component::{InstalledPlugin, PluginPriority};
+use golem_common::model::durable_stream::{StreamSessionRecord, durable_stream_route_scope};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::AgentError;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
 use golem_common::serialization::{decode, deserialize, serialize};
 use golem_common::{agent_key, data_value};
+use golem_schema::FromSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_service_base::model::auth::AuthCtx;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT};
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules};
+use golem_worker_executor::services::UsesAllDeps;
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
 use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
+use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
@@ -57,6 +68,9 @@ use log::info;
 use pretty_assertions::{assert_eq, assert_ne};
 use std::sync::Arc;
 use test_r::{inherit_test_dep, test, timeout};
+
+/// The `DurableStreamAgent` method that returns a stream.
+const STREAM_METHOD: &str = "json";
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -769,6 +783,367 @@ async fn the_scheduled_start_of_a_revert_does_not_resume_an_interrupted_agent(
     );
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.status, AgentStatus::Interrupted);
+    Ok(())
+}
+
+/// A revert request that the caller drops before the revert commits its cut still commits it and
+/// starts the agent, so the invocation that the cut left running finishes without another request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_dropped_revert_request_still_runs_the_cut_invocation_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let gate = Arc::new(ComponentLoadGate::new());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_component_service: Some(Arc::new({
+                let gate = gate.clone();
+                move |inner| {
+                    Arc::new(GatedComponentService {
+                        inner,
+                        gate: gate.clone(),
+                    })
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "dropped-revert-request");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    for _ in 0..2 {
+        executor
+            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+    }
+    let (started, invocation_id) = executor
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => {
+                Some((entry.oplog_index, params.invocation_id))
+            }
+            _ => None,
+        })
+        .context("the second increment has no AgentInvocationStarted")?;
+    let services = executor
+        .active_agent(&agent_id)
+        .await
+        .context("the agent is loaded after its invocations")?
+        .primary()
+        .all()
+        .clone();
+
+    // The revert loads the component of the retained history before it commits the cut. The
+    // request is dropped there.
+    gate.arm();
+    let revert = tokio::spawn({
+        let agent_id = agent_id.clone();
+        async move {
+            Worker::revert(
+                &services,
+                &agent_id,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: started,
+                }),
+                None,
+                None,
+                callers::anonymous(),
+            )
+            .await
+        }
+    });
+    within(
+        GATE_TIMEOUT,
+        "the revert to load the retained component",
+        gate.entered(),
+    )
+    .await?;
+    revert.abort();
+    assert!(
+        revert.await.is_err_and(|error| error.is_cancelled()),
+        "the revert request must be dropped before the revert finishes"
+    );
+    gate.release();
+
+    executor
+        .wait_for_oplog(
+            &agent_id,
+            SETTLE_TIMEOUT,
+            "the cut invocation to finish again after the dropped revert request",
+            |oplog| {
+                oplog
+                    .iter()
+                    .skip_while(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                    .any(|entry| {
+                        matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+                            if params.invocation_id == invocation_id)
+                    })
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// A revert to the end of a finished invocation leaves the agent `Idle` with nothing pending, so
+/// the revert schedules no start and does not load the agent.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_that_leaves_the_agent_idle_starts_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    // Only the gate's record of scheduled starts is used, so it does not hold claims.
+    let gate = Arc::new(StartPendingWorkGate::holding_claims());
+    gate.release_claims();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(gate.clone().wrap_scheduler_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "idle-after-revert");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    // The result is published before the invocation settles, so the cut waits for `Idle`.
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let retained_index = executor.oplog_max_index(&agent_id).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+
+    executor
+        .revert(
+            &agent_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: retained_index,
+            }),
+        )
+        .await?;
+
+    // A revert that starts the agent schedules its `StartPendingWork` before it returns.
+    assert!(
+        gate.scheduled.lock().unwrap().is_empty(),
+        "the revert must not schedule a start of an idle agent"
+    );
+    assert!(
+        !executor.worker_is_loaded(&agent_id).await,
+        "the revert must not load an idle agent"
+    );
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(
+        matches!(
+            oplog.last().map(|entry| &entry.entry),
+            Some(PublicOplogEntry::Revert(_))
+        ),
+        "the revert must be the last entry"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&agent_id).await?.status,
+        AgentStatus::Idle
+    );
+    Ok(())
+}
+
+/// The stream session records of `oplog` with their oplog indexes.
+fn indexed_stream_session_records(
+    oplog: &[PublicOplogEntryWithIndex],
+) -> Vec<(OplogIndex, StreamSessionRecord)> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::StreamSession(session) => Some((
+                entry.oplog_index,
+                StreamSessionRecord::from_value(session.record.value()).unwrap(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A revert to the `ConsumerCancelIntent` that the delete of a finished stream session wrote
+/// leaves the agent `Idle` with a pending stream cancellation. The revert starts the agent, as
+/// shard recovery does, so the agent applies the cancellation without another request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "revert-pending-cancellation"),
+        )
+        .await?;
+    let session = uuid::Uuid::new_v4().to_string();
+    let route_scope = durable_stream_route_scope("environment", "1", "route");
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(CreateStreamSessionRequest {
+            public_session_id: session.clone(),
+            route_scope: route_scope.clone(),
+            expiry_policy: Some(StreamSessionExpiryPolicy {
+                kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
+            }),
+            invocation: Some(InvocationStart {
+                target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                    &agent,
+                )),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                component_owner_account_id: Some(component.account_id.into()),
+                idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
+                method_name: Some(STREAM_METHOD.into()),
+                input: Some(
+                    data_value!(2u32, 0u64)
+                        .value()
+                        .clone()
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
+                caller: Some(callers::anonymous().into()),
+                ..Default::default()
+            }),
+        })
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(created)) = created.result else {
+        anyhow::bail!("{created:?}")
+    };
+    let invocation = golem_common::model::InvocationId::from(
+        created
+            .invocation_key
+            .context("the session has an invocation")?,
+    );
+    executor
+        .wait_for_oplog(
+            &agent,
+            SETTLE_TIMEOUT,
+            "the stream invocation to finish",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                        if finished.invocation_id == invocation)
+                })
+            },
+        )
+        .await?;
+    executor
+        .wait_for_status(&agent, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+
+    // The delete of the finished session journals a cancellation intent for its stream and then
+    // applies it.
+    let deleted = executor
+        .client
+        .clone()
+        .control_durable_stream_attachment(DurableStreamAttachmentControlRequest {
+            producer_agent_id: Some(agent.agent_id.into()),
+            producer_environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            export_control: Some(ExportStreamControl {
+                session,
+                slot: None,
+                expected_method: STREAM_METHOD.into(),
+                route_scope,
+                caller: Some(executor.requester().into()),
+            }),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            deleted.result,
+            Some(durable_stream_attachment_control_response::Result::ExportResult(_))
+        ),
+        "{deleted:?}"
+    );
+    let records =
+        indexed_stream_session_records(&executor.get_oplog(&agent, OplogIndex::INITIAL).await?);
+    let intent = records
+        .iter()
+        .find(|(_, record)| matches!(record, StreamSessionRecord::ConsumerCancelIntent(_)))
+        .map(|(index, _)| *index)
+        .context("the session delete journals a cancellation intent")?;
+    assert!(
+        records.iter().any(|(index, record)| *index > intent
+            && matches!(record, StreamSessionRecord::ConsumerCancelApplied(_))),
+        "the session delete applies its intent in a later entry"
+    );
+
+    // The cut keeps the intent and drops its application.
+    executor
+        .revert(
+            &agent,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: intent,
+            }),
+        )
+        .await?;
+
+    // The oplog read does not load the agent, so only the start after the revert applies the
+    // intent again.
+    executor
+        .wait_for_oplog(
+            &agent,
+            SETTLE_TIMEOUT,
+            "the cancellation to be applied again after the revert",
+            |oplog| {
+                let revert = oplog
+                    .iter()
+                    .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                    .map(|entry| entry.oplog_index);
+                revert.is_some_and(|revert| {
+                    indexed_stream_session_records(oplog)
+                        .iter()
+                        .any(|(index, record)| {
+                            *index > revert
+                                && matches!(record, StreamSessionRecord::ConsumerCancelApplied(_))
+                        })
+                })
+            },
+        )
+        .await?;
     Ok(())
 }
 

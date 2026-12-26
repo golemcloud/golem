@@ -20,6 +20,10 @@ use crate::model::durable_stream::{
     StreamSessionCancelRequestedRecord, StreamSessionExpiredRecord, StreamSessionExpiryPolicy,
     StreamSessionExpiryRefreshedRecord, StreamSessionRecord, StreamSlotTombstonedRecord,
 };
+use crate::model::durable_stream::{
+    LocalStreamId, StreamCancellationRequest, StreamConsumerCancelIntentRecord, StreamEndpointSide,
+    StreamError, StreamRecordReference, StreamTerminal, StreamTerminalAuthor,
+};
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::OplogIndex;
 use crate::model::{
@@ -2221,19 +2225,32 @@ fn needs_start_covers_every_status_and_kind_of_work() {
         }
         status
     };
-    // (status, without work, with due work)
+    let cancellation = StreamConsumerCancelIntentRecord {
+        format_version: 1,
+        session_key: StreamRegistrationInvocation::Local(InvocationId::new()),
+        consumer_invocation: InvocationId::new(),
+        source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(6))),
+        epoch: 1,
+        cancellation: StreamCancellationRequest {
+            direction: SessionStreamRole::Output,
+            side: StreamEndpointSide::Consumer,
+            authored_by: StreamTerminalAuthor::Host,
+            terminal: StreamTerminal::Failed(StreamError::Interrupted("session deleted".into())),
+        },
+    };
+    // (status, without work, with due work, with a pending stream cancellation)
     let cases = [
-        (AgentStatus::Running, true, true),
-        (AgentStatus::Idle, false, true),
-        (AgentStatus::Suspended, false, true),
-        (AgentStatus::Interrupted, false, false),
-        (AgentStatus::Retrying, true, true),
-        (AgentStatus::Failed, false, true),
-        (AgentStatus::Exited, false, true),
-        (AgentStatus::Sandboxed, false, true),
+        (AgentStatus::Running, true, true, true),
+        (AgentStatus::Idle, false, true, true),
+        (AgentStatus::Suspended, false, true, false),
+        (AgentStatus::Interrupted, false, false, false),
+        (AgentStatus::Retrying, true, true, true),
+        (AgentStatus::Failed, false, true, false),
+        (AgentStatus::Exited, false, true, false),
+        (AgentStatus::Sandboxed, false, true, false),
     ];
 
-    for (agent_status, without_work, with_due_work) in cases {
+    for (agent_status, without_work, with_due_work, with_cancellation) in cases {
         let check = |never_live, due, not_due, pending_update, expected| {
             assert_eq!(
                 status(agent_status, never_live, due, not_due, pending_update).needs_start(now),
@@ -2249,6 +2266,18 @@ fn needs_start_covers_every_status_and_kind_of_work() {
         check(true, false, false, false, false);
         check(true, true, false, false, false);
         check(true, false, false, true, true);
+        for (never_live, expected) in [(false, with_cancellation), (true, false)] {
+            let mut cancelling = status(agent_status, never_live, false, false, false);
+            cancelling.pending_durable_stream_cancellations.insert(
+                (cancellation.source.clone(), cancellation.epoch),
+                vec![cancellation.clone()],
+            );
+            assert_eq!(
+                cancelling.needs_start(now),
+                expected,
+                "{agent_status:?}, never live {never_live}, pending stream cancellation"
+            );
+        }
     }
 }
 
