@@ -14,6 +14,11 @@
 
 use crate::repo::REGISTRY_CHANGE_ADVISORY_LOCK_KEY;
 use async_trait::async_trait;
+use golem_common::base_model::authority::CardTokenId;
+use golem_common::base_model::caller::Pair;
+use golem_common::base_model::card::v2::{CardId, LimitTarget};
+use golem_common::model::account::AccountId;
+use golem_common::model::auth::TokenId;
 use golem_common::serialization;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
@@ -22,6 +27,7 @@ use golem_service_base::repo::SqlDateTime;
 use golem_service_base::repo::{RepoError, RepoResult};
 use indoc::indoc;
 use sqlx::Row;
+use std::str::FromStr;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -68,6 +74,43 @@ pub enum RegistryEventType {
     EnvironmentDeleted = 9,
     CardRevoked = 10,
     AccountChanged = 11,
+    WalletCardInstalled = 12,
+    WalletCardUninstalled = 13,
+    CardTombstoned = 14,
+    CardTokenRevoked = 15,
+    AccountTokenRevoked = 16,
+    CardLimitChanged = 17,
+    CardDeclarationsChanged = 18,
+}
+
+impl RegistryEventType {
+    /// Whether an event of this type can remove authority that a subscriber cached before it.
+    /// Writing such an event moves the journal's removal number. A limit or declaration
+    /// replacement counts as a removal because the event does not show whether it only adds
+    /// authority.
+    pub fn removes_authority(self) -> bool {
+        match self {
+            Self::AccountTokensInvalidated
+            | Self::EnvironmentPermissionsChanged
+            | Self::SecuritySchemeChanged
+            | Self::ApplicationDeleted
+            | Self::EnvironmentDeleted
+            | Self::CardRevoked
+            | Self::AccountChanged
+            | Self::WalletCardUninstalled
+            | Self::CardTombstoned
+            | Self::CardTokenRevoked
+            | Self::AccountTokenRevoked
+            | Self::CardLimitChanged
+            | Self::CardDeclarationsChanged => true,
+            Self::DeploymentChanged
+            | Self::DomainRegistrationChanged
+            | Self::ResourceDefinitionChanged
+            | Self::RetryPolicyChanged
+            | Self::AgentSecretChanged
+            | Self::WalletCardInstalled => false,
+        }
+    }
 }
 
 impl TryFrom<i16> for RegistryEventType {
@@ -87,6 +130,13 @@ impl TryFrom<i16> for RegistryEventType {
             9 => Ok(RegistryEventType::EnvironmentDeleted),
             10 => Ok(RegistryEventType::CardRevoked),
             11 => Ok(RegistryEventType::AccountChanged),
+            12 => Ok(RegistryEventType::WalletCardInstalled),
+            13 => Ok(RegistryEventType::WalletCardUninstalled),
+            14 => Ok(RegistryEventType::CardTombstoned),
+            15 => Ok(RegistryEventType::CardTokenRevoked),
+            16 => Ok(RegistryEventType::AccountTokenRevoked),
+            17 => Ok(RegistryEventType::CardLimitChanged),
+            18 => Ok(RegistryEventType::CardDeclarationsChanged),
             other => Err(RepoError::InternalError(anyhow::anyhow!(
                 "Unknown registry event type: {other}"
             ))),
@@ -101,7 +151,7 @@ impl From<RegistryEventType> for i16 {
 }
 
 /// A registry change event with a typed payload.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RegistryChangeEvent {
     DeploymentChanged {
         event_id: ChangeEventId,
@@ -164,6 +214,36 @@ pub enum RegistryChangeEvent {
         event_id: ChangeEventId,
         account_id: Uuid,
     },
+    WalletCardInstalled {
+        event_id: ChangeEventId,
+        holder: Pair,
+        card_id: CardId,
+    },
+    WalletCardUninstalled {
+        event_id: ChangeEventId,
+        holder: Pair,
+        card_id: CardId,
+    },
+    CardTombstoned {
+        event_id: ChangeEventId,
+        card_id: CardId,
+    },
+    CardTokenRevoked {
+        event_id: ChangeEventId,
+        token_id: CardTokenId,
+    },
+    AccountTokenRevoked {
+        event_id: ChangeEventId,
+        account_id: AccountId,
+        token_id: TokenId,
+    },
+    CardLimitChanged {
+        event_id: ChangeEventId,
+        target: LimitTarget,
+    },
+    /// Declared initial cards changed somewhere. Declarations have no stored card IDs, so
+    /// subscribers drop every cache entry derived from a declaration.
+    CardDeclarationsChanged { event_id: ChangeEventId },
 }
 
 impl RegistryChangeEvent {
@@ -181,7 +261,81 @@ impl RegistryChangeEvent {
             Self::EnvironmentDeleted { event_id, .. } => *event_id,
             Self::CardRevoked { event_id, .. } => *event_id,
             Self::AccountChanged { event_id, .. } => *event_id,
+            Self::WalletCardInstalled { event_id, .. } => *event_id,
+            Self::WalletCardUninstalled { event_id, .. } => *event_id,
+            Self::CardTombstoned { event_id, .. } => *event_id,
+            Self::CardTokenRevoked { event_id, .. } => *event_id,
+            Self::AccountTokenRevoked { event_id, .. } => *event_id,
+            Self::CardLimitChanged { event_id, .. } => *event_id,
+            Self::CardDeclarationsChanged { event_id } => *event_id,
         }
+    }
+}
+
+/// The current numbers of the journal. `committed` is the number of the latest committed event,
+/// and `pending_fence` is the number of the latest committed event that removes authority. Both
+/// stay when retention cleanup deletes the events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryChangeWatermark {
+    pub committed: ChangeEventId,
+    pub pending_fence: ChangeEventId,
+}
+
+/// The columns of the card model events. Every other event leaves them empty.
+#[derive(Debug, Clone, Default)]
+pub struct AuthorityEventColumns {
+    pub holder: Option<Pair>,
+    pub card_id: Option<CardId>,
+    pub token_id: Option<Uuid>,
+    pub limit_target: Option<LimitTarget>,
+}
+
+impl AuthorityEventColumns {
+    fn decode(
+        holder_issuer: Option<String>,
+        holder_subject: Option<String>,
+        card_id: Option<String>,
+        token_id: Option<Uuid>,
+        limit_target: Option<Vec<u8>>,
+    ) -> RepoResult<Self> {
+        let holder = match (holder_issuer, holder_subject) {
+            (Some(issuer), Some(subject)) => Some(Pair::new(issuer, subject)),
+            (None, None) => None,
+            _ => {
+                return Err(RepoError::InternalError(anyhow::anyhow!(
+                    "Registry change event has only one part of a holder pair"
+                )));
+            }
+        };
+        let card_id = card_id
+            .map(|text| {
+                CardId::from_str(&text).map_err(|e| {
+                    RepoError::InternalError(anyhow::anyhow!("Invalid card ID in event: {e}"))
+                })
+            })
+            .transpose()?;
+        let limit_target = limit_target
+            .map(|bytes| {
+                serialization::decode(&bytes)
+                    .map_err(|e| RepoError::InternalError(anyhow::anyhow!(e)))
+            })
+            .transpose()?;
+        Ok(Self {
+            holder,
+            card_id,
+            token_id,
+            limit_target,
+        })
+    }
+
+    fn encoded_limit_target(&self) -> RepoResult<Option<Vec<u8>>> {
+        self.limit_target
+            .as_ref()
+            .map(|target| {
+                serialization::serialize(target)
+                    .map_err(|e| RepoError::InternalError(anyhow::anyhow!(e)))
+            })
+            .transpose()
     }
 }
 
@@ -207,6 +361,7 @@ struct RegistryChangeEventRow {
     /// Set for EnvironmentDeleted: the environment's human-readable name.
     env_name: Option<String>,
     card_ids: Vec<Uuid>,
+    authority: AuthorityEventColumns,
 }
 
 impl TryFrom<RegistryChangeEventRow> for RegistryChangeEvent {
@@ -403,8 +558,79 @@ impl TryFrom<RegistryChangeEventRow> for RegistryChangeEvent {
                     account_id,
                 })
             }
+            RegistryEventType::WalletCardInstalled => {
+                Ok(RegistryChangeEvent::WalletCardInstalled {
+                    event_id: row.event_id,
+                    holder: row
+                        .authority
+                        .holder
+                        .ok_or_else(|| missing("WalletCardInstalled", "holder"))?,
+                    card_id: row
+                        .authority
+                        .card_id
+                        .ok_or_else(|| missing("WalletCardInstalled", "card_id"))?,
+                })
+            }
+            RegistryEventType::WalletCardUninstalled => {
+                Ok(RegistryChangeEvent::WalletCardUninstalled {
+                    event_id: row.event_id,
+                    holder: row
+                        .authority
+                        .holder
+                        .ok_or_else(|| missing("WalletCardUninstalled", "holder"))?,
+                    card_id: row
+                        .authority
+                        .card_id
+                        .ok_or_else(|| missing("WalletCardUninstalled", "card_id"))?,
+                })
+            }
+            RegistryEventType::CardTombstoned => Ok(RegistryChangeEvent::CardTombstoned {
+                event_id: row.event_id,
+                card_id: row
+                    .authority
+                    .card_id
+                    .ok_or_else(|| missing("CardTombstoned", "card_id"))?,
+            }),
+            RegistryEventType::CardTokenRevoked => Ok(RegistryChangeEvent::CardTokenRevoked {
+                event_id: row.event_id,
+                token_id: CardTokenId(
+                    row.authority
+                        .token_id
+                        .ok_or_else(|| missing("CardTokenRevoked", "token_id"))?,
+                ),
+            }),
+            RegistryEventType::AccountTokenRevoked => {
+                Ok(RegistryChangeEvent::AccountTokenRevoked {
+                    event_id: row.event_id,
+                    account_id: AccountId(
+                        row.account_id
+                            .ok_or_else(|| missing("AccountTokenRevoked", "account_id"))?,
+                    ),
+                    token_id: TokenId(
+                        row.authority
+                            .token_id
+                            .ok_or_else(|| missing("AccountTokenRevoked", "token_id"))?,
+                    ),
+                })
+            }
+            RegistryEventType::CardLimitChanged => Ok(RegistryChangeEvent::CardLimitChanged {
+                event_id: row.event_id,
+                target: row
+                    .authority
+                    .limit_target
+                    .ok_or_else(|| missing("CardLimitChanged", "limit_target"))?,
+            }),
+            RegistryEventType::CardDeclarationsChanged => {
+                Ok(RegistryChangeEvent::CardDeclarationsChanged {
+                    event_id: row.event_id,
+                })
+            }
         }
     }
+}
+
+fn missing(event: &str, field: &str) -> RepoError {
+    RepoError::InternalError(anyhow::anyhow!("{event} event missing {field}"))
 }
 
 /// Maps raw registry event rows to typed events.
@@ -447,6 +673,7 @@ pub struct NewRegistryChangeEvent {
     pub environment_ids: Vec<Uuid>,
     pub env_name: Option<String>,
     pub card_ids: Vec<Uuid>,
+    pub authority: AuthorityEventColumns,
 }
 
 impl NewRegistryChangeEvent {
@@ -466,7 +693,75 @@ impl NewRegistryChangeEvent {
             environment_ids: Vec::new(),
             env_name: None,
             card_ids: Vec::new(),
+            authority: AuthorityEventColumns::default(),
         }
+    }
+
+    pub fn wallet_card_installed(holder: Pair, card_id: CardId) -> Self {
+        Self {
+            authority: AuthorityEventColumns {
+                holder: Some(holder),
+                card_id: Some(card_id),
+                ..Default::default()
+            },
+            ..Self::new(RegistryEventType::WalletCardInstalled)
+        }
+    }
+
+    pub fn wallet_card_uninstalled(holder: Pair, card_id: CardId) -> Self {
+        Self {
+            authority: AuthorityEventColumns {
+                holder: Some(holder),
+                card_id: Some(card_id),
+                ..Default::default()
+            },
+            ..Self::new(RegistryEventType::WalletCardUninstalled)
+        }
+    }
+
+    pub fn card_tombstoned(card_id: CardId) -> Self {
+        Self {
+            authority: AuthorityEventColumns {
+                card_id: Some(card_id),
+                ..Default::default()
+            },
+            ..Self::new(RegistryEventType::CardTombstoned)
+        }
+    }
+
+    pub fn card_token_revoked(token_id: CardTokenId) -> Self {
+        Self {
+            authority: AuthorityEventColumns {
+                token_id: Some(token_id.0),
+                ..Default::default()
+            },
+            ..Self::new(RegistryEventType::CardTokenRevoked)
+        }
+    }
+
+    pub fn account_token_revoked(account_id: AccountId, token_id: TokenId) -> Self {
+        Self {
+            account_id: Some(account_id.0),
+            authority: AuthorityEventColumns {
+                token_id: Some(token_id.0),
+                ..Default::default()
+            },
+            ..Self::new(RegistryEventType::AccountTokenRevoked)
+        }
+    }
+
+    pub fn card_limit_changed(target: LimitTarget) -> Self {
+        Self {
+            authority: AuthorityEventColumns {
+                limit_target: Some(target),
+                ..Default::default()
+            },
+            ..Self::new(RegistryEventType::CardLimitChanged)
+        }
+    }
+
+    pub fn card_declarations_changed() -> Self {
+        Self::new(RegistryEventType::CardDeclarationsChanged)
     }
 
     pub fn deployment_changed(
@@ -581,14 +876,26 @@ impl NewRegistryChangeEvent {
 /// Database operations for the registry_change_events outbox table.
 #[async_trait]
 pub trait RegistryChangeRepo: Send + Sync {
-    /// Fetch all events with event_id > last_seen, ordered by event_id ASC.
+    /// Fetch at most `limit` events with event_id > last_seen, ordered by event_id ASC.
     async fn get_events_since(
         &self,
         last_seen_event_id: ChangeEventId,
+        limit: u32,
     ) -> RepoResult<Vec<RegistryChangeEvent>>;
 
     /// Get the latest event_id, if any.
     async fn get_latest_event_id(&self) -> RepoResult<Option<ChangeEventId>>;
+
+    /// Get the latest committed number and the latest removal number of the journal.
+    async fn get_watermark(&self) -> RepoResult<RegistryChangeWatermark>;
+
+    /// Stores the lease policy when the journal has none, and returns the stored policy as
+    /// `(lease_duration_ms, clock_rate_margin_ms)`.
+    async fn claim_lease_policy(
+        &self,
+        lease_duration_ms: i64,
+        clock_rate_margin_ms: i64,
+    ) -> RepoResult<(i64, i64)>;
 
     /// Delete events older than the given cutoff.
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64>;
@@ -644,6 +951,7 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
     async fn get_events_since(
         &self,
         last_seen_event_id: ChangeEventId,
+        limit: u32,
     ) -> RepoResult<Vec<RegistryChangeEvent>> {
         let rows = self
             .with_ro("get_events_since")
@@ -653,12 +961,15 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
                            deployment_revision_id, current_deployment_revision_id, account_id,
                            grantee_account_id, domains,
                            resource_definition_id, resource_name,
-                           application_id, environment_ids, app_name, env_name, card_ids
+                           application_id, environment_ids, app_name, env_name, card_ids,
+                           holder_issuer, holder_subject, card_id, token_id, limit_target
                     FROM registry_change_events
                     WHERE event_id > $1
                     ORDER BY event_id ASC
+                    LIMIT $2
                 "#})
-                .bind(last_seen_event_id.0),
+                .bind(last_seen_event_id.0)
+                .bind(i64::from(limit)),
             )
             .await?;
 
@@ -691,6 +1002,13 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
                 environment_ids: environment_ids.unwrap_or_default(),
                 env_name: row.try_get("env_name").map_err(RepoError::from)?,
                 card_ids: deserialize_card_ids(row.try_get("card_ids").map_err(RepoError::from)?)?,
+                authority: AuthorityEventColumns::decode(
+                    row.try_get("holder_issuer").map_err(RepoError::from)?,
+                    row.try_get("holder_subject").map_err(RepoError::from)?,
+                    row.try_get("card_id").map_err(RepoError::from)?,
+                    row.try_get("token_id").map_err(RepoError::from)?,
+                    row.try_get("limit_target").map_err(RepoError::from)?,
+                )?,
             };
 
             if let Some(event) = try_map_registry_change_event_row(parsed_row)? {
@@ -719,6 +1037,36 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
         }
     }
 
+    async fn get_watermark(&self) -> RepoResult<RegistryChangeWatermark> {
+        let (committed, pending_fence): (i64, i64) = self
+            .with_ro("get_watermark")
+            .fetch_one_as(sqlx::query_as(indoc! { r#"
+                    SELECT committed_event_id, removal_event_id
+                    FROM registry_change_state
+                    WHERE state_id = 1
+                "#}))
+            .await?;
+
+        Ok(RegistryChangeWatermark {
+            committed: ChangeEventId(committed),
+            pending_fence: ChangeEventId(pending_fence),
+        })
+    }
+
+    async fn claim_lease_policy(
+        &self,
+        lease_duration_ms: i64,
+        clock_rate_margin_ms: i64,
+    ) -> RepoResult<(i64, i64)> {
+        self.with_rw("claim_lease_policy")
+            .fetch_one_as(
+                sqlx::query_as(CLAIM_LEASE_POLICY)
+                    .bind(lease_duration_ms)
+                    .bind(clock_rate_margin_ms),
+            )
+            .await
+    }
+
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64> {
         let cutoff = SqlDateTime::new(
             jiff::Timestamp::now() - jiff::SignedDuration::from_secs(retention_seconds),
@@ -744,6 +1092,7 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
     async fn get_events_since(
         &self,
         last_seen_event_id: ChangeEventId,
+        limit: u32,
     ) -> RepoResult<Vec<RegistryChangeEvent>> {
         let rows = self
             .with_ro("get_events_since")
@@ -753,12 +1102,15 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
                            deployment_revision_id, current_deployment_revision_id, account_id,
                            grantee_account_id, domains,
                            resource_definition_id, resource_name,
-                           application_id, environment_ids, app_name, env_name, card_ids
+                           application_id, environment_ids, app_name, env_name, card_ids,
+                           holder_issuer, holder_subject, card_id, token_id, limit_target
                     FROM registry_change_events
                     WHERE event_id > $1
                     ORDER BY event_id ASC
+                    LIMIT $2
                 "#})
-                .bind(last_seen_event_id.0),
+                .bind(last_seen_event_id.0)
+                .bind(i64::from(limit)),
             )
             .await?;
 
@@ -818,6 +1170,13 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
                 environment_ids,
                 env_name: row.try_get("env_name").map_err(RepoError::from)?,
                 card_ids: deserialize_card_ids(row.try_get("card_ids").map_err(RepoError::from)?)?,
+                authority: AuthorityEventColumns::decode(
+                    row.try_get("holder_issuer").map_err(RepoError::from)?,
+                    row.try_get("holder_subject").map_err(RepoError::from)?,
+                    row.try_get("card_id").map_err(RepoError::from)?,
+                    row.try_get("token_id").map_err(RepoError::from)?,
+                    row.try_get("limit_target").map_err(RepoError::from)?,
+                )?,
             };
 
             if let Some(event) = try_map_registry_change_event_row(parsed_row)? {
@@ -846,6 +1205,36 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
         }
     }
 
+    async fn get_watermark(&self) -> RepoResult<RegistryChangeWatermark> {
+        let (committed, pending_fence): (i64, i64) = self
+            .with_ro("get_watermark")
+            .fetch_one_as(sqlx::query_as(indoc! { r#"
+                    SELECT committed_event_id, removal_event_id
+                    FROM registry_change_state
+                    WHERE state_id = 1
+                "#}))
+            .await?;
+
+        Ok(RegistryChangeWatermark {
+            committed: ChangeEventId(committed),
+            pending_fence: ChangeEventId(pending_fence),
+        })
+    }
+
+    async fn claim_lease_policy(
+        &self,
+        lease_duration_ms: i64,
+        clock_rate_margin_ms: i64,
+    ) -> RepoResult<(i64, i64)> {
+        self.with_rw("claim_lease_policy")
+            .fetch_one_as(
+                sqlx::query_as(CLAIM_LEASE_POLICY)
+                    .bind(lease_duration_ms)
+                    .bind(clock_rate_margin_ms),
+            )
+            .await
+    }
+
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64> {
         let cutoff = SqlDateTime::new(
             jiff::Timestamp::now() - jiff::SignedDuration::from_secs(retention_seconds),
@@ -864,12 +1253,33 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
     }
 }
 
+/// Stores the lease policy in the journal state row unless it holds one. One statement locks
+/// the row, so concurrent registries agree on the first policy stored.
+const CLAIM_LEASE_POLICY: &str = indoc! { r#"
+    UPDATE registry_change_state
+    SET lease_duration_ms = COALESCE(lease_duration_ms, $1),
+        clock_rate_margin_ms = COALESCE(clock_rate_margin_ms, $2)
+    WHERE state_id = 1
+    RETURNING lease_duration_ms, clock_rate_margin_ms
+"#};
+
+/// Takes the next event number from the journal state row. The row stays locked until the
+/// transaction ends, so numbers are consecutive in commit order and a rollback returns its
+/// number. An event that removes authority also moves the removal number.
+const NEXT_EVENT_ID: &str = indoc! { r#"
+    UPDATE registry_change_state
+    SET committed_event_id = committed_event_id + 1,
+        removal_event_id = CASE WHEN $1 THEN committed_event_id + 1 ELSE removal_event_id END
+    WHERE state_id = 1
+    RETURNING committed_event_id
+"#};
+
 /// Create a registry change event inside an existing transaction.
 ///
-/// Postgres acquires an advisory transaction lock, inserts the event row,
-/// and sends `pg_notify('registry_change', event_id)` in the same transaction.
-/// SQLite inserts the event row in the same transaction and relies on signal_new_events_available
-/// being called after the transaction is finished.
+/// Postgres acquires an advisory transaction lock, takes the next event number, inserts the
+/// event row, and sends `pg_notify('registry_change', event_id)` in the same transaction.
+/// SQLite takes the next event number and inserts the event row in the same transaction and
+/// relies on signal_new_events_available being called after the transaction is finished.
 ///
 /// Postgres uses native `text[]` for the domains column; SQLite stores
 /// domains as a JSON string. We provide one inherent impl per supported
@@ -890,16 +1300,21 @@ impl DbRegistryChangeRepo<PostgresPool> {
         let domains: &[String] = &event.domains;
         let environment_ids: &[Uuid] = &event.environment_ids;
         let card_ids = serialize_card_ids(&event.card_ids)?;
-        let row = tx
-            .fetch_one(
+        let limit_target = event.authority.encoded_limit_target()?;
+        let (event_id,): (i64,) = tx
+            .fetch_one_as(sqlx::query_as(NEXT_EVENT_ID).bind(event.event_type.removes_authority()))
+            .await?;
+        let event_id = ChangeEventId(event_id);
+        tx.execute(
                 sqlx::query(indoc! { r#"
                     INSERT INTO registry_change_events
                         (event_type, environment_id, deployment_revision_id, current_deployment_revision_id,
                          account_id, grantee_account_id, domains,
                          resource_definition_id, resource_name,
-                         application_id, environment_ids, app_name, env_name, card_ids)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11::uuid[], $12, $13, $14)
-                    RETURNING event_id
+                         application_id, environment_ids, app_name, env_name, card_ids,
+                         holder_issuer, holder_subject, card_id, token_id, limit_target, event_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11::uuid[], $12, $13, $14,
+                            $15, $16, $17, $18, $19, $20)
                 "#})
                 .bind(event_type)
                 .bind(event.environment_id)
@@ -914,11 +1329,15 @@ impl DbRegistryChangeRepo<PostgresPool> {
                 .bind(environment_ids)
                 .bind(event.app_name.as_deref())
                 .bind(event.env_name.as_deref())
-                .bind(card_ids),
+                .bind(card_ids)
+                .bind(event.authority.holder.as_ref().map(|holder| holder.issuer.as_str()))
+                .bind(event.authority.holder.as_ref().map(|holder| holder.subject.as_str()))
+                .bind(event.authority.card_id.as_ref().map(ToString::to_string))
+                .bind(event.authority.token_id)
+                .bind(limit_target)
+                .bind(event_id.0),
             )
             .await?;
-
-        let event_id = ChangeEventId(row.try_get("event_id").map_err(RepoError::from)?);
 
         tx.execute(sqlx::query("SELECT pg_notify('registry_change', $1::text)").bind(event_id.0))
             .await?;
@@ -956,16 +1375,20 @@ impl DbRegistryChangeRepo<SqlitePool> {
                 ))
             })?)
         };
-        let row = tx
-            .fetch_one(
+        let limit_target = event.authority.encoded_limit_target()?;
+        let (event_id,): (i64,) = tx
+            .fetch_one_as(sqlx::query_as(NEXT_EVENT_ID).bind(event.event_type.removes_authority()))
+            .await?;
+        tx.execute(
                 sqlx::query(indoc! { r#"
                     INSERT INTO registry_change_events
                         (event_type, environment_id, deployment_revision_id, current_deployment_revision_id,
                          account_id, grantee_account_id, domains,
                          resource_definition_id, resource_name,
-                         application_id, environment_ids, app_name, env_name, card_ids)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-                    RETURNING event_id
+                         application_id, environment_ids, app_name, env_name, card_ids,
+                         holder_issuer, holder_subject, card_id, token_id, limit_target, event_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                            $15, $16, $17, $18, $19, $20)
                 "#})
                 .bind(event_type)
                 .bind(event.environment_id)
@@ -980,13 +1403,17 @@ impl DbRegistryChangeRepo<SqlitePool> {
                 .bind(environment_ids_json.as_deref())
                 .bind(event.app_name.as_deref())
                 .bind(event.env_name.as_deref())
-                .bind(card_ids),
+                .bind(card_ids)
+                .bind(event.authority.holder.as_ref().map(|holder| holder.issuer.as_str()))
+                .bind(event.authority.holder.as_ref().map(|holder| holder.subject.as_str()))
+                .bind(event.authority.card_id.as_ref().map(ToString::to_string))
+                .bind(event.authority.token_id)
+                .bind(limit_target)
+                .bind(event_id),
             )
             .await?;
 
-        Ok(ChangeEventId(
-            row.try_get("event_id").map_err(RepoError::from)?,
-        ))
+        Ok(ChangeEventId(event_id))
     }
 }
 
@@ -1062,6 +1489,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1079,6 +1507,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1096,6 +1525,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1113,6 +1543,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1130,6 +1561,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1147,6 +1579,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1164,6 +1597,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1181,6 +1615,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1198,6 +1633,7 @@ mod tests {
                 environment_ids: vec![environment_id],
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1215,6 +1651,7 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: Some(env_name.clone()),
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
             RegistryChangeEventRow {
                 event_id,
@@ -1232,13 +1669,137 @@ mod tests {
                 environment_ids: Vec::new(),
                 env_name: None,
                 card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
             },
         ];
+
+        let holder = Pair::new("https://login.acme.example", "alice");
+        let card_id = CardId::Stored(Uuid::new_v4());
+        let authority_rows = [
+            (
+                RegistryEventType::WalletCardInstalled,
+                None,
+                AuthorityEventColumns {
+                    holder: Some(holder.clone()),
+                    card_id: Some(card_id.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                RegistryEventType::WalletCardUninstalled,
+                None,
+                AuthorityEventColumns {
+                    holder: Some(holder),
+                    card_id: Some(card_id.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                RegistryEventType::CardTombstoned,
+                None,
+                AuthorityEventColumns {
+                    card_id: Some(card_id),
+                    ..Default::default()
+                },
+            ),
+            (
+                RegistryEventType::CardTokenRevoked,
+                None,
+                AuthorityEventColumns {
+                    token_id: Some(Uuid::new_v4()),
+                    ..Default::default()
+                },
+            ),
+            (
+                RegistryEventType::AccountTokenRevoked,
+                Some(account_id),
+                AuthorityEventColumns {
+                    token_id: Some(Uuid::new_v4()),
+                    ..Default::default()
+                },
+            ),
+            (
+                RegistryEventType::CardLimitChanged,
+                None,
+                AuthorityEventColumns {
+                    limit_target: Some(LimitTarget::Account(AccountId(account_id))),
+                    ..Default::default()
+                },
+            ),
+            (
+                RegistryEventType::CardDeclarationsChanged,
+                None,
+                AuthorityEventColumns::default(),
+            ),
+        ];
+        let cases = cases.into_iter().chain(authority_rows.into_iter().map(
+            |(event_type, account_id, authority)| RegistryChangeEventRow {
+                event_id,
+                event_type,
+                environment_id: None,
+                deployment_revision_id: None,
+                current_deployment_revision_id: None,
+                account_id,
+                grantee_account_id: None,
+                domains: Vec::new(),
+                resource_definition_id: None,
+                resource_name: None,
+                application_id: None,
+                app_name: None,
+                environment_ids: Vec::new(),
+                env_name: None,
+                card_ids: Vec::new(),
+                authority,
+            },
+        ));
 
         for row in cases {
             let decoded = RegistryChangeEvent::try_from(row);
             assert!(decoded.is_ok(), "expected row to decode, got {decoded:?}");
         }
+    }
+
+    #[test]
+    fn authority_rows_without_their_payload_fail_to_decode() {
+        for event_type in [
+            RegistryEventType::WalletCardInstalled,
+            RegistryEventType::WalletCardUninstalled,
+            RegistryEventType::CardTombstoned,
+            RegistryEventType::CardTokenRevoked,
+            RegistryEventType::AccountTokenRevoked,
+            RegistryEventType::CardLimitChanged,
+        ] {
+            let row = RegistryChangeEventRow {
+                event_id: ChangeEventId(1),
+                event_type,
+                environment_id: None,
+                deployment_revision_id: None,
+                current_deployment_revision_id: None,
+                account_id: None,
+                grantee_account_id: None,
+                domains: Vec::new(),
+                resource_definition_id: None,
+                resource_name: None,
+                application_id: None,
+                app_name: None,
+                environment_ids: Vec::new(),
+                env_name: None,
+                card_ids: Vec::new(),
+                authority: AuthorityEventColumns::default(),
+            };
+            assert!(
+                RegistryChangeEvent::try_from(row).is_err(),
+                "{event_type:?} decoded without its payload"
+            );
+        }
+        assert!(
+            AuthorityEventColumns::decode(Some("https://issuer".into()), None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            AuthorityEventColumns::decode(None, None, Some("not-a-card-id".into()), None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1262,6 +1823,7 @@ mod tests {
             environment_ids: Vec::new(),
             env_name: None,
             card_ids: Vec::new(),
+            authority: AuthorityEventColumns::default(),
         };
 
         let valid_row = RegistryChangeEventRow {
@@ -1280,6 +1842,7 @@ mod tests {
             environment_ids: Vec::new(),
             env_name: None,
             card_ids: Vec::new(),
+            authority: AuthorityEventColumns::default(),
         };
 
         let skipped = try_map_registry_change_event_row(legacy_row).expect("row mapping failed");
@@ -1307,6 +1870,7 @@ mod tests {
             environment_ids: Vec::new(),
             env_name: None,
             card_ids: Vec::new(),
+            authority: AuthorityEventColumns::default(),
         };
 
         let result = try_map_registry_change_event_row(malformed_row);

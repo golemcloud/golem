@@ -627,7 +627,7 @@ async fn runtime_card_grpc_lifecycle_is_shared_across_executor_clients() {
     let registry_change_repo =
         DbRegistryChangeRepo::new(SqlitePool::configured(&db_config).await.unwrap());
     let events = registry_change_repo
-        .get_events_since(ChangeEventId(0))
+        .get_events_since(ChangeEventId(0), u32::MAX)
         .await
         .unwrap();
     let emitted_card_ids = events

@@ -12,22 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::config::RegistryLeaseConfig;
 use crate::repo::registry_change::{
-    ChangeEventId, RegistryChangeEvent, RegistryChangeRepo, RequiresNotificationSignal,
+    ChangeEventId, RegistryChangeEvent, RegistryChangeRepo, RegistryChangeWatermark,
+    RequiresNotificationSignal,
 };
-use golem_api_grpc::proto::golem::registry::v1::AgentSecretChangedEvent;
 use golem_api_grpc::proto::golem::registry::v1::{
-    AccountTokensInvalidatedEvent, ApplicationDeletedEvent, CardRevokedEvent, CursorExpiredEvent,
+    AccountChangedEvent, AccountTokenRevokedEvent, AccountTokensInvalidatedEvent,
+    AgentSecretChangedEvent, ApplicationDeletedEvent, CardDeclarationsChangedEvent,
+    CardLimitChangedEvent, CardRevokedEvent, CardTokenRevokedEvent, CardTombstonedEvent,
     DeploymentChangedEvent, DomainRegistrationChangedEvent, EnvironmentDeletedEvent,
-    EnvironmentPermissionsChangedEvent, RegistryInvalidationEvent, ResourceDefinitionChangedEvent,
-    RetryPolicyChangedEvent, SecuritySchemeChangedEvent, registry_invalidation_event::Payload,
+    EnvironmentPermissionsChangedEvent, RegistryChangeHeartbeat, RegistryInvalidationEvent,
+    RegistryLeaseGranted, RegistryReloadRequired, RegistrySubscriptionRequest,
+    RegistrySubscriptionResponse, ResourceDefinitionChangedEvent, RetryPolicyChangedEvent,
+    SecuritySchemeChangedEvent, WalletCardInstalledEvent, WalletCardUninstalledEvent,
+    registry_invalidation_event::Payload, registry_subscription_request,
+    registry_subscription_response,
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::quota::ResourceDefinitionId;
 use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc};
+
+/// The most events one journal read returns. A reader that receives a full page reads again
+/// after the last event of the page.
+const EVENTS_PER_PAGE: u32 = 1000;
 
 /// Manages registry change event broadcasting. Delivery is at-least-once;
 /// subscribers must deduplicate by event_id.
@@ -37,13 +48,6 @@ pub trait RegistryChangeNotifier: Send + Sync {
 
     /// Get a new broadcast receiver for subscribing to live events.
     fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent>;
-
-    /// Get a receiver that changes whenever the notifier may have missed events that the journal
-    /// no longer holds. Subscribers that keep state derived from events must reset it. The
-    /// default receiver never changes: its sender is already closed.
-    fn subscribe_resyncs(&self) -> watch::Receiver<u64> {
-        watch::channel(0).1
-    }
 
     /// Start any background tasks needed by this implementation (e.g., PgListener
     /// or local signal processing worker).
@@ -67,10 +71,6 @@ where
         (**self).subscribe()
     }
 
-    fn subscribe_resyncs(&self) -> watch::Receiver<u64> {
-        (**self).subscribe_resyncs()
-    }
-
     fn start_background_tasks(
         &self,
         join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
@@ -87,6 +87,37 @@ impl<T> RequiresNotificationSignalExt<T> for RequiresNotificationSignal<T> {
     fn signal_new_events_available(self, notifier: &dyn RegistryChangeNotifier) -> T {
         notifier.signal_new_events_available();
         self.into_inner_after_signal()
+    }
+}
+
+/// Completes a committed write that changes authority. An addition only signals the notifier.
+/// A removal signals it and then waits one lease period plus the clock-rate margin. A
+/// subscriber renews only after it applied every committed event, so when the wait ends, every
+/// subscriber has either applied the removal or lost its lease. The wait does not depend on any
+/// subscriber. A removal that found the authority already removed waits too: it observed a
+/// committed removal, and its wait covers that removal.
+#[derive(Clone)]
+pub struct RegistryChangeFence {
+    notifier: Arc<dyn RegistryChangeNotifier>,
+    removal_wait: std::time::Duration,
+}
+
+impl RegistryChangeFence {
+    pub fn new(notifier: Arc<dyn RegistryChangeNotifier>, lease: &RegistryLeaseConfig) -> Self {
+        Self {
+            notifier,
+            removal_wait: lease.removal_wait(),
+        }
+    }
+
+    pub fn complete_addition<T>(&self, committed: RequiresNotificationSignal<T>) -> T {
+        committed.signal_new_events_available(self.notifier.as_ref())
+    }
+
+    pub async fn complete_removal<T>(&self, committed: RequiresNotificationSignal<T>) -> T {
+        let value = committed.signal_new_events_available(self.notifier.as_ref());
+        tokio::time::sleep(self.removal_wait).await;
+        value
     }
 }
 
@@ -150,15 +181,25 @@ impl RegistryChangeNotifier for SqliteRegistryChangeNotifier {
             while signal_rx.recv().await.is_some() {
                 while signal_rx.try_recv().is_ok() {}
 
-                match repo.get_events_since(last_processed_event_id).await {
-                    Ok(events) => {
-                        for event in events {
-                            last_processed_event_id = event.event_id();
-                            let _ = sender.send(event);
+                loop {
+                    match repo
+                        .get_events_since(last_processed_event_id, EVENTS_PER_PAGE)
+                        .await
+                    {
+                        Ok(events) => {
+                            let full_page = events.len() == EVENTS_PER_PAGE as usize;
+                            for event in events {
+                                last_processed_event_id = event.event_id();
+                                let _ = sender.send(event);
+                            }
+                            if !full_page {
+                                break;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to fetch events after signal: {e}");
+                        Err(e) => {
+                            tracing::warn!("Failed to fetch events after signal: {e}");
+                            break;
+                        }
                     }
                 }
             }
@@ -173,12 +214,10 @@ impl RegistryChangeNotifier for SqliteRegistryChangeNotifier {
 /// External signal calls are ignored for Postgres.
 ///
 /// Notifications sent while the listener connection is down are lost, so the listener replays
-/// the outbox from its cursor after every reconnect. When the outbox no longer holds every
-/// event after the cursor, the notifier signals a resync before it broadcasts the replayed
-/// events.
+/// the outbox from its cursor after every reconnect. The broadcast only wakes the
+/// subscriptions: each one reads the journal from its own cursor, so it finds a gap itself.
 pub struct PostgresRegistryChangeNotifier {
     sender: broadcast::Sender<RegistryChangeEvent>,
-    resyncs: Arc<watch::Sender<u64>>,
     repo: Arc<dyn RegistryChangeRepo>,
     connect_url: String,
 }
@@ -200,38 +239,28 @@ impl PostgresRegistryChangeNotifier {
         );
         Self {
             sender,
-            resyncs: Arc::new(watch::channel(0).0),
             repo,
             connect_url,
         }
     }
 }
 
-/// Broadcasts the outbox events after `last_processed_event_id` and advances it. Signals a
-/// resync first when the outbox has no event directly after the cursor although newer events
-/// exist. When the first read is empty but the latest event id is past the cursor, it reads the
-/// events again, so events that committed between the two reads are broadcast; the cursor moves
-/// to the latest id without broadcasting only when the outbox no longer holds any event after
-/// the cursor.
+/// Broadcasts the outbox events after `last_processed_event_id` and advances it. When the first
+/// read is empty but the latest event id is past the cursor, it reads the events again, so
+/// events that committed between the two reads are broadcast; the cursor moves to the latest id
+/// without broadcasting only when the outbox no longer holds any event after the cursor.
 ///
-/// Event writers take the shared transaction advisory lock before they insert, so events commit
-/// in event id order. A transaction that allocates an event id and then rolls back still leaves
-/// a gap in the sequence, which this check cannot tell apart from a lost event. The resync is
-/// therefore conservative: it can clear a cache that was still valid, trading reloads for
-/// recovery without a retention high-watermark. A loss that this check does not detect is
-/// bounded by the cache's maximum age.
-///
-/// After a lost connection (`reconnected`), an outbox with no event after the cursor cannot
-/// show that nothing was missed: retention cleanup may have removed the events of the outage,
-/// and with them every newer event id. The notifier then signals a resync too.
+/// Event writers take the next event id from the journal state row in their transaction, so
+/// events commit in event id order and a rollback leaves no gap. A gap therefore means that
+/// retention cleanup removed events the cursor had not seen.
 async fn catch_up(
     repo: &dyn RegistryChangeRepo,
     sender: &broadcast::Sender<RegistryChangeEvent>,
-    resyncs: &watch::Sender<u64>,
     last_processed_event_id: &mut ChangeEventId,
-    reconnected: bool,
 ) -> golem_service_base::repo::RepoResult<()> {
-    let mut events = repo.get_events_since(*last_processed_event_id).await?;
+    let mut events = repo
+        .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
+        .await?;
     let first_available = match events.first() {
         Some(event) => Some(event.event_id()),
         None => match repo
@@ -243,7 +272,9 @@ async fn catch_up(
             Some(latest) => {
                 // Events may have committed after the first read. Fetch again after reading the
                 // latest id: an event at or below it is then either returned or gone.
-                events = repo.get_events_since(*last_processed_event_id).await?;
+                events = repo
+                    .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
+                    .await?;
                 Some(events.first().map_or(latest, |event| event.event_id()))
             }
         },
@@ -254,24 +285,25 @@ async fn catch_up(
         tracing::info!(
             last_processed_event_id = last_processed_event_id.0,
             first_available_event_id = first_available.0,
-            "Registry change journal has a gap after the cursor, signalling resync"
+            "Registry change journal has a gap after the cursor"
         );
-        resyncs.send_modify(|generation| *generation += 1);
         if events.is_empty() {
             *last_processed_event_id = first_available;
         }
-    } else if reconnected && events.is_empty() {
-        tracing::info!(
-            last_processed_event_id = last_processed_event_id.0,
-            "Registry change journal has no event after the cursor after a reconnect, signalling resync"
-        );
-        resyncs.send_modify(|generation| *generation += 1);
     }
-    for event in events {
-        *last_processed_event_id = event.event_id();
-        let _ = sender.send(event);
+    loop {
+        let full_page = events.len() == EVENTS_PER_PAGE as usize;
+        for event in events {
+            *last_processed_event_id = event.event_id();
+            let _ = sender.send(event);
+        }
+        if !full_page {
+            return Ok(());
+        }
+        events = repo
+            .get_events_since(*last_processed_event_id, EVENTS_PER_PAGE)
+            .await?;
     }
-    Ok(())
 }
 
 impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
@@ -283,10 +315,6 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
         self.sender.subscribe()
     }
 
-    fn subscribe_resyncs(&self) -> watch::Receiver<u64> {
-        self.resyncs.subscribe()
-    }
-
     fn start_background_tasks(
         &self,
         join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
@@ -294,11 +322,9 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
         let connect_url = self.connect_url.clone();
         let repo = self.repo.clone();
         let sender = self.sender.clone();
-        let resyncs = self.resyncs.clone();
 
         join_set.spawn(async move {
             let mut last_processed_event_id = ChangeEventId(0);
-            let mut connected_before = false;
             let mut backoff = std::time::Duration::from_millis(100);
             let max_backoff = std::time::Duration::from_secs(30);
 
@@ -319,14 +345,8 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
 
                         // Catch up on any events that were written while we were disconnected
                         // or before this listener was started.
-                        if let Err(e) = catch_up(
-                            repo.as_ref(),
-                            &sender,
-                            &resyncs,
-                            &mut last_processed_event_id,
-                            connected_before,
-                        )
-                        .await
+                        if let Err(e) =
+                            catch_up(repo.as_ref(), &sender, &mut last_processed_event_id).await
                         {
                             tracing::warn!(
                                 "Failed to catch up on events after connect: {e}, reconnecting"
@@ -335,7 +355,6 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
                             backoff = (backoff * 2).min(max_backoff);
                             continue;
                         }
-                        connected_before = true;
 
                         loop {
                             // `try_recv` returns `Ok(None)` once it has replaced a lost
@@ -347,9 +366,7 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
                                     if let Err(e) = catch_up(
                                         repo.as_ref(),
                                         &sender,
-                                        &resyncs,
                                         &mut last_processed_event_id,
-                                        false,
                                     )
                                     .await
                                     {
@@ -363,9 +380,7 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
                                     if let Err(e) = catch_up(
                                         repo.as_ref(),
                                         &sender,
-                                        &resyncs,
                                         &mut last_processed_event_id,
-                                        true,
                                     )
                                     .await
                                     {
@@ -396,26 +411,11 @@ impl RegistryChangeNotifier for PostgresRegistryChangeNotifier {
     }
 }
 
-/// Replays events from the outbox since `cursor`. If the outbox returns no events
-/// but newer events exist (i.e., older events were purged by retention cleanup),
-/// sends a `cursor_expired` signal so the subscriber can flush its cache.
-///
-/// Returns:
-/// - `Ok(new_cursor)` on success
-/// - `Err(ReplayError::Disconnected)` if the receiver disconnected
-/// - `Err(ReplayError::RepoError(e))` if the repo query failed
-enum ReplayError {
-    Disconnected,
-    RepoError(String),
-}
-
-/// Maps a journal event to its invalidation stream event. `AccountChanged` currently has no
-/// invalidation stream payload: it invalidates only caches inside the registry, so it maps to
-/// `None`. This is the present boundary, not a rule against propagating account lifecycle
-/// changes to other services.
+/// Maps a journal event to its subscription event. Every event is forwarded, so subscribers see
+/// a sequence without gaps; a subscriber applies an event it does not cache as a no-op.
 fn to_registry_invalidation_event(
     event: &RegistryChangeEvent,
-) -> Option<RegistryInvalidationEvent> {
+) -> Result<RegistryInvalidationEvent, String> {
     let (event_id, payload) = match event {
         RegistryChangeEvent::DeploymentChanged {
             event_id,
@@ -538,138 +538,388 @@ fn to_registry_invalidation_event(
                 card_ids: card_ids.iter().copied().map(Into::into).collect(),
             }),
         ),
-        RegistryChangeEvent::AccountChanged { .. } => return None,
+        RegistryChangeEvent::AccountChanged {
+            event_id,
+            account_id,
+        } => (
+            *event_id,
+            Payload::AccountChanged(AccountChangedEvent {
+                account_id: Some(AccountId(*account_id).into()),
+            }),
+        ),
+        RegistryChangeEvent::WalletCardInstalled {
+            event_id,
+            holder,
+            card_id,
+        } => (
+            *event_id,
+            Payload::WalletCardInstalled(WalletCardInstalledEvent {
+                holder: Some(holder.clone().into()),
+                card_id: card_id.to_string(),
+            }),
+        ),
+        RegistryChangeEvent::WalletCardUninstalled {
+            event_id,
+            holder,
+            card_id,
+        } => (
+            *event_id,
+            Payload::WalletCardUninstalled(WalletCardUninstalledEvent {
+                holder: Some(holder.clone().into()),
+                card_id: card_id.to_string(),
+            }),
+        ),
+        RegistryChangeEvent::CardTombstoned { event_id, card_id } => (
+            *event_id,
+            Payload::CardTombstoned(CardTombstonedEvent {
+                card_id: card_id.to_string(),
+            }),
+        ),
+        RegistryChangeEvent::CardTokenRevoked { event_id, token_id } => (
+            *event_id,
+            Payload::CardTokenRevoked(CardTokenRevokedEvent {
+                token_id: Some(token_id.0.into()),
+            }),
+        ),
+        RegistryChangeEvent::AccountTokenRevoked {
+            event_id,
+            account_id,
+            token_id,
+        } => (
+            *event_id,
+            Payload::AccountTokenRevoked(AccountTokenRevokedEvent {
+                account_id: Some((*account_id).into()),
+                token_id: Some(token_id.0.into()),
+            }),
+        ),
+        RegistryChangeEvent::CardLimitChanged { event_id, target } => (
+            *event_id,
+            Payload::CardLimitChanged(CardLimitChangedEvent {
+                limit_target: golem_common::serialization::serialize(target)?,
+            }),
+        ),
+        RegistryChangeEvent::CardDeclarationsChanged { event_id } => (
+            *event_id,
+            Payload::CardDeclarationsChanged(CardDeclarationsChangedEvent {}),
+        ),
     };
-    Some(RegistryInvalidationEvent {
+    Ok(RegistryInvalidationEvent {
         event_id: event_id.0 as u64,
         payload: Some(payload),
     })
 }
 
-async fn replay_from_cursor(
-    tx: &tokio::sync::mpsc::Sender<Result<RegistryInvalidationEvent, tonic::Status>>,
+/// Serves one registry subscription.
+///
+/// The first client frame opens the subscription. Without a cursor, or with a cursor beyond the
+/// committed number, the server answers with `ReloadRequired`; with any other cursor, it replays
+/// the events after it. A cursor beyond the committed number means that the journal moved back,
+/// for example after a database restore. Afterwards it forwards live events
+/// in number order, and every `heartbeat_interval` it reads the journal numbers, sends any event
+/// it has not sent yet and then a heartbeat. The heartbeat makes delivery independent of the
+/// notifier: a lost notification delays an event by at most one interval.
+///
+/// A renewal reads the committed number again. The server grants a lease only when the client
+/// applied every committed event, so a removal that committed after the last heartbeat blocks
+/// the grant. Otherwise it sends the missing events and a heartbeat, and the client renews again.
+/// When the journal no longer holds an event after the cursor, the server sends `ReloadRequired`.
+/// The server reads the journal in pages, and the channel to the client holds a limited number
+/// of frames, so a client that falls behind makes the server wait.
+///
+/// When a renewal or a heartbeat finds the committed number below the last sent event, the
+/// journal moved back under an open stream. The server then sends `ReloadRequired` and ends the
+/// stream with `ABORTED`. A client that could not apply the reload before the stream ended opens
+/// again without a cursor, so it reloads whatever the numbers are. Event numbers alone cannot
+/// show a restore after which the journal committed past the sent events again, so every
+/// subscribing service must restart after a restore of the registry database.
+pub fn serve_registry_subscription<R>(
+    repo: Arc<dyn RegistryChangeRepo>,
+    notifier: &dyn RegistryChangeNotifier,
+    lease: &RegistryLeaseConfig,
+    requests: R,
+) -> tokio_stream::wrappers::ReceiverStream<Result<RegistrySubscriptionResponse, tonic::Status>>
+where
+    R: futures::Stream<Item = Result<RegistrySubscriptionRequest, tonic::Status>>
+        + Send
+        + Unpin
+        + 'static,
+{
+    let (tx, rx) = mpsc::channel(256);
+    let events = notifier.subscribe();
+    let subscription = Subscription {
+        repo,
+        tx: tx.clone(),
+        ttl: lease.lease_duration,
+        sent: ChangeEventId(0),
+    };
+    let heartbeat_interval = lease.heartbeat_interval;
+    tokio::spawn(async move {
+        if let Err(Stop::Failed(status)) =
+            subscription.run(requests, events, heartbeat_interval).await
+        {
+            let _ = tx.send(Err(status)).await;
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+/// Stores this registry's lease policy in the journal when it holds none, and fails when the
+/// journal holds another one. Removal writers wait for the lease plus the margin, so every
+/// replica must grant exactly the stored lease. Changing the stored policy needs a separate
+/// operational procedure.
+pub async fn claim_lease_policy(
     repo: &dyn RegistryChangeRepo,
-    cursor: ChangeEventId,
-) -> Result<ChangeEventId, ReplayError> {
-    match repo.get_events_since(cursor).await {
-        Ok(events) if events.is_empty() => {
-            if let Ok(Some(latest_id)) = repo.get_latest_event_id().await
-                && latest_id.0 > cursor.0 + 1
-            {
-                if tx
-                    .send(Ok(RegistryInvalidationEvent {
-                        event_id: latest_id.0 as u64,
-                        payload: Some(Payload::CursorExpired(CursorExpiredEvent {})),
-                    }))
-                    .await
-                    .is_err()
-                {
-                    return Err(ReplayError::Disconnected);
-                }
-                return Ok(latest_id);
-            }
-            Ok(cursor)
-        }
-        Ok(events) if !events.is_empty() => {
-            let mut cursor = cursor;
-            // Gap detection: if first event is not cursor+1, cursor has expired
-            if events[0].event_id().0 > cursor.0 + 1
-                && tx
-                    .send(Ok(RegistryInvalidationEvent {
-                        event_id: events[0].event_id().0 as u64,
-                        payload: Some(Payload::CursorExpired(CursorExpiredEvent {})),
-                    }))
-                    .await
-                    .is_err()
-            {
-                return Err(ReplayError::Disconnected);
-            }
-            for event in &events {
-                cursor = event.event_id();
-                if let Some(event) = to_registry_invalidation_event(event)
-                    && tx.send(Ok(event)).await.is_err()
-                {
-                    return Err(ReplayError::Disconnected);
-                }
-            }
-            Ok(cursor)
-        }
-        Ok(_) => Ok(cursor),
-        Err(e) => Err(ReplayError::RepoError(e.to_string())),
+    lease: &RegistryLeaseConfig,
+) -> anyhow::Result<()> {
+    let configured = (
+        i64::try_from(lease.lease_duration.as_millis())?,
+        i64::try_from(lease.clock_rate_margin.as_millis())?,
+    );
+    let stored = repo.claim_lease_policy(configured.0, configured.1).await?;
+    anyhow::ensure!(
+        stored == configured,
+        "registry_change_lease conflicts with the lease policy stored in the registry change \
+         journal: the journal holds lease_duration {} ms and clock_rate_margin {} ms, the \
+         configuration has {} ms and {} ms",
+        stored.0,
+        stored.1,
+        configured.0,
+        configured.1
+    );
+    Ok(())
+}
+
+/// Serves one subscription inside the registry process, for the registry's own caches. It runs
+/// [`serve_registry_subscription`], so a local cache holds authority under the same lease as a
+/// remote subscriber.
+pub fn serve_local_registry_subscription(
+    repo: Arc<dyn RegistryChangeRepo>,
+    notifier: &dyn RegistryChangeNotifier,
+    lease: &RegistryLeaseConfig,
+    requests: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
+) -> golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses {
+    use futures::StreamExt;
+    use golem_service_base::clients::registry::{
+        RegistryServiceError, proto_registry_subscription_response_to_model,
+        registry_subscription_request_to_proto,
+    };
+
+    let requests = requests.map(|request| Ok(registry_subscription_request_to_proto(request)));
+    Box::pin(
+        serve_registry_subscription(repo, notifier, lease, requests).map(|frame| match frame {
+            Ok(frame) => proto_registry_subscription_response_to_model(frame),
+            Err(status) => Err(RegistryServiceError::from(status)),
+        }),
+    )
+}
+
+enum Stop {
+    Disconnected,
+    Failed(tonic::Status),
+}
+
+impl From<golem_service_base::repo::RepoError> for Stop {
+    fn from(error: golem_service_base::repo::RepoError) -> Self {
+        Stop::Failed(tonic::Status::unavailable(format!(
+            "failed to read the registry change journal: {error}"
+        )))
     }
 }
 
-/// Produces a stream of registry invalidation events by replaying missed events from the
-/// repository and then forwarding live events from the broadcast channel.
-/// If `last_seen_event_id` is omitted, the stream starts from the latest known event id
-/// (live-only mode).
-/// Includes all event types (deployment, token, permission changes).
-pub fn subscribe_registry_invalidations(
+struct Subscription {
     repo: Arc<dyn RegistryChangeRepo>,
-    notifier: &dyn RegistryChangeNotifier,
-    last_seen_event_id: Option<u64>,
-) -> tokio_stream::wrappers::ReceiverStream<Result<RegistryInvalidationEvent, tonic::Status>> {
-    let (tx, rx) = tokio::sync::mpsc::channel(256);
-    let mut broadcast_rx = notifier.subscribe();
+    tx: mpsc::Sender<Result<RegistrySubscriptionResponse, tonic::Status>>,
+    ttl: std::time::Duration,
+    /// The number of the last event this subscription sent or covered with a reload.
+    sent: ChangeEventId,
+}
 
-    tokio::spawn(async move {
-        let mut cursor = if let Some(last_seen_event_id) = last_seen_event_id {
-            ChangeEventId(last_seen_event_id as i64)
-        } else {
-            match repo.get_latest_event_id().await {
-                Ok(Some(latest_id)) => latest_id,
-                Ok(None) => ChangeEventId(0),
-                Err(e) => {
-                    let _ = tx
-                        .send(Err(tonic::Status::internal(format!(
-                            "Failed to initialize live cursor: {e}"
-                        ))))
-                        .await;
-                    return;
-                }
-            }
-        };
+impl Subscription {
+    async fn run<R>(
+        mut self,
+        mut requests: R,
+        mut events: broadcast::Receiver<RegistryChangeEvent>,
+        heartbeat_interval: std::time::Duration,
+    ) -> Result<(), Stop>
+    where
+        R: futures::Stream<Item = Result<RegistrySubscriptionRequest, tonic::Status>> + Unpin,
+    {
+        use futures::StreamExt;
 
-        if last_seen_event_id.is_some() {
-            match replay_from_cursor(&tx, repo.as_ref(), cursor).await {
-                Ok(new_cursor) => cursor = new_cursor,
-                Err(ReplayError::Disconnected) => return,
-                Err(ReplayError::RepoError(e)) => {
-                    let _ = tx
-                        .send(Err(tonic::Status::internal(format!(
-                            "Failed to replay events: {e}"
-                        ))))
-                        .await;
-                    return;
-                }
-            }
+        match requests.next().await {
+            Some(Ok(RegistrySubscriptionRequest {
+                frame: Some(registry_subscription_request::Frame::Open(open)),
+            })) => self.open(open.last_applied_event_id).await?,
+            Some(Ok(_)) => return Err(invalid("the first frame must open the subscription")),
+            Some(Err(_)) | None => return Err(Stop::Disconnected),
         }
 
+        let mut heartbeat = tokio::time::interval(heartbeat_interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
         loop {
-            match broadcast_rx.recv().await {
-                Ok(event) => {
-                    if event.event_id() > cursor {
-                        cursor = event.event_id();
-                        if let Some(event) = to_registry_invalidation_event(&event)
-                            && tx.send(Ok(event)).await.is_err()
-                        {
-                            break;
-                        }
+            tokio::select! {
+                request = requests.next() => match request {
+                    Some(Ok(RegistrySubscriptionRequest {
+                        frame: Some(registry_subscription_request::Frame::Renew(renew)),
+                    })) => self.renew(renew.renewal_id, renew.applied_event_id).await?,
+                    Some(Ok(_)) => return Err(invalid("only renewals may follow the open frame")),
+                    Some(Err(_)) | None => return Err(Stop::Disconnected),
+                },
+                event = events.recv() => match event {
+                    Ok(event) if event.event_id().0 == self.sent.0 + 1 => {
+                        self.forward(&event).await?
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    match replay_from_cursor(&tx, repo.as_ref(), cursor).await {
-                        Ok(new_cursor) => cursor = new_cursor,
-                        Err(ReplayError::Disconnected) => return,
-                        Err(ReplayError::RepoError(_)) => break,
+                    Ok(event) if event.event_id() <= self.sent => {}
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up().await?,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(Stop::Failed(tonic::Status::unavailable(
+                            "the registry change notifier stopped",
+                        )));
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = heartbeat.tick() => self.catch_up().await?,
             }
         }
-    });
+    }
 
-    tokio_stream::wrappers::ReceiverStream::new(rx)
+    async fn open(&mut self, last_applied_event_id: Option<u64>) -> Result<(), Stop> {
+        let watermark = self.repo.get_watermark().await?;
+        match last_applied_event_id {
+            Some(applied) if applied <= watermark.committed.0 as u64 => {
+                self.sent = ChangeEventId(applied as i64);
+                self.catch_up().await
+            }
+            _ => {
+                self.sent = watermark.committed;
+                self.send(registry_subscription_response::Frame::ReloadRequired(
+                    RegistryReloadRequired {
+                        committed_event_id: watermark.committed.0 as u64,
+                    },
+                ))
+                .await?;
+                self.heartbeat(watermark).await
+            }
+        }
+    }
+
+    async fn renew(&mut self, renewal_id: u64, applied_event_id: u64) -> Result<(), Stop> {
+        if applied_event_id > self.sent.0 as u64 {
+            return Err(invalid("the renewal reports an event that was not sent"));
+        }
+        let watermark = self.watermark().await?;
+        if applied_event_id >= watermark.committed.0 as u64 {
+            self.send(registry_subscription_response::Frame::LeaseGranted(
+                RegistryLeaseGranted {
+                    renewal_id,
+                    through_event_id: applied_event_id,
+                    ttl: Some(self.ttl.try_into().map_err(|_| {
+                        Stop::Failed(tonic::Status::internal(
+                            "the lease duration is out of range",
+                        ))
+                    })?),
+                },
+            ))
+            .await
+        } else {
+            self.catch_up().await
+        }
+    }
+
+    /// Reads the journal numbers. When the journal moved back behind the sent events, it requires
+    /// a reload and ends the stream.
+    async fn watermark(&self) -> Result<RegistryChangeWatermark, Stop> {
+        let watermark = self.repo.get_watermark().await?;
+        if watermark.committed < self.sent {
+            tracing::warn!(
+                sent_event_id = self.sent.0,
+                committed_event_id = watermark.committed.0,
+                "Registry change journal moved back behind the sent events, ending the subscription"
+            );
+            self.send(registry_subscription_response::Frame::ReloadRequired(
+                RegistryReloadRequired {
+                    committed_event_id: watermark.committed.0 as u64,
+                },
+            ))
+            .await?;
+            return Err(Stop::Failed(tonic::Status::aborted(
+                "the registry change journal moved back behind the sent events",
+            )));
+        }
+        Ok(watermark)
+    }
+
+    /// Sends every committed event after `sent` page by page, or `ReloadRequired` when the
+    /// journal lost one, and then a heartbeat. The numbers are read before the events, so the
+    /// events cover them.
+    async fn catch_up(&mut self) -> Result<(), Stop> {
+        let watermark = self.watermark().await?;
+        while self.sent < watermark.committed {
+            let events = self
+                .repo
+                .get_events_since(self.sent, EVENTS_PER_PAGE)
+                .await?;
+            let contiguous = !events.is_empty()
+                && events
+                    .iter()
+                    .zip(self.sent.0 + 1..)
+                    .all(|(event, expected)| event.event_id().0 == expected);
+            if !contiguous {
+                let last = events.last().map_or(self.sent, |event| event.event_id());
+                let through = last.max(watermark.committed);
+                tracing::info!(
+                    sent_event_id = self.sent.0,
+                    through_event_id = through.0,
+                    "Registry change journal no longer holds every event after the cursor, requiring a reload"
+                );
+                self.sent = through;
+                self.send(registry_subscription_response::Frame::ReloadRequired(
+                    RegistryReloadRequired {
+                        committed_event_id: through.0 as u64,
+                    },
+                ))
+                .await?;
+                break;
+            }
+            for event in &events {
+                self.forward(event).await?;
+            }
+        }
+        self.heartbeat(watermark).await
+    }
+
+    async fn heartbeat(&self, watermark: RegistryChangeWatermark) -> Result<(), Stop> {
+        self.send(registry_subscription_response::Frame::Heartbeat(
+            RegistryChangeHeartbeat {
+                committed_event_id: watermark.committed.0 as u64,
+                pending_fence_event_id: watermark.pending_fence.0 as u64,
+            },
+        ))
+        .await
+    }
+
+    async fn forward(&mut self, event: &RegistryChangeEvent) -> Result<(), Stop> {
+        let frame = to_registry_invalidation_event(event).map_err(|error| {
+            Stop::Failed(tonic::Status::internal(format!(
+                "failed to encode registry event {}: {error}",
+                event.event_id().0
+            )))
+        })?;
+        self.sent = event.event_id();
+        self.send(registry_subscription_response::Frame::Event(frame))
+            .await
+    }
+
+    async fn send(&self, frame: registry_subscription_response::Frame) -> Result<(), Stop> {
+        self.tx
+            .send(Ok(RegistrySubscriptionResponse { frame: Some(frame) }))
+            .await
+            .map_err(|_| Stop::Disconnected)
+    }
+}
+
+fn invalid(message: &str) -> Stop {
+    Stop::Failed(tonic::Status::invalid_argument(message))
 }
 
 #[cfg(test)]
@@ -796,12 +1046,9 @@ mod tests {
             make_deployment_change_event(12),
         ];
         let (sender, mut rx) = broadcast::channel(16);
-        let resyncs = watch::channel(0u64).0;
         let mut cursor = ChangeEventId(10);
 
-        catch_up(&repo, &sender, &resyncs, &mut cursor, false)
-            .await
-            .unwrap();
+        catch_up(&repo, &sender, &mut cursor).await.unwrap();
 
         let mut delivered = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -809,7 +1056,6 @@ mod tests {
         }
         assert_eq!(delivered, vec![11, 12]);
         assert_eq!(cursor, ChangeEventId(12));
-        assert_eq!(*resyncs.borrow(), 0);
     }
 
     #[test]
@@ -818,19 +1064,15 @@ mod tests {
         // Retention removed everything after the cursor; 12 is the latest id the journal reports.
         repo.set_latest_event_id_override(ChangeEventId(12));
         let (sender, mut rx) = broadcast::channel(16);
-        let resyncs = watch::channel(0u64).0;
         let mut cursor = ChangeEventId(10);
 
-        catch_up(&repo, &sender, &resyncs, &mut cursor, false)
-            .await
-            .unwrap();
+        catch_up(&repo, &sender, &mut cursor).await.unwrap();
 
         assert!(rx.try_recv().is_err());
         assert_eq!(cursor, ChangeEventId(12));
-        assert_eq!(*resyncs.borrow(), 1);
     }
 
-    // ── Mock repo for subscribe_registry_invalidations tests ──
+    // ── Mock repo ──
 
     struct MockRegistryChangeRepo {
         events: std::sync::Mutex<Vec<RegistryChangeEvent>>,
@@ -839,6 +1081,7 @@ mod tests {
         block_next_get_events_since: std::sync::Mutex<Option<Arc<BlockingGetEventsSince>>>,
         get_events_since_call_count: std::sync::atomic::AtomicUsize,
         get_events_since_called: tokio::sync::Notify,
+        pending_fence: std::sync::Mutex<ChangeEventId>,
     }
 
     struct BlockingGetEventsSince {
@@ -876,6 +1119,7 @@ mod tests {
                 block_next_get_events_since: std::sync::Mutex::new(None),
                 get_events_since_call_count: std::sync::atomic::AtomicUsize::new(0),
                 get_events_since_called: tokio::sync::Notify::new(),
+                pending_fence: std::sync::Mutex::new(ChangeEventId(0)),
             }
         }
 
@@ -914,6 +1158,7 @@ mod tests {
         async fn get_events_since(
             &self,
             last_seen_event_id: ChangeEventId,
+            limit: u32,
         ) -> golem_service_base::repo::RepoResult<Vec<RegistryChangeEvent>> {
             self.get_events_since_call_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -934,6 +1179,7 @@ mod tests {
             Ok(events
                 .iter()
                 .filter(|e| e.event_id() > last_seen_event_id)
+                .take(limit as usize)
                 .cloned()
                 .collect())
         }
@@ -951,6 +1197,34 @@ mod tests {
             Ok(events.last().map(|e| e.event_id()))
         }
 
+        async fn get_watermark(
+            &self,
+        ) -> golem_service_base::repo::RepoResult<
+            crate::repo::registry_change::RegistryChangeWatermark,
+        > {
+            let committed = match *self.latest_event_id_override.lock().unwrap() {
+                Some(id) => id,
+                None => self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .map_or(ChangeEventId(0), |event| event.event_id()),
+            };
+            Ok(crate::repo::registry_change::RegistryChangeWatermark {
+                committed,
+                pending_fence: *self.pending_fence.lock().unwrap(),
+            })
+        }
+
+        async fn claim_lease_policy(
+            &self,
+            lease_duration_ms: i64,
+            clock_rate_margin_ms: i64,
+        ) -> golem_service_base::repo::RepoResult<(i64, i64)> {
+            Ok((lease_duration_ms, clock_rate_margin_ms))
+        }
+
         async fn cleanup_old_events(
             &self,
             _retention_seconds: i64,
@@ -959,199 +1233,185 @@ mod tests {
         }
     }
 
-    #[test]
-    async fn test_subscribe_replays_missed_events() {
-        use tokio_stream::StreamExt;
+    // ── Subscription server ──
 
-        let repo = Arc::new(MockRegistryChangeRepo::new());
-        repo.push(make_deployment_change_event(1));
-        repo.push(make_deployment_change_event(2));
-        repo.push(make_deployment_change_event(3));
+    use golem_api_grpc::proto::golem::registry::v1::{
+        RegistryLeaseRenew, RegistrySubscriptionOpen,
+    };
+    use registry_subscription_response::Frame;
+    use tokio_stream::StreamExt;
 
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo, &notifier, Some(1));
+    const SLOW_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(3600);
 
-        let e1 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("timeout")
-            .expect("stream ended")
-            .expect("error");
-        assert_eq!(e1.event_id, 2);
+    /// A notifier whose broadcasts the test sends itself.
+    struct ManualNotifier(broadcast::Sender<RegistryChangeEvent>);
 
-        let e2 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("timeout")
-            .expect("stream ended")
-            .expect("error");
-        assert_eq!(e2.event_id, 3);
-        join_set.abort_all();
+    impl RegistryChangeNotifier for ManualNotifier {
+        fn signal_new_events_available(&self) {}
+
+        fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent> {
+            self.0.subscribe()
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingNotifier(std::sync::atomic::AtomicUsize);
+
+    impl CountingNotifier {
+        fn signals(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl RegistryChangeNotifier for CountingNotifier {
+        fn signal_new_events_available(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<RegistryChangeEvent> {
+            broadcast::channel(1).1
+        }
     }
 
     #[test]
-    async fn test_subscribe_forwards_live_events() {
-        use tokio_stream::StreamExt;
+    fn a_removal_signals_at_once_and_returns_after_the_lease_and_the_margin() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let notifier = Arc::new(CountingNotifier::default());
+                let fence = RegistryChangeFence::new(
+                    notifier.clone(),
+                    &RegistryLeaseConfig {
+                        lease_duration: std::time::Duration::from_secs(5),
+                        clock_rate_margin: std::time::Duration::from_millis(100),
+                        ..RegistryLeaseConfig::default()
+                    },
+                );
+                let removal = tokio::spawn({
+                    let fence = fence.clone();
+                    async move {
+                        fence
+                            .complete_removal(RequiresNotificationSignal::new(true))
+                            .await
+                    }
+                });
 
-        let repo = Arc::new(MockRegistryChangeRepo::new());
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, None);
+                tokio::time::sleep(std::time::Duration::from_millis(5099)).await;
+                assert_eq!(notifier.signals(), 1);
+                assert!(!removal.is_finished());
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                assert!(removal.await.unwrap());
 
-        // Give the spawned task time to start
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        repo.push(make_deployment_change_event(10));
-        notifier.signal_new_events_available();
-
-        let received = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("timeout")
-            .expect("stream ended")
-            .expect("error");
-        assert_eq!(received.event_id, 10);
-        join_set.abort_all();
+                assert_eq!(
+                    fence.complete_addition(RequiresNotificationSignal::new(7)),
+                    7
+                );
+                assert_eq!(notifier.signals(), 2);
+            });
     }
 
-    #[test]
-    async fn test_subscribe_none_is_live_only() {
-        use tokio_stream::StreamExt;
-
-        let repo = Arc::new(MockRegistryChangeRepo::new());
-        repo.push(make_deployment_change_event(1));
-        repo.push(make_deployment_change_event(2));
-
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, None);
-
-        // Historical events exist but should not be replayed in live-only mode.
-        let no_event =
-            tokio::time::timeout(std::time::Duration::from_millis(150), stream.next()).await;
-        assert!(
-            no_event.is_err(),
-            "expected no replayed event in live-only mode"
-        );
-
-        repo.push(make_deployment_change_event(3));
-        notifier.signal_new_events_available();
-
-        let received = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("timeout")
-            .expect("stream ended")
-            .expect("error");
-        assert_eq!(received.event_id, 3);
-        join_set.abort_all();
+    struct Server {
+        requests: mpsc::UnboundedSender<RegistrySubscriptionRequest>,
+        frames: tokio_stream::wrappers::ReceiverStream<
+            Result<RegistrySubscriptionResponse, tonic::Status>,
+        >,
+        live: broadcast::Sender<RegistryChangeEvent>,
     }
 
-    #[test]
-    async fn test_subscribe_deduplicates_events() {
-        use tokio_stream::StreamExt;
+    impl Server {
+        fn start(
+            repo: Arc<MockRegistryChangeRepo>,
+            heartbeat_interval: std::time::Duration,
+            last_applied_event_id: Option<u64>,
+        ) -> Self {
+            let live = broadcast::channel(16).0;
+            let notifier = ManualNotifier(live.clone());
+            let (requests, receiver) = mpsc::unbounded_channel();
+            let lease = RegistryLeaseConfig {
+                heartbeat_interval,
+                ..RegistryLeaseConfig::default()
+            };
+            let frames = serve_registry_subscription(
+                repo,
+                &notifier,
+                &lease,
+                tokio_stream::wrappers::UnboundedReceiverStream::new(receiver).map(Ok),
+            );
+            requests
+                .send(RegistrySubscriptionRequest {
+                    frame: Some(registry_subscription_request::Frame::Open(
+                        RegistrySubscriptionOpen {
+                            last_applied_event_id,
+                        },
+                    )),
+                })
+                .unwrap();
+            Self {
+                requests,
+                frames,
+                live,
+            }
+        }
 
-        let repo = Arc::new(MockRegistryChangeRepo::new());
-        repo.push(make_deployment_change_event(1));
-        repo.push(make_deployment_change_event(2));
+        fn renew(&self, renewal_id: u64, applied_event_id: u64) {
+            self.requests
+                .send(RegistrySubscriptionRequest {
+                    frame: Some(registry_subscription_request::Frame::Renew(
+                        RegistryLeaseRenew {
+                            renewal_id,
+                            applied_event_id,
+                        },
+                    )),
+                })
+                .unwrap();
+        }
 
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        // Subscribe with cursor 0, so replay returns events 1 and 2
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, Some(0));
-
-        // Also signal replay through the notifier (simulating overlap)
-        notifier.signal_new_events_available();
-        notifier.signal_new_events_available();
-        // Push a new event to confirm the stream advances
-        repo.push(make_deployment_change_event(3));
-        notifier.signal_new_events_available();
-
-        let mut received_ids = Vec::new();
-        for _ in 0..3 {
-            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        async fn next(&mut self) -> Result<Frame, tonic::Status> {
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.frames.next())
                 .await
                 .expect("timeout")
                 .expect("stream ended")
-                .expect("error");
-            received_ids.push(ev.event_id);
+                .map(|response| response.frame.expect("frame"))
         }
 
-        // Should see exactly [1, 2, 3] with no duplicates
-        assert_eq!(received_ids, vec![1, 2, 3]);
-        join_set.abort_all();
+        async fn frames(&mut self, count: usize) -> Vec<String> {
+            let mut frames = Vec::new();
+            for _ in 0..count {
+                frames.push(describe(self.next().await.unwrap()));
+            }
+            frames
+        }
+
+        async fn nothing(&mut self) {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), self.frames.next())
+                    .await
+                    .is_err()
+            );
+        }
     }
 
-    #[test]
-    async fn test_subscribe_handles_lag_recovery() {
-        use tokio_stream::StreamExt;
-
-        let repo = Arc::new(MockRegistryChangeRepo::new());
-        // Pre-populate historical events; live-only subscriptions should not replay these.
-        for i in 1..=5 {
-            repo.push(make_deployment_change_event(i));
+    fn describe(frame: Frame) -> String {
+        match frame {
+            Frame::Event(event) => match event.payload {
+                Some(Payload::AccountChanged(_)) => format!("account {}", event.event_id),
+                _ => format!("event {}", event.event_id),
+            },
+            Frame::Heartbeat(heartbeat) => format!(
+                "heartbeat {} fence {}",
+                heartbeat.committed_event_id, heartbeat.pending_fence_event_id
+            ),
+            Frame::LeaseGranted(granted) => format!(
+                "grant {} through {} for {:?}",
+                granted.renewal_id,
+                granted.through_event_id,
+                std::time::Duration::try_from(granted.ttl.unwrap()).unwrap()
+            ),
+            Frame::ReloadRequired(reload) => format!("reload {}", reload.committed_event_id),
         }
-
-        // Capacity 2 — will lag when we burst
-        let notifier = SqliteRegistryChangeNotifier::new(2, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, None);
-
-        // Give the spawned task time to start listening
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        // Add live events after subscription and burst signals to overflow capacity.
-        for i in 6..=10 {
-            repo.push(make_deployment_change_event(i));
-            notifier.signal_new_events_available();
-        }
-
-        // The stream should eventually deliver all live events via lag-recovery replay.
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..5 {
-            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-                .await
-                .expect("timeout")
-                .expect("stream ended")
-                .expect("error");
-            seen.insert(ev.event_id);
-        }
-
-        for i in 6..=10u64 {
-            assert!(seen.contains(&i), "missing event_id {i}");
-        }
-        join_set.abort_all();
-    }
-
-    #[test]
-    async fn test_subscribe_cursor_expired() {
-        use tokio_stream::StreamExt;
-
-        let repo = Arc::new(MockRegistryChangeRepo::new());
-        // No events in the repo (simulating retention cleanup wiped them),
-        // but latest_event_id is 100 (events existed and were cleaned up).
-        repo.set_latest_event_id_override(ChangeEventId(100));
-
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        // Subscribe with cursor 5 — events 6..100 were purged
-        let mut stream = subscribe_registry_invalidations(repo, &notifier, Some(5));
-
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("timeout")
-            .expect("stream ended")
-            .expect("error");
-        assert!(
-            matches!(ev.payload, Some(Payload::CursorExpired(_))),
-            "expected CursorExpired payload, got {:?}",
-            ev.payload
-        );
-        assert_eq!(ev.event_id, 100);
-        join_set.abort_all();
     }
 
     fn make_account_changed_event(id: i64) -> RegistryChangeEvent {
@@ -1161,111 +1421,236 @@ mod tests {
         }
     }
 
-    async fn next_event_ids(
-        stream: &mut tokio_stream::wrappers::ReceiverStream<
-            Result<RegistryInvalidationEvent, tonic::Status>,
-        >,
-        count: usize,
-    ) -> Vec<u64> {
-        use tokio_stream::StreamExt;
-        let mut ids = Vec::new();
-        for _ in 0..count {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-                .await
-                .expect("timeout")
-                .expect("stream ended")
-                .expect("error");
-            assert!(
-                !matches!(event.payload, Some(Payload::CursorExpired(_))),
-                "unexpected CursorExpired at {}",
-                event.event_id
-            );
-            ids.push(event.event_id);
-        }
-        ids
-    }
-
-    async fn assert_no_more_events(
-        stream: &mut tokio_stream::wrappers::ReceiverStream<
-            Result<RegistryInvalidationEvent, tonic::Status>,
-        >,
-    ) {
-        use tokio_stream::StreamExt;
-        let next = tokio::time::timeout(std::time::Duration::from_millis(150), stream.next()).await;
-        assert!(next.is_err(), "unexpected event: {next:?}");
-    }
-
     #[test]
-    async fn test_subscribe_replay_skips_account_changed_without_cursor_expiry() {
+    async fn serve_replays_every_event_after_the_cursor_including_account_changes() {
         let repo = Arc::new(MockRegistryChangeRepo::new());
         repo.push(make_deployment_change_event(1));
         repo.push(make_account_changed_event(2));
-        repo.push(make_account_changed_event(3));
-        repo.push(make_deployment_change_event(4));
-        repo.push(make_account_changed_event(5));
+        repo.push(make_deployment_change_event(3));
+        *repo.pending_fence.lock().unwrap() = ChangeEventId(2);
 
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, Some(1));
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(1));
 
-        assert_eq!(next_event_ids(&mut stream, 1).await, vec![4]);
-        assert_no_more_events(&mut stream).await;
-
-        // The cursor moved past the trailing AccountChanged event: the next live event
-        // follows directly, without replaying 4 again and without a cursor expiry.
-        repo.push(make_deployment_change_event(6));
-        notifier.signal_new_events_available();
-        assert_eq!(next_event_ids(&mut stream, 1).await, vec![6]);
-        join_set.abort_all();
+        assert_eq!(
+            server.frames(3).await,
+            vec!["account 2", "event 3", "heartbeat 3 fence 2"]
+        );
     }
 
     #[test]
-    async fn test_subscribe_live_skips_account_changed() {
+    async fn serve_without_a_cursor_requires_a_reload() {
         let repo = Arc::new(MockRegistryChangeRepo::new());
-        let notifier = SqliteRegistryChangeNotifier::new(16, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, None);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        repo.push(make_account_changed_event(1));
+        repo.push(make_deployment_change_event(1));
         repo.push(make_deployment_change_event(2));
-        repo.push(make_account_changed_event(3));
-        notifier.signal_new_events_available();
-        assert_eq!(next_event_ids(&mut stream, 1).await, vec![2]);
-        assert_no_more_events(&mut stream).await;
 
-        repo.push(make_deployment_change_event(4));
-        notifier.signal_new_events_available();
-        assert_eq!(next_event_ids(&mut stream, 1).await, vec![4]);
-        join_set.abort_all();
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, None);
+
+        assert_eq!(
+            server.frames(2).await,
+            vec!["reload 2", "heartbeat 2 fence 0"]
+        );
+        server.nothing().await;
     }
 
     #[test]
-    async fn test_subscribe_lag_recovery_skips_account_changed() {
+    async fn serve_requires_a_reload_for_a_cursor_beyond_the_journal() {
         let repo = Arc::new(MockRegistryChangeRepo::new());
-        let notifier = SqliteRegistryChangeNotifier::new(2, repo.clone());
-        let mut join_set = tokio::task::JoinSet::new();
-        notifier.start_background_tasks(&mut join_set);
-        let mut stream = subscribe_registry_invalidations(repo.clone(), &notifier, None);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        repo.push(make_deployment_change_event(1));
+        repo.push(make_deployment_change_event(2));
+        let mut server = Server::start(repo.clone(), SLOW_HEARTBEAT, Some(5));
 
-        // One burst of mixed events overflows the capacity-2 channel.
-        for i in 1..=8 {
-            if i % 2 == 0 {
-                repo.push(make_account_changed_event(i));
-            } else {
-                repo.push(make_deployment_change_event(i));
-            }
+        assert_eq!(
+            server.frames(2).await,
+            vec!["reload 2", "heartbeat 2 fence 0"]
+        );
+        server.renew(1, 2);
+        assert_eq!(server.frames(1).await, vec!["grant 1 through 2 for 5s"]);
+
+        repo.push(make_deployment_change_event(3));
+        server.live.send(make_deployment_change_event(3)).unwrap();
+        assert_eq!(server.frames(1).await, vec!["event 3"]);
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_when_retention_removed_every_event() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        repo.set_latest_event_id_override(ChangeEventId(100));
+        *repo.pending_fence.lock().unwrap() = ChangeEventId(90);
+
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(5));
+
+        assert_eq!(
+            server.frames(2).await,
+            vec!["reload 100", "heartbeat 100 fence 90"]
+        );
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_for_an_interior_gap() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        repo.push(make_deployment_change_event(1));
+        repo.push(make_deployment_change_event(2));
+        repo.push(make_deployment_change_event(4));
+
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(1));
+
+        assert_eq!(
+            server.frames(2).await,
+            vec!["reload 4", "heartbeat 4 fence 0"]
+        );
+    }
+
+    #[test]
+    async fn registry_lease_server_rechecks_committed_head() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        repo.push(make_deployment_change_event(1));
+        let mut server = Server::start(repo.clone(), SLOW_HEARTBEAT, Some(1));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 1 fence 0"]);
+
+        repo.push(make_account_changed_event(2));
+        *repo.pending_fence.lock().unwrap() = ChangeEventId(2);
+        server.renew(7, 1);
+
+        assert_eq!(
+            server.frames(2).await,
+            vec!["account 2", "heartbeat 2 fence 2"]
+        );
+        server.renew(8, 2);
+        assert_eq!(server.frames(1).await, vec!["grant 8 through 2 for 5s"]);
+    }
+
+    #[test]
+    async fn registry_lease_server_reconciles_without_notification() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        repo.push(make_deployment_change_event(1));
+        let mut server = Server::start(repo.clone(), std::time::Duration::from_millis(50), Some(1));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 1 fence 0"]);
+
+        repo.push(make_account_changed_event(2));
+        *repo.pending_fence.lock().unwrap() = ChangeEventId(2);
+
+        assert_eq!(
+            server.frames(2).await,
+            vec!["account 2", "heartbeat 2 fence 2"]
+        );
+    }
+
+    #[test]
+    async fn serve_forwards_each_live_event_once_in_order() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        for id in 1..=41 {
+            repo.push(make_deployment_change_event(id));
         }
-        notifier.signal_new_events_available();
+        let mut server = Server::start(repo.clone(), SLOW_HEARTBEAT, Some(41));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 41 fence 0"]);
 
-        let mut ids = next_event_ids(&mut stream, 4).await;
-        ids.sort_unstable();
-        assert_eq!(ids, vec![1, 3, 5, 7]);
-        assert_no_more_events(&mut stream).await;
-        join_set.abort_all();
+        repo.push(make_deployment_change_event(42));
+        repo.push(make_deployment_change_event(43));
+        for id in [43, 42, 43] {
+            server.live.send(make_deployment_change_event(id)).unwrap();
+        }
+
+        assert_eq!(
+            server.frames(3).await,
+            vec!["event 42", "event 43", "heartbeat 43 fence 0"]
+        );
+        server.nothing().await;
+    }
+
+    #[test]
+    async fn serve_refuses_a_renewal_beyond_the_sent_events() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        repo.push(make_deployment_change_event(1));
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(1));
+        server.frames(1).await;
+
+        server.renew(1, 9);
+
+        assert_eq!(
+            server.next().await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    async fn serve_replays_a_backlog_longer_than_one_page() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        let last = 2 * i64::from(EVENTS_PER_PAGE) + 500;
+        for id in 1..=last {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(0));
+
+        let expected = (1..=last)
+            .map(|id| format!("event {id}"))
+            .chain([format!("heartbeat {last} fence 0")])
+            .collect::<Vec<_>>();
+        assert_eq!(server.frames(expected.len()).await, expected);
+        server.nothing().await;
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_for_a_gap_in_a_later_page() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        let page = i64::from(EVENTS_PER_PAGE);
+        let lost = page + 5;
+        let last = page + 10;
+        for id in (1..=last).filter(|id| *id != lost) {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo, SLOW_HEARTBEAT, Some(0));
+
+        let expected = (1..=page)
+            .map(|id| format!("event {id}"))
+            .chain([
+                format!("reload {last}"),
+                format!("heartbeat {last} fence 0"),
+            ])
+            .collect::<Vec<_>>();
+        assert_eq!(server.frames(expected.len()).await, expected);
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_when_a_renewal_finds_the_journal_moved_back() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        for id in 1..=3 {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo.clone(), SLOW_HEARTBEAT, Some(3));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 3 fence 0"]);
+
+        repo.set_latest_event_id_override(ChangeEventId(1));
+        server.renew(1, 3);
+
+        assert_eq!(server.frames(1).await, vec!["reload 1"]);
+        assert_eq!(
+            server.next().await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_when_a_heartbeat_finds_the_journal_moved_back() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        for id in 1..=3 {
+            repo.push(make_deployment_change_event(id));
+        }
+        let mut server = Server::start(repo.clone(), std::time::Duration::from_millis(50), Some(3));
+        assert_eq!(server.frames(1).await, vec!["heartbeat 3 fence 0"]);
+
+        repo.set_latest_event_id_override(ChangeEventId(1));
+
+        let reload = loop {
+            let frame = describe(server.next().await.unwrap());
+            if frame != "heartbeat 3 fence 0" {
+                break frame;
+            }
+        };
+        assert_eq!(reload, "reload 1");
+        assert_eq!(
+            server.next().await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
     }
 
     #[test]

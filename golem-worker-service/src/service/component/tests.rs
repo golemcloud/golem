@@ -1,9 +1,7 @@
 use super::*;
 use golem_common::model::AgentId;
 use golem_common::model::account::{AccountEmail, AccountId};
-use golem_common::model::agent::{
-    AgentTypeName, RegisteredAgentType, RegistryInvalidationEvent, ResolvedAgentType,
-};
+use golem_common::model::agent::{AgentTypeName, RegisteredAgentType, ResolvedAgentType};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::ComponentName;
@@ -22,7 +20,6 @@ use golem_service_base::model::environment::EnvironmentState;
 use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_service_base::model::{AccountResourceLimits, ResourceLimits};
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Mutex;
 use test_r::test;
 use tokio::sync::Semaphore;
@@ -490,14 +487,9 @@ impl RegistryService for TestRegistry {
     }
     async fn subscribe_registry_invalidations(
         &self,
-        _: Option<u64>,
+        _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
     ) -> Result<
-        Pin<
-            Box<
-                dyn futures::Stream<Item = Result<RegistryInvalidationEvent, RegistryServiceError>>
-                    + Send,
-            >,
-        >,
+        golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
         RegistryServiceError,
     > {
         unimplemented!()
@@ -506,6 +498,7 @@ impl RegistryService for TestRegistry {
         &self,
         _: &'static str,
         _: Option<CancellationToken>,
+        _freshness: std::sync::Arc<golem_service_base::model::registry_lease::RegistryFreshness>,
         _: Arc<dyn RegistryInvalidationHandler>,
     ) {
         unimplemented!()

@@ -16,10 +16,6 @@ use super::builtin_tools_and_generated_clients::NativePrimaryDisposalGate;
 use super::standalone_fixture::BaselineOwnerComponentService;
 use super::support::{ToolCallerFixture, native_streaming_definition};
 use super::*;
-use golem_api_grpc::proto::golem::registry::v1::{
-    CursorExpiredEvent, RegistryInvalidationEvent as ProtoRegistryInvalidationEvent,
-    registry_invalidation_event,
-};
 use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
 use golem_common::model::component::AgentTypeInitialPermissions;
 use golem_common::model::durable_stream::StreamConsumerObservation;
@@ -592,7 +588,7 @@ async fn standalone_imported_mcp_reconstruction(
         assert!(mixed.iter().any(|card| card.card_id() == issued.card_id));
 
         // Revoke through an independent client so the owner's live cache stays populated.
-        // Only the production cursor-expiry handler flushes that cache and queues revocations.
+        // Only the production reload handler flushes that cache and queues revocations.
         let revoker = TestExecutorOverrides::default().with_registry(&registry);
         let revoker = revoker.create_card_service.as_ref().unwrap()();
         assert!(matches!(
@@ -617,14 +613,9 @@ async fn standalone_imported_mcp_reconstruction(
             },
         )
         .await?;
-        let checks_before_expiry = registry.check_requests().len();
-        registry.emit_invalidation(ProtoRegistryInvalidationEvent {
-            event_id: 1,
-            payload: Some(registry_invalidation_event::Payload::CursorExpired(
-                CursorExpiredEvent {},
-            )),
-        })?;
-        let refreshed = within(SETTLE_TIMEOUT, "cursor-expiry authority recovery", async {
+        let checks_before_reload = registry.check_requests().len();
+        registry.require_reload()?;
+        let refreshed = within(SETTLE_TIMEOUT, "reload authority recovery", async {
             loop {
                 let wallet = active.primary().get_wallet_cards().await?;
                 if wallet == intrinsic
@@ -644,7 +635,7 @@ async fn standalone_imported_mcp_reconstruction(
         );
         let checks = registry.check_requests();
         assert!(
-            checks[checks_before_expiry..]
+            checks[checks_before_reload..]
                 .iter()
                 .any(|ids| ids.contains(&issued.card_id))
         );

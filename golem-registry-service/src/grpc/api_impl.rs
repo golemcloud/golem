@@ -67,17 +67,16 @@ use golem_api_grpc::proto::golem::registry::v1::{
     GetResourceDefinitionByNameSuccessResponse, GetResourceLimitsRequest,
     GetResourceLimitsResponse, GetResourceLimitsSuccessResponse,
     GetToolDeploymentStateAtRevisionRequest, GetToolDeploymentStateRequest,
-    GetToolDeploymentStateResponse, GetToolDeploymentStateSuccessResponse,
-    RegistryInvalidationEvent, RegistryServiceError, ResolveAgentTypeByNamesRequest,
+    GetToolDeploymentStateResponse, GetToolDeploymentStateSuccessResponse, RegistryServiceError,
+    RegistrySubscriptionRequest, RegistrySubscriptionResponse, ResolveAgentTypeByNamesRequest,
     ResolveAgentTypeByNamesResponse, ResolveAgentTypeByNamesSuccessResponse,
     ResolveComponentRequest, ResolveComponentResponse, ResolveComponentSuccessResponse,
     ResolveTypeIdRequest, ResolveTypeIdResponse, ResolveTypeIdSuccessResponse, ResolvedTypeId,
     RevokeCardRequest, RevokeCardResponse, RevokeCardSuccessResponse, RuntimeCardData,
-    SubscribeRegistryInvalidationsRequest, UpdateWorkerConnectionLimitRequest,
-    UpdateWorkerConnectionLimitResponse, authenticate_token_response,
-    authorize_environment_response, batch_get_cards_response, batch_get_existing_cards_response,
-    batch_update_resource_usage_response, create_runtime_card_response,
-    download_component_response, get_active_mcp_for_domain_response,
+    UpdateWorkerConnectionLimitRequest, UpdateWorkerConnectionLimitResponse,
+    authenticate_token_response, authorize_environment_response, batch_get_cards_response,
+    batch_get_existing_cards_response, batch_update_resource_usage_response,
+    create_runtime_card_response, download_component_response, get_active_mcp_for_domain_response,
     get_active_routes_for_domain_response, get_agent_secret_revision_response,
     get_agent_type_response, get_all_agent_types_response,
     get_all_deployed_component_revisions_response, get_component_metadata_response,
@@ -152,6 +151,7 @@ pub struct RegistryServiceGrpcApi {
     environment_state_service: Arc<EnvironmentStateService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     registry_change_repo: Arc<dyn RegistryChangeRepo>,
+    registry_change_lease: crate::config::RegistryLeaseConfig,
     resource_definition_service: Arc<ResourceDefinitionService>,
     mcp_oauth_service: Arc<McpOAuthService>,
     mcp_import_resolver: Arc<McpImportResolver>,
@@ -173,6 +173,7 @@ impl RegistryServiceGrpcApi {
         environment_state_service: Arc<EnvironmentStateService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         registry_change_repo: Arc<dyn RegistryChangeRepo>,
+        registry_change_lease: crate::config::RegistryLeaseConfig,
         resource_definition_service: Arc<ResourceDefinitionService>,
         mcp_oauth_service: Arc<McpOAuthService>,
         mcp_import_resolver: Arc<McpImportResolver>,
@@ -192,6 +193,7 @@ impl RegistryServiceGrpcApi {
             environment_state_service,
             registry_change_notifier,
             registry_change_repo,
+            registry_change_lease,
             resource_definition_service,
             mcp_oauth_service,
             mcp_import_resolver,
@@ -2144,19 +2146,18 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
     }
 
     type SubscribeRegistryInvalidationsStream = std::pin::Pin<
-        Box<dyn futures::Stream<Item = Result<RegistryInvalidationEvent, tonic::Status>> + Send>,
+        Box<dyn futures::Stream<Item = Result<RegistrySubscriptionResponse, tonic::Status>> + Send>,
     >;
 
     async fn subscribe_registry_invalidations(
         &self,
-        request: Request<SubscribeRegistryInvalidationsRequest>,
+        request: Request<tonic::Streaming<RegistrySubscriptionRequest>>,
     ) -> Result<Response<Self::SubscribeRegistryInvalidationsStream>, Status> {
-        let last_seen = request.into_inner().last_seen_event_id;
-
-        let stream = crate::services::registry_change_notifier::subscribe_registry_invalidations(
+        let stream = crate::services::registry_change_notifier::serve_registry_subscription(
             self.registry_change_repo.clone(),
             self.registry_change_notifier.as_ref(),
-            last_seen,
+            &self.registry_change_lease,
+            request.into_inner(),
         );
 
         Ok(Response::new(Box::pin(stream)))

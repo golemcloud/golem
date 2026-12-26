@@ -92,7 +92,8 @@ use crate::services::permission_share::PermissionShareService;
 use crate::services::plan::PlanService;
 use crate::services::plugin_registration::PluginRegistrationService;
 use crate::services::registry_change_notifier::{
-    PostgresRegistryChangeNotifier, RegistryChangeNotifier, SqliteRegistryChangeNotifier,
+    PostgresRegistryChangeNotifier, RegistryChangeFence, RegistryChangeNotifier,
+    SqliteRegistryChangeNotifier,
 };
 use crate::services::reports::ReportsService;
 use crate::services::resource_definition::ResourceDefinitionService;
@@ -145,6 +146,7 @@ pub struct Services {
     pub deployed_mcp_service: Arc<DeployedMcpService>,
     pub registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     pub registry_change_repo: Arc<dyn RegistryChangeRepo>,
+    pub registry_change_lease: crate::config::RegistryLeaseConfig,
     pub deployment_service: Arc<DeploymentService>,
     pub deployment_write_service: Arc<DeploymentWriteService>,
     pub domain_registration_service: Arc<DomainRegistrationService>,
@@ -258,6 +260,11 @@ impl Services {
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let repos = make_repos(&config.db, join_set).await?;
+        crate::services::registry_change_notifier::claim_lease_policy(
+            repos.registry_change_repo.as_ref(),
+            &config.registry_change_lease,
+        )
+        .await?;
         let golem_issuer = crate::services::installation::resolve_golem_issuer(
             repos.installation_repo.as_ref(),
             config.golem_issuer.clone(),
@@ -423,6 +430,10 @@ impl Services {
         let card_store_service = Arc::new(CardStoreService::new(
             repos.card_store_repo.clone(),
             golem_issuer.clone(),
+            RegistryChangeFence::new(
+                registry_change_notifier.clone(),
+                &config.registry_change_lease,
+            ),
         ));
         let limit_service = Arc::new(LimitService::new(
             repos.limit_repo.clone(),
@@ -723,6 +734,7 @@ impl Services {
             deployed_mcp_service,
             registry_change_notifier,
             registry_change_repo: repos.registry_change_repo,
+            registry_change_lease: config.registry_change_lease.clone(),
             resource_definition_service,
             retry_policy_service,
             volume_service,

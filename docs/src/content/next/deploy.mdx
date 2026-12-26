@@ -66,6 +66,12 @@ See also: [docker image](https://hub.docker.com/r/golemservices/golem)
 
 See also: [configuration](https://github.com/golemcloud/golem/blob/main/golem-registry-service/config/registry-service.toml), [environment variables](https://github.com/golemcloud/golem/blob/main/golem-registry-service/config/registry-service.sample.env), [docker image](https://hub.docker.com/r/golemservices/registry-service)
 
+#### Restore the registry database
+
+The registry service numbers every change that it commits to its database. The worker services, the worker executors, the shard managers and the registry service itself cache registry data and follow these numbers. When the database moves back, for example after a restore from a backup, a service detects it only while the numbers stay below the last change that the service received. The service then clears its caches. After new writes pass that number, the numbers look like normal progress, and a service can keep cached data that the restored database no longer holds, such as a token that the restore removed.
+
+After a restore of the registry database, restart every Golem service, or the `golem server` process in the single node and managed Postgres modes.
+
 ### Worker Service
 
 [golem-worker-service](https://github.com/golemcloud/golem/tree/main/golem-worker-service) provides APIs and [HTTP gateway](/next/operate/architecture#the-gateway) functionality for actors and acts as a routing service for worker executors. It retrieves gateway definitions from the registry service, uses blob storage for initial actor files, and stores gateway sessions in Redis, SQLite, or PostgreSQL.

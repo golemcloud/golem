@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::repo::card_store::{CardStoreRepo, CardStoreRepoError, StoredCardRecord};
+use crate::services::registry_change_notifier::RegistryChangeFence;
 use golem_common::base_model::caller::{GolemSubject, Pair};
 use golem_common::base_model::card::v2::{Card, CardId};
 use golem_common::model::golem_issuer::GolemIssuer;
@@ -56,11 +57,20 @@ error_forwarding!(CardStoreError, RepoError);
 pub struct CardStoreService {
     repo: Arc<dyn CardStoreRepo>,
     golem_issuer: GolemIssuer,
+    fence: RegistryChangeFence,
 }
 
 impl CardStoreService {
-    pub fn new(repo: Arc<dyn CardStoreRepo>, golem_issuer: GolemIssuer) -> Self {
-        Self { repo, golem_issuer }
+    pub fn new(
+        repo: Arc<dyn CardStoreRepo>,
+        golem_issuer: GolemIssuer,
+        fence: RegistryChangeFence,
+    ) -> Self {
+        Self {
+            repo,
+            golem_issuer,
+            fence,
+        }
     }
 
     /// Writes the record of a derived stored card, with its full ancestor list.
@@ -79,13 +89,17 @@ impl CardStoreService {
 
     pub async fn install(&self, holder: &Pair, card_id: &CardId) -> Result<(), CardStoreError> {
         self.refuse_agent(holder)?;
-        Ok(self.repo.install(holder, card_id).await?)
+        let installed = self.repo.install(holder, card_id).await?;
+        self.fence.complete_addition(installed);
+        Ok(())
     }
 
     /// Ends only this holder's installation of the card. Returns whether the wallet held it.
+    /// Returns after the removal fence, also when the wallet did not hold the card.
     pub async fn uninstall(&self, holder: &Pair, card_id: &CardId) -> Result<bool, CardStoreError> {
         self.refuse_agent(holder)?;
-        Ok(self.repo.uninstall(holder, card_id).await?)
+        let removed = self.repo.uninstall(holder, card_id).await?;
+        Ok(self.fence.complete_removal(removed).await)
     }
 
     pub async fn wallet(&self, holder: &Pair) -> Result<Vec<Card>, CardStoreError> {
@@ -100,9 +114,11 @@ impl CardStoreService {
     }
 
     /// Writes the card's tombstone and returns whether the card was live before. Descendants end
-    /// through their own ancestor lists, so nothing else changes.
+    /// through their own ancestor lists, so nothing else changes. Returns after the removal
+    /// fence, also when the card already had a tombstone.
     pub async fn revoke(&self, card_id: &CardId) -> Result<bool, CardStoreError> {
-        Ok(self.repo.revoke(card_id, &SqlDateTime::now()).await?)
+        let tombstoned = self.repo.revoke(card_id, &SqlDateTime::now()).await?;
+        Ok(self.fence.complete_removal(tombstoned).await)
     }
 
     /// Whether the card or any card of its ancestor list has a tombstone in this store, read by

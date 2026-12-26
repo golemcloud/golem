@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    future::Future,
     io::{Error as IoError, Result as IoResult},
     time::Duration,
 };
@@ -23,12 +24,14 @@ use golem_common::model::{AgentEvent, AgentId};
 use golem_service_support::related_span;
 use golem_service_support::tracing::TraceOrigin;
 use poem::web::websocket::{CloseCode, Message};
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tracing::{Instrument, Level, error, info};
 
 /// Proxies a worker connection, listening for either connection to close. Websocket sink will be closed at the end.
 ///
 /// origin: the request that opened this connection, to link the proxy's span back to
+/// cancel: stops the proxy, also while a read, a write or the close waits on the peer
 /// keep_alive_interval: Interval at which Ping messages are sent
 /// max_pong_timeout: Maximum time to wait for a Pong message before considering the connection dead;
 /// zero keeps Pings enabled without requiring Pongs within a deadline
@@ -40,6 +43,7 @@ use tracing::{Instrument, Level, error, info};
 pub async fn proxy_worker_connection(
     agent_id: AgentId,
     origin: TraceOrigin,
+    cancel: CancellationToken,
     mut worker_stream: impl Stream<Item = Result<LogEvent, Status>> + Unpin,
     websocket_sender: impl Sink<Message, Error = IoError> + Unpin,
     websocket_receiver: impl Stream<Item = IoResult<Message>> + Unpin,
@@ -81,12 +85,14 @@ pub async fn proxy_worker_connection(
                             if is_websocket_capacity_error(&error) =>
                         {
                             info!(error=error.to_string(), "Received WebSocket message above the size limit");
-                            let _ = websocket
-                                .send(Message::close_with(
+                            let _ = unless_cancelled(
+                                &cancel,
+                                websocket.send(Message::close_with(
                                     CloseCode::Size,
                                     "message exceeds the size limit",
-                                ))
-                                .await;
+                                )),
+                            )
+                            .await;
                             break Err(error.into());
                         }
                         Some(Err(error)) => {
@@ -105,21 +111,41 @@ pub async fn proxy_worker_connection(
 
                 worker_message = worker_stream.next() => {
                     if let Some(message) = worker_message {
-                        if let Err(error) = forward_worker_message(message, &mut websocket).await {
-                            info!(error=error.to_string(), "Error forwarding message to WebSocket client");
-                            break Err(error)
-
+                        match unless_cancelled(&cancel, forward_worker_message(message, &mut websocket)).await {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                info!(error=error.to_string(), "Error forwarding message to WebSocket client");
+                                break Err(error)
+                            }
+                            None => {
+                                info!("Connection authority was removed while a message waited on the client");
+                                break Ok(());
+                            }
                         }
                     } else {
                         info!("Worker stream ended");
                         break Ok(());
                     }
                 },
+
+                _ = cancel.cancelled() => {
+                    info!("Connection authority was removed");
+                    let _ = unless_cancelled(
+                        &cancel,
+                        websocket.send(Message::close_with(CloseCode::Policy, "access was revoked")),
+                    )
+                    .await;
+                    break Ok(());
+                },
             }
         };
 
         info!("Closing websocket connection");
-        if let Err(error) = websocket.close().await {
+        let Some(closed) = unless_cancelled(&cancel, websocket.close()).await else {
+            info!("Connection authority was removed before the close completed");
+            return result;
+        };
+        if let Err(error) = closed {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::ConnectionReset
@@ -139,6 +165,20 @@ pub async fn proxy_worker_connection(
     }
     .instrument(span)
     .await
+}
+
+/// Runs `operation` until it completes or `cancel` fires. Polls `operation` first, so after the
+/// cancellation a frame that the sink takes at once still goes out, and a peer that does not read
+/// cannot hold the connection open.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        result = operation => Some(result),
+        _ = cancel.cancelled() => None,
+    }
 }
 
 /// Whether `error` is the error that poem gives for an inbound WebSocket message or frame above
@@ -196,6 +236,8 @@ where
     }
 }
 
+#[cfg(test)]
+mod cancellation_tests;
 #[cfg(test)]
 mod size_limit_tests;
 

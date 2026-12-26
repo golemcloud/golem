@@ -173,7 +173,8 @@ use golem_registry_service::repo::permission_share::DbPermissionShareRepo;
 use golem_registry_service::repo::plan::{DbPlanRepo, PlanRepo};
 use golem_registry_service::repo::plugin::DbPluginRepo;
 use golem_registry_service::repo::registry_change::{
-    ChangeEventId, NewRegistryChangeEvent, RegistryChangeEvent, RequiresNotificationSignal,
+    ChangeEventId, DbRegistryChangeRepo, NewRegistryChangeEvent, RegistryChangeEvent,
+    RequiresNotificationSignal,
 };
 use golem_registry_service::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepoError,
@@ -189,7 +190,7 @@ use golem_registry_service::services::component_object_store::ComponentObjectSto
 use golem_registry_service::services::limit::{LimitService, LimitServiceError};
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
-    RegistryChangeNotifier, SqliteRegistryChangeNotifier,
+    RegistryChangeFence, RegistryChangeNotifier, SqliteRegistryChangeNotifier,
 };
 use golem_registry_service::services::{
     account::AccountService,
@@ -1715,7 +1716,7 @@ pub async fn test_card_dag_revoke_transaction_rolls_back_atomically(deps: &Deps)
     );
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     assert!(events.iter().all(|event| {
@@ -1739,13 +1740,29 @@ pub async fn test_card_dag_revoke_transaction_rolls_back_atomically(deps: &Deps)
     }
 }
 
+/// A card store whose removals return without a fence wait.
 fn card_store_v2(deps: &Deps) -> (CardStoreService, GolemIssuer) {
+    card_store_v2_with_lease(
+        deps,
+        &golem_registry_service::config::RegistryLeaseConfig {
+            lease_duration: std::time::Duration::ZERO,
+            clock_rate_margin: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+    )
+}
+
+fn card_store_v2_with_lease(
+    deps: &Deps,
+    lease: &golem_registry_service::config::RegistryLeaseConfig,
+) -> (CardStoreService, GolemIssuer) {
     let issuer = GolemIssuer::generate();
     let repo: Arc<dyn CardStoreRepo> = match &deps.test_db {
         TestDb::Postgres(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
         TestDb::Sqlite(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
     };
-    (CardStoreService::new(repo, issuer.clone()), issuer)
+    let fence = RegistryChangeFence::new(deps.test_registry_change_notifier(), lease);
+    (CardStoreService::new(repo, issuer.clone(), fence), issuer)
 }
 
 struct LimitFacts {
@@ -18513,7 +18530,7 @@ pub async fn test_registry_change_record_and_query(deps: &Deps) {
     // get_events_since with baseline cursor returns our 3 events
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     assert!(events.len() >= 3);
@@ -18534,10 +18551,19 @@ pub async fn test_registry_change_record_and_query(deps: &Deps) {
     ));
     assert!(our_events[2].event_id() == id3);
 
+    // get_events_since returns at most the limit, oldest first
+    let events = deps
+        .registry_change_repo
+        .get_events_since(id1, 1)
+        .await
+        .unwrap();
+    assert!(events.len() == 1);
+    assert!(events[0].event_id() == id2);
+
     // get_events_since with cursor at id2 returns only id3
     let events = deps
         .registry_change_repo
-        .get_events_since(id2)
+        .get_events_since(id2, u32::MAX)
         .await
         .unwrap();
     assert!(events.len() == 1);
@@ -18546,7 +18572,7 @@ pub async fn test_registry_change_record_and_query(deps: &Deps) {
     // get_events_since with cursor at latest returns empty
     let events = deps
         .registry_change_repo
-        .get_events_since(id3)
+        .get_events_since(id3, u32::MAX)
         .await
         .unwrap();
     assert!(events.is_empty());
@@ -18566,10 +18592,10 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
         .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(env_id, 20, 20))
         .await;
 
-    // Simulate replay from cursor: get_events_since(id1 - 1) should include id1 and id2
+    // Simulate replay from cursor: get_events_since(id1 - 1, u32::MAX) should include id1 and id2
     let replayed = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(id1.0 - 1))
+        .get_events_since(ChangeEventId(id1.0 - 1), u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = replayed
@@ -18630,7 +18656,7 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     // Verify cursor-based replay from id2 only returns id3
     let replayed_from_id2 = deps
         .registry_change_repo
-        .get_events_since(id2)
+        .get_events_since(id2, u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = replayed_from_id2
@@ -18642,7 +18668,7 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     join_set.abort_all();
 }
 
-pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
+pub async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
     let env_id = new_repo_uuid();
 
     // Insert events
@@ -18653,10 +18679,10 @@ pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
         .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(env_id, 20, 20))
         .await;
 
-    // Normal case: events exist after cursor, so no cursor_expired
+    // A cursor before the events returns them
     let events = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(id1.0 - 1))
+        .get_events_since(ChangeEventId(id1.0 - 1), u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = events
@@ -18665,10 +18691,10 @@ pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
         .collect();
     assert!(!our_events.is_empty());
 
-    // After latest cursor: get_events_since(id2) returns empty for our env
+    // After latest cursor: get_events_since(id2, u32::MAX) returns empty for our env
     let events_after_latest = deps
         .registry_change_repo
-        .get_events_since(id2)
+        .get_events_since(id2, u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = events_after_latest
@@ -18684,19 +18710,15 @@ pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
         .unwrap();
     assert!(latest.is_some());
     let latest_id = latest.unwrap();
-    // The cursor_expired check in gRPC handler is: latest_id > last_seen_i64 + 1
-    // With last_seen = id2 and latest >= id2, client is up to date -> not expired
+    // Other tests can insert later events, so the latest number is at least id2
     assert!(latest_id >= id2);
-    // latest_id should NOT be > id2 + 1 unless other tests inserted events,
-    // but the key invariant is: when events exist for replay, cursor is NOT expired.
 
-    // Verify the cursor_expired detection logic with a hypothetical old cursor:
-    // If events exist between old_cursor and latest, replay works -> not expired
+    // An older cursor still returns the events after it
     if id1.0 > 2 {
         let old_cursor = ChangeEventId(id1.0 - 2);
         let events = deps
             .registry_change_repo
-            .get_events_since(old_cursor)
+            .get_events_since(old_cursor, u32::MAX)
             .await
             .unwrap();
         assert!(!events.is_empty());
@@ -18722,12 +18744,478 @@ pub async fn test_registry_change_cleanup(deps: &Deps) {
     // Verify our specific event still exists by querying events since id-1
     let events = deps
         .registry_change_repo
-        .get_events_since(ChangeEventId(id.0 - 1))
+        .get_events_since(ChangeEventId(id.0 - 1), u32::MAX)
         .await
         .unwrap();
     assert!(
         events.iter().any(|e| e.event_id() == id),
         "our event should still exist after cleanup with large retention"
+    );
+}
+
+pub async fn test_registry_change_rollback_leaves_no_gap(deps: &Deps) {
+    let first = deps
+        .record_registry_change_event(NewRegistryChangeEvent::account_changed(new_repo_uuid()))
+        .await;
+
+    let event = NewRegistryChangeEvent::account_changed(new_repo_uuid());
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let mut tx = pool
+                .with_rw("test", "registry_change_rollback")
+                .begin()
+                .await
+                .unwrap();
+            DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(&mut tx, &event)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            let mut tx = pool
+                .with_rw("test", "registry_change_rollback")
+                .begin()
+                .await
+                .unwrap();
+            DbRegistryChangeRepo::<SqlitePool>::create_change_event_in_tx(&mut tx, &event)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+        }
+    }
+
+    let next = deps
+        .record_registry_change_event(NewRegistryChangeEvent::account_changed(new_repo_uuid()))
+        .await;
+
+    assert_eq!(next, ChangeEventId(first.0 + 1));
+    assert_eq!(
+        deps.registry_change_repo
+            .get_watermark()
+            .await
+            .unwrap()
+            .committed,
+        next
+    );
+}
+
+pub async fn test_registry_change_concurrent_writers_take_consecutive_numbers(deps: &Deps) {
+    let baseline = deps
+        .registry_change_repo
+        .get_watermark()
+        .await
+        .unwrap()
+        .committed;
+
+    let mut ids = join_all((0..16).map(|_| {
+        deps.record_registry_change_event(NewRegistryChangeEvent::account_changed(new_repo_uuid()))
+    }))
+    .await;
+    ids.sort();
+
+    let expected: Vec<_> = (1..=16).map(|n| ChangeEventId(baseline.0 + n)).collect();
+    assert_eq!(ids, expected);
+    let stored: Vec<_> = deps
+        .registry_change_repo
+        .get_events_since(baseline, u32::MAX)
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| event.event_id())
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+pub async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps: &Deps) {
+    let removal = deps
+        .record_registry_change_event(NewRegistryChangeEvent::account_tokens_invalidated(
+            new_repo_uuid(),
+        ))
+        .await;
+    let committed = deps
+        .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(
+            new_repo_uuid(),
+            1,
+            1,
+        ))
+        .await;
+    assert!(committed > removal);
+    let backdate = "UPDATE registry_change_events SET changed_at = '2000-01-01T00:00:00.000Z'";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            pool.with_rw("test", "backdate_registry_changes")
+                .execute(sqlx::query(backdate))
+                .await
+                .unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            pool.with_rw("test", "backdate_registry_changes")
+                .execute(sqlx::query(backdate))
+                .await
+                .unwrap();
+        }
+    }
+
+    assert!(
+        deps.registry_change_repo
+            .cleanup_old_events(3600)
+            .await
+            .unwrap()
+            > 0
+    );
+
+    assert!(
+        deps.registry_change_repo
+            .get_events_since(ChangeEventId(0), u32::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let watermark = deps.registry_change_repo.get_watermark().await.unwrap();
+    assert_eq!(watermark.committed, committed);
+    assert_eq!(watermark.pending_fence, removal);
+
+    let next = deps
+        .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(
+            new_repo_uuid(),
+            2,
+            2,
+        ))
+        .await;
+    assert_eq!(next, ChangeEventId(committed.0 + 1));
+    assert_eq!(
+        deps.registry_change_repo
+            .get_watermark()
+            .await
+            .unwrap()
+            .pending_fence,
+        removal
+    );
+}
+
+/// The first registry stores its lease policy. A registry with another lease or margin fails to
+/// claim it, and the stored policy stays.
+pub async fn test_registry_change_lease_policy_is_stored_once(deps: &Deps) {
+    use golem_registry_service::config::RegistryLeaseConfig;
+    use golem_registry_service::services::registry_change_notifier::claim_lease_policy;
+
+    let repo = deps.registry_change_repo.as_ref();
+    let policy = RegistryLeaseConfig::default();
+    claim_lease_policy(repo, &policy).await.unwrap();
+    claim_lease_policy(repo, &policy).await.unwrap();
+
+    let shorter = RegistryLeaseConfig {
+        lease_duration: std::time::Duration::from_secs(4),
+        ..policy.clone()
+    };
+    let conflict = claim_lease_policy(repo, &shorter).await.unwrap_err();
+    assert!(conflict.to_string().contains("lease_duration 5000 ms"));
+    let wider_margin = RegistryLeaseConfig {
+        clock_rate_margin: std::time::Duration::from_millis(200),
+        ..policy.clone()
+    };
+    assert!(claim_lease_policy(repo, &wider_margin).await.is_err());
+    claim_lease_policy(repo, &policy).await.unwrap();
+}
+
+pub async fn test_registry_change_card_events_round_trip(deps: &Deps) {
+    let holder = Pair::new("https://login.acme.example", "subject \"with\" quotes");
+    let (agent_id, fingerprint) = agent_v2();
+    let stored = v2::CardId::Stored(Uuid::new_v4());
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(7),
+    };
+    let account_id = AccountId(Uuid::new_v4());
+    let token_id = golem_common::model::auth::TokenId(Uuid::new_v4());
+    let card_token_id = golem_common::base_model::authority::CardTokenId(Uuid::new_v4());
+    let limit_target = v2::LimitTarget::Tool {
+        environment_id: EnvironmentId(Uuid::new_v4()),
+        tool_name: ToolName::try_from("search").unwrap(),
+    };
+
+    let events = vec![
+        NewRegistryChangeEvent::wallet_card_installed(holder.clone(), stored.clone()),
+        NewRegistryChangeEvent::wallet_card_uninstalled(holder.clone(), stored.clone()),
+        NewRegistryChangeEvent::card_tombstoned(stored.clone()),
+        NewRegistryChangeEvent::card_tombstoned(initial.clone()),
+        NewRegistryChangeEvent::card_tombstoned(narrowing.clone()),
+        NewRegistryChangeEvent::card_token_revoked(card_token_id),
+        NewRegistryChangeEvent::account_token_revoked(account_id, token_id),
+        NewRegistryChangeEvent::card_limit_changed(limit_target.clone()),
+        NewRegistryChangeEvent::card_declarations_changed(),
+    ];
+    let mut ids = Vec::new();
+    for event in events {
+        ids.push(deps.record_registry_change_event(event).await);
+    }
+
+    let read = deps
+        .registry_change_repo
+        .get_events_since(ChangeEventId(ids[0].0 - 1), u32::MAX)
+        .await
+        .unwrap();
+    let expected = vec![
+        RegistryChangeEvent::WalletCardInstalled {
+            event_id: ids[0],
+            holder: holder.clone(),
+            card_id: stored.clone(),
+        },
+        RegistryChangeEvent::WalletCardUninstalled {
+            event_id: ids[1],
+            holder,
+            card_id: stored.clone(),
+        },
+        RegistryChangeEvent::CardTombstoned {
+            event_id: ids[2],
+            card_id: stored,
+        },
+        RegistryChangeEvent::CardTombstoned {
+            event_id: ids[3],
+            card_id: initial,
+        },
+        RegistryChangeEvent::CardTombstoned {
+            event_id: ids[4],
+            card_id: narrowing,
+        },
+        RegistryChangeEvent::CardTokenRevoked {
+            event_id: ids[5],
+            token_id: card_token_id,
+        },
+        RegistryChangeEvent::AccountTokenRevoked {
+            event_id: ids[6],
+            account_id,
+            token_id,
+        },
+        RegistryChangeEvent::CardLimitChanged {
+            event_id: ids[7],
+            target: limit_target,
+        },
+        RegistryChangeEvent::CardDeclarationsChanged { event_id: ids[8] },
+    ];
+    assert_eq!(read, expected);
+    assert_eq!(
+        deps.registry_change_repo
+            .get_watermark()
+            .await
+            .unwrap()
+            .pending_fence,
+        ids[8]
+    );
+}
+
+async fn execute_test_statement(deps: &Deps, statement: &str) {
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            pool.with_rw("test", "card_store_event_trigger")
+                .execute(sqlx::query(statement))
+                .await
+                .unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            pool.with_rw("test", "card_store_event_trigger")
+                .execute(sqlx::query(statement))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// The card-store events after `since` that name one of `card_ids`, in journal order.
+async fn card_store_events(
+    deps: &Deps,
+    since: ChangeEventId,
+    card_ids: &[&v2::CardId],
+) -> Vec<String> {
+    deps.registry_change_repo
+        .get_events_since(since, u32::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            RegistryChangeEvent::WalletCardInstalled {
+                holder, card_id, ..
+            } if card_ids.contains(&&card_id) => Some(format!("installed {card_id} for {holder}")),
+            RegistryChangeEvent::WalletCardUninstalled {
+                holder, card_id, ..
+            } if card_ids.contains(&&card_id) => {
+                Some(format!("uninstalled {card_id} for {holder}"))
+            }
+            RegistryChangeEvent::CardTombstoned { card_id, .. } if card_ids.contains(&&card_id) => {
+                Some(format!("tombstoned {card_id}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub async fn test_registry_change_lease_card_store_writes_its_events(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let bob = person_pair();
+    let card = stored_card_v2(Vec::new());
+    let (agent_id, fingerprint) = agent_v2();
+    let initial = v2::CardId::Initial {
+        holder: tool_pair(&issuer),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(3),
+    };
+    let start = deps
+        .registry_change_repo
+        .get_watermark()
+        .await
+        .unwrap()
+        .committed;
+
+    store.store(card.clone()).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    assert!(store.uninstall(&bob, &card.id).await.unwrap());
+    assert!(!store.uninstall(&bob, &card.id).await.unwrap());
+    assert!(store.revoke(&card.id).await.unwrap());
+    assert!(!store.revoke(&card.id).await.unwrap());
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.revoke(&narrowing).await.unwrap());
+
+    assert_eq!(
+        card_store_events(deps, start, &[&card.id, &initial, &narrowing]).await,
+        vec![
+            format!("installed {} for {bob}", card.id),
+            format!("uninstalled {} for {bob}", card.id),
+            format!("tombstoned {}", card.id),
+            format!("tombstoned {initial}"),
+            format!("tombstoned {narrowing}"),
+        ]
+    );
+}
+
+pub async fn test_registry_change_lease_card_store_keeps_no_change_without_its_event(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let bob = person_pair();
+    let alice = person_pair();
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    let start = deps
+        .registry_change_repo
+        .get_watermark()
+        .await
+        .unwrap()
+        .committed;
+
+    // A trigger refuses every journal row of this card, so each mutation of it fails at its event.
+    let name = format!("refuse_card_event_{}", Uuid::new_v4().simple());
+    let card_text = card.id.to_string();
+    let (create, remove): (Vec<String>, Vec<String>) = match &deps.test_db {
+        TestDb::Postgres(_) => (
+            vec![
+                format!(
+                    "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.card_id = '{card_text}' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$"
+                ),
+                format!(
+                    "CREATE TRIGGER {name} BEFORE INSERT ON registry_change_events FOR EACH ROW EXECUTE FUNCTION {name}()"
+                ),
+            ],
+            vec![
+                format!("DROP TRIGGER {name} ON registry_change_events"),
+                format!("DROP FUNCTION {name}()"),
+            ],
+        ),
+        TestDb::Sqlite(_) => (
+            vec![format!(
+                "CREATE TRIGGER {name} BEFORE INSERT ON registry_change_events WHEN NEW.card_id = '{card_text}' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            )],
+            vec![format!("DROP TRIGGER {name}")],
+        ),
+    };
+    for statement in &create {
+        execute_test_statement(deps, statement).await;
+    }
+
+    let refused = (
+        store.install(&alice, &card.id).await.is_err(),
+        store.uninstall(&bob, &card.id).await.is_err(),
+        store.revoke(&card.id).await.is_err(),
+    );
+
+    for statement in &remove {
+        execute_test_statement(deps, statement).await;
+    }
+    assert_eq!(refused, (true, true, true));
+    assert_eq!(store.wallet(&alice).await.unwrap(), Vec::new());
+    assert_eq!(store.wallet(&bob).await.unwrap(), vec![card.clone()]);
+    assert!(!store.is_revoked(&card).await.unwrap());
+    assert_eq!(
+        card_store_events(deps, start, &[&card.id]).await,
+        Vec::<String>::new()
+    );
+}
+
+pub async fn test_registry_change_lease_card_store_removals_wait_for_the_fence(deps: &Deps) {
+    let lease = golem_registry_service::config::RegistryLeaseConfig {
+        lease_duration: std::time::Duration::from_millis(1900),
+        clock_rate_margin: std::time::Duration::from_millis(100),
+        ..Default::default()
+    };
+    let wait = lease.removal_wait();
+    let (store, _) = card_store_v2_with_lease(deps, &lease);
+    let store = Arc::new(store);
+    let bob = person_pair();
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+
+    let started = std::time::Instant::now();
+    store.install(&bob, &card.id).await.unwrap();
+    assert!(
+        started.elapsed() < wait,
+        "the installation waited for the fence"
+    );
+
+    let first = tokio::spawn({
+        let store = store.clone();
+        let card_id = card.id.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let live = store.revoke(&card_id).await.unwrap();
+            (live, started.elapsed())
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let retry = store.revoke(&card.id).await.unwrap();
+    let retry_elapsed = started.elapsed();
+    let (first_live, first_elapsed) = first.await.unwrap();
+    assert_eq!((first_live, retry), (true, false));
+    assert!(
+        first_elapsed >= wait,
+        "the revoke returned after {first_elapsed:?}"
+    );
+    assert!(
+        retry_elapsed >= wait,
+        "the retry returned after {retry_elapsed:?}"
+    );
+
+    let other = person_pair();
+    let started = std::time::Instant::now();
+    assert!(!store.uninstall(&other, &card.id).await.unwrap());
+    assert!(
+        started.elapsed() >= wait,
+        "the uninstall of an absent card skipped the fence"
     );
 }
 
@@ -18765,7 +19253,7 @@ pub async fn test_registry_change_mixed_event_types(deps: &Deps) {
     // Fetch all events since baseline
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     let our_events: Vec<_> = events.iter().filter(|e| e.event_id() >= id1).collect();

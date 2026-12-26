@@ -961,18 +961,9 @@ mod tests {
 
         async fn subscribe_registry_invalidations(
             &self,
-            _last_seen_event_id: Option<u64>,
+            _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
         ) -> Result<
-            std::pin::Pin<
-                Box<
-                    dyn futures::Stream<
-                            Item = Result<
-                                golem_common::model::agent::RegistryInvalidationEvent,
-                                RegistryServiceError,
-                            >,
-                        > + Send,
-                >,
-            >,
+            golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
             RegistryServiceError,
         > {
             unimplemented!()
@@ -982,6 +973,9 @@ mod tests {
             &self,
             _service_name: &'static str,
             _shutdown_token: Option<tokio_util::sync::CancellationToken>,
+            _freshness: std::sync::Arc<
+                golem_service_base::model::registry_lease::RegistryFreshness,
+            >,
             _handler: Arc<dyn RegistryInvalidationHandler>,
         ) {
             unimplemented!()
