@@ -201,10 +201,14 @@ impl Oplog for RateLimitedOplog {
         self.inner.task_owner()
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> OplogAddReceipt {
         // Reserve the inner oplog position synchronously, then apply back-pressure only while the
         // returned receipt is awaited. This preserves ordering without bypassing write limiting.
-        let pending = self.inner.enqueue_add(entry);
+        let pending = self.inner.enqueue_add_with_assignment(entry, assigned);
         let resource_entry = self.resource_entry.clone();
         let state = self.state.clone();
         let account_id = self.account_id;
@@ -257,6 +261,10 @@ impl Oplog for RateLimitedOplog {
         self.inner.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.inner.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
@@ -274,32 +282,39 @@ impl Oplog for RateLimitedOplog {
         self.inner.wait_for_replicas(replicas, timeout).await
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
-        self.inner.read(oplog_index).await
+    async fn read(
+        &self,
+        permit: &crate::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
+        self.inner.read(permit, oplog_index).await
     }
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_exact(oplog_index, n).await
+        self.inner.read_exact(permit, oplog_index, n).await
     }
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_source(oplog_index, n).await
+        self.inner.read_source(permit, oplog_index, n).await
     }
 
     async fn try_read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
-        self.inner.try_read_source(oplog_index, n).await
+        self.inner.try_read_source(permit, oplog_index, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
@@ -663,25 +678,27 @@ impl OplogService for RateLimitedOplogService {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
-            .read_exact(owned_agent_id, agent_mode, idx, n)
+            .read_exact(permit, owned_agent_id, agent_mode, idx, n)
             .await
     }
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
-            .read_source(owned_agent_id, agent_mode, idx, n)
+            .read_source(permit, owned_agent_id, agent_mode, idx, n)
             .await
     }
 
@@ -1103,7 +1120,10 @@ mod tests {
 
         // Read back from storage (no in-memory cache) and confirm the large request is external and
         // its deferred blob upload became durable via the commit barrier.
-        let large_entry = oplog.read(large_idx).await.unwrap();
+        let large_entry = oplog
+            .read(crate::services::oplog::TEST_READ, large_idx)
+            .await
+            .unwrap();
         let large_stored = match large_entry {
             OplogEntry::Start {
                 request: Some(payload),

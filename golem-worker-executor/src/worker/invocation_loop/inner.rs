@@ -22,7 +22,7 @@ impl SelectedWork {
                 return Self::Idle(status);
             }
             return match policy.next(&status.pending_invocations, occupancy, now) {
-                Admission::Start(pending) => Self::Durable(pending.clone()),
+                Admission::Start(pending) => Self::Durable(pending.clone(), status),
                 Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
             };
         }
@@ -33,7 +33,7 @@ impl SelectedWork {
             return Self::ApplyPendingUpdate;
         }
         match policy.next(&status.pending_invocations, occupancy, now) {
-            Admission::Start(pending) => Self::Durable(pending.clone()),
+            Admission::Start(pending) => Self::Durable(pending.clone(), status),
             Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
         }
     }
@@ -190,7 +190,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                         // resident request gets the refusal of that commit as its answer.
                         if !matches!(
                             &selected,
-                            Ok(SelectedWork::Durable(pending)) if starts_with_a_committed_start(pending)
+                            Ok(SelectedWork::Durable(pending, _)) if starts_with_a_committed_start(pending)
                         ) && let Err(error) = self.parent.commit_deferred_settlement().await
                         {
                             let error = WorkerExecutorError::from(error);
@@ -203,8 +203,8 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                             Ok(SelectedWork::Resident(message)) => {
                                 self.internal_invocation(message).await
                             }
-                            Ok(SelectedWork::Durable(pending)) => {
-                                self.execute_selected_durable(pending).await
+                            Ok(SelectedWork::Durable(pending, status)) => {
+                                self.execute_selected_durable(pending, status).await
                             }
                             Ok(SelectedWork::ApplyPendingUpdate) => {
                                 CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
@@ -569,6 +569,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn execute_selected_durable(
         &mut self,
         pending_invocation: PendingInvocationRef,
+        status: Arc<AgentStatusRecord>,
     ) -> CommandOutcome {
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
@@ -586,11 +587,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // process, so there is nothing in-process to relate it to.
         let origin = origin.unwrap_or_else(TraceOrigin::none);
 
-        // The status record only stores a lightweight reference to the pending invocation;
-        // hydrate the full invocation (including its payload) from the oplog before running.
+        // Use the selected projection even if cancellation wins during hydration.
         let timestamped_invocation = match self
             .parent
-            .hydrate_pending_invocation(&pending_invocation)
+            .hydrate_pending_invocation(&pending_invocation, &status)
             .await
         {
             Ok(invocation) => invocation,

@@ -1003,11 +1003,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 || attached.attachment_id != prepared.attempt.attachment_id
                 || attached.attempt_id != prepared.attempt.attempt_id
                 || attached.epoch == 0
-                || !matches!(
-                    self.oplog.read(attached.pending_invocation_oplog_index).await?,
-                    OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. }
-                        if idempotency_key == prepared.attempt.session_key.idempotency_key
-                ))
+                || !status.as_ref().is_some_and(|status| {
+                    status.lifecycle_error.is_none()
+                        && status.session_key == Some(prepared.attempt.session_key.idempotency_key)
+                        && status.validated_initial_pending_invocation
+                            == Some(attached.pending_invocation_oplog_index)
+                }))
         {
             return Err(WorkerExecutorError::runtime(
                 "durable Attached record does not exactly identify its Prepared attempt and pending invocation",

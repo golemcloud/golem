@@ -603,13 +603,10 @@ where
     let start = call.start_index();
     if !call.is_live() {
         let oplog = context.with_ctx(|ctx| ctx.state.oplog.clone());
-        let OplogEntry::Start {
-            request: Some(recorded),
-            ..
-        } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
-        else {
-            return Err(call.trap(anyhow::anyhow!("tool output write has no recorded request")));
-        };
+        let recorded = call
+            .recorded_request_ref()?
+            .payload()
+            .map_err(|error| call.trap(error))?;
         let recorded = HostRequestToolAttachmentWrite::try_from(
             oplog
                 .download_payload(recorded)
@@ -882,13 +879,10 @@ pub(super) async fn wait<U: Send + 'static, Ctx: WorkerCtx>(
     if !call.is_live() {
         let start = call.start_index();
         let oplog = accessor.with(|mut access| access.get().state.oplog.clone());
-        let OplogEntry::Start {
-            request: Some(recorded),
-            ..
-        } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
-        else {
-            return Err(call.trap(anyhow::anyhow!("tool stdin wait has no recorded request")));
-        };
+        let recorded = call
+            .recorded_request_ref()?
+            .payload()
+            .map_err(|error| call.trap(error))?;
         let recorded = oplog
             .download_payload(recorded)
             .await
@@ -980,15 +974,10 @@ where
     let start = call.start_index();
     if !call.is_live() {
         let oplog = context.with_ctx(|ctx| ctx.state.oplog.clone());
-        let OplogEntry::Start {
-            request: Some(recorded),
-            ..
-        } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
-        else {
-            return Err(call.trap(anyhow::anyhow!(
-                "tool output terminal has no recorded request"
-            )));
-        };
+        let recorded = call
+            .recorded_request_ref()?
+            .payload()
+            .map_err(|error| call.trap(error))?;
         let recorded = oplog
             .download_payload(recorded)
             .await

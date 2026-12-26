@@ -535,6 +535,23 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         .await
     }
 
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        self.run(
+            if publication.is_some() {
+                "refold_publish"
+            } else {
+                "refold_discard"
+            },
+            "session",
+            self.inner.finish_stream_index(stage, publication),
+        )
+        .await
+    }
+
     async fn set_if_not_exists(
         &self,
         svc_name: &'static str,

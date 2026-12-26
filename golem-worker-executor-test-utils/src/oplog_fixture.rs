@@ -252,6 +252,7 @@ impl OplogService for OplogFixtureService {
 
     async fn read_exact(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         id: &OwnedAgentId,
         mode: AgentMode,
         index: OplogIndex,
@@ -269,11 +270,12 @@ impl OplogService for OplogFixtureService {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }
-        self.inner.read_exact(id, mode, index, count).await
+        self.inner.read_exact(permit, id, mode, index, count).await
     }
 
     async fn read_source(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         id: &OwnedAgentId,
         mode: AgentMode,
         index: OplogIndex,
@@ -307,7 +309,7 @@ impl OplogService for OplogFixtureService {
             }
             None => {}
         }
-        self.inner.read_source(id, mode, index, count).await
+        self.inner.read_source(permit, id, mode, index, count).await
     }
 
     async fn exists(&self, id: &OwnedAgentId, mode: AgentMode) -> Result<bool, UnreadableOplog> {

@@ -80,6 +80,7 @@ use golem_worker_executor::services::direct_invocation_auth::{
     DirectInvocationAuthService, EnvironmentOwnerAccountId,
 };
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor::services::rpc::{Rpc, RpcError};
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
@@ -5182,6 +5183,7 @@ async fn session_failure_causes_survive_executor_restart(
                 let oplog = worker.oplog();
                 let entries = oplog
                     .read_exact(
+                        TEST_READ,
                         OplogIndex::INITIAL,
                         oplog.current_oplog_index().await.as_u64(),
                     )

@@ -24,7 +24,7 @@ use golem_common::model::{AgentInvocation, AgentInvocationResult};
 use golem_test_framework::dsl::{GATE_TIMEOUT, poll_until, within};
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor::services::active_agents::ActiveAgent;
-use golem_worker_executor::services::oplog::CommitLevel;
+use golem_worker_executor::services::oplog::{CommitLevel, TEST_READ};
 use golem_worker_executor::services::{HasComponentService, HasOplog};
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor::worker::entity_slot::EntitySlot;
@@ -555,7 +555,7 @@ async fn pending_receive(
             let observed_tip = oplog.current_oplog_index().await;
             oplog.commit(CommitLevel::Always).await?;
             let entries = oplog
-                .read_exact(OplogIndex::INITIAL, observed_tip.as_u64())
+                .read_exact(TEST_READ, OplogIndex::INITIAL, observed_tip.as_u64())
                 .await?;
             let receives = entries.iter().filter_map(|(index, entry)| match entry {
                 OplogEntry::Start { function_name, parent_start_index, .. }

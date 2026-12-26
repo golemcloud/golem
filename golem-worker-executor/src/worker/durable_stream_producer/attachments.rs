@@ -200,7 +200,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 continue;
             }
             if matches!(session_reference, StreamRegistrationInvocation::Local(_)) {
-                self.read_local_topology_authority(&producer, &key, &metadata)
+                self.read_local_topology_authority(&key, &metadata)
                     .await
                     .map_err(|error| {
                         error.into_worker_executor_error(WorkerExecutorError::runtime)
@@ -277,45 +277,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     async fn read_local_topology_authority(
         &self,
-        producer: &DurableStreamStore,
         key: &StreamSessionKey,
         metadata: &SessionControlMetadata,
     ) -> Result<(), SessionError> {
-        if let Some(status) = self
+        let status = self
             .oplog
             .raw_durable_stream_session_status(key)
             .await
             .status?
-            && let Some(error) = status.lifecycle_error
-        {
+            .ok_or("local durable topology has no session authority")?;
+        if let Some(error) = status.lifecycle_error {
             return Err(error.into());
         }
-        let prepared = producer
-            .read_session_record(
-                metadata
-                    .prepared_position()
-                    .ok_or("local durable topology has no Prepared session authority")?,
-            )
-            .await?;
-        let attached = producer
-            .read_session_record(
-                metadata
-                    .attached_position()
-                    .ok_or("local durable topology has no attachment authority")?,
-            )
-            .await?;
-        let (StreamSessionRecord::Prepared(prepared), StreamSessionRecord::Attached(attached)) =
-            (prepared, attached)
-        else {
-            return Err("durable session index references incorrect control records".into());
-        };
-        if prepared.session_key != key.idempotency_key
-            || attached.session_key != key.idempotency_key
-            || attached.attempt_id != prepared.attempt.attempt_id
-            || attached.epoch == 0
-            || attached.attachment_id != prepared.attempt.attachment_id
-            || !matches!(self.oplog.read(attached.pending_invocation_oplog_index).await?,
-                OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. } if idempotency_key == key.idempotency_key)
+        if status.session_key != Some(key.idempotency_key)
+            || !status
+                .validated_initial_pending_invocation
+                .is_some_and(|pending| metadata.validates_initial_attachment(pending))
         {
             return Err(
                 "durable Attached record does not exactly identify its Prepared attempt and pending invocation"
@@ -829,19 +806,29 @@ impl DurableTopologyRecoveryCache {
         mode: AgentMode,
         fingerprint: AgentFingerprint,
     ) -> Result<(), SessionError> {
-        if !self.initialized {
+        let tail = oplog.stream_tail().await;
+        if !self.initialized || self.covered_through < tail.committed.min(current) {
+            let previous = std::mem::take(self);
             self.reload(service, owner, mode, fingerprint).await?;
+            self.dirty.retain(|key| {
+                previous.dirty.contains(key)
+                    || previous
+                        .sessions
+                        .get(key)
+                        .is_none_or(|old| old.last_update() != self.sessions[key].last_update())
+            });
         }
-        let retention = oplog.retention();
-        'suffix: while let Some(chunk) = retention.chunk(self.covered_through.next(), current, 1024)
-        {
-            let entries = oplog.read_exact(chunk.start, chunk.count).await?;
-            for (index, entry) in &entries {
-                let OplogEntry::StreamSession { record, .. } = entry else {
+        if self.covered_through < current {
+            let mut facts = tail.after(oplog, self.covered_through);
+            while let Some((ref index, entry)) = facts.next().await? {
+                if *index > current || *index <= self.covered_through {
+                    continue;
+                }
+                let crate::services::oplog::StreamFact::Session(record) = entry else {
                     continue;
                 };
                 let record = oplog
-                    .download_payload_classified(record.clone())
+                    .download_payload_classified(record)
                     .await
                     .map_err(|error| {
                         UnreadableOplog::of_payload(
@@ -861,7 +848,7 @@ impl DurableTopologyRecoveryCache {
                     if self.covered_through < *index {
                         return Err("fork marker is not committed to the session index".into());
                     }
-                    continue 'suffix;
+                    continue;
                 }
                 if let StreamSessionRecord::ConsumerDeleting(record) = &record
                     && record.consumer_environment_id == owner.environment_id
@@ -919,10 +906,7 @@ impl DurableTopologyRecoveryCache {
                 }
                 self.dirty.insert(key.clone());
             }
-            self.covered_through = *entries
-                .keys()
-                .next_back()
-                .ok_or("empty topology recovery suffix")?;
+            self.covered_through = self.covered_through.max(current);
             self.sessions
                 .retain(|key, control| control.needs_recovery(owner, key));
             self.dirty.retain(|key| self.sessions.contains_key(key));

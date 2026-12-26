@@ -9,11 +9,12 @@
 use super::*;
 use crate::durable_host::durable_stream::registration::{registered_stream, registration_record};
 use crate::durable_host::durable_stream::{
-    CommittedProducerStreamEventPayload, IndexedExternalProducer, ProducerRegistrationRequest,
-    RegisteredStream,
+    CommittedProducerStreamEventPayload, IndexedExternalProducer, IndexedResult,
+    ProducerRegistrationRequest, RegisteredStream, ResultEvidence,
     tests::{attachment_key, identity},
 };
 use crate::services::oplog::OplogOps;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::worker_fork::lineage::StreamForkLineage;
 use golem_common::base_model::durable_stream::{
@@ -34,6 +35,8 @@ use golem_common::model::InvocationRequestOperation;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::durable_stream::StreamSessionRemoteResultRecord;
+use golem_common::model::oplog::OplogPayload;
 use test_r::test;
 use uuid::Uuid;
 
@@ -402,7 +405,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
         assert_eq!(cut.selected_stream_id, Some(root_local_id));
         let copied = Arc::new(TestOplog::default());
         for (_, entry) in history
-            .read_exact(OplogIndex::INITIAL, horizon.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, horizon.as_u64())
             .await
             .unwrap()
         {
@@ -423,6 +426,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
             &target.agent_id,
             target_fingerprint,
             copied.current_oplog_index().await,
+            crate::durable_host::durable_stream::FoldPurpose::Structural,
         )
         .await
         .unwrap();
@@ -558,7 +562,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
     assert_eq!(cut.creation_fingerprint, fingerprint);
     let copied = Arc::new(TestOplog::default());
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, cut_index.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, cut_index.as_u64())
         .await
         .unwrap()
     {
@@ -1036,7 +1040,9 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
             .await
             .unwrap();
         let horizon = oplog.current_oplog_index().await;
-        let OplogEntry::StreamSession { record, .. } = oplog.read(horizon).await.unwrap() else {
+        let OplogEntry::StreamSession { record, .. } =
+            oplog.read(TEST_READ, horizon).await.unwrap()
+        else {
             panic!("missing Attached")
         };
         let StreamSessionRecord::Attached(attached) = oplog.download_payload(record).await.unwrap()
@@ -1445,6 +1451,20 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
     assert_eq!(index.streams[&root_next.stream_id].next_sequence, 3);
 }
 
+fn remote_result(index: u64, session_key: StreamRegistrationInvocation) -> IndexedResult {
+    IndexedResult::resident(
+        OplogIndex::from_u64(index),
+        ResultEvidence::Remote(OplogPayload::Inline(Box::new(
+            StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key,
+                result: vec![17],
+                stream_mappings: vec![],
+            }),
+        ))),
+    )
+}
+
 #[test]
 fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
     let identity = identity();
@@ -1487,9 +1507,13 @@ fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
     index
         .session_entity_parent_start_indices
         .insert(output_only_source.clone(), None);
-    index
-        .invocation_results
-        .insert(output_only_source.clone(), OplogIndex::from_u64(9));
+    index.invocation_results.insert(
+        output_only_source.clone(),
+        remote_result(
+            9,
+            StreamRegistrationInvocation::Local(output_only_source.idempotency_key),
+        ),
+    );
     index.deleting = true;
     index.consumer_deleting = true;
     let first_next = continuation(&first, "fork-output-only");
@@ -1587,9 +1611,10 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
                 identity.fingerprint,
             )
             .unwrap();
-        index
-            .invocation_results
-            .insert(session.clone(), OplogIndex::from_u64(10));
+        index.invocation_results.insert(
+            session.clone(),
+            remote_result(10, session_reference.clone()),
+        );
         index
                 .apply_consumer_journal_record(
                     &StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
@@ -1734,7 +1759,10 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
             index.session_stream_counts[session],
             if session == &target { 1 } else { 2 }
         );
-        assert_eq!(index.invocation_results[session], OplogIndex::from_u64(10));
+        assert_eq!(
+            index.invocation_results[session].index,
+            OplogIndex::from_u64(10)
+        );
         assert_eq!(
             index.session_entity_parent_start_indices[session],
             (session == &target).then_some(OplogIndex::from_u64(1))
@@ -1998,6 +2026,7 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
             &target_agent,
             target_fingerprint,
             oplog.current_oplog_index().await,
+            crate::durable_host::durable_stream::FoldPurpose::Structural,
         )
         .await;
         if sub_index == 3 {

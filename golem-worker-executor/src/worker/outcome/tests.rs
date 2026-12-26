@@ -1,5 +1,6 @@
 use super::*;
 use crate::durable_host::durable_stream::tests::TestOplog;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{Oplog, OplogReadError};
 use crate::worker::interrupt::Interrupts;
 use crate::worker::{InterruptEstablishment, PendingWorkerInterrupt, UnloadReason, UnloadRequest};
@@ -67,6 +68,7 @@ async fn lazy_result(
     (
         services,
         InvocationResult::Lazy {
+            stderr: Default::default(),
             oplog_idx: index,
             background_failure: None,
         },
@@ -103,7 +105,7 @@ async fn lazy_invocation_result_returns_unknown_payload_version() {
     ));
     assert!(matches!(
         result,
-        InvocationResult::Lazy { oplog_idx, background_failure: None } if oplog_idx == index
+        InvocationResult::Lazy { oplog_idx, background_failure: None, .. } if oplog_idx == index
     ));
 }
 
@@ -136,7 +138,7 @@ async fn lazy_invocation_result_returns_missing_payload_version() {
     ));
     assert!(matches!(
         result,
-        InvocationResult::Lazy { oplog_idx, background_failure: None } if oplog_idx == index
+        InvocationResult::Lazy { oplog_idx, background_failure: None, .. } if oplog_idx == index
     ));
 }
 
@@ -169,7 +171,7 @@ async fn lazy_invocation_result_preserves_temporary_payload_failure() {
     ));
     assert!(matches!(
         result,
-        InvocationResult::Lazy { oplog_idx, background_failure: None } if oplog_idx == index
+        InvocationResult::Lazy { oplog_idx, background_failure: None, .. } if oplog_idx == index
     ));
 }
 
@@ -231,6 +233,7 @@ async fn a_result_index_at_an_entry_of_another_kind_is_unreadable_at_that_index(
             let id = &id;
             async move {
                 let mut result = InvocationResult::Lazy {
+                    stderr: Default::default(),
                     oplog_idx,
                     background_failure,
                 };
@@ -263,7 +266,7 @@ async fn a_result_index_at_an_entry_of_another_kind_is_unreadable_at_that_index(
                     )
                     && matches!(
                         result,
-                        InvocationResult::Lazy { oplog_idx: idx, background_failure: failure }
+                        InvocationResult::Lazy { oplog_idx: idx, background_failure: failure, .. }
                             if idx == oplog_idx && failure == background_failure
                     )
             })
@@ -291,6 +294,7 @@ async fn a_result_or_a_background_failure_at_an_exit_caches_the_exit() {
         .unwrap();
 
     let mut exit = InvocationResult::Lazy {
+        stderr: Default::default(),
         oplog_idx: exited,
         background_failure: None,
     };
@@ -311,6 +315,7 @@ async fn a_result_or_a_background_failure_at_an_exit_caches_the_exit() {
     );
 
     let mut background = InvocationResult::Lazy {
+        stderr: Default::default(),
         oplog_idx: finished,
         background_failure: Some(exited),
     };
@@ -378,6 +383,7 @@ fn initialization_position(
     operation: golem_common::model::InvocationOperation,
 ) -> golem_common::model::InvocationResultPosition {
     golem_common::model::InvocationResultPosition {
+        stderr: Default::default(),
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
         end,
@@ -493,55 +499,21 @@ fn initialization_started(key: InvocationId) -> OplogEntry {
     }
 }
 
-/// The walk for the initialization of a fork reads from the retained start. It finds an
-/// initialization at or after the start, also after another invocation, and gives no key, with
-/// no read error, for an initialization below the start.
 #[test]
-async fn the_initialization_walk_reads_from_the_retained_start() {
-    use crate::services::oplog::retention::test_oplog::{
-        RetainedOplog, dated_entry, invocation_started,
-    };
-
+fn the_initialization_key_survives_a_status_checkpoint() {
     let key = InvocationId(uuid::Uuid::from_u128(0x1455));
-    let after = RetainedOplog::new().await;
-    after
-        .add([
-            after.create_entry(),
-            dated_entry(2),
-            invocation_started(),
-            initialization_started(key),
-            dated_entry(5),
-        ])
-        .await;
-    after.advance(3).await;
-    let status = AgentStatusRecord {
-        oplog_idx: OplogIndex::from_u64(5),
-        ..AgentStatusRecord::default()
-    };
-    assert_eq!(
-        find_initialization_key(after.open().await.as_ref(), &status)
-            .await
-            .unwrap(),
-        Some(key)
-    );
-
-    let below = RetainedOplog::new().await;
-    below
-        .add([
-            below.create_entry(),
-            initialization_started(key),
-            dated_entry(3),
-            dated_entry(4),
-            dated_entry(5),
-        ])
-        .await;
-    below.advance(3).await;
-    assert_eq!(
-        find_initialization_key(below.open().await.as_ref(), &status)
-            .await
-            .unwrap(),
-        None
-    );
+    let index = OplogIndex::from_u64(2);
+    let status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        Default::default(),
+        [(index, initialization_started(key))].into(),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let bytes = golem_common::serialization::serialize(&status).unwrap();
+    let restored: AgentStatusRecord = golem_common::serialization::decode(&bytes).unwrap();
+    assert_eq!(restored.history.initialization, Some((index, key)));
 }
 
 /// A method or constructor that ended because of a cancel request reads as cancelled; any other
@@ -1506,7 +1478,7 @@ async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
         "{first:?}"
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
         "{recorded:?}"
@@ -1570,7 +1542,7 @@ async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_re
     assert!(matches!(accepted, Ok(None)), "{accepted:?}");
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1696,7 +1668,7 @@ async fn a_resume_dropped_while_it_waits_for_the_instance_lock_still_takes_effec
     );
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1745,7 +1717,7 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
         Ok(WorkerCommand::WorkAvailable)
     ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1994,19 +1966,23 @@ async fn a_resume_published_after_a_suspension_during_instantiation_starts_the_a
         "the agent started again suspends again for the exhausted month"
     );
 
-    let suspension = resident.oplog.read(tail.next()).await.unwrap();
+    let suspension = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(suspension, OplogEntry::Suspend { .. }),
         "{suspension:?}"
     );
-    let recorded = resident.oplog.read(tail.next().next()).await.unwrap();
+    let recorded = resident
+        .oplog
+        .read(TEST_READ, tail.next().next())
+        .await
+        .unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
     );
     let again = resident
         .oplog
-        .read(tail.next().next().next())
+        .read(TEST_READ, tail.next().next().next())
         .await
         .unwrap();
     assert!(matches!(again, OplogEntry::Suspend { .. }), "{again:?}");
@@ -2076,7 +2052,7 @@ async fn a_resume_whose_stored_record_is_not_reported_still_takes_effect() {
         Ok(WorkerCommand::WorkAvailable)
     ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -2113,7 +2089,7 @@ async fn a_resume_dropped_while_it_commits_its_record_still_takes_effect() {
     );
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -2145,7 +2121,7 @@ async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
     .await
     .expect("the dropped simulated crash must register its restart");
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
         "{recorded:?}"
@@ -2153,16 +2129,15 @@ async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
     resident.stop().await;
 }
 
-/// A recovery failure that is not a read and that names its retry point adds its error entry,
-/// also when the error history does not read: the history is read only for a retry point. A
-/// recovery failure without a retry point needs the history, so it adds no entry while the
-/// history does not read.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
+async fn a_recovery_failure_reuses_the_folded_retry_point_when_history_is_unavailable() {
     use crate::storage::indexed::IndexedStorageError;
 
-    let resident = ResidentWorker::start().await;
+    // Keep the append in the commit report. An auto-commit can require a separate
+    // read to fold the new entry, independent of how the retry point was found.
+    let resident = ResidentWorker::start_buffered().await;
+    let original = resident.oplog.current_oplog_index().await;
     let worker = &resident.worker;
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required(
@@ -2179,20 +2154,17 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
         .set_read_error(Some(IndexedStorageError::Transient(
             "error history unavailable".into(),
         )));
-    let reads = resident.indexed.reads();
 
+    // The cache flusher can still try to index the new entry. Check what was
+    // recorded under the outage, independently of those catch-up reads.
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required(
             "the component download did not answer again",
         ))
         .await;
-    assert!(
-        resident.indexed.reads() > reads,
-        "the history read must reach storage"
-    );
-    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
 
-    let retry_point = OplogIndex::from_u64(1);
+    let retry_point = original.previous();
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required_from(
             "the component download failed at a known point",
@@ -2200,8 +2172,18 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
         ))
         .await;
     resident.indexed.set_read_error(None);
-    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(resident.oplog.read(TEST_READ, tail.next()).await.unwrap(), OplogEntry::Error {retry_from, ..} if retry_from == original)
+    );
+    assert_eq!(
+        resident.oplog.current_oplog_index().await,
+        tail.next().next()
+    );
+    let recorded = resident
+        .oplog
+        .read(TEST_READ, tail.next().next())
+        .await
+        .unwrap();
     assert!(
         matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == retry_point),
         "{recorded:?}"
@@ -2209,51 +2191,9 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
     resident.stop().await;
 }
 
-/// A recovery failure without a retry point is recorded at the current index when the error
-/// history fails for good: the agent fails, and no read waits for a history that never reads.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_recovery_failure_over_a_history_that_fails_for_good_is_recorded_at_the_current_index() {
-    use crate::storage::indexed::IndexedStorageError;
-
-    let resident = ResidentWorker::start().await;
-    let worker = &resident.worker;
-    worker
-        .record_recovery_failure(&WorkerExecutorError::recovery_required(
-            "the component download did not answer",
-        ))
-        .await;
-    let tail = resident.oplog.current_oplog_index().await;
-    resident
-        .indexed
-        .set_read_error(Some(IndexedStorageError::Other(
-            "error history entry has version 254".into(),
-        )));
-    let reads = resident.indexed.reads();
-
-    worker
-        .record_recovery_failure(&WorkerExecutorError::recovery_required(
-            "the component download did not answer again",
-        ))
-        .await;
-    let history_read = resident.indexed.reads() > reads;
-    resident.indexed.set_read_error(None);
-
-    assert!(history_read, "the history read must reach storage");
-    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
-    assert!(
-        matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == tail),
-        "{recorded:?}"
-    );
-    resident.stop().await;
-}
-
-/// A failed agent whose error history does not read refuses new work with the read error, not
-/// with a made-up prior failure.
-#[test]
-#[test_r::timeout("60s")]
-async fn a_failed_agent_with_an_unreadable_history_refuses_with_the_read_error() {
+async fn a_failed_agent_refuses_work_with_the_folded_failure() {
     use crate::storage::indexed::IndexedStorageError;
 
     let resident = ResidentWorker::start().await;
@@ -2281,19 +2221,14 @@ async fn a_failed_agent_with_an_unreadable_history_refuses_with_the_read_error()
     resident.indexed.set_read_error(None);
 
     assert!(
-        matches!(&refused, Err(WorkerExecutorError::RecoveryRequired { details, .. })
-            if details.contains("error history unavailable")),
+        matches!(&refused, Err(WorkerExecutorError::FailedToResumeAgent { reason, .. }) if reason.to_string().contains("the constructor parameters do not decode")),
         "{refused:?}"
     );
     resident.stop().await;
 }
-
-/// A terminal standalone owner whose own invocation is still pending reports a read of its error
-/// history that failed for a time as the read error of the lookup, not as the completed result of
-/// that invocation.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_completed_result() {
+async fn a_terminal_standalone_owner_completes_with_the_folded_error() {
     use crate::model::LookupResult;
     use crate::services::oplog::OplogOps;
     use crate::storage::indexed::IndexedStorageError;
@@ -2355,18 +2290,13 @@ async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_com
         .set_read_error(Some(IndexedStorageError::Transient(
             "error history unavailable".into(),
         )));
-    let unanswered = worker.try_lookup_invocation_result(&key).await;
-    resident.indexed.set_read_error(None);
+    let reads = resident.indexed.reads();
     let answered = worker.try_lookup_invocation_result(&key).await;
-
-    assert!(
-        matches!(&unanswered, Err(WorkerExecutorError::RecoveryRequired { details, .. })
-            if details.contains("error history unavailable")),
-        "a read that failed for a time is not a completed result: {unanswered:?}"
-    );
+    assert_eq!(resident.indexed.reads(), reads);
+    resident.indexed.set_read_error(None);
     assert!(
         matches!(&answered, Ok(LookupResult::Complete(Err(_)))),
-        "the readable error history completes the owner's invocation: {answered:?}"
+        "{answered:?}"
     );
     resident.stop().await;
 }

@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::read_only_lock;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{DurableStreamOplogRecord, OplogFence};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::InvocationId;
@@ -711,7 +712,11 @@ impl Oplog for InMemoryOplog {
         .await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let gate = if matches!(entry, OplogEntry::OplogProcessorCheckpoint { .. }) {
             self.checkpoint_add_gate.lock().unwrap().take()
         } else {
@@ -722,6 +727,9 @@ impl Oplog for InMemoryOplog {
         *idx = idx.next();
         entries.push(entry);
         let result = *idx;
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(result);
+        }
         Box::pin(async move {
             if let Some((entered, release)) = gate {
                 entered.notify_one();
@@ -858,6 +866,7 @@ impl Oplog for InMemoryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -1299,7 +1308,7 @@ async fn a_first_batch_starts_at_the_retained_start() {
     state.last_committed_idx = idx(7);
     state.try_flush().await;
 
-    let checkpoint = stored.read_exact(idx(6), 1).await.unwrap();
+    let checkpoint = stored.read_exact(TEST_READ, idx(6), 1).await.unwrap();
     let recovered_status = crate::worker::status::update_status_with_new_entries(
         AgentMode::Durable,
         status_writer.load_full().as_ref().clone(),
@@ -1460,7 +1469,7 @@ async fn abandoned_pair_receipt_keeps_pair_before_later_add() {
     drop(oplog.enqueue_add_pair(grow_memory(1), Box::new(|_| grow_memory(2))));
     let later = oplog.add(grow_memory(3)).await.unwrap();
     let entries = inner
-        .read_exact(OplogIndex::INITIAL, 3)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
         .await
         .unwrap()
         .into_values()
@@ -2376,7 +2385,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
             );
         }
         let stored = inner
-            .read_exact(hint, end.as_u64() - hint.as_u64() + 1)
+            .read_exact(TEST_READ, hint, end.as_u64() - hint.as_u64() + 1)
             .await
             .unwrap();
         let OplogEntry::SecretStandInCreated {
@@ -2958,7 +2967,10 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
         &sends[0].entries[2],
         OplogEntry::OplogProcessorCheckpoint { delivery: None, .. }
     ));
-    let kept = inner.read_exact(OplogIndex::INITIAL, 3).await.unwrap();
+    let kept = inner
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
+        .await
+        .unwrap();
     assert_eq!(kept.len(), 3);
     assert!(
         kept.values().all(holds_claims),

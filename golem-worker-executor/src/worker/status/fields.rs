@@ -1,11 +1,11 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationRequestOperation;
-use golem_common::model::agent::RpcWaiter;
 use golem_common::model::agent::{
     FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
     QueuedWebhookDelivery, WebhookRecord, WebhookState,
 };
+use golem_common::model::agent::{InvocationPayloadRef, RpcWaiter, WorkerHistory};
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
@@ -347,11 +347,54 @@ pub(super) fn calculate_source_card_transfers(
 // Reverts discard stream effects in the removed history.
 pub(super) fn calculate_durable_stream_sessions(
     mut sessions: DurableStreamSessionIndex,
+    history: &WorkerHistory,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<DurableStreamSessionIndex, String> {
+    // Missing means unchanged since the checkpoint. None shadows a consumed checkpoint request.
+    let mut pending = HashMap::new();
     for (oplog_idx, entry) in entries {
+        match entry {
+            OplogEntry::PendingAgentInvocation { invocation_id, .. } => {
+                pending.insert(*invocation_id, Some(*oplog_idx));
+            }
+            OplogEntry::AgentInvocationStarted { invocation_id, .. }
+            | OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
+                pending.insert(*invocation_id, None);
+            }
+            _ => {}
+        }
         if !deleted_regions.is_in_deleted_region(*oplog_idx) {
+            // Queued methods attach before preparation. The pending entry can belong to the
+            // previous checkpoint, or to this batch even when a later Start consumes it.
+            if let OplogEntry::StreamSession {
+                record: OplogPayload::Inline(record),
+                ..
+            } = entry
+                && let StreamSessionRecord::Attached(attached) = record.as_ref()
+                && sessions
+                    .get(&attached.session_key)
+                    .is_none_or(|s| s.validated_initial_pending_invocation.is_none())
+            {
+                let key = attached.session_key;
+                let index = attached.pending_invocation_oplog_index;
+                let mut status = sessions.get(&key).cloned().unwrap_or_default();
+                if index < *oplog_idx && !deleted_regions.is_in_deleted_region(index) {
+                    if pending.get(&key) == Some(&Some(index))
+                        && let Some(entry) = entries.get(&index)
+                        && let Some(request) = InvocationPayloadRef::from_entry(entry)
+                    {
+                        status.apply_pending_request(index, &request);
+                    } else if !pending.contains_key(&key)
+                        && history.pending_contexts.contains_key(&index)
+                        && let Some(request) = history.requests.get(&index)
+                        && request.invocation_id == key
+                    {
+                        status.apply_pending_request(index, request);
+                    }
+                }
+                sessions.insert(key, status);
+            }
             sessions.apply_oplog_entry(*oplog_idx, entry)?;
         }
     }
@@ -788,6 +831,7 @@ impl RunningAfter {
 /// entries of the pending ones. A result takes the position of its request from here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, desert_rust::BinaryCodec)]
 pub struct InvocationRequests {
+    pub stderr: golem_common::model::agent::StderrHistory,
     /// The invocations that started and have not settled. Kept across folds, and in the status as
     /// `AgentStatusRecord::running`, so a give-up in a later fold is attributed to a settling one.
     pub running: RunningInvocations,
@@ -813,6 +857,7 @@ impl InvocationRequests {
     /// The requests at `status`, whose pending invocations still hold their request entries.
     pub fn of_status(status: &AgentStatusRecord, skipped_regions: DeletedRegions) -> Self {
         Self {
+            stderr: status.history.stderr.clone(),
             running: status.running.clone(),
             pending: status
                 .pending_invocations
@@ -940,8 +985,17 @@ pub(crate) fn fold_invocation_result_entries(
             }
         }
 
+        record_stderr(&mut requests.stderr, *oplog_idx, entry);
         let changed_at = entry.timestamp();
         let position = |end, request: Option<&InvocationRequestRef>| InvocationResultPosition {
+            stderr: if matches!(
+                entry,
+                OplogEntry::AgentInvocationFailed { .. } | OplogEntry::Error { .. }
+            ) {
+                requests.stderr.logs.clone()
+            } else {
+                VecDeque::new()
+            },
             terminal: *oplog_idx,
             request: request.map(|request| request.index),
             end,
@@ -1109,7 +1163,9 @@ pub(crate) fn fold_invocation_result_entries(
                     .as_ref()
                     .is_some_and(|state| state.is_exhausted())
                 {
-                    for (key, result) in requests.running.fail_settling(*oplog_idx, changed_at) {
+                    for (key, mut result) in requests.running.fail_settling(*oplog_idx, changed_at)
+                    {
+                        result.stderr = requests.stderr.logs.clone();
                         observe_result(&key, result);
                     }
                 }
@@ -1444,6 +1500,7 @@ impl WebhookAndPromiseFields {
                 }
                 OplogEntry::PromiseCreated {
                     number,
+                    schema,
                     creating_invocation_id,
                     ..
                 } => {
@@ -1451,6 +1508,7 @@ impl WebhookAndPromiseFields {
                     self.open_changed = true;
                     self.promises.entry(*number).or_insert(PromiseRecord {
                         schema_entry: *index,
+                        schema: schema.reference(),
                         state: PromiseState::Open,
                         creating_invocation_id: *creating_invocation_id,
                     });

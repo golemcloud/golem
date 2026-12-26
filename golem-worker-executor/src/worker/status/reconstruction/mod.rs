@@ -2,6 +2,10 @@ use super::*;
 use golem_common::model::AgentMetadata;
 use golem_common::model::component::InstalledPlugin;
 
+mod batches;
+use batches::StatusBatches;
+pub use batches::StatusFoldRead;
+
 /// The problem of a processor checkpoint at `index`, if it has one. A checkpoint whose batch is
 /// in flight must hold the delivery snapshot that its retry sends again. A delivery snapshot must
 /// decode.
@@ -82,25 +86,6 @@ impl<'a> StatusOplogReader<'a> {
             owned_agent_id,
             agent_mode,
             horizon,
-        }
-    }
-
-    pub(super) async fn read_exact(
-        &self,
-        first: OplogIndex,
-        count: u64,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        if first > self.horizon || count == 0 {
-            return Ok(BTreeMap::new());
-        }
-        let count = count.min(self.horizon.as_u64() - first.as_u64() + 1);
-        match self.opened {
-            Some(oplog) => oplog.read_exact(first, count).await,
-            None => {
-                self.service
-                    .read_exact(self.owned_agent_id, self.agent_mode, first, count)
-                    .await
-            }
         }
     }
 }
@@ -326,6 +311,7 @@ where
     T: HasOplogService + HasConfig + HasComponentService + Sync,
 {
     // Direct commits may return receipts already covered by an earlier catch-up.
+    baseline.history.stderr.limit = this.config().limits.event_history_size as u64;
     entries.retain(|index, _| *index > baseline.oplog_idx);
     let flushes_buffer = match commit_level {
         CommitLevel::ReportOnly => false,
@@ -377,9 +363,6 @@ where
                 &mut entries,
             )
             .await?;
-            let reader =
-                StatusOplogReader::new(this, owned_agent_id, agent_mode, Some(oplog), horizon);
-            hydrate_initial_pending_evidence(&reader, &mut baseline, &entries).await?;
             update_status_with_new_entries(agent_mode, baseline, entries, &this.config().retry)
                 .map_err(StatusError::from)
         }
@@ -444,6 +427,7 @@ where
         return Ok(None);
     }
     let full_rebuild = baseline.oplog_idx == OplogIndex::NONE;
+    baseline.history.stderr.limit = this.config().limits.event_history_size as u64;
     if full_rebuild && baseline.invocation_results.is_empty() {
         baseline.invocation_results = this.config().invocation_results.membership();
     }
@@ -482,10 +466,8 @@ where
     // The fold continues from its baseline, so it reads every entry after the baseline and moves
     // no start.
     let original_baseline = baseline.clone();
-    let mut first = baseline.oplog_idx.next();
-    while first <= last_oplog_index {
-        let count = (last_oplog_index.as_u64() - first.as_u64() + 1).min(chunk_size);
-        let mut entries = reader.read_exact(first, count).await?;
+    let mut batches = StatusBatches::new(reader, baseline.oplog_idx.next(), chunk_size);
+    while let Some(mut entries) = batches.next().await? {
         if entries.is_empty() {
             return Ok(None);
         }
@@ -508,7 +490,6 @@ where
                 &mut entries,
             )
             .await?;
-            hydrate_initial_pending_evidence(reader, &mut baseline, &entries).await?;
             update_status_with_new_entries_internal(
                 agent_mode,
                 baseline,
@@ -533,7 +514,6 @@ where
                 .await;
             }
         };
-        first = baseline.oplog_idx.next();
     }
     Ok(Some(baseline))
 }
@@ -549,7 +529,6 @@ where
 {
     let owned_agent_id = reader.owned_agent_id;
     let agent_mode = reader.agent_mode;
-    let last_oplog_index = reader.horizon;
     // The fold continues from its baseline and moves no start: a full rebuild reads from index 1,
     // so it fails as expired when the retained start is above 1.
     let start = baseline.oplog_idx.next();
@@ -574,14 +553,24 @@ where
     }
     baseline.deleted_regions = regions.deleted.clone();
     baseline.skipped_regions = regions.skipped.clone();
-    // The queue after the whole range belongs to the status after the last chunk. A status
-    // between two chunks has no pending updates; nothing reads them.
-    let mut final_pending_updates = Some(std::mem::take(&mut regions.queue).into_open().0);
+    // The queue and the final promotion determine which payloads must survive even when
+    // admission, selection and promotion occur in different chunks.
+    baseline.pending_updates = std::mem::take(&mut regions.queue).into_open().0;
+    let promoted = regions.steps.values().rev().find_map(|step| {
+        let UpdateStep::Succeeded(Some(update)) = step else {
+            return None;
+        };
+        match &update.kind {
+            PendingUpdateKind::SnapshotBased { .. } => Some(update.oplog_index),
+            PendingUpdateKind::SnapshotAssistedAutomatic(selection) => {
+                Some(selection.snapshot.index)
+            }
+            PendingUpdateKind::Automatic => None,
+        }
+    });
 
-    let mut first = start;
-    while first <= last_oplog_index {
-        let count = (last_oplog_index.as_u64() - first.as_u64() + 1).min(chunk_size);
-        let mut entries = reader.read_exact(first, count).await?;
+    let mut batches = StatusBatches::new(reader, start, chunk_size);
+    while let Some(mut entries) = batches.next().await? {
         if entries.is_empty() {
             return Ok(None);
         }
@@ -602,13 +591,7 @@ where
             &mut entries,
         )
         .await?;
-        hydrate_initial_pending_evidence(reader, &mut baseline, &entries).await?;
-        let last_chunk = entries.keys().next_back() == Some(&last_oplog_index);
-        let pending_updates = if last_chunk {
-            final_pending_updates.take().unwrap_or_default()
-        } else {
-            std::mem::take(&mut baseline.pending_updates)
-        };
+        let pending_updates = std::mem::take(&mut baseline.pending_updates);
         baseline = update_status_with_precomputed_regions(
             agent_mode,
             baseline,
@@ -619,12 +602,12 @@ where
                 skipped: regions.skipped.clone(),
                 unreplayed: regions.unreplayed.clone(),
                 steps: &regions.steps,
+                promoted,
             },
             pending_updates,
         )?;
-        first = baseline.oplog_idx.next();
     }
-    Ok(Some(baseline))
+    Ok((!missing_selected_snapshot(&baseline, start.previous())).then_some(baseline))
 }
 
 pub(crate) async fn hydrate_stream_session_payloads<T>(
@@ -767,77 +750,6 @@ where
     Ok(())
 }
 
-pub(super) async fn hydrate_initial_pending_evidence(
-    reader: &StatusOplogReader<'_>,
-    baseline: &mut AgentStatusRecord,
-    entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> Result<(), StatusError> {
-    let deleted = deleted_regions(baseline.deleted_regions.clone(), entries);
-    for (attached_idx, entry) in entries {
-        if deleted.is_in_deleted_region(*attached_idx) {
-            continue;
-        }
-        let OplogEntry::StreamSession {
-            record: OplogPayload::Inline(record),
-            ..
-        } = entry
-        else {
-            continue;
-        };
-        let StreamSessionRecord::Attached(attached) = record.as_ref() else {
-            continue;
-        };
-        let status = baseline
-            .durable_stream_sessions
-            .get(&attached.session_key)
-            .cloned()
-            .unwrap_or_default();
-        if status.lifecycle_error.is_some() || status.validated_initial_pending_invocation.is_some()
-        {
-            continue;
-        }
-        let mut status = status;
-        if !status.validate_initial_attachment_reference(*attached_idx, attached) {
-            baseline
-                .durable_stream_sessions
-                .insert(attached.session_key, status);
-            continue;
-        }
-        let persisted_referent;
-        let referent = if let Some(entry) = entries.get(&attached.pending_invocation_oplog_index) {
-            Some(entry)
-        } else {
-            persisted_referent = reader
-                .read_exact(attached.pending_invocation_oplog_index, 1)
-                .await?;
-            persisted_referent.get(&attached.pending_invocation_oplog_index)
-        };
-        match referent {
-            Some(OplogEntry::PendingAgentInvocation {
-                invocation_id: idempotency_key,
-                ..
-            }) => {
-                status.apply_pending_invocation(
-                    attached.pending_invocation_oplog_index,
-                    idempotency_key,
-                );
-                baseline
-                    .durable_stream_sessions
-                    .insert(attached.session_key, status);
-            }
-            _ => {
-                status.lifecycle_error = Some(
-                    "durable Attached record references a missing or invalid pending invocation"
-                        .into(),
-                );
-                baseline
-                    .durable_stream_sessions
-                    .insert(attached.session_key, status);
-            }
-        }
-    }
-    Ok(())
-}
 /// Resolve replay exclusions from a fixed committed horizon, independent of later reverts.
 pub(crate) async fn skipped_regions_at(
     this: &(impl HasOplogService + Sync),
@@ -859,19 +771,16 @@ pub(crate) async fn skipped_regions_at(
 /// start fails as expired.
 pub(super) async fn read_region_entries(
     reader: &StatusOplogReader<'_>,
-    mut first: OplogIndex,
+    first: OplogIndex,
     chunk_size: u64,
     manual_admissions: bool,
 ) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, UnreadableOplog> {
     let mut regions = BTreeMap::new();
-    let horizon = reader.horizon;
-    while first <= horizon {
-        let count = (horizon.as_u64() - first.as_u64() + 1).min(chunk_size);
-        let entries = reader.read_exact(first, count).await?;
-        let Some(last) = entries.keys().next_back() else {
+    let mut batches = StatusBatches::new(reader, first, chunk_size);
+    while let Some(entries) = batches.next().await? {
+        if entries.is_empty() {
             return Ok(None);
-        };
-        first = last.next();
+        }
         regions.extend(entries.into_iter().filter(|(_, entry)| {
             matches!(
                 entry,

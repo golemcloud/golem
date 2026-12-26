@@ -21,8 +21,10 @@ mod items;
 pub(crate) mod metadata;
 mod mutation;
 mod probe;
+pub struct StreamFoldRead(());
 mod publication;
 mod registration;
+mod result;
 mod routing;
 mod session;
 mod session_state;
@@ -31,7 +33,8 @@ mod terminals;
 pub(crate) mod tests;
 
 pub use catch_up::{DurableCatchUpReader, SourceWaitWake};
-pub use items::StreamHead;
+pub use fork::StreamForkRead;
+pub use items::{StreamDataRead, StreamHead};
 pub use metadata::{
     ProducerMetadataKey, ProducerMetadataRow, ProducerSessionMetadata, ProducerStreamMetadata,
 };
@@ -41,7 +44,8 @@ pub use probe::{
     StreamAttachmentConsumerProbe,
 };
 use publication::CommittedEventRetention;
-pub use registration::ResultStreamRegistration;
+pub use registration::{ResultStreamRegistration, StreamResultRead};
+use result::{IndexedResult, ResultEvidence};
 pub use routing::{RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl};
 pub use session_state::{
     CancellationWork, RecoveredMappings, RecoveryTopology, ResultMaterializationState,
@@ -695,7 +699,8 @@ struct ProducerStreamIndex {
     session_consumer_streams: HashMap<StreamSessionKey, HashSet<LocalStreamReaderId>>,
     session_entity_parent_start_indices: HashMap<StreamSessionKey, Option<OplogIndex>>,
     open_session_streams: HashMap<StreamSessionKey, HashSet<StreamId>>,
-    invocation_results: HashMap<StreamSessionKey, OplogIndex>,
+    invocation_results: HashMap<StreamSessionKey, IndexedResult>,
+    remaining_inline_result_bytes: Option<usize>,
     finished_sessions: HashSet<StreamSessionKey>,
     attachments: HashMap<(AttachmentId, StreamId, EnvironmentId, AgentId), IndexedStreamAttachment>,
     active_attachments_by_session_stream: HashMap<(StreamSessionKey, StreamId), u64>,
@@ -879,7 +884,107 @@ pub struct DurableStreamStore {
         std::sync::Mutex<HashMap<StreamSessionKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
+#[derive(Default)]
+pub struct ConsumerDependencies {
+    deleting: bool,
+    slots: HashMap<
+        (EnvironmentId, AgentId, AttachmentId, StreamId),
+        (StreamAttachmentKey, StreamSessionMappingRecord),
+    >,
+}
+
+impl ConsumerDependencies {
+    fn record(
+        &mut self,
+        owner: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        record: &StreamSessionRecord,
+    ) -> Result<(), StreamStoreError> {
+        if !record.has_supported_format() {
+            return Err(StreamStoreError::CorruptHistory(
+                "unsupported or malformed durable Stream Session record version".into(),
+            ));
+        }
+        let (key, mapping) = match record {
+            StreamSessionRecord::ConsumerDeleting(record) => {
+                self.deleting |= record.consumer_environment_id == owner.environment_id
+                    && record.consumer == owner.agent_id
+                    && record.consumer_fingerprint == fingerprint;
+                return Ok(());
+            }
+            StreamSessionRecord::TopologyPrepared(record) => (&record.attachment, &record.mapping),
+            StreamSessionRecord::TopologyActivated(record) => (&record.attachment, &record.mapping),
+            _ => return Ok(()),
+        };
+        if key.consumer_environment_id == owner.environment_id
+            && key.consumer == owner.agent_id
+            && key.expected_consumer_fingerprint == fingerprint
+        {
+            let slot = (
+                key.producer_environment_id,
+                key.producer,
+                key.attachment_id,
+                key.stream_id,
+            );
+            if self
+                .slots
+                .get(&slot)
+                .is_none_or(|(old, _)| old.epoch <= key.epoch)
+            {
+                self.slots.insert(slot, (key.clone(), mapping.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn deleting(&self) -> bool {
+        self.deleting
+    }
+
+    pub fn into_dependencies(
+        self,
+    ) -> impl ExactSizeIterator<Item = (StreamAttachmentKey, StreamSessionMappingRecord)> {
+        self.slots.into_values()
+    }
+}
+
+enum FoldPurpose<'a> {
+    Structural,
+    Deletion(&'a mut ConsumerDependencies),
+    #[cfg(test)]
+    Registration,
+}
+
 impl DurableStreamStore {
+    pub async fn load_for_deletion(
+        oplog: Arc<dyn Oplog>,
+        owner: OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        capacity: usize,
+        commit: DurableStreamCommit,
+    ) -> Result<(Arc<Self>, ConsumerDependencies), StreamStoreError> {
+        let mut dependencies = ConsumerDependencies::default();
+        let index = Self::read_complete_index(
+            oplog.as_ref(),
+            owner.environment_id,
+            &owner.agent_id,
+            fingerprint,
+            oplog.current_oplog_index().await,
+            FoldPurpose::Deletion(&mut dependencies),
+        )
+        .await?;
+        let store = Self::from_index(
+            oplog,
+            owner.environment_id,
+            owner.agent_id,
+            fingerprint,
+            capacity,
+            commit,
+            index,
+        )?;
+        Ok((store, dependencies))
+    }
+
     pub(crate) fn qualify_session(
         &self,
         session: &StreamRegistrationInvocation,
@@ -936,6 +1041,54 @@ impl DurableStreamStore {
             .get_or_init(|| self.oplog.task_owner().cloned().unwrap_or_default())
     }
 
+    /// The structural index belongs only to this append. It cannot replay registrations.
+    pub async fn append_fork_input(
+        oplog: Arc<dyn Oplog>,
+        environment_id: EnvironmentId,
+        producer: AgentId,
+        producer_fingerprint: AgentFingerprint,
+        selected: LocalStreamId,
+        initial: Option<StreamItemsPayload>,
+        closed: bool,
+    ) -> Result<ExternalAppendOutcome, StreamStoreError> {
+        let index = Self::read_complete_index(
+            oplog.as_ref(),
+            environment_id,
+            &producer,
+            producer_fingerprint,
+            oplog.current_oplog_index().await,
+            FoldPurpose::Structural,
+        )
+        .await?;
+        let store = Self::from_index(
+            oplog.clone(),
+            environment_id,
+            producer,
+            producer_fingerprint,
+            DEFAULT_LIVE_JOIN_BUFFER_SIZE,
+            Self::always_commit(oplog),
+            index,
+        )?;
+        let mapping = store
+            .materialize_binding(&StreamBindingRecord {
+                transport_stream_id: 0,
+                source: StreamRecordReference::Local(selected),
+                role: SessionStreamRole::Input,
+            })
+            .await?;
+        store
+            .append_external_input(
+                None,
+                &mapping.handle.source_invocation,
+                mapping.handle.stream_id,
+                initial,
+                closed.then_some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
+                None,
+            )
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn load(
         oplog: Arc<dyn Oplog>,
         environment_id: EnvironmentId,
@@ -943,8 +1096,19 @@ impl DurableStreamStore {
         producer_fingerprint: AgentFingerprint,
         live_join_capacity: Option<usize>,
     ) -> Result<Arc<Self>, StreamStoreError> {
-        let commit_oplog = oplog.clone();
-        let commit: DurableStreamCommit = Arc::new(move |committed| {
+        Self::load_with_commit(
+            oplog.clone(),
+            environment_id,
+            producer,
+            producer_fingerprint,
+            live_join_capacity,
+            Self::always_commit(oplog),
+        )
+        .await
+    }
+
+    fn always_commit(commit_oplog: Arc<dyn Oplog>) -> DurableStreamCommit {
+        Arc::new(move |committed| {
             let oplog = commit_oplog.clone();
             Box::pin(async move {
                 let result = match oplog.commit(CommitLevel::Always).await {
@@ -958,18 +1122,10 @@ impl DurableStreamStore {
                     let _ = committed.send(result);
                 }
             })
-        });
-        Self::load_with_commit(
-            oplog,
-            environment_id,
-            producer,
-            producer_fingerprint,
-            live_join_capacity,
-            commit,
-        )
-        .await
+        })
     }
 
+    #[cfg(test)]
     pub(crate) async fn load_with_commit(
         oplog: Arc<dyn Oplog>,
         environment_id: EnvironmentId,
@@ -986,6 +1142,7 @@ impl DurableStreamStore {
             &producer,
             producer_fingerprint,
             oplog.current_oplog_index().await,
+            FoldPurpose::Registration,
         )
         .await?;
         Self::from_index(
@@ -1005,57 +1162,94 @@ impl DurableStreamStore {
         producer: &AgentId,
         producer_fingerprint: AgentFingerprint,
         current_index: OplogIndex,
+        mut purpose: FoldPurpose<'_>,
     ) -> Result<ProducerStreamIndex, StreamStoreError> {
         let owner = OwnedAgentId::new(environment_id, producer);
-        let lineage =
-            StreamForkLineage::load_at_horizon(oplog, &owner, producer_fingerprint, current_index)
-                .await
-                .map_err(StreamStoreError::from)?;
         let retention = oplog.retention();
+        if matches!(purpose, FoldPurpose::Deletion(_)) {
+            // No baseline accounts for dependencies in an expired physical prefix.
+            retention.check_agent_from(producer, OplogIndex::INITIAL)?;
+        }
+        let (lineage, mut last_reobservations) =
+            StreamForkLineage::load_for_stream_fold(oplog, &owner, current_index).await?;
         let mut index = ProducerStreamIndex::retained_by(*producer, retention);
+        let remaining_inline_result_bytes = match purpose {
+            #[cfg(test)]
+            FoldPurpose::Registration => Some(16 * 1024 * 1024),
+            _ => None,
+        };
+        index.remaining_inline_result_bytes = remaining_inline_result_bytes;
         let mut pending_nested_registrations = Vec::new();
+        let mut session_records = HashMap::new();
         let mut covered = OplogIndex::NONE;
         while let Some(chunk) = retention.chunk(covered.next(), current_index, 1024) {
-            let entries = oplog.read_exact(chunk.start, chunk.count).await?;
+            let entries = oplog
+                .read_exact(&StreamFoldRead(()).into(), chunk.start, chunk.count)
+                .await?;
             for (oplog_index, entry) in entries {
                 covered = oplog_index;
+                if let Some(last) = last_reobservations.remove(&oplog_index)
+                    && let OplogEntry::StreamSession { record, .. } = &entry
+                {
+                    session_records.insert(oplog_index, (last, record.reference()));
+                }
                 if lineage.deleted_regions().is_in_deleted_region(oplog_index) {
+                    // A reverted attempt can still own a dependency on a remote producer.
+                    if let FoldPurpose::Deletion(dependencies) = &mut purpose
+                        && let OplogEntry::StreamSession { record, .. } = entry
+                    {
+                        let record =
+                            download_history_record(oplog, producer, oplog_index, record).await?;
+                        dependencies.record(&owner, producer_fingerprint, &record)?;
+                    }
                     continue;
                 }
                 match entry {
                     OplogEntry::AgentInvocationReturned {
                         invocation_id,
+                        method_name,
+                        component_revision,
                         result,
                         ..
                     } => {
-                        let result =
-                            oplog
-                                .download_payload_classified(result)
-                                .await
-                                .map_err(|error| {
-                                    UnreadableOplog::of_payload(
-                                        producer,
-                                        "invocation result",
-                                        oplog_index,
-                                        error,
-                                    )
-                                })?;
+                        let value = oplog
+                            .download_payload_classified(result.clone())
+                            .await
+                            .map_err(|error| {
+                                UnreadableOplog::of_payload(
+                                    producer,
+                                    "invocation result",
+                                    oplog_index,
+                                    error,
+                                )
+                            })?;
                         let session = StreamRegistrationInvocation::Local(invocation_id).qualify(
                             environment_id,
                             producer,
                             producer_fingerprint,
                         );
                         index.apply_session_attribution(&session, None)?;
-                        if index
+                        if remaining_inline_result_bytes.is_some() {
+                            index.index_result(
+                                session.clone(),
+                                oplog_index,
+                                ResultEvidence::Returned {
+                                    invocation_id,
+                                    method_name,
+                                    component_revision,
+                                    result,
+                                },
+                            )?;
+                        } else if index
                             .invocation_results
-                            .insert(session.clone(), oplog_index)
+                            .insert(session.clone(), IndexedResult::unloaded(oplog_index))
                             .is_some()
                         {
                             return Err(StreamStoreError::CorruptHistory(
                                 "invocation returned more than once".into(),
                             ));
                         }
-                        index.apply_returned_bindings(&session, &result.stream_bindings)?;
+                        index.apply_returned_bindings(&session, &value.stream_bindings)?;
                     }
                     OplogEntry::StreamRegistered {
                         entity_parent_start_index,
@@ -1135,7 +1329,7 @@ impl DurableStreamStore {
                     }
                     OplogEntry::StreamSession {
                         entity_parent_start_index,
-                        record,
+                        record: payload,
                         ..
                     } => {
                         if !pending_nested_registrations.is_empty() {
@@ -1145,14 +1339,36 @@ impl DurableStreamStore {
                             ));
                         }
                         let record =
-                            download_history_record(oplog, producer, oplog_index, record).await?;
-                        Self::validate_consumer_reobservation(
-                            producer,
-                            oplog,
-                            oplog_index,
-                            &record,
-                        )
-                        .await?;
+                            download_history_record(oplog, producer, oplog_index, payload.clone())
+                                .await?;
+                        if let FoldPurpose::Deletion(dependencies) = &mut purpose {
+                            dependencies.record(&owner, producer_fingerprint, &record)?;
+                        }
+                        if let Some(original_index) = record.reobserves() {
+                            retention.check_agent_from(producer, original_index)?;
+                            let (last, original) = session_records
+                                .get(&original_index)
+                                .filter(|_| original_index < oplog_index)
+                                .ok_or_else(|| {
+                                    StreamStoreError::CorruptHistory(
+                                        "consumer re-observation does not reference an earlier session record".into(),
+                                    )
+                                })?;
+                            let original = original.clone();
+                            if *last == oplog_index {
+                                session_records.remove(&original_index);
+                            }
+                            let original =
+                                download_history_record(oplog, producer, original_index, original)
+                                    .await?;
+                            if !record.has_supported_format()
+                                || !record.matches_reobserved(&original)
+                            {
+                                return Err(StreamStoreError::CorruptHistory(format!(
+                                    "consumer re-observation at {oplog_index} differs from original at {original_index}"
+                                )));
+                            }
+                        }
                         if lineage.resets_control(oplog_index, &record) {
                             continue;
                         }
@@ -1181,13 +1397,25 @@ impl DurableStreamStore {
                             producer,
                             producer_fingerprint,
                         )?;
-                        index.apply_result_offset(
-                            oplog_index,
-                            &record,
-                            environment_id,
-                            producer,
-                            producer_fingerprint,
-                        );
+                        if let StreamSessionRecord::RemoteResult(remote) = &record {
+                            let key = remote.session_key.qualify(
+                                environment_id,
+                                producer,
+                                producer_fingerprint,
+                            );
+                            if remaining_inline_result_bytes.is_some() {
+                                index.index_result(
+                                    key,
+                                    oplog_index,
+                                    ResultEvidence::Remote(payload),
+                                )?;
+                            } else {
+                                index
+                                    .invocation_results
+                                    .entry(key)
+                                    .or_insert_with(|| IndexedResult::unloaded(oplog_index));
+                            }
+                        }
                         if let StreamSessionRecord::ExternalProducerState(value) = &record {
                             index.apply_external_producer_state(value);
                         }

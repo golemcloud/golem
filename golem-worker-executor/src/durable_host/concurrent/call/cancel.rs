@@ -216,6 +216,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     ) -> DroppedCall {
         DroppedCall {
             start_idx: self.start_idx,
+            start_span_id: self
+                .start
+                .as_ref()
+                .and_then(RecordedRequest::span)
+                .map(|span| span.span_id.clone()),
             function_type: self.retry.function_type().clone(),
             request_upload: self.state.request_upload(),
             cancellation_recorder: self.cancellation_recorder.clone(),

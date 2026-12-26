@@ -28,8 +28,9 @@ use crate::durable_host::durability::{
 use crate::durable_host::p3::{
     DurableP3, durable_worker_ctx, observe_function_call_store, wasi_http_view,
 };
+use crate::durable_host::replay_state::HttpRequestFrames;
 use crate::durable_host::tail_work::TailActivity;
-use crate::services::oplog::{Oplog, OplogError, OplogFence, OplogOps};
+use crate::services::oplog::{OplogError, OplogFence};
 use crate::workerctx::WorkerCtx;
 use bytes::Bytes;
 use golem_common::model::InterruptKind;
@@ -39,7 +40,7 @@ use golem_common::model::oplog::payload::types::{
 };
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequest, HostRequestNoInput, HostRequestP3HttpClientRequestBodyFrame,
-    HostResponseP3HttpClientRequestBodyTransmission, HostStreamKind, OplogEntry, OplogIndex,
+    HostResponseP3HttpClientRequestBodyTransmission, OplogIndex,
 };
 use golem_common::serialization::serialize;
 use http::HeaderMap;
@@ -76,12 +77,12 @@ const REQUEST_BODY_RECORDING_WINDOW: usize = 4;
 /// Byte budget for keeping pulled request-body frames in memory for resends.
 /// Frames within the budget are served synchronously by a resend attempt's
 /// view, so the HTTP client writes the whole request (head and body) in one
-/// flush. Without this, each resend frame is loaded from the oplog
+/// flush. Without this, each resend frame is loaded from history
 /// asynchronously: the client flushes the request head first and the body
 /// lands on the wire a moment later, and a server that answers the head early
 /// without draining the request body (as Node.js-style chaos backends do)
 /// then parses the late body bytes as a new, malformed request. Bodies beyond
-/// the budget fall back to oplog loads, keeping resend memory bounded.
+/// the budget use spillable frame references.
 const REQUEST_BODY_RESEND_CACHE_BYTES: usize = 256 * 1024;
 
 /// Time allowed for a finite upload to end before retrying an incomplete send.
@@ -96,19 +97,17 @@ const REQUEST_BODY_TRANSPORT_DRAIN_TIMEOUT: std::time::Duration = std::time::Dur
 /// by [`Self::drain_to_terminal`] when a complete recording is needed.
 /// A status retry replays the recorded prefix and continues the live writer
 /// without waiting for it to close. Every pulled frame is persisted as a
-/// `HostStreamFrame` hint entry (kind [`HostStreamKind::P3HttpRequestBody`])
+/// `HostStreamFrame` hint entry (kind `HostStreamKind::P3HttpRequestBody`)
 /// attached to the send's `Start` index, through a bounded in-flight window.
-/// Only the oplog index of each recorded frame is kept in memory — never the
-/// bytes — so resending an arbitrarily large body needs bounded memory. A
+/// Slots refer to spillable records outside the bounded resend cache. A
 /// terminal frame (`End` or `Error`) is always recorded, including for
 /// bodiless sends. While a snapshot is being taken, recording is skipped: the
 /// body still streams, but only an unpulled body can be resent.
 #[derive(Clone)]
-pub(super) struct DurableRequestBody {
-    oplog: Arc<dyn Oplog>,
+pub struct DurableRequestBody {
+    frames: HttpRequestFrames,
     pub(super) recovery: RequestBodyRecovery,
     recorded_prefix: Option<Arc<RecordedRequestBodyScan>>,
-    parent_start_index: OplogIndex,
     recording_enabled: bool,
     state: Arc<Mutex<DurableRequestBodyState>>,
     recording_tasks: Arc<crate::worker::tasks::RuntimeAppendTasks>,
@@ -205,16 +204,14 @@ impl DurableRequestBodyState {
 impl DurableRequestBody {
     pub(super) fn new(
         body: UnsyncBoxBody<Bytes, ErrorCode>,
-        oplog: Arc<dyn Oplog>,
-        parent_start_index: OplogIndex,
+        frames: HttpRequestFrames,
         recording_enabled: bool,
         recording_tasks: Arc<crate::worker::tasks::RuntimeAppendTasks>,
     ) -> Self {
         Self {
-            oplog,
+            frames,
             recovery: RequestBodyRecovery::default(),
             recorded_prefix: None,
-            parent_start_index,
             recording_enabled,
             recording_tasks,
             state: Arc::new(Mutex::new(DurableRequestBodyState {
@@ -236,19 +233,12 @@ impl DurableRequestBody {
 
     pub(super) fn from_recording(
         continuation: UnsyncBoxBody<Bytes, ErrorCode>,
-        oplog: Arc<dyn Oplog>,
-        parent_start_index: OplogIndex,
+        frames: HttpRequestFrames,
         recording_tasks: Arc<crate::worker::tasks::RuntimeAppendTasks>,
         scan: RecordedRequestBodyScan,
         recovery: RequestBodyRecovery,
     ) -> Self {
-        let mut body = Self::new(
-            continuation,
-            oplog,
-            parent_start_index,
-            true,
-            recording_tasks,
-        );
+        let mut body = Self::new(continuation, frames, true, recording_tasks);
         {
             let mut state = body.lock_state();
             state.next_offset = scan.covered_len;
@@ -267,14 +257,14 @@ impl DurableRequestBody {
     }
 
     /// A body for one send attempt: serves the already-recorded frames from
-    /// the oplog first, then claims the live guest body and continues pulling
+    /// history first, then claims the live guest body and continues pulling
     /// (recording as it goes). At most one view may be live at a time.
     pub(super) fn replayer(&self) -> DurableRequestBodyView {
         let epoch = self.lock_state().revoke_epoch;
         DurableRequestBodyView {
             shared: self.clone(),
             prefix: self.recorded_prefix.as_ref().map(|scan| {
-                recorded_request_body_replay(self.oplog.clone(), scan, self.recovery.clone())
+                recorded_request_body_replay(self.frames.clone(), scan, self.recovery.clone())
             }),
             pos: 0,
             live_claimed: false,
@@ -524,12 +514,11 @@ impl DurableRequestBody {
         state.pending_recordings += 1;
         let recovery = self.recovery.clone();
         recovery.producer.lock().unwrap().pending += 1;
-        let oplog = self.oplog.clone();
-        let parent_start_index = self.parent_start_index;
+        let frames = self.frames.clone();
         let shared = self.state.clone();
         tokio::task::spawn(async move {
             let _recording = recording;
-            let result = record_frame_entry(oplog, parent_start_index, frame).await;
+            let result = record_frame_entry(&frames, frame).await;
             {
                 let mut producer = recovery.producer.lock().unwrap();
                 producer.pending -= 1;
@@ -575,46 +564,22 @@ impl DurableRequestBody {
 }
 
 /// Serializes one request-body frame and appends its `HostStreamFrame` hint
-/// entry, returning the assigned index. The payload reference is built without
-/// an in-memory cache: reading it back goes through the oplog (inline bytes or
-/// blob storage), which is what keeps resends bounded-memory.
+/// entry, returning the assigned index.
 pub(super) async fn record_frame_entry(
-    oplog: Arc<dyn Oplog>,
-    parent_start_index: OplogIndex,
+    frames: &HttpRequestFrames,
     frame: SerializableP3HttpRequestBodyFrame,
 ) -> Result<OplogIndex, OplogError> {
     let request = HostRequest::from(HostRequestP3HttpClientRequestBodyFrame { frame });
-    let bytes = serialize(&request)?;
-    let raw = oplog.upload_raw_payload(bytes).await?;
-    let payload = raw.into_payload::<HostRequest>()?;
-    oplog
-        .add(OplogEntry::host_stream_frame(
-            parent_start_index,
-            HostStreamKind::P3HttpRequestBody,
-            payload,
-        ))
-        .await
+    frames.append(serialize(&request)?).await
 }
 
-/// Loads one recorded data/trailers frame back from its `HostStreamFrame`
-/// entry. The canonical read merges not-yet-committed buffered entries,
-/// so a resend within the same session can replay frames that have not been
-/// committed yet.
+/// Loads one data/trailers frame, including buffered appends in the current session.
 async fn load_recorded_frame(
-    oplog: Arc<dyn Oplog>,
+    frames: HttpRequestFrames,
     index: OplogIndex,
 ) -> Result<Frame<Bytes>, RecordedFrameError> {
     let internal = RecordedFrameError::Corrupt;
-    let entry = oplog.read(index).await?;
-    let OplogEntry::HostStreamFrame { payload, .. } = entry else {
-        return Err(internal(format!(
-            "oplog entry at {index} is not a recorded request-body frame"
-        )));
-    };
-    let request = oplog
-        .download_payload_classified::<HostRequest>(payload)
-        .await
-        .map_err(RecordedFrameError::from)?;
+    let request = frames.request(index).await?;
     let HostRequest::P3HttpClientRequestBodyFrame(frame) = request else {
         return Err(internal(format!(
             "oplog entry at {index} carries an unexpected payload type"
@@ -776,18 +741,6 @@ impl From<String> for RecordedFrameError {
     }
 }
 
-/// A read that failed because the storage did not answer is retried by a recovery; any other
-/// read failure is an oplog that failed for good, which fails the agent.
-impl From<crate::services::oplog::UnreadableOplog> for RecordedFrameError {
-    fn from(error: crate::services::oplog::UnreadableOplog) -> Self {
-        if error.is_transient() {
-            Self::Infrastructure(error.to_string())
-        } else {
-            Self::OplogFailed(error.into())
-        }
-    }
-}
-
 impl From<crate::services::oplog::OplogPayloadDownloadError> for RecordedFrameError {
     fn from(error: crate::services::oplog::OplogPayloadDownloadError) -> Self {
         use crate::services::oplog::OplogPayloadDownloadError;
@@ -860,77 +813,49 @@ impl std::fmt::Display for RecordedFrameError {
     }
 }
 
-/// Scans matching request-body hints directly, independently of the replay cursor.
-/// Frames are downloaded one at a time and merged by offset across generations.
+/// Materialize only this send's frames, one at a time, to merge offsets across attempts.
 pub(super) async fn scan_recorded_request_body_frames(
-    oplog: Arc<dyn Oplog>,
-    parent_start_index: OplogIndex,
+    frames: &HttpRequestFrames,
 ) -> Result<RecordedRequestBodyScan, RecordedFrameError> {
-    const SCAN_CHUNK: u64 = 1024;
-    let scan_end = oplog.current_oplog_index().await;
     let mut data_frames: Vec<RecordedDataFrame> = Vec::new();
     let mut trailers_index: Option<OplogIndex> = None;
     let mut terminal: Option<RecordedRequestBodyTerminal> = None;
-    let mut next = parent_start_index.next();
-    while next <= scan_end {
-        let available = scan_end.as_u64() - next.as_u64() + 1;
-        let entries = oplog.read_exact(next, SCAN_CHUNK.min(available)).await?;
-        for (index, entry) in &entries {
-            let OplogEntry::HostStreamFrame {
-                parent_start_index: frame_parent,
-                kind,
-                payload,
-                ..
-            } = entry
-            else {
-                continue;
-            };
-            if *frame_parent != parent_start_index || *kind != HostStreamKind::P3HttpRequestBody {
-                continue;
+    for index in frames.indices() {
+        let request = frames.request(index).await.map_err(|error| {
+            use crate::services::oplog::OplogPayloadDownloadError;
+            let message = format!("failed to read recorded request-body frame at {index}: {error}");
+            match error {
+                OplogPayloadDownloadError::Backend(_) => {
+                    RecordedFrameError::Infrastructure(message)
+                }
+                OplogPayloadDownloadError::Corrupt(_) => RecordedFrameError::Corrupt(message),
             }
-            let request = oplog
-                .download_payload_classified::<HostRequest>(payload.clone())
-                .await
-                .map_err(|error| {
-                    use crate::services::oplog::OplogPayloadDownloadError;
-                    let message =
-                        format!("failed to read recorded request-body frame at {index}: {error}");
-                    match error {
-                        OplogPayloadDownloadError::Backend(_) => {
-                            RecordedFrameError::Infrastructure(message)
-                        }
-                        OplogPayloadDownloadError::Corrupt(_) => {
-                            RecordedFrameError::Corrupt(message)
-                        }
-                    }
-                })?;
-            let HostRequest::P3HttpClientRequestBodyFrame(frame) = request else {
-                return Err(RecordedFrameError::Corrupt(format!(
-                    "oplog entry at {index} carries an unexpected payload type"
-                )));
-            };
-            match frame.frame {
-                SerializableP3HttpRequestBodyFrame::Data { offset, bytes } => {
-                    data_frames.push(RecordedDataFrame {
-                        offset,
-                        len: bytes.len() as u64,
-                        index: *index,
-                    });
+        })?;
+        let HostRequest::P3HttpClientRequestBodyFrame(frame) = request else {
+            return Err(RecordedFrameError::Corrupt(format!(
+                "oplog entry at {index} carries an unexpected payload type"
+            )));
+        };
+        match frame.frame {
+            SerializableP3HttpRequestBodyFrame::Data { offset, bytes } => {
+                data_frames.push(RecordedDataFrame {
+                    offset,
+                    len: bytes.len() as u64,
+                    index,
+                });
+            }
+            SerializableP3HttpRequestBodyFrame::Trailers(_) => {
+                trailers_index.get_or_insert(index);
+            }
+            SerializableP3HttpRequestBodyFrame::End => {
+                if terminal.is_none() {
+                    terminal = Some(RecordedRequestBodyTerminal::End);
                 }
-                SerializableP3HttpRequestBodyFrame::Trailers(_) => {
-                    trailers_index.get_or_insert(*index);
-                }
-                SerializableP3HttpRequestBodyFrame::End => {
-                    if terminal.is_none() {
-                        terminal = Some(RecordedRequestBodyTerminal::End);
-                    }
-                }
-                SerializableP3HttpRequestBodyFrame::Error(error) => {
-                    terminal = Some(RecordedRequestBodyTerminal::Error(error));
-                }
+            }
+            SerializableP3HttpRequestBodyFrame::Error(error) => {
+                terminal = Some(RecordedRequestBodyTerminal::Error(error));
             }
         }
-        next = next.range_end(entries.len() as u64).next();
     }
     data_frames.sort_unstable_by_key(|frame| (frame.offset, frame.len));
     let mut covered_len = 0u64;
@@ -951,17 +876,16 @@ pub(super) async fn scan_recorded_request_body_frames(
 /// A resend body streamed entirely from a completed oplog recording: replays
 /// the contiguous data coverage (splitting overlapped frames from merged
 /// crash/re-exec generations), then the recorded trailers, then ends. Frame
-/// payloads are loaded from the oplog one at a time and dropped after
-/// delivery, so resending an arbitrarily large recorded body needs bounded
-/// memory. The caller must have verified that the recorded terminal is a clean
+/// payloads are loaded from history one at a time and dropped after
+/// delivery. The caller must have verified that the recorded terminal is a clean
 /// `End`.
 pub(super) fn recorded_request_body_replay(
-    oplog: Arc<dyn Oplog>,
+    frames: HttpRequestFrames,
     scan: &RecordedRequestBodyScan,
     recovery: RequestBodyRecovery,
 ) -> UnsyncBoxBody<Bytes, ErrorCode> {
     struct ReplayState {
-        oplog: Arc<dyn Oplog>,
+        frames: HttpRequestFrames,
         recovery: RequestBodyRecovery,
         /// `(frame index, bytes to skip at its start)` per planned load.
         plan: std::collections::VecDeque<(OplogIndex, usize)>,
@@ -982,14 +906,14 @@ pub(super) fn recorded_request_body_replay(
         pos = end;
     }
     let state = ReplayState {
-        oplog,
+        frames,
         recovery,
         plan,
         trailers: scan.trailers_index,
     };
     let stream = futures::stream::try_unfold(state, |mut state| async move {
         if let Some((index, skip)) = state.plan.pop_front() {
-            let frame = load_recorded_frame(state.oplog.clone(), index)
+            let frame = load_recorded_frame(state.frames.clone(), index)
                 .await
                 .map_err(|error| state.recovery.transport_error(error))?;
             let data = frame.into_data().map_err(|_| {
@@ -1000,7 +924,7 @@ pub(super) fn recorded_request_body_replay(
             return Ok(Some((Frame::data(data.slice(skip..)), state)));
         }
         if let Some(index) = state.trailers.take() {
-            let frame = load_recorded_frame(state.oplog.clone(), index)
+            let frame = load_recorded_frame(state.frames.clone(), index)
                 .await
                 .map_err(|error| state.recovery.transport_error(error))?;
             return Ok(Some((frame, state)));
@@ -1010,12 +934,12 @@ pub(super) fn recorded_request_body_replay(
     http_body_util::StreamBody::new(stream).boxed_unsync()
 }
 
-/// An in-flight load of one recorded body frame from the oplog.
+/// An in-flight load of one recorded body frame from history.
 type PendingFrameLoad =
     Pin<Box<dyn Future<Output = Result<Frame<Bytes>, RecordedFrameError>> + Send>>;
 
 /// One attempt's request body handed to the HTTP client: replays the recorded
-/// frame prefix from the oplog, then continues with the live guest body.
+/// frame prefix from history, then continues with the live guest body.
 pub(super) struct DurableRequestBodyView {
     shared: DurableRequestBody,
     prefix: Option<UnsyncBoxBody<Bytes, ErrorCode>>,
@@ -1095,7 +1019,7 @@ impl HttpBody for DurableRequestBodyView {
                 match &state.slots[this.pos].recording {
                     FrameRecording::Recorded(index) => {
                         this.pending_load =
-                            Some(Box::pin(load_recorded_frame(shared.oplog.clone(), *index)));
+                            Some(Box::pin(load_recorded_frame(shared.frames.clone(), *index)));
                         drop(state);
                         continue;
                     }
@@ -2074,8 +1998,10 @@ mod tests {
     use super::*;
     use crate::durable_host::durability::DurableCallTrapContext;
     use crate::durable_host::p3::http::test_support::*;
-    use golem_common::model::oplog::OplogIndex;
+    use crate::services::oplog::Oplog;
+    use golem_common::model::oplog::{HostStreamKind, OplogEntry, OplogIndex};
     use http::HeaderMap;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use test_r::{test, timeout};
     use wasmtime::{AsContextMut, Engine, Store};
@@ -2093,8 +2019,7 @@ mod tests {
         let oplog = FrameTestOplog::gated();
         let durable = DurableRequestBody::new(
             frame_body(vec![Frame::data(Bytes::from_static(b"upload"))], None),
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2127,8 +2052,7 @@ mod tests {
         let oplog = FrameTestOplog::gated();
         let durable = DurableRequestBody::new(
             frame_body(vec![Frame::data(Bytes::from_static(b"upload"))], None),
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2191,7 +2115,7 @@ mod tests {
 
     /// A live pull must record every data/trailers frame plus the `End`
     /// terminal as offset-keyed `HostStreamFrame` entries, and a subsequent
-    /// view must replay the identical body purely from the oplog.
+    /// view must replay the identical body without pulling the guest again.
     #[test]
     #[timeout("10s")]
     async fn durable_request_body_records_and_replays_from_oplog() {
@@ -2208,8 +2132,7 @@ mod tests {
         );
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2236,6 +2159,25 @@ mod tests {
         assert_eq!(trailers, Some(trailer_map));
     }
 
+    #[test]
+    #[timeout("10s")]
+    async fn uncached_resend_uses_frame_history() {
+        let oplog = FrameTestOplog::new();
+        let bytes = Bytes::from(vec![0x5a; REQUEST_BODY_RESEND_CACHE_BYTES + 1]);
+        let durable = DurableRequestBody::new(
+            frame_body(vec![Frame::data(bytes.clone())], None),
+            oplog.frames(OplogIndex::NONE),
+            true,
+            Default::default(),
+        );
+        let _ = collect_view(durable.replayer()).await;
+        wait_for_recordings(&durable).await;
+
+        let (replayed, _) = collect_view(durable.replayer()).await;
+        assert_eq!(replayed, bytes);
+        assert_eq!(oplog.reads.load(Ordering::Relaxed), 0);
+    }
+
     /// A bodiless send must still record the `End` terminal frame, so that
     /// "recording present" is unambiguous, and must stay replayable.
     #[test]
@@ -2245,8 +2187,7 @@ mod tests {
         let body = frame_body(vec![], None);
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2286,8 +2227,7 @@ mod tests {
         );
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2302,8 +2242,7 @@ mod tests {
         let bodiless_oplog = FrameTestOplog::new();
         let bodiless = DurableRequestBody::new(
             frame_body(Vec::new(), None),
-            bodiless_oplog,
-            OplogIndex::INITIAL,
+            bodiless_oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2330,8 +2269,7 @@ mod tests {
         );
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2372,8 +2310,7 @@ mod tests {
         });
         let durable = DurableRequestBody::new(
             http_body_util::StreamBody::new(stream).boxed_unsync(),
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2437,13 +2374,8 @@ mod tests {
             ],
             None,
         );
-        let durable = DurableRequestBody::new(
-            body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
-            true,
-            tasks.clone(),
-        );
+        let durable =
+            DurableRequestBody::new(body, oplog.frames(OplogIndex::INITIAL), true, tasks.clone());
         let mut transport_view = durable.replayer();
         transport_view.frame().await.unwrap().unwrap();
         assert!(
@@ -2481,8 +2413,7 @@ mod tests {
         );
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2530,8 +2461,7 @@ mod tests {
         );
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             true,
             Default::default(),
         );
@@ -2568,8 +2498,7 @@ mod tests {
         let body = frame_body(vec![Frame::data(Bytes::from_static(b"data"))], None);
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             false,
             Default::default(),
         );
@@ -2596,8 +2525,7 @@ mod tests {
         let body = frame_body(vec![], None);
         let durable = DurableRequestBody::new(
             body,
-            oplog.clone(),
-            OplogIndex::INITIAL,
+            oplog.frames(OplogIndex::INITIAL),
             false,
             Default::default(),
         );
@@ -2798,10 +2726,10 @@ mod tests {
                 details: "archive refused the write".to_string(),
             },
         ));
-        let corrupt = RecordedFrameError::from(UnreadableOplog::new(
+        let corrupt = RecordedFrameError::from(OplogError::Unreadable(UnreadableOplog::new(
             &agent_id,
             OplogReadError::corruption(OplogReadSource::Archive(1), "bad chunk"),
-        ));
+        )));
         let unavailable = RecordedFrameError::from(OplogError::Unreadable(UnreadableOplog::new(
             &agent_id,
             OplogReadError::source_unavailable(OplogReadSource::Archive(1), "outage"),
@@ -2842,7 +2770,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        let error = scan_recorded_request_body_frames(oplog.clone(), OplogIndex::NONE)
+        let frames = oplog.replay().await.http_request_frames(OplogIndex::NONE);
+        let error = scan_recorded_request_body_frames(&frames)
             .await
             .err()
             .expect("storage failure must not become an empty recording");
@@ -2854,7 +2783,9 @@ mod tests {
             Some(WorkerExecutorError::RecoveryRequired { .. })
         ));
 
-        let error = load_recorded_frame(oplog.clone(), index).await.unwrap_err();
+        let error = load_recorded_frame(frames.clone(), index)
+            .await
+            .unwrap_err();
         assert!(matches!(error, RecordedFrameError::Infrastructure(_)));
         let recovery = RequestBodyRecovery::default();
         recovery.transport_error(error);
@@ -2875,7 +2806,7 @@ mod tests {
         };
         let recovery = RequestBodyRecovery::default();
         assert!(
-            recorded_request_body_replay(oplog, &scan, recovery.clone())
+            recorded_request_body_replay(frames, &scan, recovery.clone())
                 .collect()
                 .await
                 .is_err()
@@ -2896,9 +2827,9 @@ mod tests {
     #[test]
     async fn restored_body_lazy_payload_outage_is_not_recorded_as_a_guest_error() {
         let oplog = FrameTestOplog::new();
+        let frames = oplog.frames(OplogIndex::NONE);
         let index = record_frame_entry(
-            oplog.clone(),
-            OplogIndex::NONE,
+            &frames,
             SerializableP3HttpRequestBodyFrame::Data {
                 offset: 0,
                 bytes: b"prefix".to_vec(),
@@ -2906,21 +2837,18 @@ mod tests {
         )
         .await
         .unwrap();
-        record_frame_entry(
-            oplog.clone(),
-            OplogIndex::NONE,
-            SerializableP3HttpRequestBodyFrame::End,
-        )
-        .await
-        .unwrap();
-        let scan = scan_recorded_request_body_frames(oplog.clone(), OplogIndex::NONE)
+        record_frame_entry(&frames, SerializableP3HttpRequestBodyFrame::End)
             .await
             .unwrap();
+        oplog.externalize_frame(index);
+        let frames = oplog.replay().await.http_request_frames(OplogIndex::NONE);
+        assert_eq!(oplog.downloads.load(Ordering::Relaxed), 0);
+        let scan = scan_recorded_request_body_frames(&frames).await.unwrap();
+        assert_eq!(oplog.downloads.load(Ordering::Relaxed), 1);
         let recovery = RequestBodyRecovery::default();
         let durable = DurableRequestBody::from_recording(
             frame_body(Vec::new(), None),
-            oplog.clone(),
-            OplogIndex::NONE,
+            frames,
             Default::default(),
             scan,
             recovery.clone(),
@@ -2928,7 +2856,7 @@ mod tests {
         let mut view = durable.replayer();
         assert!(!view.is_end_stream());
         assert_ne!(view.size_hint().upper(), Some(0));
-        oplog.make_frame_payload_unavailable(index);
+        oplog.payloads.lock().unwrap().clear();
         assert!(view.frame().await.unwrap().is_err());
         assert!(matches!(
             recovery.error(),
@@ -2950,6 +2878,7 @@ mod tests {
     async fn recorded_request_body_replay_splits_overlapping_generations() {
         const PARENT: OplogIndex = OplogIndex::NONE;
         let oplog = FrameTestOplog::new();
+        let frames = oplog.frames(PARENT);
         for frame in [
             SerializableP3HttpRequestBodyFrame::Data {
                 offset: 3,
@@ -2970,12 +2899,14 @@ mod tests {
             )),
             SerializableP3HttpRequestBodyFrame::End,
         ] {
-            record_frame_entry(oplog.clone(), PARENT, frame)
+            record_frame_entry(&frames, frame)
                 .await
                 .expect("failed to record a test frame");
         }
 
-        let scan = scan_recorded_request_body_frames(oplog.clone(), PARENT)
+        let frames = oplog.replay().await.http_request_frames(PARENT);
+        let reads = oplog.reads.load(Ordering::Relaxed);
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 6);
@@ -2984,10 +2915,11 @@ mod tests {
             Some(RecordedRequestBodyTerminal::End)
         ));
 
-        let collected = recorded_request_body_replay(oplog, &scan, RequestBodyRecovery::default())
+        let collected = recorded_request_body_replay(frames, &scan, RequestBodyRecovery::default())
             .collect()
             .await
             .expect("replay body failed");
+        assert_eq!(oplog.reads.load(Ordering::Relaxed), reads);
         let trailers = collected.trailers().cloned();
         assert_eq!(collected.to_bytes().as_ref(), b"hello!");
         let trailers = trailers.expect("recorded trailers must be re-emitted");
@@ -3004,15 +2936,12 @@ mod tests {
     async fn recorded_request_body_replay_of_bodiless_recording_is_empty() {
         const PARENT: OplogIndex = OplogIndex::NONE;
         let oplog = FrameTestOplog::new();
-        record_frame_entry(
-            oplog.clone(),
-            PARENT,
-            SerializableP3HttpRequestBodyFrame::End,
-        )
-        .await
-        .expect("failed to record a test frame");
+        let frames = oplog.frames(PARENT);
+        record_frame_entry(&frames, SerializableP3HttpRequestBodyFrame::End)
+            .await
+            .expect("failed to record a test frame");
 
-        let scan = scan_recorded_request_body_frames(oplog.clone(), PARENT)
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .expect("scan failed");
         assert_eq!(scan.covered_len, 0);
@@ -3021,7 +2950,7 @@ mod tests {
             Some(RecordedRequestBodyTerminal::End)
         ));
 
-        let collected = recorded_request_body_replay(oplog, &scan, RequestBodyRecovery::default())
+        let collected = recorded_request_body_replay(frames, &scan, RequestBodyRecovery::default())
             .collect()
             .await
             .expect("replay body failed");

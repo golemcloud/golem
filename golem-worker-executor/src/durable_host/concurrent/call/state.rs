@@ -129,8 +129,8 @@ impl<P: DropPolicy> AcceptedAccessStart<P> {
     pub(super) fn into_executing(
         mut self,
         permit: LiveCallPermit,
-    ) -> (OplogIndex, SessionState<P>) {
-        let (index, request_upload) = self.result.take().expect("accepted Start result");
+    ) -> (RecordedRequest, SessionState<P>) {
+        let (start, request_upload) = self.result.take().expect("accepted Start result");
         let call = self.call.take().expect("accepted Start cleanup");
         let context = CallDropContext {
             call,
@@ -141,7 +141,7 @@ impl<P: DropPolicy> AcceptedAccessStart<P> {
         };
         let mut state = SessionState::executing(CallRecording::Recorded { request_upload }, permit);
         state.guard_mut().expect("executing call guard").context = Some(context);
-        (index, state)
+        (start, state)
     }
 }
 

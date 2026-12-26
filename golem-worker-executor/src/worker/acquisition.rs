@@ -1227,6 +1227,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let card_event_boundary_lock = Arc::new(Mutex::new(()));
         let runtime_append_tasks = Arc::new(StdMutex::new(Arc::default()));
         let owner_execution = Arc::new(OwnerExecution::new(
+            deps.active_agents().agent_filesystems().replay_scratch(),
             owned_agent_id.clone(),
             oplog.clone(),
             state_actor.owner_commit_controller(),

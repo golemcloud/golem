@@ -93,10 +93,17 @@ impl ForwardingOplog {
                     state.debug_assert_invariants();
                     match job {
                         ForwardingJob::Close => break,
-                        ForwardingJob::Add { entry, done } => {
+                        ForwardingJob::Add {
+                            entry,
+                            assigned,
+                            done,
+                        } => {
                             let cache_entries = state.cache_is_required();
                             let cached_entry = cache_entries.then(|| entry.clone());
-                            let result = state.inner.add(entry).await;
+                            let result = state
+                                .inner
+                                .enqueue_add_with_assignment(entry, assigned)
+                                .await;
                             // A refused write is recorded nowhere: the inner oplog appended
                             // nothing, so the index it would have taken has to stay free.
                             if let Ok(idx) = &result {
@@ -461,9 +468,21 @@ impl Oplog for ForwardingOplog {
         tasks_result.and(result).and(inner_result)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        if self.jobs.send(ForwardingJob::Add { entry, done }).is_err() {
+        if self
+            .jobs
+            .send(ForwardingJob::Add {
+                entry,
+                assigned,
+                done,
+            })
+            .is_err()
+        {
             panic!("Forwarding oplog actor terminated unexpectedly");
         }
         Box::pin(async move {
@@ -513,6 +532,10 @@ impl Oplog for ForwardingOplog {
         self.inner.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.inner.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
@@ -530,32 +553,39 @@ impl Oplog for ForwardingOplog {
         self.inner.wait_for_replicas(replicas, timeout).await
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
-        self.inner.read(oplog_index).await
+    async fn read(
+        &self,
+        permit: &crate::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
+        self.inner.read(permit, oplog_index).await
     }
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_exact(oplog_index, n).await
+        self.inner.read_exact(permit, oplog_index, n).await
     }
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_source(oplog_index, n).await
+        self.inner.read_source(permit, oplog_index, n).await
     }
 
     async fn try_read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
-        self.inner.try_read_source(oplog_index, n).await
+        self.inner.try_read_source(permit, oplog_index, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {

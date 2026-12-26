@@ -53,8 +53,7 @@ pub(crate) use invocation_id::{
 };
 pub use retry::{
     AsyncRetryDecision, DurableExecutionState, InFunctionRetryController, InFunctionRetryHost,
-    InFunctionRetryState, InternalRetryResult, TaskRetryContext, count_oplog_errors_for,
-    in_task_retry_loop,
+    InFunctionRetryState, InternalRetryResult, TaskRetryContext, in_task_retry_loop,
 };
 pub(crate) use retry::{
     collect_named_retry_policies, evaluate_host_trap_retry,

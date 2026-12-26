@@ -185,7 +185,7 @@ use golem_worker_executor::services::key_value::{DefaultKeyValueService, KeyValu
 use golem_worker_executor::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
     OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, UnreadableOplog,
+    ReservedRawStartBuilder, RetainedSnapshot, TEST_READ, UnreadableOplog,
 };
 use golem_worker_executor::services::promise::PromiseService;
 use golem_worker_executor::services::quota::QuotaService;
@@ -839,7 +839,13 @@ impl TestWorkerExecutor {
             .as_ref()
             .expect("test service graph is captured")
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1014,6 +1020,7 @@ impl TestWorkerExecutor {
             .expect("the oplog of the test agent reads");
         oplog
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 agent_mode,
                 OplogIndex::INITIAL,
@@ -1080,6 +1087,7 @@ impl TestWorkerExecutor {
             .oplog_service();
         let entries = oplog
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 AgentMode::Durable,
                 OplogIndex::INITIAL,
@@ -1740,7 +1748,13 @@ impl TestWorkerExecutor {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
         let create = services
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1806,7 +1820,7 @@ impl TestWorkerExecutor {
             .expect("test service graph is captured")
             .oplog_service();
         let entries = oplog
-            .read_exact(&owned_agent_id, AgentMode::Durable, end_index, 1)
+            .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, end_index, 1)
             .await?;
         match entries.get(&end_index) {
             Some(OplogEntry::End {
@@ -1908,7 +1922,7 @@ impl TestWorkerExecutor {
             .await
             .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
         let entry = golem_worker_executor::services::HasOplog::oplog(worker.as_ref())
-            .read(snapshot_index)
+            .read(TEST_READ, snapshot_index)
             .await?;
         match entry {
             OplogEntry::Snapshot { .. } => {}
@@ -1926,14 +1940,12 @@ impl TestWorkerExecutor {
         Ok(())
     }
 
-    pub fn return_non_snapshot_after_oplog_reads(
-        &self,
-        agent_id: &AgentId,
-        oplog_index: OplogIndex,
-        reads_to_skip: usize,
-    ) {
+    pub fn omit_snapshot_once(&self, agent_id: &AgentId, index: OplogIndex) {
         self.additional_test_deps
-            .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
+            .omitted_snapshots
+            .lock()
+            .unwrap()
+            .insert((*agent_id, index));
     }
 
     /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
@@ -7679,7 +7691,11 @@ impl Oplog for TestOplog {
         self.oplog.add_atomic_batch(entries).await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: golem_worker_executor::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
             if attachment.slot == golem_common::model::oplog::attachment::ToolAttachmentSlot::Stdin
@@ -7692,7 +7708,7 @@ impl Oplog for TestOplog {
                 .unwrap()
                 .remove(&self.owned_agent_id.agent_id);
             if let Some(gate) = gate {
-                let pending = self.oplog.enqueue_add(entry);
+                let pending = self.oplog.enqueue_add_with_assignment(entry, assigned);
                 return Box::pin(async move {
                     let _ = gate.entered_tx.send(());
                     let _ = gate.release_rx.await;
@@ -7701,7 +7717,7 @@ impl Oplog for TestOplog {
             }
         }
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(&entry) {
-            let pending = (!fail).then(|| self.oplog.enqueue_add(entry));
+            let pending = (!fail).then(|| self.oplog.enqueue_add_with_assignment(entry, assigned));
             return Box::pin(async move {
                 let _ = gate.entered_tx.send(());
                 let _ = gate.release_rx.await;
@@ -7730,10 +7746,10 @@ impl Oplog for TestOplog {
         if let Some(gate) = call_end_gate {
             // Successful appends reserve their position synchronously, even while their
             // receipt is gated. The before-End checkpoint only simulates a refused write.
-            let pending = gate
-                .after_append
-                .load(Ordering::SeqCst)
-                .then(|| self.oplog.enqueue_add(entry.clone()));
+            let pending = gate.after_append.load(Ordering::SeqCst).then(|| {
+                self.oplog
+                    .enqueue_add_with_assignment(entry.clone(), assigned)
+            });
             let this = self.clone();
             return Box::pin(async move {
                 let index = match pending {
@@ -7794,7 +7810,7 @@ impl Oplog for TestOplog {
             OplogEntry::Start { .. } | OplogEntry::End { .. } | OplogEntry::AwaitedRpc { .. }
         )
         .then(|| entry.clone());
-        let pending = self.oplog.enqueue_add(entry);
+        let pending = self.oplog.enqueue_add_with_assignment(entry, assigned);
         // Delivery hands its receipt to the drain queue and resumes the guest immediately.
         // Arm at enqueue time so the guest's next memory growth cannot race receipt polling.
         if let Some(start_index) = delivered_start {
@@ -8008,7 +8024,11 @@ impl Oplog for TestOplog {
         self.oplog.wait_for_replicas(replicas, timeout).await
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         let gate = {
             let mut gates = self.additional_test_deps.oplog_read_gates.lock().unwrap();
             let key = (self.owned_agent_id.agent_id, oplog_index);
@@ -8018,14 +8038,31 @@ impl Oplog for TestOplog {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }
+        self.oplog.read(permit, oplog_index).await
+    }
+
+    fn retained_snapshot(
+        &self,
+        agent_id: &AgentId,
+        status: &AgentStatusRecord,
+        oplog_index: OplogIndex,
+    ) -> Result<Option<RetainedSnapshot>, UnreadableOplog> {
+        let Some((mut data, mime)) = self
+            .oplog
+            .retained_snapshot(agent_id, status, oplog_index)?
+        else {
+            return Ok(None);
+        };
         if self
             .additional_test_deps
-            .take_non_snapshot_oplog_read(&self.owned_agent_id.agent_id, oplog_index)
+            .omitted_snapshots
+            .lock()
+            .unwrap()
+            .remove(&(*agent_id, oplog_index))
         {
-            return Ok(OplogEntry::grow_memory(0));
+            return Ok(None);
         }
-        let mut entry = self.oplog.read(oplog_index).await?;
-        if matches!(entry, OplogEntry::Snapshot { .. }) {
+        if status.history.snapshots.contains_key(&oplog_index) {
             self.additional_test_deps
                 .record_oplog_call(&self.owned_agent_id, "read_automatic_snapshot");
         }
@@ -8035,9 +8072,8 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .get(&(self.owned_agent_id.agent_id, oplog_index))
-            && let OplogEntry::Snapshot { data, .. } = &mut entry
         {
-            *data = OplogPayload::External {
+            data = OplogPayload::External {
                 payload_id: payload_id.clone(),
                 md5_hash: Vec::new(),
                 cached: None,
@@ -8050,23 +8086,14 @@ impl Oplog for TestOplog {
             .unwrap()
             .contains(&(self.owned_agent_id.agent_id, oplog_index))
         {
-            match &mut entry {
-                OplogEntry::Snapshot { data, .. } => {
-                    *data = OplogPayload::Inline(Box::new(Vec::new()))
-                }
-                OplogEntry::PendingUpdate {
-                    description:
-                        golem_common::model::oplog::UpdateDescription::SnapshotBased { payload, .. },
-                    ..
-                } => *payload = OplogPayload::Inline(Box::new(Vec::new())),
-                _ => panic!("{oplog_index} is not a snapshot"),
-            }
+            data = OplogPayload::Inline(Box::new(Vec::new()));
         }
-        Ok(entry)
+        Ok(Some((data, mime)))
     }
 
     async fn read_exact(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -8083,15 +8110,16 @@ impl Oplog for TestOplog {
             .record_oplog_call(&self.owned_agent_id, "read_exact");
         self.additional_test_deps
             .record_oplog_entries_read(&self.owned_agent_id, n);
-        self.oplog.read_exact(oplog_index, n).await
+        self.oplog.read_exact(permit, oplog_index, n).await
     }
 
     async fn read_source(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.oplog.read_source(oplog_index, n).await
+        self.oplog.read_source(permit, oplog_index, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
@@ -8699,7 +8727,7 @@ pub struct AdditionalTestDeps {
         Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::mpsc::UnboundedSender<usize>>>>,
     snapshot_download_failures: Arc<std::sync::Mutex<SnapshotDownloadFailures>>,
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
-    non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
+    omitted_snapshots: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
@@ -8802,7 +8830,7 @@ impl AdditionalTestDeps {
             runtime_disposal_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             snapshot_download_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            omitted_snapshots: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
@@ -9516,34 +9544,6 @@ impl AdditionalTestDeps {
             .get(agent_id)
             .copied()
             .unwrap_or_default()
-    }
-
-    fn return_non_snapshot_after_oplog_reads(
-        &self,
-        agent_id: AgentId,
-        oplog_index: OplogIndex,
-        reads_to_skip: usize,
-    ) {
-        self.non_snapshot_oplog_reads
-            .lock()
-            .unwrap()
-            .insert((agent_id, oplog_index), reads_to_skip);
-    }
-
-    fn take_non_snapshot_oplog_read(&self, agent_id: &AgentId, oplog_index: OplogIndex) -> bool {
-        let key = (*agent_id, oplog_index);
-        let mut reads = self.non_snapshot_oplog_reads.lock().unwrap();
-        match reads.get_mut(&key) {
-            Some(0) => {
-                reads.remove(&key);
-                true
-            }
-            Some(reads_to_skip) => {
-                *reads_to_skip -= 1;
-                false
-            }
-            None => false,
-        }
     }
 
     /// Stores the executor's `ActiveAgents` registry on first call. Subsequent

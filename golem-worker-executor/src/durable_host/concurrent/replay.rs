@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::replay_state::CallPin;
 use crate::worker::owner_wallet::OwnerWallet;
 use std::collections::HashSet;
 use std::sync::{Mutex, Weak};
@@ -126,6 +127,7 @@ pub(crate) struct ReconstructionClaimState {
 #[derive(Clone, Debug)]
 pub struct HistoricalReconstruction {
     inner: Arc<HistoricalReconstructionInner>,
+    _pin: Option<Arc<CallPin>>,
 }
 
 #[derive(Debug)]
@@ -176,6 +178,7 @@ impl ReconstructionClaimState {
             "Registered resolver-owned historical entity reconstruction"
         );
         HistoricalReconstruction {
+            _pin: None,
             inner: Arc::new(HistoricalReconstructionInner {
                 state: self.clone(),
                 start_index,
@@ -302,17 +305,22 @@ impl Drop for HistoricalReconstructionInner {
 pub struct ReplayCallHandle {
     start_idx: OplogIndex,
     resolution: ReplayCallResolution,
+    pin: Option<Arc<CallPin>>,
 }
 
 pub type RetainedReplayResolution = futures::future::Shared<
     futures::future::BoxFuture<'static, Result<ResolutionOutcome, WorkerExecutorError>>,
 >;
 
+/// The cursor can extend a pending receiver's reservation when its End becomes visible.
+pub type ReplayCallBytes = Arc<Mutex<tokio::sync::OwnedSemaphorePermit>>;
+
 #[derive(Debug)]
 pub enum ReplayCallResolution {
     Cursor {
         receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
         historical_reconstruction: Option<HistoricalReconstruction>,
+        buffered_bytes: Option<ReplayCallBytes>,
     },
     Retained(RetainedReplayResolution),
 }
@@ -324,11 +332,22 @@ impl ReplayCallHandle {
     ) -> Self {
         Self {
             start_idx,
+            pin: None,
             resolution: ReplayCallResolution::Cursor {
                 receiver,
                 historical_reconstruction: None,
+                buffered_bytes: None,
             },
         }
+    }
+
+    pub fn with_buffered_bytes(mut self, charge: ReplayCallBytes, pin: Arc<CallPin>) -> Self {
+        let ReplayCallResolution::Cursor { buffered_bytes, .. } = &mut self.resolution else {
+            unreachable!("only a newly registered cursor claim reserves bytes")
+        };
+        *buffered_bytes = Some(charge);
+        self.pin = Some(pin);
+        self
     }
 
     pub fn start_idx(&self) -> OplogIndex {
@@ -347,7 +366,7 @@ impl ReplayCallHandle {
 
     pub(crate) fn attach_historical_reconstruction(
         &mut self,
-        reconstruction: HistoricalReconstruction,
+        mut reconstruction: HistoricalReconstruction,
     ) {
         let ReplayCallResolution::Cursor {
             historical_reconstruction,
@@ -356,6 +375,7 @@ impl ReplayCallHandle {
         else {
             panic!("historical reconstruction must precede resolver retention");
         };
+        reconstruction._pin = self.pin.clone();
         assert!(
             historical_reconstruction.replace(reconstruction).is_none(),
             "replay call at {} received two historical reconstruction claims",
@@ -380,6 +400,7 @@ impl ReplayCallHandle {
     ) -> (Self, RetainedReplayResolution) {
         use futures::FutureExt;
         let start_idx = self.start_idx;
+        let pin = self.pin.clone();
         let resolution = async move {
             replay
                 .await_resolution_outcome_for_drop(self, Some(&activity))
@@ -390,6 +411,7 @@ impl ReplayCallHandle {
         (
             Self {
                 start_idx,
+                pin,
                 resolution: ReplayCallResolution::Retained(resolution.clone()),
             },
             resolution,

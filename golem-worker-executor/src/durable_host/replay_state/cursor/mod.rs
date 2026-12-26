@@ -1,16 +1,21 @@
 mod attachments;
 mod commit;
+mod facts;
+mod history;
 mod io;
 mod metadata;
 mod reads;
 mod retained;
 mod selection;
 mod settling;
+pub use metadata::ReplayRead;
 
 pub(super) use commit::is_auto_skippable_hint;
-pub use metadata::recovery_metadata_floor;
-use reads::is_active_stream_observation;
-use retained::{custom_subtree_entry_is_drainable, host_internal_calls_are_replay_inert};
+pub use facts::{ClaimDelta, ClaimFacts};
+pub use history::{AttachmentSlot, CallPin, FrameRef, FrameStore, ReplayHistory};
+#[cfg(test)]
+pub use metadata::read_error_tests::{append, open_primary_oplog};
+use retained::host_internal_calls_are_replay_inert;
 pub(super) use selection::{
     head_owner, is_custom_invocation_start, is_entity_invocation_start, scope_entry_owner,
     start_parent, terminal_kind, terminal_start_index,
@@ -27,14 +32,13 @@ use super::{
     DeletedRegions, DurableInvocationId, EntityAttribution, Future, GuestReadOrder, HashMap,
     HashSet, Hasher, HostFunctionName, InvocationBoundaries, InvocationContextStack,
     InvocationOverlap, LivePublicationOutcome, LogLevel, MetroHash128, MissingStart, Mutex,
-    MutexGuard, Notify, Oplog, OplogEntry, OplogEntryLookupResult, OplogIndex, OplogOps,
-    OplogRegion, OplogScopeProjection, Ordering, OrderingPoints, OwnedAgentId, PublishedPosition,
-    QuotaClass, RecordedBoundary, ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent,
-    ReplayOverlap, ReplayStarts, ReplayState, ReplayStep, ReplayToLiveOutcome,
-    ReplayTransitionPhase, Resolution, RetainedStart, RetainedStartCounts, ScannedRecoveryMetadata,
-    SettledAt, StartClaimAttempt, StartsByInvocationId, StreamObservationOwner,
-    StreamObservationPositions, TerminalRead, ToolAttachmentReconstruction, TransactionMarkers,
-    VecDeque, WorkerExecutorError, debug, warn,
+    MutexGuard, Notify, Oplog, OplogEntry, OplogIndex, OplogOps, OplogRegion, OplogScopeProjection,
+    Ordering, OrderingPoints, OwnedAgentId, PublishedPosition, QuotaClass, RecordedBoundary,
+    ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent, ReplayOverlap, ReplayStarts,
+    ReplayState, ReplayStep, ReplayToLiveOutcome, ReplayTransitionPhase, Resolution, RetainedStart,
+    RetainedStartCounts, ScannedRecoveryMetadata, SettledAt, StartClaimAttempt,
+    StreamObservationOwner, StreamObservationPositions, TerminalRead, ToolAttachmentReconstruction,
+    TransactionMarkers, WorkerExecutorError, debug, warn,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use super::{CardId, StoredCard};
@@ -57,7 +61,7 @@ type PositionalAdmission = (OwnerToolOperation, SerializableToolPositionalReques
 /// (via [`ReplayCursor::finish_tx`]) after the guard is dropped.
 pub(super) struct CursorTx<'a> {
     pub(super) cursor: &'a ReplayCursor,
-    pub(super) st: MutexGuard<'a, CursorState>,
+    pub st: io::TransactionState<'a, CursorState>,
     /// Normally released with the transaction. Consuming a `CompletionDelivered` marker transfers
     /// it to the matching [`ReplayDeliveryBarrier`] so no later transaction can advance first.
     advance_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -68,6 +72,7 @@ pub(super) struct CursorTx<'a> {
     /// Set when this transaction claimed a retained `Start` whose terminal the cursor had already
     /// committed: the claim was resolved on the spot, so no resolver awaiter remains for it.
     resolved_retained_claim: Option<OplogIndex>,
+    prefetch: Option<retained::Prefetch>,
     /// Set while this transaction commits a retained `Start` or its attached terminal: the replay
     /// events recorded meanwhile (by the entry itself and the hints skipped after it) are deferred
     /// to that `Start` ([`RetainedStart::deferred_events`]) instead of being published. Holds the
@@ -82,18 +87,20 @@ pub(super) struct RetainedClaims<'a> {
     pub(super) cursor: &'a ReplayCursor,
     pub(super) st: &'a mut CursorState,
     resolved_retained_claim: &'a mut Option<OplogIndex>,
+    prefetch: &'a mut Option<retained::Prefetch>,
     notify_progress: &'a mut bool,
 }
 
-/// What a cursor read does with an unclaimed durable-call `Start` its predicate did not accept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnclaimedStarts {
+/// What a cursor read does with an unclaimed durable-call `Start`.
+enum UnclaimedStarts<'a> {
     /// Commit past the `Start` and retain it for its owner's claim (positional consumers, terminal
     /// drains, tail waits: readers that must not park on another operation's record).
     Retain,
     /// Leave the `Start` at the head and return `None` (a claim's head fast path: the head is
     /// simply not this claim's `Start`).
     Leave,
+    /// Like `Leave`, but reserve a matching call before committing its Start.
+    Claim(&'a mut Option<crate::durable_host::concurrent::ReplayCallBytes>),
 }
 
 /// The invocation-boundary rules a cursor read applies.

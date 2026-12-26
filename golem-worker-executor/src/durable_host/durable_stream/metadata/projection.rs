@@ -65,15 +65,16 @@ pub(crate) fn unanswered_index_read(
     error: String,
 ) -> SessionError {
     match namespace {
-        KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. } => {
-            SessionError::Unreadable(UnreadableOplog::new(
-                &owned_agent_id.agent_id,
-                OplogReadError::source_unavailable(
-                    OplogReadSource::Other("stream session index"),
-                    error,
-                ),
-            ))
-        }
+        KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
+        | KeyValueStorageNamespace::StreamIndexStage(
+            crate::storage::keyvalue::StreamIndexStage { owned_agent_id, .. },
+        ) => SessionError::Unreadable(UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("stream session index"),
+                error,
+            ),
+        )),
         _ => SessionError::Failed(error),
     }
 }
@@ -110,6 +111,7 @@ impl ProducerMetadataRow {
             | (Key::Coordinate(_), Row::Coordinate(_))
             | (Key::SessionPage(_), Row::SessionPage(_))
             | (Key::Session(_), Row::Session(_))
+            | (Key::Result(_), Row::Result(..))
             | (Key::Batch(..), Row::Batch(_))
             | (Key::ConsumerHead(..), Row::ConsumerHead(_))
             | (Key::ActiveAttachmentCount(..), Row::ActiveAttachmentCount(_))
@@ -177,7 +179,18 @@ impl Projection<'_> {
                 .read("producer_projection_read", "metadata", &key)
                 .await?
             {
-                self.index.hydrate_metadata_row(key, row)?;
+                let result_row = matches!(key, ProducerMetadataKey::Result(_));
+                self.index.hydrate_metadata_row(key, row).map_err(|error| {
+                    if result_row {
+                        ProjectionError::CacheMiss
+                    } else {
+                        error.into()
+                    }
+                })?;
+            } else if let ProducerMetadataKey::Result(session) = &key {
+                if self.index.invocation_results.contains_key(session) {
+                    return Err(ProjectionError::CacheMiss);
+                }
             } else if let ProducerMetadataKey::Session(session) = key {
                 self.new_sessions.insert(session);
             }
@@ -500,7 +513,11 @@ impl Projection<'_> {
             &author.agent_id,
             fingerprint,
         ) {
-            self.load(ProducerMetadataKey::Session(session)).await?;
+            self.load(ProducerMetadataKey::Session(session.clone()))
+                .await?;
+            if matches!(record, StreamSessionRecord::RemoteResult(_)) {
+                self.load(ProducerMetadataKey::Result(session)).await?;
+            }
         }
         let attachment = match record {
             StreamSessionRecord::AttachmentPrepared(record) => Some(&record.key),
@@ -601,6 +618,9 @@ pub(crate) async fn project_producer_metadata(
     let mut pending = Vec::new();
     let mut fork = None;
     for (index, entry) in entries {
+        if lineage.deleted_regions().is_in_deleted_region(*index) {
+            continue;
+        }
         if !pending.is_empty()
             && !matches!(
                 entry,
@@ -612,11 +632,13 @@ pub(crate) async fn project_producer_metadata(
         match entry {
             OplogEntry::AgentInvocationReturned {
                 invocation_id,
-                result,
+                method_name,
+                component_revision,
+                result: payload,
                 ..
             } => {
                 let result = oplog
-                    .download_payload(owner, mode, result.clone())
+                    .download_payload(owner, mode, payload.clone())
                     .await
                     .map_err(|error| payload_error(*index, error))?;
                 let session = StreamRegistrationInvocation::Local(*invocation_id).qualify(
@@ -650,14 +672,22 @@ pub(crate) async fn project_producer_metadata(
                         projection.stream(stream).await?;
                     }
                 }
-                if projection
+                projection
+                    .load(ProducerMetadataKey::Result(session.clone()))
+                    .await?;
+                projection
                     .index
-                    .invocation_results
-                    .insert(session.clone(), *index)
-                    .is_some()
-                {
-                    return Err("invocation returned more than once".into());
-                }
+                    .index_result(
+                        session.clone(),
+                        *index,
+                        ResultEvidence::Returned {
+                            invocation_id: *invocation_id,
+                            method_name: method_name.clone(),
+                            component_revision: *component_revision,
+                            result: payload.clone(),
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
                 projection
                     .index
                     .apply_returned_bindings(&session, &result.stream_bindings)
@@ -776,11 +806,11 @@ pub(crate) async fn project_producer_metadata(
             }
             OplogEntry::StreamSession {
                 entity_parent_start_index,
-                record,
+                record: payload,
                 ..
             } => {
                 let record = oplog
-                    .download_payload(owner, mode, record.clone())
+                    .download_payload(owner, mode, payload.clone())
                     .await
                     .map_err(|error| payload_error(*index, error))?;
                 if let Some(original_index) = record.reobserves() {
@@ -789,17 +819,28 @@ pub(crate) async fn project_producer_metadata(
                             "consumer re-observation must reference an earlier record".into()
                         );
                     }
-                    let original = oplog.read_exact(owner, mode, original_index, 1).await?;
-                    let Some(OplogEntry::StreamSession {
-                        record: original, ..
-                    }) = original.get(&original_index)
-                    else {
-                        return Err(
-                            "consumer re-observation has no original consumer record".into()
-                        );
+                    retention
+                        .check_agent_from(&owner.agent_id, original_index)
+                        .map_err(SessionError::from)?;
+                    let original = match entries.get(&original_index) {
+                        Some(OplogEntry::StreamSession { record, .. }) => record.clone(),
+                        Some(_) => {
+                            return Err(
+                                "consumer re-observation has no original consumer record".into()
+                            );
+                        }
+                        None => read_projection(
+                            storage,
+                            projection.namespace.clone(),
+                            "read_session",
+                            "payload",
+                            &format!("session-record:{original_index}"),
+                        )
+                        .await?
+                        .ok_or("consumer re-observation has no original consumer record")?,
                     };
                     let original = oplog
-                        .download_payload(owner, mode, original.clone())
+                        .download_payload(owner, mode, original)
                         .await
                         .map_err(|error| payload_error(original_index, error))?;
                     if !record.has_supported_format() || !record.matches_reobserved(&original) {
@@ -809,7 +850,10 @@ pub(crate) async fn project_producer_metadata(
                     }
                 }
                 if let StreamSessionRecord::ForkCut(cut) = &record {
-                    if entries.len() != 1 {
+                    if entries.keys().any(|position| {
+                        position != index
+                            && !lineage.deleted_regions().is_in_deleted_region(*position)
+                    }) {
                         return Err("fork marker must occupy its own projection transaction".into());
                     }
                     if lineage
@@ -838,13 +882,17 @@ pub(crate) async fn project_producer_metadata(
                         fingerprint,
                     )
                     .map_err(|error| error.to_string())?;
-                projection.index.apply_result_offset(
-                    *index,
-                    &record,
-                    owner.environment_id,
-                    &owner.agent_id,
-                    fingerprint,
-                );
+                if let StreamSessionRecord::RemoteResult(remote) = &record {
+                    let key = remote.session_key.qualify(
+                        owner.environment_id,
+                        &owner.agent_id,
+                        fingerprint,
+                    );
+                    projection
+                        .index
+                        .index_result(key, *index, ResultEvidence::Remote(payload.clone()))
+                        .map_err(|error| error.to_string())?;
+                }
                 if let StreamSessionRecord::ExternalProducerState(value) = &record {
                     projection.index.apply_external_producer_state(value);
                 }

@@ -98,8 +98,7 @@ fn physical_request(
         secrets: None,
         body: DurableRequestBody::new(
             body,
-            FrameTestOplog::new(),
-            OplogIndex::from_u64(41),
+            FrameTestOplog::new().frames(OplogIndex::from_u64(41)),
             true,
             Default::default(),
         ),

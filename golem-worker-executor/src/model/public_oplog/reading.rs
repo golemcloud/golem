@@ -572,7 +572,13 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     let raw_entries = match range {
         Some(range) => {
             oplog_service
-                .read_exact(owned_agent_id, agent_mode, range.start, range.count)
+                .read_exact(
+                    &super::InspectionRead(()).into(),
+                    owned_agent_id,
+                    agent_mode,
+                    range.start,
+                    range.count,
+                )
                 .await?
         }
         None => BTreeMap::new(),
@@ -604,7 +610,13 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             entry
         } else {
             create = oplog_service
-                .read_exact(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+                .read_exact(
+                    &super::InspectionRead(()).into(),
+                    owned_agent_id,
+                    agent_mode,
+                    OplogIndex::INITIAL,
+                    1,
+                )
                 .await?;
             create.get(&OplogIndex::INITIAL).ok_or_else(|| {
                 WorkerExecutorError::unknown("standalone owner has no Create entry")
@@ -1050,7 +1062,13 @@ async fn scan_component_revision(
         }
         let count = chunk.count.min(scan.remaining_entries());
         let entries = oplog_service
-            .read_exact(owned_agent_id, agent_mode, chunk.start, count)
+            .read_exact(
+                &super::InspectionRead(()).into(),
+                owned_agent_id,
+                agent_mode,
+                chunk.start,
+                count,
+            )
             .await?;
         revision = entries
             .values()

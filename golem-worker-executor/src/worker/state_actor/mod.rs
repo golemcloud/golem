@@ -3731,6 +3731,7 @@ mod tests {
 
     fn result_at(terminal: OplogIndex) -> golem_common::model::InvocationResultPosition {
         golem_common::model::InvocationResultPosition {
+            stderr: Default::default(),
             terminal,
             request: None,
             end: golem_common::model::InvocationEnd::Completed,

@@ -415,10 +415,10 @@ impl CursorTx<'_> {
             if self.blocked_on_completion_delivery {
                 return Ok(MissingStart::Blocked(BlockedOn::CursorProgress));
             }
-            match self.sibling_record_at_head().await? {
+            match self.sibling_record_at_head() {
                 SiblingRecord::Retain(index, entry) => {
-                    self.validate_start_owner(index, &entry).await?;
-                    self.retain_start(index, entry.clone());
+                    self.validate_start_owner(index, &entry)?;
+                    self.retain_start(index, &entry)?;
                     self.commit_retained_entry(index, &entry).await?;
                 }
                 SiblingRecord::BodyOfRetainedInvocation => {
@@ -476,13 +476,13 @@ impl CursorTx<'_> {
     /// - a record of the body of a retained entity invocation waits: that body consumes it once
     ///   its invocation is claimed;
     /// - anything else is not a sibling's record.
-    async fn sibling_record_at_head(&self) -> Result<SiblingRecord, UnreadableOplog> {
+    fn sibling_record_at_head(&self) -> SiblingRecord {
         let next = self.cursor.last_replayed_index().next();
         let Some((index, entry)) = self.st.replay_buffer.front() else {
-            return Ok(SiblingRecord::None);
+            return SiblingRecord::None;
         };
         if *index != next || self.st.starts.is_claimed_ahead(index) {
-            return Ok(SiblingRecord::None);
+            return SiblingRecord::None;
         }
         let retained = |index: &OplogIndex| self.st.starts.get_retained(index).map(|r| &r.entry);
         let owner = match head_owner(entry) {
@@ -493,10 +493,10 @@ impl CursorTx<'_> {
             .and_then(|owner| retained(&owner))
             .is_some_and(is_entity_invocation_start)
         {
-            return Ok(SiblingRecord::BodyOfRetainedInvocation);
+            return SiblingRecord::BodyOfRetainedInvocation;
         }
         if !Self::is_retainable_start(entry) {
-            return Ok(SiblingRecord::None);
+            return SiblingRecord::None;
         }
         let OplogEntry::Start {
             invocation_id,
@@ -505,7 +505,7 @@ impl CursorTx<'_> {
             ..
         } = entry
         else {
-            return Ok(SiblingRecord::None);
+            return SiblingRecord::None;
         };
         let retain =
             if self.under_retained_custom_invocation(*parent_start_index, *observational_owner) {
@@ -522,7 +522,12 @@ impl CursorTx<'_> {
                         None => {
                             invocation_id.is_some()
                                 && self.st.starts.has_claim(*parent)
-                                && start_invocation_id(&self.cursor.oplog.read(*parent).await?)
+                                && self
+                                    .st
+                                    .facts
+                                    .starts
+                                    .get(parent)
+                                    .and_then(RecordedStart::invocation_id)
                                     == *invocation_id
                         }
                     },
@@ -530,9 +535,9 @@ impl CursorTx<'_> {
                 }
             };
         if retain {
-            Ok(SiblingRecord::Retain(*index, entry.clone()))
+            SiblingRecord::Retain(*index, entry.clone())
         } else {
-            Ok(SiblingRecord::None)
+            SiblingRecord::None
         }
     }
 
@@ -575,33 +580,22 @@ impl CursorTx<'_> {
         &self,
         invocation_id: DurableInvocationId,
     ) -> Option<(OplogIndex, RecordedStart)> {
-        self.retained_start_with_invocation_id(invocation_id)
-            .or_else(|| {
-                let index = self.unclaimed_start_ahead(invocation_id, |_| true)?;
-                let recorded = self
-                    .cursor
-                    .start_invocation_ids
-                    .lock()
-                    .unwrap()
-                    .get(&invocation_id)?
-                    .get(&index)?
-                    .clone();
-                Some((index, recorded))
-            })
-    }
-
-    fn retained_start_with_invocation_id(
-        &self,
-        invocation_id: DurableInvocationId,
-    ) -> Option<(OplogIndex, RecordedStart)> {
-        self.st
+        let index = self
+            .st
             .starts
-            .retained_iter()
-            .find_map(|(index, retained)| {
-                (start_invocation_id(&retained.entry) == Some(invocation_id))
-                    .then(|| RecordedStart::of(&retained.entry).map(|recorded| (*index, recorded)))
-                    .flatten()
-            })
+            .retained_candidates
+            .first_of(invocation_id, OplogIndex::INITIAL)
+            .or_else(|| {
+                self.st
+                    .facts
+                    .ahead
+                    .first_of(invocation_id, self.cursor.last_replayed_index().next())
+            })?;
+        let start = match self.st.starts.get_retained(&index) {
+            Some(retained) => RecordedStart::of(&retained.entry)?,
+            None => self.st.facts.starts.get(&index)?.clone(),
+        };
+        Some((index, start))
     }
 
     /// Whether `entry` is an `End`/`Cancelled` whose `start_index` currently has a registered
@@ -631,10 +625,7 @@ impl CursorTx<'_> {
     }
 
     pub(super) fn custom_subtree_root(&self, member: OplogIndex) -> Option<OplogIndex> {
-        self.st
-            .custom_subtrees
-            .iter()
-            .find_map(|(root, members)| members.contains(&member).then_some(*root))
+        self.st.custom_subtrees.get(&member).copied()
     }
 
     pub(super) fn is_custom_subtree_descendant(&self, member: OplogIndex) -> bool {
@@ -643,16 +634,8 @@ impl CursorTx<'_> {
     }
 
     pub(super) fn is_stream_observation(&self, index: OplogIndex) -> bool {
-        is_active_stream_observation(self.cursor, &self.st, index)
+        self.st.facts.observations.contains(&index)
     }
-}
-
-/// What a claim finds ahead of the cursor when its `Start` is not at the head.
-enum StartAhead {
-    Found(OplogIndex, Box<OplogEntry>),
-    /// A guest delivery boundary comes first.
-    Blocked,
-    Missing,
 }
 
 impl CursorState {
@@ -665,51 +648,16 @@ impl CursorState {
         claim: &StartClaim,
         terminal_index: OplogIndex,
     ) -> Result<bool, WorkerExecutorError> {
-        for (index, retained) in self.starts.retained_iter() {
-            if *index < terminal_index
-                && !self.skipped_regions.is_in_deleted_region(*index)
-                && claim.matches_start_identity(&retained.entry)
-            {
-                return Ok(true);
-            }
-        }
-        let end = terminal_index.min(cursor.replay_target().next());
-        let next = cursor.last_replayed_index().next();
-        if let Some(invocation_id) = claim.expected_invocation_id() {
-            return Ok(next < end
-                && cursor
-                    .start_invocation_ids
-                    .lock()
-                    .unwrap()
-                    .get(&invocation_id)
-                    .is_some_and(|starts| {
-                        starts.range(next..end).any(|(index, recorded)| {
-                            !self.starts.is_claimed_ahead(index)
-                                && !self.skipped_regions.is_in_deleted_region(*index)
-                                && claim.matches_recorded(recorded)
-                        })
-                    }));
-        }
-        if next < end {
-            let candidate = cursor
-                .scan_oplog(
-                    next,
-                    end,
-                    &self.skipped_regions,
-                    self.skipped_regions.find_next_deleted_region(next),
-                    OplogIndex::NONE,
-                    |entry, _, index| {
-                        !self.starts.is_claimed_ahead(&index) && claim.matches_start_identity(entry)
-                    },
-                    |_, _, _| true,
-                )
-                .await?;
-            match candidate {
-                OplogEntryLookupResult::Found { .. } => return Ok(true),
-                OplogEntryLookupResult::NotFound { .. } => {}
-            }
-        }
-        Ok(false)
+        Ok(self
+            .starts
+            .retained_candidates
+            .first(claim, OplogIndex::INITIAL)
+            .is_some_and(|index| index < terminal_index)
+            || self
+                .facts
+                .ahead
+                .first(claim, cursor.last_replayed_index().next())
+                .is_some_and(|index| index < terminal_index))
     }
 }
 
@@ -728,9 +676,7 @@ impl CursorTx<'_> {
     /// target is claimed ahead of the cursor: its index is recorded in
     /// [`CursorState::starts`] (so the cursor auto-consumes the entry when it reaches it,
     /// like an awaited terminal, and never hands it to another reader) and the resolver awaiter is
-    /// registered immediately. A claim with an invocation id finds that `Start` among the `Start`s
-    /// recorded with its id ([`ReplayCursor::start_invocation_ids`]); only a claim without one scans
-    /// the oplog.
+    /// registered immediately. Both numbered and unnumbered calls use the exact identity index.
     ///
     /// The `Start` consume/claim and the resolver registration happen **atomically** within this
     /// transaction (under the cursor lock). This is required for concurrent replay: if the cursor
@@ -747,12 +693,13 @@ impl CursorTx<'_> {
     pub(in crate::durable_host::replay_state) async fn claim_start_matching(
         &mut self,
         claim: &StartClaim,
+        loaded: &mut Option<super::super::SelectedStart>,
         consume_at_head: bool,
     ) -> Result<StartClaimAttempt, WorkerExecutorError> {
         let matches_identity = |entry: &OplogEntry| claim.matches_start_identity(entry);
         // Retained `Start`s precede everything at or beyond the cursor head, so claiming them
         // first keeps same-identity claims in oplog order.
-        if let Some((handle, entry)) = self.claim_retained_start(&matches_identity).await? {
+        if let Some((handle, entry)) = self.claim_retained_start(claim).await? {
             return Ok(StartClaimAttempt::Claimed(handle, entry));
         }
 
@@ -760,10 +707,16 @@ impl CursorTx<'_> {
         // may have drained a conflicting Start while this claim waited for an earlier delivery.
         if let Some(invocation_id) = claim.expected_invocation_id()
             && self
-                .retained_start_with_invocation_id(invocation_id)
+                .st
+                .starts
+                .retained_candidates
+                .first_of(invocation_id, OplogIndex::INITIAL)
                 .is_some()
             && self
-                .unclaimed_start_ahead(invocation_id, |recorded| claim.matches_recorded(recorded))
+                .st
+                .facts
+                .ahead
+                .first(claim, self.cursor.last_replayed_index().next())
                 .is_none()
         {
             return Ok(StartClaimAttempt::Missing);
@@ -772,19 +725,15 @@ impl CursorTx<'_> {
         // Head fast path: auto-drains awaited terminals and already-claimed `Start`s, then
         // consumes the head iff it matches this claim's identity. Another operation's unclaimed
         // `Start` at the head is left there: this claim's `Start` is either recorded further
-        // ahead (scan-ahead below) or missing, and both are classified against the unchanged
+        // ahead (indexed lookup below) or missing, and both are classified against the unchanged
         // cursor. A claim that must not consume its `Start` at the head only drains, and claims
-        // through the scan below.
-        let head_match = if consume_at_head {
-            self.try_get_oplog_entry_leaving_unclaimed_starts(&matches_identity)
-                .await?
-        } else {
-            self.try_get_oplog_entry_leaving_unclaimed_starts(|_| false)
-                .await?
-        };
-        if let Some((start_idx, entry)) = head_match {
+        // through the index below.
+        let head_match = self
+            .claim_matching_head(|entry| consume_at_head && matches_identity(entry))
+            .await?;
+        if let Some((start_idx, entry, bytes)) = head_match {
             let handle = self
-                .register_claimed_start(start_idx, start_parent(&entry))
+                .register_claimed_start(start_idx, start_parent(&entry), bytes)
                 .await?;
             return Ok(StartClaimAttempt::Claimed(handle, Box::new(entry)));
         }
@@ -795,116 +744,43 @@ impl CursorTx<'_> {
         // The head belongs to someone else: find the first not-yet-claimed matching `Start` ahead
         // of the cursor, outside deleted regions. A delivery boundary before it bounds the claim:
         // a later `Start` must not be claimed before the recorded guest handoff at that boundary.
-        let ahead = match claim.expected_invocation_id() {
-            Some(invocation_id) => {
-                let start = self.unclaimed_start_ahead(invocation_id, |recorded| {
-                    claim.matches_recorded(recorded)
-                });
-                // A conflicting identity can be rejected at its Start. Waiting for a later
-                // delivery would deadlock if the changed guest can no longer produce it, and so
-                // would waiting for a delivery after the invocation's terminal when no Start has the id.
-                let bound = start
-                    .or_else(|| self.unclaimed_start_ahead(invocation_id, |_| true))
-                    .unwrap_or_else(|| self.missing_start_bound(invocation_id));
-                if self.delivery_boundary_before(bound) {
-                    StartAhead::Blocked
-                } else if let Some(index) = start {
-                    let entry = self.cursor.oplog.read(index).await?;
-                    StartAhead::Found(index, Box::new(entry))
-                } else {
-                    StartAhead::Missing
-                }
-            }
-            None => self.scan_for_start_ahead(&matches_identity).await?,
-        };
-        match ahead {
-            StartAhead::Found(index, entry) => {
-                self.st.starts.claim_ahead(index)?;
-                let handle = self
-                    .register_claimed_start(index, start_parent(&entry))
-                    .await?;
-                Ok(StartClaimAttempt::Claimed(handle, entry))
-            }
-            StartAhead::Blocked => {
-                self.blocked_on_completion_delivery = true;
-                Ok(StartClaimAttempt::Blocked(BlockedOn::CursorProgress))
-            }
-            StartAhead::Missing => Ok(StartClaimAttempt::Missing),
-        }
-    }
-
-    /// Scans the oplog ahead of the cursor for the first not-yet-claimed `Start` matching
-    /// `matches_identity`, for a claim without an invocation id. The scan stops at the first
-    /// delivery boundary.
-    async fn scan_for_start_ahead(
-        &self,
-        matches_identity: &(impl Fn(&OplogEntry) -> bool + Sync),
-    ) -> Result<StartAhead, WorkerExecutorError> {
-        let starts = &self.st.starts;
-        let replay_target = self.cursor.replay_target();
-        let scan_result = self
-            .cursor
-            .scan_oplog(
-                self.cursor.last_replayed_index().next(),
-                replay_target.next(),
-                &self.st.skipped_regions,
-                self.st.next_skipped_region.clone(),
-                OplogIndex::NONE,
-                |entry, _begin_idx, index| {
-                    index <= replay_target
-                        && !starts.is_claimed_ahead(&index)
-                        && (matches_identity(entry)
-                            || matches!(
-                                entry,
-                                OplogEntry::CompletionDelivered { .. }
-                                    | OplogEntry::InvocationCancelDelivered { .. }
-                            )
-                            || self.is_stream_observation(index))
-                },
-                |_, _, _| true,
-            )
-            .await?;
-        Ok(match scan_result {
-            OplogEntryLookupResult::Found { index, entry, .. } => {
-                if matches!(
-                    entry.as_ref(),
-                    OplogEntry::CompletionDelivered { .. }
-                        | OplogEntry::InvocationCancelDelivered { .. }
-                ) || self.is_stream_observation(index)
-                {
-                    StartAhead::Blocked
-                } else {
-                    StartAhead::Found(index, entry)
-                }
-            }
-            OplogEntryLookupResult::NotFound { .. } => StartAhead::Missing,
-        })
-    }
-
-    /// The first `Start` recorded with `invocation_id` that nobody has claimed, that lies between
-    /// the cursor and the replay target outside any deleted region, and that `accepts`.
-    fn unclaimed_start_ahead(
-        &self,
-        invocation_id: DurableInvocationId,
-        accepts: impl Fn(&RecordedStart) -> bool,
-    ) -> Option<OplogIndex> {
         let next = self.cursor.last_replayed_index().next();
-        let target = self.cursor.replay_target();
-        if next > target {
-            return None;
+        let start = self.st.facts.ahead.first(claim, next);
+        // A conflicting identity must fail before a later delivery can deadlock the guest.
+        let bound = start.unwrap_or_else(|| match claim.expected_invocation_id() {
+            Some(id) => self
+                .st
+                .facts
+                .ahead
+                .first_of(id, next)
+                .unwrap_or_else(|| self.missing_start_bound(id)),
+            None => self.cursor.replay_target().next(),
+        });
+        if self.delivery_boundary_before(bound) {
+            self.blocked_on_completion_delivery = true;
+            return Ok(StartClaimAttempt::Blocked(BlockedOn::CursorProgress));
         }
-        self.cursor
-            .start_invocation_ids
-            .lock()
-            .unwrap()
-            .get(&invocation_id)?
-            .range(next..=target)
-            .find(|(index, recorded)| {
-                !self.st.starts.is_claimed_ahead(index)
-                    && !self.st.skipped_regions.is_in_deleted_region(**index)
-                    && accepts(recorded)
-            })
-            .map(|(index, _)| *index)
+        let Some(index) = start else {
+            return Ok(StartClaimAttempt::Missing);
+        };
+        let revision = self.st.facts.revision;
+        let Some(selected) = loaded
+            .take()
+            .filter(|s| s.index == index && s.revision == revision)
+        else {
+            return Ok(StartClaimAttempt::Load(index, revision));
+        };
+        let (entry, candidate) = selected.entry?;
+        let bytes =
+            self.cursor
+                .history
+                .reserve_call(index, &self.st.skipped_regions, Some(candidate))?;
+        self.st.starts.claim_ahead(index)?;
+        self.st.facts.spend(index);
+        let handle = self
+            .register_claimed_start(index, start_parent(&entry), bytes)
+            .await?;
+        Ok(StartClaimAttempt::Claimed(handle, entry))
     }
 
     /// The bound of the delivery boundaries that gate a claim of `invocation_id` when no `Start`
@@ -918,15 +794,14 @@ impl CursorTx<'_> {
         self.st
             .owners
             .invocation_of_anchor(invocation_id.anchor)
-            .filter(|anchor| {
-                self.st
-                    .owners
-                    .open_invocation_at(*anchor)
-                    .is_some_and(|open| !open.has_returned())
-            })
-            .and_then(|anchor| {
-                self.cursor
-                    .invocation_terminal_ahead(anchor, end, &self.st.skipped_regions)
+            .and_then(|anchor| self.st.owners.open_invocation_at(anchor))
+            .filter(|open| !open.has_returned())
+            .and_then(|open| self.st.facts.invocation_terminals.get(open.id()))
+            .and_then(|indices| {
+                indices
+                    .range(self.cursor.last_replayed_index().next()..)
+                    .next()
+                    .copied()
             })
             .unwrap_or(end)
     }
@@ -949,31 +824,19 @@ impl CursorTx<'_> {
         if delivered {
             return true;
         }
-        let cancel_delivered =
-            self.cursor
-                .cancel_deliveries
-                .lock()
-                .unwrap()
-                .values()
-                .any(|index| {
-                    (next..bound).contains(index)
-                        && !self.st.skipped_regions.is_in_deleted_region(*index)
-                });
-        if cancel_delivered {
-            return true;
-        }
-        let observations: Vec<OplogIndex> = self
-            .cursor
-            .stream_observations
-            .lock()
-            .unwrap()
+        self.st
+            .facts
+            .cancellations
             .range(next..bound)
-            .map(|(index, _)| *index)
-            .filter(|index| !self.st.skipped_regions.is_in_deleted_region(*index))
-            .collect();
-        observations
-            .into_iter()
-            .any(|index| self.is_stream_observation(index))
+            .next()
+            .is_some()
+            || self
+                .st
+                .facts
+                .observations
+                .range(next..bound)
+                .next()
+                .is_some()
     }
 
     /// Returns the latest `Start` matching this claim in a jump-deleted region. An incomplete
@@ -984,55 +847,7 @@ impl CursorTx<'_> {
         &self,
         claim: &StartClaim,
     ) -> Result<Option<OplogIndex>, WorkerExecutorError> {
-        let replay_target = self.cursor.replay_target();
-        if let Some(invocation_id) = claim.expected_invocation_id() {
-            return Ok(self
-                .cursor
-                .start_invocation_ids
-                .lock()
-                .unwrap()
-                .get(&invocation_id)
-                .and_then(|starts| {
-                    starts
-                        .range(..=replay_target)
-                        .rev()
-                        .find(|(index, recorded)| {
-                            self.st.skipped_regions.is_in_deleted_region(**index)
-                                && claim.matches_recorded(recorded)
-                        })
-                        .map(|(index, _)| *index)
-                }));
-        }
-        let regions = self
-            .st
-            .skipped_regions
-            .regions()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut latest_match = None;
-        for region in regions {
-            if region.start > replay_target {
-                break;
-            }
-            let end = region.end.min(replay_target);
-            let mut next = region.start;
-            let retention = self.cursor.oplog.retention();
-            while let Some(chunk) = retention.chunk(next, end, CHUNK_SIZE) {
-                let entries = self
-                    .cursor
-                    .oplog
-                    .read_exact(chunk.start, chunk.count)
-                    .await?;
-                let last_read = *entries.last_key_value().unwrap().0;
-                for (index, entry) in entries {
-                    if claim.matches_start_identity(&entry) {
-                        latest_match = Some(index);
-                    }
-                }
-                next = last_read.next();
-            }
-        }
-        Ok(latest_match)
+        Ok(self.st.facts.deleted.latest(claim))
     }
 
     /// Claims the `Start` entry described by `claim` through the shared claim core
@@ -1041,11 +856,12 @@ impl CursorTx<'_> {
     pub(in crate::durable_host::replay_state) async fn claim_start(
         &mut self,
         claim: &StartClaim,
+        loaded: &mut Option<super::super::SelectedStart>,
     ) -> Result<StartClaimAttempt, WorkerExecutorError> {
         // A reconstruction claim does not consume the entity invocation `Start` at the head. It
-        // claims the `Start` through the scan, and the cursor consumes it when it reaches it.
+        // claims the `Start` through the index, and the cursor consumes it when it reaches it.
         let attempt = self
-            .claim_start_matching(claim, !claim.is_reconstruction_claim())
+            .claim_start_matching(claim, loaded, !claim.is_reconstruction_claim())
             .await?;
         let (mut handle, entry) = match attempt {
             StartClaimAttempt::Claimed(handle, entry) => (handle, entry),

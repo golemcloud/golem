@@ -213,9 +213,7 @@ async fn execute<Ctx: WorkerCtx>(
     let saved = status.export_fork_admissions.reservations.get(&target_id);
     let mut candidate = match saved {
         Some(record) => {
-            let candidate = worker
-                .read_export_fork_candidate(record.oplog_index)
-                .await?;
+            let candidate = admitted_candidate(worker.as_ref(), record.oplog_index).await?;
             if !matches_request(&candidate.export, request, &source_id) {
                 return Err(reject(Reason::Conflict));
             }
@@ -302,7 +300,7 @@ async fn execute<Ctx: WorkerCtx>(
         let winner = match admission {
             Admission::Reserved => candidate.clone(),
             Admission::Existing { oplog_index } => {
-                worker.read_export_fork_candidate(oplog_index).await?
+                admitted_candidate(worker.as_ref(), oplog_index).await?
             }
             Admission::Conflict | Admission::LimitReached => return Err(reject(Reason::Conflict)),
             Admission::Expired => return Err(reject(Reason::NotFound)),
@@ -729,6 +727,25 @@ async fn schedule_expiry<Ctx: WorkerCtx>(
     Ok(())
 }
 
+async fn admitted_candidate(
+    worker: &impl HasOplog,
+    index: OplogIndex,
+) -> Result<Candidate, WorkerExecutorError> {
+    let oplog = worker.oplog();
+    if let OplogEntry::StreamSession { record, .. } =
+        oplog.read(&super::ForkRead(()).into(), index).await?
+        && let StreamSessionRecord::ExportForkAdmitted(record) = oplog
+            .download_payload(record)
+            .await
+            .map_err(WorkerExecutorError::runtime)?
+    {
+        return Ok(record.candidate);
+    }
+    Err(WorkerExecutorError::runtime(
+        "Fork admission index does not reference an admission record",
+    ))
+}
+
 async fn prepare_candidate<Ctx: WorkerCtx>(
     request: &ForkStreamSlotRequest,
     source: &OwnedAgentId,
@@ -996,7 +1013,13 @@ async fn creation_receipt(
         return Ok(None);
     }
     let initial = service
-        .read_source(target, mode, OplogIndex::INITIAL, 1)
+        .read_source(
+            &super::ForkRead(()).into(),
+            target,
+            mode,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await?;
     let Some(OplogEntry::Create { parameters, .. }) = initial.get(&OplogIndex::INITIAL) else {
         return Ok(None);
@@ -1009,7 +1032,13 @@ async fn creation_receipt(
     while covered < horizon {
         let count = (horizon.as_u64() - covered.as_u64()).min(1024);
         let entries = service
-            .read_source(target, mode, covered.next(), count)
+            .read_source(
+                &super::ForkRead(()).into(),
+                target,
+                mode,
+                covered.next(),
+                count,
+            )
             .await?;
         if entries.len() as u64 != count {
             return Err(WorkerExecutorError::runtime(

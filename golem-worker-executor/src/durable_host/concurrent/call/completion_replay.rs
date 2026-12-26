@@ -1029,15 +1029,17 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     > {
         let oplog = access.with_ctx(|ctx| ctx.state.oplog.clone());
         let start_idx = self.start_idx;
+        let start = self.recorded_request_ref();
         let result = async {
-            let (request, denial, span_started) = match oplog.read(start_idx).await? {
+            let start = start?;
+            let (request, denial, span_started) = match &*start.entry {
                 OplogEntry::Start { denial: None, .. } => return Ok(None),
                 OplogEntry::Start {
                     request: Some(request),
                     denial: Some(denial),
                     span_started,
                     ..
-                } => (request, denial, span_started),
+                } => (request.clone(), denial, span_started.as_deref()),
                 entry => {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         start_idx,
@@ -1062,11 +1064,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             })?;
             let span_finished =
                 span_started.map(|started| golem_common::model::oplog::SpanFinished {
-                    span_id: started.span_id,
+                    span_id: started.span_id.clone(),
                     finished_at: Timestamp::now_utc(),
                     outcome: golem_common::model::oplog::SpanOutcome::Denied,
                 });
-            Pair::denied_response(&request, &denial)
+            Pair::denied_response(&request, denial)
                 .map(|response| Some((response, span_finished)))
                 .ok_or_else(|| {
                     WorkerExecutorError::unexpected_oplog_entry(

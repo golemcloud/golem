@@ -18,6 +18,8 @@ use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentFingerprint, AgentId, OplogIndex, OwnedAgentId};
 use std::collections::HashSet;
 
+pub struct StreamForkRead(());
+
 impl DurableStreamStore {
     pub(crate) async fn export_fork_snapshot(
         &self,
@@ -34,6 +36,7 @@ impl DurableStreamStore {
             &self.producer,
             self.producer_fingerprint,
             horizon,
+            crate::durable_host::durable_stream::FoldPurpose::Structural,
         )
         .await?;
         let registration = index
@@ -88,8 +91,13 @@ impl DurableStreamStore {
             ));
         }
         if cut_index < horizon
-            && matches!(oplog.read(cut_index).await?, OplogEntry::Revert { .. })
-            && let OplogEntry::StreamSession { record, .. } = oplog.read(cut_index.next()).await?
+            && matches!(
+                oplog.read(&StreamForkRead(()).into(), cut_index).await?,
+                OplogEntry::Revert { .. }
+            )
+            && let OplogEntry::StreamSession { record, .. } = oplog
+                .read(&StreamForkRead(()).into(), cut_index.next())
+                .await?
             && matches!(download_history_record(oplog, &source.0.agent_id, cut_index.next(), record).await?,
                 StreamSessionRecord::ForkCut(cut) if cut.revert.is_some())
         {
@@ -119,6 +127,7 @@ impl DurableStreamStore {
             &source.0.agent_id,
             source.1,
             cut_index,
+            crate::durable_host::durable_stream::FoldPurpose::Structural,
         )
         .await?;
         let selected_stream_id = selected
@@ -186,7 +195,9 @@ impl DurableStreamStore {
         let mut covered = from;
         while covered < horizon {
             let count = (horizon.as_u64() - covered.as_u64()).min(1024);
-            let entries = oplog.read_exact(covered.next(), count).await?;
+            let entries = oplog
+                .read_exact(&StreamForkRead(()).into(), covered.next(), count)
+                .await?;
             if entries.len() as u64 != count {
                 return Err(StreamStoreError::CorruptHistory(
                     "missing oplog entries while reading stream epochs".into(),

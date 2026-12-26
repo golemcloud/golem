@@ -21,6 +21,7 @@ use crate::durable_host::schema_value_stream::ExecutorProjectionStreams;
 use crate::durable_host::stream_bus::LiveStreamEventPayload;
 use crate::durable_host::stream_transport::{output_stream_pair, test_output_stream_pair};
 use crate::grpc::InvocationSessionSender;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{CommitLevel, DurableStreamOplogRecord};
 use crate::services::rpc::{DurableStreamRemoteError, RpcDemand, RpcError};
 use crate::worker::target::ResolvedTarget;
@@ -33,6 +34,7 @@ use golem_common::base_model::durable_stream::{
     StreamSessionFinishedRecord, StreamSessionMapping, StreamSessionPreparedRecord,
 };
 use golem_common::base_model::environment::EnvironmentId;
+use golem_common::base_model::oplog::OplogEntry;
 use golem_common::base_model::{AgentFingerprint, AgentId, IdempotencyKey};
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
@@ -654,6 +656,7 @@ async fn recorded_input_observation() -> (
         .await
         .unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -683,7 +686,7 @@ async fn recorded_input_observation() -> (
                 record: record.clone(),
                 recorded: Some(ConsumerObservations {
                     original_index: OplogIndex::from_u64(3),
-                    original: Some(Arc::new(record)),
+                    original: Arc::new(record),
                     boundaries: vec![(
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
@@ -1925,7 +1928,7 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         .unwrap();
     let reference = streams.remote_result_reference().await.unwrap().unwrap();
     assert!(matches!(
-        oplog.read(reference.index).await.unwrap(),
+        oplog.read(TEST_READ, reference.index).await.unwrap(),
         OplogEntry::StreamSession {
             entity_parent_start_index: None,
             ..
@@ -1942,7 +1945,8 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         value
     );
     // Session completion reads the result through the session's result position.
-    let OplogEntry::StreamSession { record, .. } = oplog.read(reference.index).await.unwrap()
+    let OplogEntry::StreamSession { record, .. } =
+        oplog.read(TEST_READ, reference.index).await.unwrap()
     else {
         panic!("the remote result reference must name a session record");
     };
@@ -2627,6 +2631,7 @@ async fn guest_byte_drain_after_partial_fork_replays_prefix_and_resumes_suffix()
     let fork_oplog = Arc::new(TestOplog::default());
     for (_, entry) in source_oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             cut_index.as_u64() - OplogIndex::INITIAL.as_u64() + 1,
         )
@@ -5370,7 +5375,8 @@ async fn foreign_cancellation_recovery_applies_persisted_intent_without_delete_r
             .unwrap();
         let after = remote_oplog.current_oplog_index().await;
         assert_eq!(after, before.next());
-        let OplogEntry::StreamTerminal { record, .. } = remote_oplog.read(after).await.unwrap()
+        let OplogEntry::StreamTerminal { record, .. } =
+            remote_oplog.read(TEST_READ, after).await.unwrap()
         else {
             panic!("remote cancellation was not committed");
         };
@@ -6044,7 +6050,8 @@ async fn local_cancellation_intent_recovers_without_retry_and_preserves_terminal
             after.as_u64(),
             before.as_u64() + u64::from(!already_ended) + 1
         );
-        let OplogEntry::StreamSession { record, .. } = oplog.read(after).await.unwrap() else {
+        let OplogEntry::StreamSession { record, .. } = oplog.read(TEST_READ, after).await.unwrap()
+        else {
             panic!("missing cancellation applied receipt");
         };
         let StreamSessionRecord::ConsumerCancelApplied(receipt) =
@@ -6062,7 +6069,7 @@ async fn local_cancellation_intent_recovers_without_retry_and_preserves_terminal
         );
         if !already_ended {
             let OplogEntry::StreamTerminal { record, .. } =
-                oplog.read(before.next()).await.unwrap()
+                oplog.read(TEST_READ, before.next()).await.unwrap()
             else {
                 panic!("missing recovered cancellation terminal");
             };
@@ -6273,7 +6280,7 @@ async fn protocol_failure_preserves_author_and_terminal_after_cold_reconstructio
     let committed = oplog.current_oplog_index().await;
     let mut terminal_records = Vec::new();
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, committed.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, committed.as_u64())
         .await
         .unwrap()
     {
@@ -8162,6 +8169,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     endpoint.complete_receive(&mut read);
     let observation = read.observation.take().unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -8234,12 +8242,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         .endpoint(handle, 0, SessionStreamRole::Input)
         .await
         .unwrap();
-    let original = Arc::downgrade(
-        recovered.observations[&0]
-            .original
-            .as_ref()
-            .expect("packed guest history shares its original"),
-    );
+    let original = Arc::downgrade(&recovered.observations[&0].original);
     let mut recorded = recovered
         .receive_observed(None, None, guest.clone(), 3)
         .await
@@ -8257,6 +8260,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     assert_eq!(recorded.guest_bytes.as_deref(), Some(&[17, 23, 91][..]));
     recovered.complete_receive(&mut recorded);
     let recovered_replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -9088,6 +9092,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
     let before = oplog.current_oplog_index().await;
     let replay_at = |horizon, skipped| {
         ReplayState::new_for_owner(
+            None,
             OwnedAgentId {
                 environment_id: identity.environment_id,
                 agent_id: identity.agent_id,
@@ -9385,7 +9390,7 @@ async fn check_dropped_input_cancellation(dropped: DroppedInput) {
     let mut intents = 0;
     let mut cancellations = 0;
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -9668,7 +9673,7 @@ async fn guest_authored_input_cancellation_targets_the_current_attachment_epoch(
     let current = oplog.current_oplog_index().await;
     let mut intents = Vec::new();
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -11725,7 +11730,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
     let mut intent_indexes = HashMap::new();
     let mut terminal_indexes = HashMap::new();
     for (index, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -11900,7 +11905,7 @@ async fn nested_consumer_mappings_preserve_the_parent_input_or_output_role() {
     let mut mapping_records = 0;
     let current = oplog.current_oplog_index().await;
     for (index, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -14522,7 +14527,7 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
             reads: AtomicU64::new(0),
         };
         let proof = StreamSession::has_committed_finished_for(
-            oplog.as_ref(),
+            producer.as_ref(),
             &proof_journal,
             &identity.invocation,
             &StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
@@ -14701,7 +14706,7 @@ async fn session_failure_cause_survives_reconstruction_and_late_start_failure() 
         assert_eq!(oplog.current_oplog_index().await, finished_index);
         let mut finished_count = 0;
         for (_, entry) in oplog
-            .read_exact(OplogIndex::INITIAL, finished_index.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, finished_index.as_u64())
             .await
             .unwrap()
         {
@@ -15178,7 +15183,7 @@ async fn local_reader_forwarding_reuses_only_retained_destinations_after_fork_an
                 } else {
                     let copied = Arc::new(TestOplog::default());
                     for (_, entry) in oplog
-                        .read_exact(OplogIndex::INITIAL, cut_index.as_u64())
+                        .read_exact(TEST_READ, OplogIndex::INITIAL, cut_index.as_u64())
                         .await
                         .unwrap()
                     {
@@ -15541,7 +15546,7 @@ async fn forwarded_output_intents_survive_result_and_nested_publication_cuts() {
                 } else {
                     let copied = Arc::new(TestOplog::default());
                     for (_, entry) in oplog
-                        .read_exact(OplogIndex::INITIAL, cut_index.as_u64())
+                        .read_exact(TEST_READ, OplogIndex::INITIAL, cut_index.as_u64())
                         .await
                         .unwrap()
                     {
@@ -17231,7 +17236,7 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     );
     let entries = streams
         .oplog
-        .read_exact(OplogIndex::INITIAL, before.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, before.as_u64())
         .await
         .unwrap();
     assert!(!entries.values().any(|entry| matches!(

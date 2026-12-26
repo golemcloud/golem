@@ -24,6 +24,7 @@ mod cancel_delivery;
 mod construction;
 mod entity_context;
 mod error_history;
+pub use error_history::StderrRead;
 mod execution_state;
 mod file_lock;
 mod filesystem;

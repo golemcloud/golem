@@ -337,6 +337,82 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         Ok(true)
     }
 
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        let source = stage.namespace().sql_name();
+        let dest = stage.destination().sql_name();
+        let mut tx = self
+            .pool
+            .with_rw("stream_session_index", "refold_publish")
+            .begin()
+            .await?;
+        // Acquire the writer before reading either marker. Expiry removes a stage as a whole.
+        let present = tx
+            .execute(
+                sqlx::query(
+                    "UPDATE kv_namespace_expiry SET expires_at = expires_at WHERE namespace = ?;",
+                )
+                .bind(&source),
+            )
+            .await?
+            .rows_affected()
+            == 1;
+        if present {
+            let publish = if let Some(publication) = publication {
+                let current = tx
+                    .fetch_optional_as::<DBValue, _>(
+                        sqlx::query_as(
+                            "SELECT value FROM kv_storage WHERE namespace = ? AND key = ?;",
+                        )
+                        .bind(&dest)
+                        .bind(publication.marker),
+                    )
+                    .await?;
+                current.map(DBValue::into_bytes).as_deref() == publication.expected
+                    && tx
+                        .fetch_optional(
+                            sqlx::query(
+                                "SELECT 1 FROM kv_storage WHERE namespace = ? AND key = ?;",
+                            )
+                            .bind(&source)
+                            .bind(publication.marker),
+                        )
+                        .await?
+                        .is_some()
+            } else {
+                false
+            };
+            let discard = if publish { &dest } else { &source };
+            tx.execute(sqlx::query("DELETE FROM kv_storage WHERE namespace = ?;").bind(discard))
+                .await?;
+            tx.execute(
+                sqlx::query("DELETE FROM kv_namespace_expiry WHERE namespace = ?;").bind(discard),
+            )
+            .await?;
+            if publish {
+                tx.execute(
+                    sqlx::query("UPDATE kv_storage SET namespace = ? WHERE namespace = ?;")
+                        .bind(&dest)
+                        .bind(&source),
+                )
+                .await?;
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE kv_namespace_expiry SET namespace = ? WHERE namespace = ?;",
+                    )
+                    .bind(&dest)
+                    .bind(&source),
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn set_if_not_exists(
         &self,
         svc_name: &'static str,

@@ -176,6 +176,7 @@ enum ForwardingJob {
     Close,
     Add {
         entry: OplogEntry,
+        assigned: super::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {

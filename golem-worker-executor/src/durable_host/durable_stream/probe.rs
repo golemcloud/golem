@@ -370,208 +370,152 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
         if readers.is_empty() {
             return Ok(None);
         }
-        let current = self
-            .oplog_service
-            .get_last_index(&consumer, agent_mode)
-            .await?;
-        if !current.is_defined() {
-            return Ok(None);
-        }
         // The journal of a reader starts at the record that introduced it. A reader introduced
         // below the retained start has records that the oplog does not keep, so it is expired.
         let retention = self.oplog_service.retention(&consumer, agent_mode).await?;
         readers.iter().try_for_each(|reader_id| {
             retention.check_agent_from(&key.consumer, reader_id.introducing_oplog_index)
         })?;
-        let lineage = StreamForkLineage::load_from_service(
-            self.oplog_service.as_ref(),
-            &consumer,
-            agent_mode,
-            key.expected_consumer_fingerprint,
-            current,
-        )
-        .await
-        .map_err(StreamStoreError::from)?;
-        let mut inspections = readers
-            .into_iter()
-            .map(|reader_id| {
-                (
-                    reader_id,
-                    ConsumerJournalInspection {
+        let mut inspections = Vec::with_capacity(readers.len());
+        let page_size = crate::services::stream_session_index::CONSUMER_JOURNAL_INDEX_PAGE_SIZE;
+        for reader_id in readers {
+            let mut inspection = ConsumerJournalInspection {
+                reader_id,
+                source_offsets: Vec::new(),
+                source_unavailable: None,
+            };
+            let count = control.consumer_record_count(reader_id);
+            for page in 0..count.div_ceil(page_size) {
+                let positions = self
+                    .worker_service
+                    .read_durable_stream_consumer_page(
+                        &consumer,
+                        agent_mode,
+                        key.expected_consumer_fingerprint,
+                        &key.session_key,
                         reader_id,
-                        source_offsets: Vec::new(),
-                        source_unavailable: None,
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let retained = match retention.range(OplogIndex::INITIAL, current) {
-            Some(range) => {
-                self.oplog_service
-                    .read_exact(&consumer, agent_mode, range.start, range.count)
-                    .await?
-            }
-            None => BTreeMap::new(),
-        };
-        for (index, entry) in retained {
-            if lineage.deleted_regions().is_in_deleted_region(index) {
-                continue;
-            }
-            let OplogEntry::StreamSession { record, .. } = entry else {
-                continue;
-            };
-            let record = consumer_record(
-                self.oplog_service.as_ref(),
-                &consumer,
-                agent_mode,
-                index,
-                record,
-            )
-            .await?;
-            if let Some(original_index) = record.reobserves() {
-                let original = self
-                    .oplog_service
-                    .read_exact(&consumer, agent_mode, original_index, 1)
+                        page,
+                    )
                     .await?;
-                let Some(OplogEntry::StreamSession {
-                    record: original, ..
-                }) = original.get(&original_index)
-                else {
-                    return Err(StreamStoreError::CorruptHistory(
-                        "consumer re-observation has no original record".into(),
-                    ));
-                };
-                let original = consumer_record(
-                    self.oplog_service.as_ref(),
-                    &consumer,
-                    agent_mode,
-                    original_index,
-                    original.clone(),
-                )
-                .await?;
-                if original_index >= index
-                    || !record.has_supported_format()
-                    || !record.matches_reobserved(&original)
-                {
-                    return Err(StreamStoreError::CorruptHistory(
-                        "consumer re-observation differs from original input".into(),
-                    ));
-                }
-                continue;
-            }
-            let reader_id = match &record {
-                StreamSessionRecord::ConsumerItemValue(record)
-                    if record.session_key.qualify(
-                        key.consumer_environment_id,
-                        &key.consumer,
+                let needed = (count - page * page_size).min(page_size) as usize;
+                let positions = positions.get(..needed).ok_or_else(|| {
+                    StreamStoreError::CorruptHistory(
+                        "consumer journal index page is shorter than its coverage".into(),
+                    )
+                })?;
+                let records = self
+                    .worker_service
+                    .durable_stream_session_payloads(
+                        &consumer,
+                        agent_mode,
                         key.expected_consumer_fingerprint,
-                    ) == key.session_key =>
-                {
-                    record.reader_id
-                }
-                StreamSessionRecord::ConsumerTerminal(record)
-                    if record.session_key.qualify(
-                        key.consumer_environment_id,
-                        &key.consumer,
-                        key.expected_consumer_fingerprint,
-                    ) == key.session_key =>
-                {
-                    record.reader_id
-                }
-                StreamSessionRecord::SourceUnavailable(record)
-                    if record.session_key.qualify(
-                        key.consumer_environment_id,
-                        &key.consumer,
-                        key.expected_consumer_fingerprint,
-                    ) == key.session_key =>
-                {
-                    record.reader_id
-                }
-                _ => continue,
-            };
-            let Some(inspection) = inspections.get_mut(&reader_id) else {
-                continue;
-            };
-            let offsets = &mut inspection.source_offsets;
-            let overlay = &mut inspection.source_unavailable;
-            match record {
-                StreamSessionRecord::ConsumerItemValue(record)
-                    if record.session_key.qualify(
-                        key.consumer_environment_id,
-                        &key.consumer,
-                        key.expected_consumer_fingerprint,
-                    ) == key.session_key
-                        && record.reader_id == reader_id =>
-                {
-                    if record.consumer_read_ordinal != offsets.len() as u64 {
-                        return Err(StreamStoreError::CorruptHistory(
-                            "consumer value journal contains a read-ordinal gap".to_string(),
-                        ));
+                        positions,
+                    )
+                    .await?;
+                for (&index, record) in positions.iter().zip(records) {
+                    let record = consumer_record(
+                        self.oplog_service.as_ref(),
+                        &consumer,
+                        agent_mode,
+                        index,
+                        record,
+                    )
+                    .await?;
+                    if record.reobserves().is_some() {
+                        continue;
                     }
-                    for index in 0..record.logical_item_count() {
-                        offsets.push(record.source_offset_at(index).ok_or_else(|| {
-                            StreamStoreError::CorruptHistory(
-                                "packed-u8 consumer journal offset range is invalid".to_string(),
-                            )
-                        })?);
-                    }
-                }
-                StreamSessionRecord::ConsumerTerminal(record)
-                    if record.session_key.qualify(
-                        key.consumer_environment_id,
-                        &key.consumer,
-                        key.expected_consumer_fingerprint,
-                    ) == key.session_key
-                        && record.reader_id == reader_id =>
-                {
-                    if record.consumer_read_ordinal != offsets.len() as u64 {
-                        return Err(StreamStoreError::CorruptHistory(
-                            "consumer terminal journal contains a read-ordinal gap".to_string(),
-                        ));
-                    }
-                    if let Some(source_unavailable) = *overlay {
-                        if record.source_offset != source_unavailable
-                            || record.authored_by != StreamTerminalAuthor::Protocol
-                            || record.terminal
-                                != StreamTerminal::Failed(StreamError::Interrupted(
-                                    "durable stream source unavailable".into(),
-                                ))
+                    let offsets = &mut inspection.source_offsets;
+                    let overlay = &mut inspection.source_unavailable;
+                    match record {
+                        StreamSessionRecord::ConsumerItemValue(record)
+                            if record.session_key.qualify(
+                                key.consumer_environment_id,
+                                &key.consumer,
+                                key.expected_consumer_fingerprint,
+                            ) == key.session_key
+                                && record.reader_id == reader_id =>
                         {
+                            if record.consumer_read_ordinal != offsets.len() as u64 {
+                                return Err(StreamStoreError::CorruptHistory(
+                                    "consumer value journal contains a read-ordinal gap"
+                                        .to_string(),
+                                ));
+                            }
+                            for index in 0..record.logical_item_count() {
+                                offsets.push(record.source_offset_at(index).ok_or_else(|| {
+                                    StreamStoreError::CorruptHistory(
+                                        "packed-u8 consumer journal offset range is invalid"
+                                            .to_string(),
+                                    )
+                                })?);
+                            }
+                        }
+                        StreamSessionRecord::ConsumerTerminal(record)
+                            if record.session_key.qualify(
+                                key.consumer_environment_id,
+                                &key.consumer,
+                                key.expected_consumer_fingerprint,
+                            ) == key.session_key
+                                && record.reader_id == reader_id =>
+                        {
+                            if record.consumer_read_ordinal != offsets.len() as u64 {
+                                return Err(StreamStoreError::CorruptHistory(
+                                    "consumer terminal journal contains a read-ordinal gap"
+                                        .to_string(),
+                                ));
+                            }
+                            if let Some(source_unavailable) = *overlay {
+                                if record.source_offset != source_unavailable
+                                    || record.authored_by != StreamTerminalAuthor::Protocol
+                                    || record.terminal
+                                        != StreamTerminal::Failed(StreamError::Interrupted(
+                                            "durable stream source unavailable".into(),
+                                        ))
+                                {
+                                    return Err(StreamStoreError::CorruptHistory(
+                                        "consumer EOF differs from its source-unavailable overlay"
+                                            .into(),
+                                    ));
+                                }
+                            } else {
+                                offsets.push(record.source_offset);
+                            }
+                        }
+                        StreamSessionRecord::SourceUnavailable(record)
+                            if record.session_key.qualify(
+                                key.consumer_environment_id,
+                                &key.consumer,
+                                key.expected_consumer_fingerprint,
+                            ) == key.session_key
+                                && record.reader_id == reader_id =>
+                        {
+                            if record.consumer_read_ordinal != offsets.len() as u64 {
+                                return Err(StreamStoreError::CorruptHistory(
+                                    "source-unavailable overlay contains a read-ordinal gap"
+                                        .to_string(),
+                                ));
+                            }
+                            match *overlay {
+                                Some(existing) if existing != record.source_offset => {
+                                    return Err(StreamStoreError::CorruptHistory(
+                                        "conflicting source-unavailable overlays".to_string(),
+                                    ));
+                                }
+                                Some(_) => {}
+                                None => *overlay = Some(record.source_offset),
+                            }
+                        }
+                        StreamSessionRecord::ConsumerOutcome(_) => {}
+                        _ => {
                             return Err(StreamStoreError::CorruptHistory(
-                                "consumer EOF differs from its source-unavailable overlay".into(),
+                                "consumer journal index points at another reader".into(),
                             ));
                         }
-                    } else {
-                        offsets.push(record.source_offset);
                     }
                 }
-                StreamSessionRecord::SourceUnavailable(record)
-                    if record.session_key.qualify(
-                        key.consumer_environment_id,
-                        &key.consumer,
-                        key.expected_consumer_fingerprint,
-                    ) == key.session_key
-                        && record.reader_id == reader_id =>
-                {
-                    if record.consumer_read_ordinal != offsets.len() as u64 {
-                        return Err(StreamStoreError::CorruptHistory(
-                            "source-unavailable overlay contains a read-ordinal gap".to_string(),
-                        ));
-                    }
-                    match *overlay {
-                        Some(existing) if existing != record.source_offset => {
-                            return Err(StreamStoreError::CorruptHistory(
-                                "conflicting source-unavailable overlays".to_string(),
-                            ));
-                        }
-                        Some(_) => {}
-                        None => *overlay = Some(record.source_offset),
-                    }
-                }
-                _ => {}
             }
+            inspections.push(inspection);
         }
-        let mut inspections = inspections.into_values().collect::<Vec<_>>();
         inspections.sort_by_key(|inspection| {
             (
                 inspection.reader_id.introducing_oplog_index,
@@ -753,7 +697,13 @@ mod read_error_tests {
         oplog.commit(CommitLevel::Always).await.unwrap();
         let index = OplogIndex::from_u64(6);
         let Some(OplogEntry::StreamSession { record, .. }) = service
-            .read_exact(&consumer, AgentMode::Durable, index, 1)
+            .read_exact(
+                crate::services::oplog::TEST_READ,
+                &consumer,
+                AgentMode::Durable,
+                index,
+                1,
+            )
             .await
             .unwrap()
             .remove(&index)

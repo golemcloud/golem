@@ -68,7 +68,6 @@ use golem_common::base_model::durable_stream::{
     StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
     ToolByteStreamRole,
 };
-use golem_common::base_model::oplog::OplogEntry;
 use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::entity::OwnerRuntime;
@@ -105,6 +104,7 @@ mod attachment;
 mod cancellation;
 mod forwarding;
 mod input;
+pub use input::InputDataRead;
 mod input_outcome;
 mod input_producer;
 mod input_receive;
@@ -717,7 +717,7 @@ struct ConsumerHistory {
 
 struct ConsumerObservations {
     original_index: OplogIndex,
-    original: Option<Arc<StreamSessionRecord>>,
+    original: Arc<StreamSessionRecord>,
     boundaries: Vec<(OplogIndex, StreamConsumerObservation)>,
 }
 

@@ -20,6 +20,8 @@ mod invocation;
 mod reading;
 mod snapshots;
 
+pub struct InspectionRead(());
+
 pub use attribution::OwnerStartAccess;
 use attribution::PublicOplogAttributionResolver;
 pub(crate) use attribution::{UnrestrictedOwnerStarts, enrichment_owners};

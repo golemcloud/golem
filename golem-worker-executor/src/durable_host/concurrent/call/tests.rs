@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::attribution::InvocationAttribution;
+use crate::services::oplog::TEST_READ;
 use futures::FutureExt;
 use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
@@ -134,7 +135,10 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     let start_idx = OplogIndex::from_u64(8);
     let mut session = live_unfinished_handle::<Cancellable>(start_idx, sink.clone());
     let accepted = AcceptedAccessStart::<Cancellable> {
-        result: Some((start_idx, PendingUpload::already_durable())),
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
         call: Some(session.dropped_call_snapshot(None)),
         marker: Arc::new(AtomicBool::new(false)),
         sink: Some(sink.clone()),
@@ -144,12 +148,13 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     };
     session.abandon_for_trap();
     drop(session);
-    let (start_idx, state) = accepted.into_executing(LiveCallPermit::new(counter.clone()));
+    let (start, state) = accepted.into_executing(LiveCallPermit::new(counter.clone()));
     let executed = ExecutedAccessStart::<
         golem_common::model::oplog::host_functions::MonotonicClockNow,
         Cancellable,
     > {
         start_idx,
+        start: Some(start),
         state,
         replay_drop: None,
         requires_agent_authority: false,
@@ -212,7 +217,10 @@ fn guest_drop_before_handover_keeps_the_span_owner_of_the_accepted_start() {
         let mut call = session.dropped_call_snapshot(None);
         call.close_start_span = close_start_span;
         let accepted = AcceptedAccessStart::<Cancellable> {
-            result: Some((start_idx, PendingUpload::already_durable())),
+            result: Some((
+                session.recorded_request_ref().unwrap(),
+                PendingUpload::already_durable(),
+            )),
             call: Some(call),
             marker: Arc::new(AtomicBool::new(false)),
             sink: Some(sink.clone()),
@@ -244,6 +252,12 @@ pub fn live_unfinished_handle_with_counter<P: DropPolicy>(
 ) -> DurableCallSession<golem_common::model::oplog::host_functions::MonotonicClockNow, P> {
     DurableCallSession {
         start_idx,
+        start: Some(RecordedRequest {
+            index: start_idx,
+            entry: Arc::new(clock_start(
+                golem_common::model::oplog::host_functions::MonotonicClockNow::HOST_FUNCTION_NAME,
+            )),
+        }),
         state: SessionState::executing(
             CallRecording::Recorded {
                 request_upload: PendingUpload::already_durable(),
@@ -489,8 +503,10 @@ async fn dropped_call_reuses_its_cancellation_receipt_after_a_torn_wait() {
         release.send_replace(true);
         resumed.await.unwrap();
         assert_eq!(oplog.current_oplog_index().await, OplogIndex::INITIAL);
-        assert!(matches!(oplog.read(OplogIndex::INITIAL).await.unwrap(),
-        OplogEntry::Cancelled { start_index, .. } if start_index == OplogIndex::from_u64(8)));
+        assert!(
+            matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
+        OplogEntry::Cancelled { start_index, .. } if start_index == OplogIndex::from_u64(8))
+        );
         drop(drain);
         let event = events.try_recv().expect("scope cleanup retains the permit");
         assert!(matches!(
@@ -834,7 +850,10 @@ fn tool_trap_disposal_accepted_start_survives_both_oneshot_drop_boundaries() {
         let mut session = live_unfinished_handle::<P>(OplogIndex::from_u64(8), sink.clone());
         session.entity_admission = entity_admission;
         let accepted = AcceptedAccessStart::<P> {
-            result: Some((session.start_idx, PendingUpload::already_durable())),
+            result: Some((
+                session.recorded_request_ref().unwrap(),
+                PendingUpload::already_durable(),
+            )),
             call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(counter.clone())))),
             marker: Arc::new(AtomicBool::new(true)),
             sink: None,
@@ -909,9 +928,11 @@ async fn tool_trap_disposal_entity_admission_records_typed_skipped_cancellation(
         )
         .await
         .unwrap();
-        assert!(matches!(oplog.read(OplogIndex::INITIAL).await.unwrap(),
+        assert!(
+            matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
             OplogEntry::Cancelled { start_index, partial: Some(OplogPayload::Inline(payload)), span_finished: Some(_), .. }
-            if start_index == OplogIndex::from_u64(8) && *payload == expected.into()));
+            if start_index == OplogIndex::from_u64(8) && *payload == expected.into())
+        );
         assert!(events.try_recv().is_err());
     }
 }
@@ -925,7 +946,10 @@ async fn tool_trap_disposal_joins_accepted_metadata_before_cancellation_cleanup(
     let mut session =
         live_unfinished_handle::<NotCancellable>(OplogIndex::from_u64(8), sink.clone());
     let accepted = AcceptedAccessStart::<NotCancellable> {
-        result: Some((session.start_idx, PendingUpload::already_durable())),
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
         call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(counter.clone())))),
         marker: marker.clone(),
         sink: None,
@@ -1121,6 +1145,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             .await
             .unwrap();
         let replay_state = ReplayState::new_for_owner(
+            None,
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
                 agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -1260,6 +1285,7 @@ async fn replay_state_with(
         oplog.add(entry).await.unwrap();
     }
     crate::durable_host::replay_state::ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 1),

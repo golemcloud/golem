@@ -37,6 +37,7 @@ mod execution;
 mod start;
 mod state;
 mod terminal;
+pub use terminal::EffectRead;
 mod tool_observer;
 pub(crate) use access_start::access_invocation_id;
 pub(in crate::durable_host::concurrent) use access_start::guest_import_invocation_id;
@@ -110,6 +111,7 @@ pub trait CallSpanObserver: std::fmt::Debug + Send + Sync {
 /// finished twice; an unfinished drop runs the `P` drop policy.
 pub struct DurableCallSession<Pair: HostPayloadPair, P: DropPolicy> {
     pub(super) start_idx: OplogIndex,
+    start: Option<RecordedRequest>,
     state: SessionState<P>,
     /// Span closed by a guest cancellation of this call, including a dropped host future.
     pub(super) cancellation_span_id: Option<SpanId>,
@@ -598,8 +600,74 @@ pub(crate) enum ScopeReplayRecovery {
 #[cfg(test)]
 pub use tests::{live_unfinished_handle, live_unfinished_handle_with_counter};
 
+/// A call's own Start, retained by reconnectable resources without fetching the payload.
+#[derive(Clone, Debug)]
+pub struct RecordedRequest {
+    index: OplogIndex,
+    entry: Arc<OplogEntry>,
+}
+
+impl RecordedRequest {
+    fn new(index: OplogIndex, mut entry: OplogEntry) -> Self {
+        // Reconnectable resources can outlive the call. Keep the encoded request or blob
+        // reference without pinning the writer's decoded payload for their lifetime.
+        if let OplogEntry::Start {
+            request:
+                Some(
+                    OplogPayload::SerializedInline { cached, .. }
+                    | OplogPayload::External { cached, .. },
+                ),
+            ..
+        } = &mut entry
+        {
+            *cached = None;
+        }
+        Self {
+            index,
+            entry: Arc::new(entry),
+        }
+    }
+
+    pub fn payload_for<Pair: HostPayloadPair>(
+        &self,
+    ) -> Result<OplogPayload<HostRequest>, WorkerExecutorError> {
+        if let OplogEntry::Start { function_name, .. } = &*self.entry
+            && *function_name != Pair::HOST_FUNCTION_NAME
+        {
+            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.index,
+                function_name.to_string(),
+                Pair::FQFN,
+            ));
+        }
+        self.payload()
+    }
+
+    pub fn payload(&self) -> Result<OplogPayload<HostRequest>, WorkerExecutorError> {
+        match &*self.entry {
+            OplogEntry::Start {
+                request: Some(request),
+                ..
+            } => Ok(request.clone()),
+            _ => Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.index,
+                "Start with request",
+                "missing durable call request",
+            )),
+        }
+    }
+
+    fn span(&self) -> Option<&golem_common::model::oplog::SpanStarted> {
+        match &*self.entry {
+            OplogEntry::Start { span_started, .. } => span_started.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 struct ExecutedAccessStart<Pair: HostPayloadPair, P: DropPolicy> {
     start_idx: OplogIndex,
+    start: Option<RecordedRequest>,
     state: SessionState<P>,
     replay_drop: Option<ReplayDropRegistration>,
     requires_agent_authority: bool,
@@ -614,7 +682,7 @@ struct ExecutedAccessStart<Pair: HostPayloadPair, P: DropPolicy> {
 
 /// Owns the accepted Start across both sides of the metadata oneshot handoff.
 struct AcceptedAccessStart<P: DropPolicy> {
-    result: Option<(OplogIndex, PendingUpload)>,
+    result: Option<(RecordedRequest, PendingUpload)>,
     call: Option<DroppedCall>,
     marker: Arc<AtomicBool>,
     sink: Option<UnboundedSender<DropEvent>>,
@@ -699,6 +767,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         self.state.take_historical_reconstruction()
     }
 
+    async fn uploaded_request(&self) -> Result<RecordedRequest, WorkerExecutorError> {
+        // Live RPCs can inspect the request before the terminal waits for the blob upload.
+        self.state.request_upload().wait().await.map_err(|err| {
+            WorkerExecutorError::runtime(format!(
+                "failed to serialize and store durable call request: {err}"
+            ))
+        })?;
+        self.recorded_request_ref()
+    }
+
     pub async fn recorded_request<Ctx: WorkerCtx>(
         &self,
         ctx: &DurableWorkerCtx<Ctx>,
@@ -707,7 +785,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
         Self::load_recorded_request(
-            self.start_idx,
+            self.uploaded_request().await?,
             ctx.state.oplog.clone(),
             ctx.state.owned_agent_id.agent_id,
         )
@@ -725,11 +803,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        Self::recorded_request_at_access(self.start_idx, store, get_ctx).await
+        Self::recorded_request_at_access(self.uploaded_request().await?, store, get_ctx).await
     }
 
     pub(crate) async fn recorded_request_at_access<T, D, Ctx>(
-        start_idx: OplogIndex,
+        start: RecordedRequest,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<Pair::Req, WorkerExecutorError>
@@ -743,93 +821,64 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             let ctx = get_ctx(access.data_mut());
             (ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
         });
-        Self::load_recorded_request(start_idx, oplog, agent_id).await
+        Self::load_recorded_request(start, oplog, agent_id).await
     }
 
     async fn load_recorded_request(
-        start_idx: OplogIndex,
+        start: RecordedRequest,
         oplog: Arc<dyn crate::services::oplog::Oplog>,
         agent_id: golem_common::model::AgentId,
     ) -> Result<Pair::Req, WorkerExecutorError>
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let entry = oplog.read(start_idx).await?;
-        let OplogEntry::Start {
-            request: Some(request),
-            ..
-        } = entry
-        else {
-            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                start_idx,
-                format!("{entry:?}"),
-                format!("Start with request at {start_idx}"),
-            ));
-        };
+        let start_idx = start.index;
+        let request = start.payload()?;
         let request = download_recorded_request(&*oplog, &agent_id, start_idx, request).await?;
         Pair::Req::try_from(request).map_err(|actual| {
             WorkerExecutorError::unexpected_oplog_entry(start_idx, Pair::FQFN.to_string(), actual)
         })
     }
 
-    /// Returns tracing metadata carried by the claimed `Start`. This is deliberately loaded only
-    /// after the ordinary call claim has selected the operation; tracing metadata never
-    /// participates in request matching or cursor routing.
-    pub async fn recorded_span_started<Ctx: WorkerCtx>(
-        &self,
-        ctx: &DurableWorkerCtx<Ctx>,
-    ) -> Result<Option<golem_common::model::oplog::SpanStarted>, WorkerExecutorError> {
-        match ctx.state.oplog.read(self.start_idx).await? {
-            OplogEntry::Start { span_started, .. } => Ok(span_started.map(|span| *span)),
-            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start at {}", self.start_idx),
-            )),
-        }
+    pub fn recorded_request_ref(&self) -> Result<RecordedRequest, WorkerExecutorError> {
+        self.start.clone().ok_or_else(|| {
+            WorkerExecutorError::runtime(format!(
+                "{} has no recorded Start at {}",
+                Pair::FQFN,
+                self.start_idx
+            ))
+        })
     }
 
-    pub(crate) async fn recorded_span_started_access<T, D, Ctx>(
-        &self,
-        store: &impl DurableAccess<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-    ) -> Result<Option<golem_common::model::oplog::SpanStarted>, WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
-        match oplog.read(self.start_idx).await? {
-            OplogEntry::Start { span_started, .. } => Ok(span_started.map(|span| *span)),
-            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start at {}", self.start_idx),
-            )),
-        }
+    pub fn recorded_span_started(&self) -> Option<golem_common::model::oplog::SpanStarted> {
+        self.start.as_ref()?.span().cloned()
     }
 
-    /// Whether the claimed `Start` records a denial: the call was refused before it did
-    /// anything.
-    pub async fn recorded_denial_access<T, D, Ctx>(
+    pub fn recorded_denial(&self) -> Result<bool, WorkerExecutorError> {
+        Ok(matches!(
+            &*self.recorded_request_ref()?.entry,
+            OplogEntry::Start {
+                denial: Some(_),
+                ..
+            }
+        ))
+    }
+
+    pub fn fork_owner(
         &self,
-        store: &Accessor<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-    ) -> Result<bool, WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
-        match oplog.read(self.start_idx).await? {
-            OplogEntry::Start { denial, .. } => Ok(denial.is_some()),
-            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start at {}", self.start_idx),
-            )),
+    ) -> Result<crate::services::worker_fork::ForkCallOwner, WorkerExecutorError> {
+        match &*self.recorded_request_ref()?.entry {
+            OplogEntry::Start {
+                parent_start_index,
+                invocation_id,
+                observational_owner,
+                ..
+            } => Ok(crate::services::worker_fork::ForkCallOwner {
+                parent_start_index: *parent_start_index,
+                invocation_id: *invocation_id,
+                observational_owner: *observational_owner,
+            }),
+            _ => Err(WorkerExecutorError::runtime("missing fork Start")),
         }
     }
 

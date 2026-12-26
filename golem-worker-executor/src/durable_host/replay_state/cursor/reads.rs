@@ -1,5 +1,17 @@
 use super::super::owners::InvocationOwner;
 use super::*;
+use crate::services::oplog::{
+    decode_returned_value, invocation_return_payload, unreadable_invocation_result,
+};
+use golem_common::model::oplog::FinishedResult;
+
+/// The result of the consumed terminal and the earlier return it names, if any.
+#[derive(Debug)]
+pub struct ReplayedInvocationResult {
+    pub finished_index: OplogIndex,
+    pub returned_index: Option<OplogIndex>,
+    pub result: AgentInvocationResult,
+}
 
 /// Acceptance predicate of the unconditional positional readers of the Store whose entries are
 /// attributed to `scope` (`None` for the primary agent Store, the entity invocation `Start` index
@@ -84,27 +96,6 @@ fn recorded_positional_invocation(entry: &OplogEntry) -> Option<OplogIndex> {
         } => Some(id.anchor),
         _ => None,
     }
-}
-
-pub(super) fn is_active_stream_observation(
-    cursor: &ReplayCursor,
-    state: &CursorState,
-    index: OplogIndex,
-) -> bool {
-    cursor
-        .stream_observations
-        .lock()
-        .unwrap()
-        .get(&index)
-        .is_some_and(|owner| {
-            owner.parent.is_none_or(|parent| {
-                !state.skipped_regions.is_in_deleted_region(parent)
-                    && !state
-                        .custom_subtrees
-                        .values()
-                        .any(|members| members.contains(&parent))
-            })
-        })
 }
 
 impl CursorTx<'_> {
@@ -193,12 +184,42 @@ impl CursorTx<'_> {
         }
     }
 
+    pub async fn claim_matching_head(
+        &mut self,
+        condition: impl FnMut(&OplogEntry) -> bool,
+    ) -> Result<
+        Option<(
+            OplogIndex,
+            OplogEntry,
+            crate::durable_host::concurrent::ReplayCallBytes,
+        )>,
+        WorkerExecutorError,
+    > {
+        let mut charge = None;
+        let matched = self
+            .try_get_oplog_entry_inner(
+                None,
+                None,
+                BoundaryRead::None,
+                UnclaimedStarts::Claim(&mut charge),
+                condition,
+            )
+            .await?;
+        Ok(matched.map(|(index, entry)| {
+            (
+                index,
+                entry,
+                charge.expect("a matching Start is charged before commit"),
+            )
+        }))
+    }
+
     async fn try_get_oplog_entry_inner(
         &mut self,
         expected_delivery: Option<(Option<OplogIndex>, OplogIndex)>,
         guest_order: Option<&GuestReadOrder>,
         boundary: BoundaryRead,
-        unclaimed_starts: UnclaimedStarts,
+        unclaimed_starts: UnclaimedStarts<'_>,
         mut condition: impl FnMut(&OplogEntry) -> bool,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
         self.blocked_on_completion_delivery = false;
@@ -230,28 +251,19 @@ impl CursorTx<'_> {
                 return Ok(None);
             }
 
-            let (read_idx, entry) = self.raw_read_next_oplog_entry().await?;
+            let (read_idx, entry, bytes) = self.raw_read_next_oplog_entry().await?;
 
             if self.is_stream_observation(read_idx) {
                 // A native read waits for every earlier retained Start of its invocation,
                 // including host-internal children. Live host calls run those children eagerly
                 // before the guest can observe the read; reserving an import is not enough.
-                let unreached_guest_call = guest_order.is_some_and(|order| {
-                    self.st
-                        .starts
-                        .retained_iter()
-                        .take_while(|(index, _)| **index < read_idx)
-                        .any(|(_, retained)| {
-                            matches!(&retained.entry, OplogEntry::Start {
-                            invocation_id: Some(id), ..
-                        } if id.anchor == order.anchor)
-                        })
-                });
+                let unreached_guest_call = guest_order
+                    .is_some_and(|order| self.st.starts.retained_before(order.anchor, read_idx));
                 if expected_delivery == Some((None, read_idx)) && !unreached_guest_call {
                     self.commit_consumed_entry(read_idx, &entry).await?;
                     return Ok(Some((read_idx, entry)));
                 }
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
             }
@@ -300,7 +312,7 @@ impl CursorTx<'_> {
                     self.skip_forward().await?;
                     continue;
                 }
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
             }
@@ -354,7 +366,7 @@ impl CursorTx<'_> {
                 // A reserved boundary: leave it at the cursor head for the replay of its owner
                 // (the completion token of the call, or the filesystem operation of the anchor);
                 // even an unconditional positional reader may not steal it or advance beyond it.
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
             }
@@ -383,7 +395,7 @@ impl CursorTx<'_> {
                 // stays reserved even if registration failed or was explicitly removed. Consume
                 // its position without changing any remaining terminal obligation; it must never
                 // be handed to a positional reader.
-                self.validate_start_owner(read_idx, &entry).await?;
+                self.validate_start_owner(read_idx, &entry)?;
                 self.st.starts.consume_claimed_start(&read_idx);
                 self.commit_consumed_entry(read_idx, &entry).await?;
                 continue;
@@ -402,11 +414,7 @@ impl CursorTx<'_> {
                 if let Some(wallet) = &self.cursor.wallet {
                     wallet.finish_replayed_entity(read_idx);
                 }
-                self.st
-                    .custom_subtrees
-                    .get_mut(&root)
-                    .expect("custom subtree root disappeared while consuming an observational call")
-                    .insert(read_idx);
+                self.st.mark_inert(read_idx, root);
                 continue;
             }
 
@@ -423,11 +431,7 @@ impl CursorTx<'_> {
                 if let Some(wallet) = &self.cursor.wallet {
                     wallet.finish_replayed_entity(read_idx);
                 }
-                self.st
-                    .custom_subtrees
-                    .get_mut(&root)
-                    .expect("custom subtree root disappeared while consuming a descendant")
-                    .insert(read_idx);
+                self.st.mark_inert(read_idx, root);
                 continue;
             }
 
@@ -454,14 +458,21 @@ impl CursorTx<'_> {
                 // consumes its terminal. Any other reader waits for it, so background work
                 // recorded after the terminal is not handed the terminal while the primary Store
                 // has not read it yet.
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 return Ok(None);
             }
 
             if condition(&entry) {
+                if let UnclaimedStarts::Claim(charge) = unclaimed_starts {
+                    *charge = Some(self.cursor.history.reserve_call(
+                        read_idx,
+                        &self.st.skipped_regions,
+                        None,
+                    )?);
+                }
                 self.commit_consumed_entry(read_idx, &entry).await?;
                 return Ok(Some((read_idx, entry)));
-            } else if unclaimed_starts == UnclaimedStarts::Retain
+            } else if matches!(unclaimed_starts, UnclaimedStarts::Retain)
                 && Self::is_retainable_start(&entry)
             {
                 // A durable-call `Start` this reader is not entitled to: neither its own entry
@@ -469,14 +480,14 @@ impl CursorTx<'_> {
                 // still need the Store this reader holds). Commit past it and retain it for the
                 // owner's claim; the terminal that closes it is attached above when reached. The
                 // non-hint position stays where the owner will observe it at its `begin_function`.
-                self.validate_start_owner(read_idx, &entry).await?;
-                self.retain_start(read_idx, entry.clone());
+                self.validate_start_owner(read_idx, &entry)?;
+                self.retain_start(read_idx, &entry)?;
                 self.commit_retained_entry(read_idx, &entry).await?;
                 continue;
             } else {
                 // Predicate failed: the speculative read published nothing, so the cursor,
                 // skipped-region state, and side effects are already untouched.
-                self.st.replay_buffer.push_front((read_idx, entry));
+                self.st.replay_buffer.park(read_idx, entry, bytes);
                 return Ok(None);
             }
         }
@@ -761,27 +772,9 @@ impl CursorState {
         }
         let next = cursor.last_replayed_index().next();
         let end = terminal_index.min(cursor.replay_target().next());
-        let remaining = cursor
-            .scan_oplog(
-                next,
-                end,
-                &self.skipped_regions,
-                self.skipped_regions.find_next_deleted_region(next),
-                OplogIndex::NONE,
-                |entry, _, _| {
-                    positional_reader_accepts(
-                        Some(owner),
-                        PositionalInvocation::OUTSIDE_INVOCATIONS,
-                    )(entry)
-                        && !entry.is_hint()
-                        && !matches!(entry, OplogEntry::End { .. } | OplogEntry::Cancelled { .. })
-                },
-                |_, _, _| true,
-            )
-            .await?;
         // Any earlier positional record wins, including a different kind that must still
         // produce ordinary positional divergence rather than being hidden by the refusal.
-        Ok(matches!(remaining, OplogEntryLookupResult::NotFound { .. }).then_some(expected))
+        Ok((!self.facts.has_positional(owner, next, end)).then_some(expected))
     }
 }
 
@@ -882,51 +875,8 @@ impl ReplayState {
         &self,
         start_index: OplogIndex,
     ) -> Result<bool, WorkerExecutorError> {
-        let replay_target = self.replay_target();
-        if start_index >= replay_target {
-            return Ok(false);
-        }
-        let skipped_regions = {
-            let state = self.cursor.state.lock().await;
-            state.skipped_regions.clone()
-        };
-        if self
-            .cursor
-            .stream_observations
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(index, owner)| {
-                owner.parent == Some(start_index)
-                    && *index <= replay_target
-                    && !skipped_regions.is_in_deleted_region(*index)
-            })
-        {
-            return Ok(true);
-        }
-        let mut projection = OplogScopeProjection::new(start_index);
-        let mut next = start_index.next();
-        while next <= replay_target {
-            let available = u64::from(replay_target) - u64::from(next) + 1;
-            let entries = self
-                .cursor
-                .oplog
-                .read_exact(next, CHUNK_SIZE.min(available))
-                .await?;
-            let last_read = *entries.last_key_value().unwrap().0;
-            for (index, entry) in entries {
-                if index > replay_target {
-                    break;
-                }
-                if !skipped_regions.is_in_deleted_region(index)
-                    && projection.includes(index, &entry)
-                {
-                    return Ok(true);
-                }
-            }
-            next = last_read.next();
-        }
-        Ok(false)
+        let state = self.cursor.state.lock().await;
+        Ok(start_index < self.replay_target() && state.facts.has_descendant(start_index))
     }
 
     /// Returns the replay-visible terminal for `start_index` without advancing the positional
@@ -946,33 +896,24 @@ impl ReplayState {
         &self,
         start_index: OplogIndex,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
-        let replay_target = self.replay_target();
-        if start_index >= replay_target {
-            return Ok(None);
-        }
-        let skipped_regions = {
+        // Publication must not invalidate the lookup while the page is loading.
+        let _pin = self.pin_call(start_index);
+        loop {
+            let terminal = {
+                let state = self.cursor.state.lock().await;
+                self.cursor
+                    .history
+                    .terminal(start_index, &state.skipped_regions)?
+            };
+            let Some(terminal) = terminal else {
+                return Ok(None);
+            };
+            let entry = terminal.load().await;
             let state = self.cursor.state.lock().await;
-            state.skipped_regions.clone()
-        };
-        let mut next = start_index.next();
-        while next <= replay_target {
-            let available = u64::from(replay_target) - u64::from(next) + 1;
-            let entries = self
-                .cursor
-                .oplog
-                .read_exact(next, CHUNK_SIZE.min(available))
-                .await?;
-            let last_read = *entries.last_key_value().unwrap().0;
-            if let Some((index, entry)) = entries.into_iter().find(|(index, entry)| {
-                *index <= replay_target
-                    && !skipped_regions.is_in_deleted_region(*index)
-                    && terminal_start_index(entry) == Some(start_index)
-            }) {
-                return Ok(Some((index, entry)));
+            if terminal.current(&self.cursor.history, start_index, &state.skipped_regions) {
+                return Ok(Some((terminal.index, entry?)));
             }
-            next = last_read.next();
         }
-        Ok(None)
     }
 
     /// Waits until the replay cursor is blocked on a record in `root`'s call tree that no still
@@ -1022,82 +963,7 @@ impl ReplayState {
                 return Ok(None);
             }
 
-            let mut projection = OplogScopeProjection::new(root);
-            let mut parents = HashMap::new();
-            let mut next = root;
-            while next <= head {
-                let available = u64::from(head) - u64::from(next) + 1;
-                let entries = cursor
-                    .oplog
-                    .read_exact(next, CHUNK_SIZE.min(available))
-                    .await?;
-                let last_read = *entries.last_key_value().unwrap().0;
-
-                for (index, entry) in entries {
-                    if index > head {
-                        break;
-                    }
-                    if st.skipped_regions.is_in_deleted_region(index) {
-                        continue;
-                    }
-                    let included = projection.includes(index, &entry);
-                    if included
-                        && let OplogEntry::Start {
-                            parent_start_index, ..
-                        } = &entry
-                        && let Some(parent) = parent_start_index
-                    {
-                        parents.insert(index, *parent);
-                    }
-
-                    if index == head {
-                        if !included {
-                            return Ok(None);
-                        }
-                        if is_auto_skippable_hint(&entry)
-                            && !is_active_stream_observation(cursor, &st, index)
-                        {
-                            return Ok(None);
-                        }
-                        if terminal_start_index(&entry)
-                            .is_some_and(|start_index| st.starts.owns_terminal(start_index, index))
-                            || custom_subtree_entry_is_drainable(&st, &entry)
-                        {
-                            return Ok(None);
-                        }
-                        let owner = scope_entry_owner(index, &entry);
-                        if owner.is_some_and(|mut owner| {
-                            while owner != root {
-                                if active_entity_bodies.contains(&owner) {
-                                    return true;
-                                }
-                                let Some(parent) = parents.get(&owner) else {
-                                    break;
-                                };
-                                owner = *parent;
-                            }
-                            false
-                        }) {
-                            return Ok(None);
-                        }
-                        if matches!(entry, OplogEntry::Start { .. })
-                            && st.starts.is_claimed_ahead(&index)
-                        {
-                            return Ok(None);
-                        }
-                        if owner.is_some_and(|owner| owner != root && st.starts.is_awaited(owner)) {
-                            return Ok(None);
-                        }
-                        if terminal_start_index(&entry) == Some(root) && st.starts.is_awaited(root)
-                        {
-                            return Ok(None);
-                        }
-                        return Ok(Some(index));
-                    }
-                }
-                next = last_read.next();
-            }
-            Ok(None)
+            Ok(st.stalled_at(root, head, &active_entity_bodies))
         })
         .await
     }
@@ -1518,7 +1384,7 @@ impl ReplayState {
     pub async fn get_oplog_entry_agent_invocation_finished(
         &self,
         invocation_id: &golem_common::model::InvocationId,
-    ) -> Result<Option<(OplogIndex, AgentInvocationResult)>, WorkerExecutorError> {
+    ) -> Result<Option<ReplayedInvocationResult>, WorkerExecutorError> {
         match self
             .get_oplog_entry_agent_invocation_terminal(invocation_id)
             .await?
@@ -1533,7 +1399,7 @@ impl ReplayState {
     pub async fn agent_invocation_finished(
         &self,
         terminal: (OplogIndex, OplogEntry),
-    ) -> Result<(OplogIndex, AgentInvocationResult), WorkerExecutorError> {
+    ) -> Result<ReplayedInvocationResult, WorkerExecutorError> {
         match terminal {
             (
                 index,
@@ -1543,41 +1409,60 @@ impl ReplayState {
                     ..
                 },
             ) => {
-                let result = match result {
-                    golem_common::model::oplog::FinishedResult::Payload(payload) => self
-                        .cursor
-                        .oplog
-                        .download_payload_classified(payload)
-                        .await
-                        .map_err(|error| {
-                            self.unreadable_payload(
-                                "replayed agent invocation result payload",
+                let (result, returned_index) = match result {
+                    FinishedResult::Payload(payload) => (
+                        self.cursor
+                            .oplog
+                            .download_payload_classified(payload)
+                            .await
+                            .map_err(|error| {
+                                self.unreadable_payload(
+                                    "replayed agent invocation result payload",
+                                    index,
+                                    error,
+                                )
+                            })?,
+                        None,
+                    ),
+                    FinishedResult::Returned(reference) => {
+                        let unreadable = |error| {
+                            unreadable_invocation_result(
+                                &self.cursor.owned_agent_id.agent_id,
                                 index,
+                                reference,
                                 error,
                             )
-                        })?,
-                    golem_common::model::oplog::FinishedResult::Returned(reference) => {
-                        let oplog = &self.cursor.oplog;
-                        crate::services::oplog::resolve_finished_result(
-                            oplog,
-                            index,
-                            invocation_id,
-                            golem_common::model::oplog::FinishedResult::Returned(reference),
+                        };
+                        if reference >= index {
+                            return Err(unreadable(anyhow::anyhow!(
+                                "invocation result at {index} refers to non-earlier entry {reference}"
+                            )).into());
+                        }
+                        self.cursor.oplog.retention().check_agent_read(
+                            &self.cursor.owned_agent_id.agent_id,
+                            reference,
+                            1,
+                        )?;
+                        let entry = self.cursor.history.returned(reference).await?;
+                        let payload = invocation_return_payload(invocation_id, reference, entry)
+                            .map_err(unreadable)?;
+                        let value = self
+                            .cursor
+                            .oplog
+                            .download_payload_classified(payload)
+                            .await
+                            .map_err(|error| unreadable(error.into()))?;
+                        (
+                            decode_returned_value(reference, value).map_err(unreadable)?,
+                            Some(reference),
                         )
-                        .await
-                        .map_err(|error| {
-                            WorkerExecutorError::from(
-                                crate::services::oplog::unreadable_invocation_result(
-                                    &self.cursor.owned_agent_id.agent_id,
-                                    index,
-                                    reference,
-                                    error,
-                                ),
-                            )
-                        })?
                     }
                 };
-                Ok((index, result))
+                Ok(ReplayedInvocationResult {
+                    finished_index: index,
+                    returned_index,
+                    result,
+                })
             }
             (index, entry) => Err(WorkerExecutorError::unexpected_oplog_entry(
                 index,

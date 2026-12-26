@@ -24,6 +24,7 @@ use super::*;
 use golem_common::model::oplog::{OplogEntry, PublicOplogEntryWithIndex};
 use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::HasOplogService;
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::TestWorkerCtx;
 use std::future::Future;
@@ -276,6 +277,7 @@ where
                         let committed = worker
                             .oplog_service()
                             .read_exact(
+                                TEST_READ,
                                 worker_id,
                                 AgentMode::Durable,
                                 OplogIndex::INITIAL,

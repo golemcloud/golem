@@ -1,61 +1,24 @@
 use super::super::ResolutionOutcome;
 use super::super::owners::LiveEndWait;
 use super::*;
+use crate::durable_host::concurrent::ReplayCallBytes;
 use tokio::sync::oneshot;
 
 /// Whether replay parks the outer call without reconstructing its host-internal observations:
 /// cancellation without a partial result, or an opted-in incomplete call abandoned by a
-/// completed tool. The scan skips deleted regions and consumes nothing.
+/// completed tool. The lookup skips deleted regions and consumes nothing.
 pub(super) async fn host_internal_calls_are_replay_inert(
     cursor: &ReplayCursor,
     state: &CursorState,
     start_index: OplogIndex,
     abandon_if_incomplete: bool,
 ) -> Result<bool, UnreadableOplog> {
-    let replay_target = cursor.replay_target();
-    let mut next = start_index.next();
-    while next <= replay_target {
-        let available = u64::from(replay_target) - u64::from(next) + 1;
-        let entries = cursor
-            .oplog
-            .read_exact(next, CHUNK_SIZE.min(available))
-            .await?;
-        let last_read = *entries.last_key_value().unwrap().0;
-        if let Some((_, terminal)) = entries.into_iter().find(|(index, entry)| {
-            *index <= replay_target
-                && !state.skipped_regions.is_in_deleted_region(*index)
-                && terminal_start_index(entry) == Some(start_index)
-        }) {
-            return Ok(matches!(
-                terminal,
-                OplogEntry::Cancelled { partial: None, .. }
-            ));
-        }
-        next = last_read.next();
-    }
-    Ok(abandon_if_incomplete)
-}
-
-pub(super) fn custom_subtree_entry_is_drainable(state: &CursorState, entry: &OplogEntry) -> bool {
-    let custom_root = |member| {
-        state
-            .custom_subtrees
-            .iter()
-            .find_map(|(root, members)| members.contains(&member).then_some(*root))
-    };
-    match entry {
-        OplogEntry::Start {
-            observational_owner,
-            parent_start_index,
-            ..
-        } => observational_owner
-            .and_then(custom_root)
-            .or_else(|| parent_start_index.and_then(custom_root))
-            .is_some(),
-        entry => terminal_start_index(entry)
-            .and_then(custom_root)
-            .is_some_and(|root| terminal_start_index(entry) != Some(root)),
-    }
+    Ok(cursor
+        .history
+        .first_terminal(start_index, &state.skipped_regions)
+        .map_or(abandon_if_incomplete, |(_, kind)| {
+            kind == history::TerminalKind::Cancelled
+        }))
 }
 
 impl CursorTx<'_> {
@@ -64,6 +27,7 @@ impl CursorTx<'_> {
             cursor: self.cursor,
             st: &mut self.st,
             resolved_retained_claim: &mut self.resolved_retained_claim,
+            prefetch: &mut self.prefetch,
             notify_progress: &mut self.notify_progress,
         }
     }
@@ -89,31 +53,9 @@ impl RetainedClaims<'_> {
         &mut self,
         root: OplogIndex,
     ) {
-        let mut members = HashSet::from([root]);
-        let adopted: Vec<OplogIndex> = self
-            .st
-            .starts
-            .retained_iter()
-            .filter_map(|(idx, retained)| {
-                let OplogEntry::Start {
-                    observational_owner,
-                    parent_start_index,
-                    ..
-                } = &retained.entry
-                else {
-                    unreachable!("only Start entries are retained");
-                };
-                // Retained entries are visited in oplog order and a parent always precedes its
-                // children, so one pass adopts whole retained chains.
-                let member = observational_owner.is_some_and(|owner| members.contains(&owner))
-                    || parent_start_index.is_some_and(|parent| members.contains(&parent));
-                member.then(|| {
-                    members.insert(*idx);
-                    *idx
-                })
-            })
-            .collect();
-        for idx in adopted {
+        self.st.mark_inert(root, root);
+        for idx in self.st.starts.retained_descendants(root) {
+            self.st.mark_inert(idx, root);
             let retained = self
                 .st
                 .starts
@@ -132,7 +74,6 @@ impl RetainedClaims<'_> {
             }
         }
         self.publish_retained_count();
-        self.st.custom_subtrees.insert(root, members);
         *self.notify_progress = true;
     }
 }
@@ -171,9 +112,17 @@ impl CursorTx<'_> {
         self.retained_claims().publish_retained_count();
     }
 
-    pub(super) fn retain_start(&mut self, idx: OplogIndex, entry: OplogEntry) {
+    pub fn retain_start(
+        &mut self,
+        idx: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<(), WorkerExecutorError> {
+        let buffered_bytes =
+            self.cursor
+                .history
+                .reserve_call(idx, &self.st.skipped_regions, None)?;
         if matches!(
-            &entry,
+            entry,
             OplogEntry::Start {
                 function_name: HostFunctionName::GolemEntityInvoke
                     | HostFunctionName::GolemToolInvocationRejected,
@@ -183,20 +132,23 @@ impl CursorTx<'_> {
         {
             wallet.register_replayed_entity(idx);
         }
-        let enclosing_entities = start_parent(&entry)
+        let enclosing_entities = start_parent(entry)
             .and_then(|parent| self.st.entity_start_routes.get(&parent))
             .cloned()
             .unwrap_or_default();
         self.st.starts.insert_retained(
             idx,
             RetainedStart {
-                entry,
+                entry: entry.clone(),
+                pin: self.cursor.history.pin_call(idx).expect("reserved Start"),
+                buffered_bytes,
                 enclosing_entities,
                 terminal: None,
                 deferred_events: Vec::new(),
             },
         );
         self.publish_retained_count();
+        Ok(())
     }
 
     /// Publishes the replay events a retained `Start` withheld, once that `Start` is consumed on
@@ -286,20 +238,16 @@ impl CursorTx<'_> {
         Ok(())
     }
 
-    /// Claims the first retained `Start` (in oplog order, outside deleted regions) whose identity
-    /// `matches_identity` accepts and — when the claim pins a request payload — whose recorded
-    /// request equals `expected_request` (the payload may need blob I/O, hence the async body).
+    /// Claims the earliest retained occurrence of either accepted identity.
     /// A claimed `Start` is registered with the resolver like any other claim; when its terminal
     /// was already committed the registration is resolved immediately, otherwise the caller
     /// awaits the terminal through the ordinary cursor drain (or gets `Incomplete` at the replay
     /// tail).
     pub(in crate::durable_host::replay_state) async fn claim_retained_start(
         &mut self,
-        matches_identity: &(dyn Fn(&OplogEntry) -> bool + Sync),
+        claim: &StartClaim,
     ) -> Result<Option<(ReplayCallHandle, Box<OplogEntry>)>, WorkerExecutorError> {
-        self.retained_claims()
-            .claim_retained_start(matches_identity)
-            .await
+        self.retained_claims().claim_retained_start(claim).await
     }
 }
 
@@ -349,17 +297,16 @@ impl RetainedClaims<'_> {
             .lock()
             .unwrap()
             .get(&start_index)?;
-        (!self.st.skipped_regions.is_in_deleted_region(marker.index())).then_some(marker)
+        (marker.index() <= self.cursor.replay_target()
+            && !self.st.skipped_regions.is_in_deleted_region(marker.index()))
+        .then_some(marker)
     }
 
     pub(in crate::durable_host::replay_state) async fn claim_start(
         &mut self,
         claim: &StartClaim,
     ) -> Result<Option<(ReplayCallHandle, Box<OplogEntry>)>, WorkerExecutorError> {
-        let Some((mut handle, entry)) = self
-            .claim_retained_start(&|entry| claim.matches_start_identity(entry))
-            .await?
-        else {
+        let Some((mut handle, entry)) = self.claim_retained_start(claim).await? else {
             return Ok(None);
         };
         if claim.is_reconstruction_claim() {
@@ -386,26 +333,25 @@ impl RetainedClaims<'_> {
 
     pub(super) async fn claim_retained_start(
         &mut self,
-        matches_identity: &(dyn Fn(&OplogEntry) -> bool + Sync),
+        claim: &StartClaim,
     ) -> Result<Option<(ReplayCallHandle, Box<OplogEntry>)>, WorkerExecutorError> {
-        let candidates: Vec<OplogIndex> = self
+        if let Some(idx) = self
             .st
             .starts
-            .retained_keys()
-            .copied()
-            .filter(|idx| !self.st.skipped_regions.is_in_deleted_region(*idx))
-            .collect();
-        for idx in candidates {
-            let accepted = {
-                let retained = self
-                    .st
-                    .starts
-                    .get_retained(&idx)
-                    .expect("retained Start candidates are taken from the retained map");
-                matches_identity(&retained.entry)
-            };
-            if !accepted {
-                continue;
+            .retained_candidates
+            .first(claim, OplogIndex::INITIAL)
+        {
+            // An inert ancestor adopts descendants through either ownership edge. It
+            // cannot publish their events while the cursor is still appending hints.
+            if let Some(suspended) = self.st.suspended_retention
+                && (idx == suspended
+                    || self
+                        .st
+                        .starts
+                        .retained_descendants(idx)
+                        .contains(&suspended))
+            {
+                return Ok(None);
             }
             let retained = self
                 .st
@@ -432,10 +378,15 @@ impl RetainedClaims<'_> {
                     *self.resolved_retained_claim = Some(idx);
                     *self.notify_progress = true;
                     ReplayCallHandle::new(idx, receiver)
+                        .with_buffered_bytes(retained.buffered_bytes, retained.pin)
                 }
                 None => {
-                    self.register_claimed_start(idx, start_parent(&retained.entry))
-                        .await?
+                    self.register_claimed_start(
+                        idx,
+                        start_parent(&retained.entry),
+                        retained.buffered_bytes,
+                    )
+                    .await?
                 }
             };
             return Ok(Some((handle, Box::new(retained.entry))));
@@ -547,9 +498,10 @@ impl CursorTx<'_> {
         &mut self,
         start_idx: OplogIndex,
         parent_start_index: Option<OplogIndex>,
+        buffered_bytes: ReplayCallBytes,
     ) -> Result<ReplayCallHandle, WorkerExecutorError> {
         self.retained_claims()
-            .register_claimed_start(start_idx, parent_start_index)
+            .register_claimed_start(start_idx, parent_start_index, buffered_bytes)
             .await
     }
 }
@@ -559,52 +511,25 @@ impl RetainedClaims<'_> {
         &mut self,
         start_idx: OplogIndex,
         parent_start_index: Option<OplogIndex>,
+        buffered_bytes: ReplayCallBytes,
     ) -> Result<ReplayCallHandle, WorkerExecutorError> {
         let prefetched = if let Some(marker) = self.completion_marker(start_idx) {
             let marker_idx = marker.index();
-            let scan = self
+            match self
                 .cursor
-                .scan_oplog(
-                    start_idx.next(),
-                    marker_idx,
-                    &self.st.skipped_regions,
-                    self.st
-                        .skipped_regions
-                        .find_next_deleted_region(start_idx.next()),
-                    OplogIndex::NONE,
-                    |entry, _, index| {
-                        terminal_start_index(entry) == Some(start_idx) && index < marker_idx
-                    },
-                    |_, _, _| true,
-                )
-                .await?;
-            match scan {
-                OplogEntryLookupResult::Found { index, entry, .. } => match *entry {
-                    OplogEntry::End { response, .. } => Some((
-                        index,
-                        match marker {
-                            CompletionMarker::Delivered(marker_idx) => Resolution::Completed {
-                                end_idx: index,
-                                response,
-                                delivery_marker: Some(marker_idx),
-                            },
-                            CompletionMarker::Discarded(marker_idx) => {
-                                Resolution::CompletedButDiscarded {
-                                    end_idx: index,
-                                    marker_idx,
-                                    response,
-                                }
-                            }
-                        },
-                    )),
-                    OplogEntry::Cancelled { .. } => {
-                        return Err(WorkerExecutorError::runtime(format!(
-                            "corrupt oplog: successful-completion marker at {marker_idx} references cancelled durable call Start at {start_idx}"
-                        )));
-                    }
-                    _ => unreachable!("the prefetch scan accepts only matching terminals"),
-                },
-                OplogEntryLookupResult::NotFound { .. } => {
+                .history
+                .terminal(start_idx, &self.st.skipped_regions)?
+                .filter(|terminal| terminal.index < marker_idx)
+            {
+                Some(terminal) if terminal.kind == history::TerminalKind::End => {
+                    Some((terminal, marker))
+                }
+                Some(_) => {
+                    return Err(WorkerExecutorError::runtime(format!(
+                        "corrupt oplog: successful-completion marker at {marker_idx} references cancelled durable call Start at {start_idx}"
+                    )));
+                }
+                None => {
                     return Err(WorkerExecutorError::runtime(format!(
                         "corrupt oplog: successful-completion marker at {marker_idx} references durable call Start at {start_idx} without a matching End before the marker"
                     )));
@@ -614,14 +539,75 @@ impl RetainedClaims<'_> {
             None
         };
 
-        let receiver = self.st.starts.register(start_idx, parent_start_index)?;
-        if let Some((terminal_idx, resolution)) = prefetched {
-            self.st
-                .starts
-                .resolve_prefetched(start_idx, terminal_idx, resolution);
+        let receiver = self.st.starts.register(
+            start_idx,
+            parent_start_index,
+            Arc::downgrade(&buffered_bytes),
+        )?;
+        if let Some((terminal, marker)) = prefetched {
+            *self.prefetch = Some(Prefetch {
+                start_idx,
+                terminal,
+                marker,
+            });
         }
         *self.notify_progress = true;
-        Ok(ReplayCallHandle::new(start_idx, receiver))
+        let pin = self
+            .cursor
+            .history
+            .pin_call(start_idx)
+            .expect("reserved Start");
+        Ok(ReplayCallHandle::new(start_idx, receiver).with_buffered_bytes(buffered_bytes, pin))
+    }
+}
+
+/// Keep the sender in Waiting until the owned task has loaded and validated the End.
+/// A read fence prevents drainage and live publication until that handoff succeeds.
+pub struct Prefetch {
+    start_idx: OplogIndex,
+    terminal: history::TerminalRef,
+    marker: CompletionMarker,
+}
+
+impl Prefetch {
+    pub async fn resolve(self, cursor: &ReplayCursor) -> Result<(), WorkerExecutorError> {
+        let OplogEntry::End { response, .. } = self.terminal.load().await? else {
+            return Err(WorkerExecutorError::recovery_required(
+                "invalid buffered End",
+            ));
+        };
+        let mut st = cursor.state.lock().await;
+        if !self
+            .terminal
+            .current(&cursor.history, self.start_idx, &st.skipped_regions)
+            || self.marker.index() > cursor.replay_target()
+            || st.skipped_regions.is_in_deleted_region(self.marker.index())
+            || cursor
+                .completion_markers
+                .lock()
+                .unwrap()
+                .get(&self.start_idx)
+                != Some(&self.marker)
+        {
+            return Err(WorkerExecutorError::recovery_required(
+                "completion changed during prefetch",
+            ));
+        }
+        let end_idx = self.terminal.index;
+        let resolution = match self.marker {
+            CompletionMarker::Delivered(marker_idx) => Resolution::Completed {
+                end_idx,
+                response,
+                delivery_marker: Some(marker_idx),
+            },
+            CompletionMarker::Discarded(marker_idx) => Resolution::CompletedButDiscarded {
+                end_idx,
+                marker_idx,
+                response,
+            },
+        };
+        st.starts
+            .resolve_prefetched(self.start_idx, end_idx, resolution)
     }
 }
 
@@ -686,31 +672,7 @@ impl ReplayState {
                 .copied()
                 .filter(|idx| st.starts.get_retained(idx).unwrap().terminal.is_none())
                 .collect();
-            let replay_target = state.cursor.replay_target();
-            if let Some(first_unclosed) = unclosed.iter().min().copied() {
-                let mut next = first_unclosed.next();
-                while next <= replay_target && !unclosed.is_empty() {
-                    let available = u64::from(replay_target) - u64::from(next) + 1;
-                    let entries = state
-                        .cursor
-                        .read_oplog(next, CHUNK_SIZE.min(available))
-                        .await?;
-                    let Some(&(last_read, _)) = entries.last() else {
-                        break;
-                    };
-                    for (index, entry) in entries {
-                        if index > replay_target {
-                            break;
-                        }
-                        if !st.skipped_regions.is_in_deleted_region(index)
-                            && let Some(start_index) = terminal_start_index(&entry)
-                        {
-                            unclosed.remove(&start_index);
-                        }
-                    }
-                    next = last_read.next();
-                }
-            }
+            unclosed.retain(|idx| state.cursor.history.first_terminal(*idx, &st.skipped_regions).is_none());
             if !unclosed.is_empty() {
                 let mut unclosed: Vec<_> = unclosed.into_iter().collect();
                 unclosed.sort();
@@ -747,7 +709,7 @@ impl ReplayState {
                     if wait != LiveEndWait::Ending {
                         // The live run appends the terminal or the settlement after the replay
                         // target.
-                        st.close_invocation(ending, replay_target.next());
+                        st.close_invocation(ending, state.cursor.replay_target().next());
                     }
                 }
                 _ => st.forget_released(),

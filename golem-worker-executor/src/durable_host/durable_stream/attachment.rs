@@ -66,45 +66,13 @@ impl DurableStreamStore {
         if !metadata.readers_for_attachment(&key).contains(&reader_id) {
             return Err(StreamStoreError::InvalidAttachmentState);
         }
-        let introducing = self
-            .oplog
-            .read_exact(reader_id.introducing_oplog_index, 1)
-            .await?
-            .into_iter()
-            .next()
-            .filter(|(index, _)| *index == reader_id.introducing_oplog_index)
+        let session_key = metadata
+            .reader_session(reader_id, &key.session_key)
             .ok_or_else(|| {
                 StreamStoreError::CorruptHistory(
-                    "consumer reader introducing record is missing".to_string(),
+                    "consumer reader introducing record has no matching binding".to_string(),
                 )
             })?;
-        let session_key = match introducing.1 {
-            OplogEntry::AgentInvocationReturned {
-                invocation_id,
-                result,
-                ..
-            } => {
-                let value = self
-                    .download_result_payload(reader_id.introducing_oplog_index, result)
-                    .await?;
-                ((reader_id.binding_slot as usize) < value.stream_bindings.len())
-                    .then_some(StreamRegistrationInvocation::Local(invocation_id))
-            }
-            OplogEntry::StreamSession { record, .. } => {
-                let introducing = self
-                    .oplog
-                    .download_payload(record)
-                    .await
-                    .map_err(StreamStoreError::Oplog)?;
-                crate::worker::stream_session_record_reference(&introducing, reader_id)
-            }
-            _ => None,
-        }
-        .ok_or_else(|| {
-            StreamStoreError::CorruptHistory(
-                "consumer reader introducing record has no matching binding".to_string(),
-            )
-        })?;
         if session_key.qualify(
             self.environment_id,
             &self.producer,
@@ -465,7 +433,8 @@ impl DurableStreamStore {
     pub async fn deletion_diagnostics(
         &self,
     ) -> Result<StreamDeletionDiagnostics, StreamStoreError> {
-        let index = self.index_for_cleanup().await?;
+        let (live, snapshot) = self.index_for_cleanup().await?;
+        let index = snapshot.as_ref().unwrap_or(&live);
         let mut cascade_completed = index
             .cascade_outbox
             .iter()
@@ -590,8 +559,12 @@ impl DurableStreamStore {
         now_millis: u64,
         require_no_dependents: bool,
     ) -> Result<(), StreamStoreError> {
-        let mut index = self.index_for_cleanup().await?;
+        let (mut live, mut snapshot) = self.index_for_cleanup().await?;
+        let index = snapshot.as_mut().unwrap_or(&mut live);
         if index.deleting {
+            if let Some(snapshot) = snapshot {
+                *live = snapshot;
+            }
             crate::metrics::durable_stream::record_producer_operation("deletion_barrier", true);
             return Ok(());
         }
@@ -703,6 +676,9 @@ impl DurableStreamStore {
             }
         }
         index.complete_for_deletion = true;
+        if let Some(snapshot) = snapshot {
+            *live = snapshot;
+        }
         let terminal_count = terminal_events.len();
         for event in terminal_events {
             self.cancel_source(event.stream_id);
@@ -711,7 +687,7 @@ impl DurableStreamStore {
             drop(self.enqueue_events(Some(context), event.stream_id, vec![event], false)?);
         }
         self.record_terminal_streams(terminal_count);
-        drop(index);
+        drop(live);
         crate::metrics::durable_stream::record_producer_operation("deletion_barrier", false);
         tracing::debug!(
             terminal_streams = terminal_count,

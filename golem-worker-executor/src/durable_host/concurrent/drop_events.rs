@@ -60,6 +60,7 @@ pub(crate) struct HttpSpanCleanupRecorder {
     persisted: bool,
     parent: Option<OplogIndex>,
     send_start_index: OplogIndex,
+    pin: Option<Arc<crate::durable_host::replay_state::CallPin>>,
     sink: UnboundedSender<DropEvent>,
 }
 
@@ -76,6 +77,7 @@ impl HttpSpanCleanupRecorder {
             persisted: persisted && !ctx.state.snapshotting_mode,
             parent: ctx.entity_parent_start_index(),
             send_start_index,
+            pin: ctx.state.replay_state.pin_call(send_start_index),
             sink: ctx
                 .state
                 .dropped_call_event_sender()
@@ -85,6 +87,7 @@ impl HttpSpanCleanupRecorder {
 
     pub(crate) fn for_start(mut self, send_start_index: OplogIndex) -> Self {
         self.send_start_index = send_start_index;
+        self.pin = self.replay.pin_call(send_start_index);
         self
     }
 
@@ -96,6 +99,7 @@ impl HttpSpanCleanupRecorder {
         let recorder = self.clone();
         let closed = finished.clone();
         let progress = async move {
+            let _pin = recorder.pin;
             if live && recorder.persisted {
                 if let Some(
                     OplogEntry::End {
@@ -158,6 +162,7 @@ pub struct DroppedCall {
     /// cancellation, and no span observer owns the span that its `Start` opened. The
     /// `Cancelled` closes that span.
     pub(super) close_start_span: bool,
+    pub start_span_id: Option<SpanId>,
     pub(super) span_finished: Option<golem_common::model::oplog::SpanFinished>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
     /// The dropped call's own trap classification, captured from its execution scope at drop time.
@@ -231,13 +236,9 @@ impl DroppedCall {
         };
         let span_finished =
             if (self.entity_admission || self.close_start_span) && self.span_finished.is_none() {
-                let span = match oplog.read(self.start_idx).await? {
-                    OplogEntry::Start { span_started, .. } => span_started,
-                    _ => None,
-                };
-                match span {
-                    Some(span) => Some(golem_common::model::oplog::SpanFinished {
-                        span_id: span.span_id,
+                match &self.start_span_id {
+                    Some(span_id) => Some(golem_common::model::oplog::SpanFinished {
+                        span_id: span_id.clone(),
                         finished_at: Timestamp::now_utc(),
                         outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
                     }),
@@ -1008,6 +1009,7 @@ pub(super) mod tests {
         tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
     ) {
         let replay = ReplayState::new_for_owner(
+            None,
             OwnedAgentId {
                 environment_id: EnvironmentId::new(),
                 agent_id: AgentId::from_parts(7, 1),
@@ -1051,6 +1053,7 @@ pub(super) mod tests {
                 persisted,
                 parent: None,
                 send_start_index: OplogIndex::from_u64(17),
+                pin: None,
                 sink,
             },
             receiver,
@@ -1183,7 +1186,10 @@ pub(super) mod tests {
             cleanup.progress.await.unwrap();
             assert!(receiver.try_recv().is_err());
             assert_eq!(oplog.length().await.unwrap(), 3);
-            let hint = oplog.read(OplogIndex::from_u64(3)).await.unwrap();
+            let hint = oplog
+                .read(crate::services::oplog::TEST_READ, OplogIndex::from_u64(3))
+                .await
+                .unwrap();
             assert!(
                 matches!(hint, OplogEntry::SpanClosed { timestamp, entity_parent_start_index: Some(parent), resource_start_index: Some(start_index), span_finished }
                 if start_index == OplogIndex::from_u64(17) && parent == OplogIndex::from_u64(8) && timestamp == closed.finished_at && span_finished == closed)

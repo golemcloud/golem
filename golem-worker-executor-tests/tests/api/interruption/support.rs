@@ -5,6 +5,7 @@ use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
 use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::golem_config::GolemConfig;
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
 use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
 use golem_worker_executor::worker::{CreateIntent, NewOwner, Worker};
@@ -835,7 +836,13 @@ impl QuotaTarget {
         let oplog = self.worker.all().oplog_service();
         let last = oplog.get_last_index(&self.owned, self.mode).await?;
         Ok(oplog
-            .read_exact(&self.owned, self.mode, OplogIndex::INITIAL, last.as_u64())
+            .read_exact(
+                TEST_READ,
+                &self.owned,
+                self.mode,
+                OplogIndex::INITIAL,
+                last.as_u64(),
+            )
             .await?)
     }
 
@@ -884,6 +891,7 @@ pub(super) async fn raw_history<Ctx: golem_worker_executor::workerctx::WorkerCtx
     let oplog = worker.oplog();
     let entries = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )

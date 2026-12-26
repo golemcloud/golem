@@ -91,6 +91,7 @@ enum EphemeralJob {
     },
     Add {
         entry: OplogEntry,
+        assigned: super::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {
@@ -122,6 +123,13 @@ enum EphemeralJob {
     },
     CurrentIndex {
         done: tokio::sync::oneshot::Sender<OplogIndex>,
+    },
+    TrackCalls {
+        request: super::CallTracking,
+        done: tokio::sync::oneshot::Sender<(OplogIndex, bool)>,
+    },
+    StreamTail {
+        done: tokio::sync::oneshot::Sender<super::StreamTail>,
     },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
@@ -175,6 +183,7 @@ struct EphemeralOplogState {
     retained_receipts: VecDeque<BTreeMap<OplogIndex, OplogEntry>>,
     writer_watermark: Arc<AtomicU64>,
     last_added_non_hint_entry: Option<OplogIndex>,
+    tracked_calls: super::TrackedCalls,
     durable_stream_sessions: super::raw_session::RawSessionCache,
     fence: Arc<OnceLock<OplogFence>>,
     /// The archive write the writer task could not store, latched like the fence.
@@ -202,6 +211,8 @@ impl EphemeralOplogState {
         let is_hint = entry.is_hint();
         self.durable_stream_sessions
             .apply_entry(self.last_oplog_idx.next(), &entry);
+        self.tracked_calls
+            .append(self.last_oplog_idx.next(), &entry);
         self.buffer.push_back(entry);
         self.last_oplog_idx = self.last_oplog_idx.next();
         if !is_hint {
@@ -218,9 +229,16 @@ impl EphemeralOplogState {
         }
     }
 
-    async fn add(&mut self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+    async fn add(
+        &mut self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> Result<OplogIndex, OplogError> {
         self.refuse_if_fenced()?;
         let idx = self.push(entry);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(idx);
+        }
         self.maybe_commit().await?;
         Ok(idx)
     }
@@ -364,6 +382,7 @@ impl EphemeralOplog {
             retained_receipts: VecDeque::new(),
             writer_watermark,
             last_added_non_hint_entry: None,
+            tracked_calls: Default::default(),
             durable_stream_sessions: super::raw_session::RawSessionCache::default(),
             fence: fence.clone(),
             failure,
@@ -385,8 +404,12 @@ impl EphemeralOplog {
                         let _ = done.send(());
                         break;
                     }
-                    EphemeralJob::Add { entry, done } => {
-                        let result = state.add(entry).await;
+                    EphemeralJob::Add {
+                        entry,
+                        assigned,
+                        done,
+                    } => {
+                        let result = state.add(entry, assigned).await;
                         let _ = done.send(result);
                     }
                     EphemeralJob::AddAtomicBatch { entries, done } => {
@@ -501,6 +524,19 @@ impl EphemeralOplog {
                     }
                     EphemeralJob::CurrentIndex { done } => {
                         let _ = done.send(state.last_oplog_idx);
+                    }
+                    EphemeralJob::TrackCalls { request, done } => {
+                        let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
+                    }
+                    EphemeralJob::StreamTail { done } => {
+                        let _ = done.send(super::StreamTail::capture(
+                            state.last_committed_idx,
+                            state
+                                .handed_off
+                                .iter()
+                                .map(|(_, entry)| entry)
+                                .chain(state.buffer.iter()),
+                        ));
                     }
                     EphemeralJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
@@ -1105,10 +1141,22 @@ impl Oplog for EphemeralOplog {
         Some(&self.tasks)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> OplogAddReceipt {
         record_oplog_call("add");
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        if self.jobs.send(EphemeralJob::Add { entry, done }).is_err() {
+        if self
+            .jobs
+            .send(EphemeralJob::Add {
+                entry,
+                assigned,
+                done,
+            })
+            .is_err()
+        {
             panic!(
                 "Ephemeral oplog actor for {:?} terminated unexpectedly",
                 self.owned_agent_id
@@ -1191,6 +1239,7 @@ impl Oplog for EphemeralOplog {
         let index = self
             .run_job(|done| EphemeralJob::Add {
                 entry: entry.clone(),
+                assigned: None,
                 done,
             })
             .await?;
@@ -1279,6 +1328,15 @@ impl Oplog for EphemeralOplog {
             .await
     }
 
+    async fn track_calls(&self, request: super::CallTracking) -> (OplogIndex, bool) {
+        self.run_job(|done| EphemeralJob::TrackCalls { request, done })
+            .await
+    }
+
+    async fn stream_tail(&self) -> super::StreamTail {
+        self.run_job(|done| EphemeralJob::StreamTail { done }).await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
@@ -1340,6 +1398,7 @@ impl Oplog for EphemeralOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {

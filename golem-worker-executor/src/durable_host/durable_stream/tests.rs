@@ -24,12 +24,14 @@ use super::{
     StreamAttachmentConsumerProbe, StreamAttachmentControl, StreamAttachmentState,
     StreamSegmentSource, StreamStoreError,
 };
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamOplogRecord, Oplog, OplogAddReceipt, OplogOps, OplogReadSource,
     OrderedOplogStart, PendingUpload, RawDurableStreamSessionStatus, UnreadableOplog,
     checked_range_end, exact_from_source,
 };
+use crate::services::worker_fork::lineage::StreamForkLineage;
 use async_trait::async_trait;
 use futures::FutureExt;
 use golem_common::base_model::component::ComponentRevision;
@@ -46,8 +48,9 @@ use golem_common::base_model::durable_stream::{
     StreamRecordReference, StreamRegistrationCoordinate, StreamRegistrationInvocation,
     StreamRootKind, StreamSessionExpiryPolicy, StreamSessionMapping, StreamSessionMappingRecord,
     StreamSessionMappingUpdateRecord, StreamSessionPreparedRecord, StreamSessionRecord,
-    StreamSourceKind, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
-    StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
+    StreamSessionRemoteResultRecord, StreamSourceKind, StreamTerminal, StreamTerminalAuthor,
+    StreamTerminalOrigin, StreamTopologyActivatedRecord, StreamTopologyPreparedRecord,
+    StreamValuePathStep,
 };
 use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::{AgentFingerprint, AgentId, OplogIndex};
@@ -391,13 +394,20 @@ impl Oplog for TestOplog {
         Ok(index)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let mut state = self.state.lock().unwrap();
         let index = state
             .entries
             .last_key_value()
             .map_or(OplogIndex::INITIAL, |(index, _)| index.next());
         state.entries.insert(index, entry);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(index);
+        }
         Box::pin(async move { Ok(index) })
     }
 
@@ -531,7 +541,11 @@ impl Oplog for TestOplog {
         Ok(true)
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        _permit: &crate::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         self.point_reads.fetch_add(1, Ordering::Relaxed);
         if self
             .unavailable_reads
@@ -559,6 +573,7 @@ impl Oplog for TestOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -657,7 +672,7 @@ async fn test_oplog_read_exact_includes_uncommitted_entries() {
     let entry = OplogEntry::interrupted();
     let index = oplog.add(entry.clone()).await.unwrap();
 
-    let entries = oplog.read_exact(index, 1).await.unwrap();
+    let entries = oplog.read_exact(TEST_READ, index, 1).await.unwrap();
 
     assert_eq!(entries.get(&index), Some(&entry));
 }
@@ -667,7 +682,7 @@ async fn test_oplog_read_exact_rejects_incomplete_range() {
     let oplog = TestOplog::default();
     let index = oplog.add(OplogEntry::interrupted()).await.unwrap();
 
-    let result = std::panic::AssertUnwindSafe(oplog.read_exact(index, 2))
+    let result = std::panic::AssertUnwindSafe(oplog.read_exact(TEST_READ, index, 2))
         .catch_unwind()
         .await;
 
@@ -689,7 +704,7 @@ async fn test_oplog_read_exact_accepts_single_entry_at_max_index() {
         .entries
         .insert(index, entry.clone());
 
-    let entries = oplog.read_exact(index, 1).await.unwrap();
+    let entries = oplog.read_exact(TEST_READ, index, 1).await.unwrap();
 
     assert_eq!(entries.get(&index), Some(&entry));
 }
@@ -1888,7 +1903,26 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     live.append_session_record(None, replacement.clone())
         .await
         .unwrap();
+    let StreamSessionRecord::ConsumerItemValue(item) = &mut replacement else {
+        unreachable!()
+    };
+    item.observation = StreamConsumerObservation::Guest {
+        parent_start_index: Some(OplogIndex::from_u64(43)),
+        invocation: None,
+    };
+    live.append_session_record(None, replacement.clone())
+        .await
+        .unwrap();
     let horizon = oplog.current_oplog_index().await;
+    let (_, last_reobservations) = StreamForkLineage::load_for_stream_fold(
+        oplog.as_ref(),
+        &OwnedAgentId::new(owner.environment_id, &owner.agent_id),
+        horizon,
+    )
+    .await
+    .unwrap();
+    assert_eq!(last_reobservations.len(), 1);
+    assert_eq!(last_reobservations[&original_index], horizon);
     let mut mismatch = replacement.clone();
     let StreamSessionRecord::ConsumerItemValue(item) = &mut mismatch else {
         unreachable!()
@@ -5447,7 +5481,7 @@ async fn provisional_external_append_retains_entity_attribution() {
     for position in before.next().as_u64()..=after.as_u64() {
         assert_eq!(
             oplog
-                .read(OplogIndex::from_u64(position))
+                .read(TEST_READ, OplogIndex::from_u64(position))
                 .await
                 .unwrap()
                 .entity_parent_start_index(),
@@ -5729,6 +5763,7 @@ async fn attached_and_client_appends_interleave_and_reconstruct_multi_value_retr
 
     let item_records = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )
@@ -6730,6 +6765,65 @@ async fn protocol_terminalization_closes_an_open_stream_once() {
 }
 
 #[test]
+async fn session_append_keeps_the_first_remote_result_without_rereading_entries() {
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let live = producer(oplog.clone(), &identity, None).await;
+    for byte in [17, 29] {
+        live.append_session_record(
+            None,
+            StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key: StreamRegistrationInvocation::Local(
+                    identity.invocation.idempotency_key,
+                ),
+                result: vec![byte],
+                stream_mappings: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let cold = producer(oplog.clone(), &identity, None).await;
+    let reads = oplog.point_read_count();
+    for store in [live, cold] {
+        let replay = async |byte| {
+            store
+                .register_result_streams(
+                    None,
+                    identity.invocation.clone(),
+                    vec![byte],
+                    vec![],
+                    None,
+                )
+                .await
+        };
+        assert_eq!(replay(17).await.unwrap().oplog_index, OplogIndex::INITIAL);
+        assert_eq!(
+            replay(29).await.unwrap_err(),
+            StreamStoreError::RegistrationDivergence
+        );
+        assert_eq!(
+            store
+                .register_invocation_return(
+                    None,
+                    identity.invocation.clone(),
+                    vec![17],
+                    vec![],
+                    None,
+                    None,
+                    ComponentRevision::INITIAL
+                )
+                .await
+                .unwrap_err(),
+            StreamStoreError::RegistrationDivergence
+        );
+    }
+    assert_eq!(oplog.point_read_count(), reads);
+    assert_eq!(oplog.committed_length(), 2);
+}
+
+#[test]
 async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
     use prost::Message;
     let identity = identity();
@@ -6769,9 +6863,10 @@ async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
     assert_eq!(committed, 1);
     assert!(returned.returned_value.stream_bindings.is_empty());
     assert!(matches!(
-        oplog.read(returned.oplog_index).await.unwrap(),
+        oplog.read(TEST_READ, returned.oplog_index).await.unwrap(),
         OplogEntry::AgentInvocationReturned { .. }
     ));
+    let reads = oplog.point_read_count();
 
     producer
         .register_invocation_return(
@@ -6826,6 +6921,28 @@ async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
             StreamStoreError::RegistrationDivergence
         );
     }
+    assert_eq!(
+        producer
+            .register_invocation_return(
+                None,
+                identity.invocation.clone(),
+                value,
+                vec![ProducerOutputRegistration {
+                    transport_stream_id: 31,
+                    source: ProducerOutputSource::New(root_registration(&identity)),
+                    cancellation_epoch: None,
+                    role: SessionStreamRole::Output,
+                }],
+                None,
+                None,
+                ComponentRevision::INITIAL,
+            )
+            .await
+            .unwrap_err(),
+        StreamStoreError::RegistrationDivergence
+    );
+    assert_eq!(oplog.committed_length(), committed);
+    assert_eq!(oplog.point_read_count(), reads);
 }
 
 #[test]
@@ -7393,7 +7510,10 @@ async fn nested_registration_and_enclosing_item_share_one_ordered_batch() {
             .replayed
     );
     assert_eq!(oplog.committed_length(), 3);
-    let entries = oplog.read_exact(OplogIndex::INITIAL, 3).await.unwrap();
+    let entries = oplog
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
+        .await
+        .unwrap();
     assert!(matches!(
         entries.get(&OplogIndex::from_u64(2)),
         Some(OplogEntry::StreamRegistered { .. })
@@ -8217,7 +8337,10 @@ async fn session_control_batch_validates_before_appending_any_record() {
     );
     for (offset, expected) in [cancel, tombstone].into_iter().enumerate() {
         let entry = oplog
-            .read(OplogIndex::from_u64(before.as_u64() + 1 + offset as u64))
+            .read(
+                TEST_READ,
+                OplogIndex::from_u64(before.as_u64() + 1 + offset as u64),
+            )
             .await
             .unwrap();
         let OplogEntry::StreamSession { record, .. } = entry else {
@@ -9229,7 +9352,8 @@ async fn session_finish_reserves_repeated_terminal_errors_before_appending() {
         finishing.await.unwrap();
         let finished_index = oplog.current_oplog_index().await;
         assert_eq!(finished_index.as_u64(), before.as_u64() + 4);
-        let OplogEntry::StreamSession { record, .. } = oplog.read(finished_index).await.unwrap()
+        let OplogEntry::StreamSession { record, .. } =
+            oplog.read(TEST_READ, finished_index).await.unwrap()
         else {
             panic!("terminal batch must end with Finished");
         };
