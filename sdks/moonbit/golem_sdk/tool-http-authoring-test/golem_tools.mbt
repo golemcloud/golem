@@ -2,6 +2,88 @@
 
 ///|
 ///
+#warnings("-unused_try")
+pub impl @tool.ToolErrorSchema for ResourceError with fn error_cases() {
+  Ok([
+    {
+      name: "report-missing",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+      exit_code: 1,
+      payload: None,
+    },
+    {
+      name: "unavailable",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+      exit_code: 1,
+      payload: None,
+    },
+  ]) catch {
+    __golem_error =>
+      Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
+  }
+}
+
+///|
+///
+pub impl @tool.ToolErrorSchema for ResourceError with fn to_error_payload_value(
+  self,
+) {
+  match self {
+    ReportMissing =>
+      Ok(("report-missing", @schema.try_into_typed_schema_value(()))) catch {
+        __golem_error => Err(__golem_error.to_string())
+      }
+    Unavailable =>
+      Ok(("unavailable", @schema.try_into_typed_schema_value(()))) catch {
+        __golem_error => Err(__golem_error.to_string())
+      }
+  }
+}
+
+///|
+///
+pub impl @tool.ToolErrorSchema for ResourceError with fn from_error_payload_value(
+  __golem_name,
+  __golem_value,
+) {
+  match __golem_name {
+    "report-missing" => {
+      let __golem_decoded : Unit? = Some(
+        @schema.from_value_as(__golem_value.value),
+      ) catch {
+        _ => None
+      }
+      if __golem_decoded is Some(__golem_payload) {
+        return Ok(ReportMissing)
+      }
+      Err("remote tool error payload is malformed for case `report-missing`")
+    }
+    "unavailable" => {
+      let __golem_decoded : Unit? = Some(
+        @schema.from_value_as(__golem_value.value),
+      ) catch {
+        _ => None
+      }
+      if __golem_decoded is Some(__golem_payload) {
+        return Ok(Unavailable)
+      }
+      Err("remote tool error payload is malformed for case `unavailable`")
+    }
+    _ => Err("unknown remote tool error case `" + __golem_name + "`")
+  }
+}
+
+///|
+///
+extend ResourceError with @tool.ToolErrorSchema::{
+  error_cases,
+  to_error_payload_value,
+}
+
+///|
+///
 fn[T] __golem_tool_concat_array(left : Array[T], right : Array[T]) -> Array[T] {
   let result = left.copy()
   for value in right {
@@ -81,6 +163,603 @@ fn __golem_tool_append_prepared(
 
 ///|
 ///
+fn __golem_tool_def_raw_Resources() -> @tool.ToolDef {
+  try {
+    let def : @tool.ToolDef = {
+      version: "0.0.0",
+      requires_filesystem: false,
+      http_mount: None,
+      commands: [
+        {
+          name: "resources",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
+          subcommands: [1, 2, 3, 4],
+          body: None,
+          http: None,
+        },
+        {
+          name: "ordinary",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
+          subcommands: [],
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            resource_read: None,
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+            prompt_hint: None,
+          }),
+          http: None,
+        },
+        {
+          name: "download",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
+          subcommands: [],
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: Some({
+              doc: { summary: "", description: "", examples: [], },
+              mime: [],
+              required: true,
+            }),
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            resource_read: Some({
+              payload: @tool.ResourcePayload::Stream("stdout"),
+              not_found: Some("report-missing"),
+            }),
+            errors: match ResourceError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+            prompt_hint: None,
+          }),
+          http: None,
+        },
+        {
+          name: "structured",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
+          subcommands: [],
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: Some({
+              doc: { summary: "", description: "", examples: [], },
+              mime: [],
+              required: true,
+            }),
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            resource_read: Some({
+              payload: @tool.ResourcePayload::Result,
+              not_found: Some("unavailable"),
+            }),
+            errors: match ResourceError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+            prompt_hint: None,
+          }),
+          http: None,
+        },
+        {
+          name: "status",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
+          subcommands: [],
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            resource_read: Some({
+              payload: @tool.ResourcePayload::Result,
+              not_found: None,
+            }),
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+            prompt_hint: None,
+          }),
+          http: None,
+        },
+      ],
+    }
+    def
+  } catch {
+    error => abort("invalid generated raw tool definition: " + repr(error))
+  }
+}
+
+///|
+///
+fn __golem_tool_def_prepare_Resources(
+  strict_ancestors : @tool.GlobalsDef,
+  parent_globals : @tool.GlobalsDef,
+  override_name : String?,
+  override_doc : @toolCommon.Doc?,
+  override_aliases : Array[String]?,
+  override_http : @toolCommon.CommandHttp?,
+) -> @tool.ToolDef {
+  try {
+    let carrier : @tool.ToolDef = {
+      version: "0.0.0",
+      requires_filesystem: false,
+      http_mount: None,
+      commands: [
+        {
+          name: "__golem_ancestry",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: strict_ancestors,
+          subcommands: [],
+          body: None,
+          http: None,
+        },
+      ],
+    }
+    let prepared = __golem_tool_extract_prepared(
+      carrier.graft_subtree(
+        __golem_tool_def_raw_Resources(),
+        "resources",
+        parent_globals,
+        override_name,
+        override_doc,
+        override_aliases,
+        override_http?,
+      ),
+    )
+    let def = prepared
+    def
+  } catch {
+    error => abort("invalid generated prepared tool definition: " + repr(error))
+  }
+}
+
+///|
+///
+fn __golem_tool_def_Resources() -> @tool.ToolDef {
+  __golem_tool_def_prepare_Resources(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
+    None,
+    None,
+    None,
+    None,
+  ).normalize_inherited_globals() catch {
+    error => abort("invalid generated tool definition: " + repr(error))
+  }
+}
+
+///|
+///
+#warnings("-alert_wit_bindgen")
+async fn __golem_tool_invoke_Resources(
+  __golem_command_path : Array[String],
+  __golem_input : @types.TypedSchemaValue,
+  __golem_stdin : @asyncCore.Stream[Byte]?,
+  __golem_stdout : @tool.ProviderOutput?,
+  __golem_stderr : @tool.ProviderOutput?,
+  __golem_context : @tool.InvocationContext,
+) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
+  if __golem_command_path.length() == 1 &&
+    ["ordinary"].contains(__golem_command_path[0]) {
+    let __golem_reader = @schema.WireReader::new(__golem_input.value)
+    let __golem_fields = @schema.wire_record(
+      __golem_reader,
+      __golem_input.value.root,
+      0,
+      "tool resources command ordinary",
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command ordinary: " + repr(__golem_error),
+          ),
+        )
+      }
+    }
+    if __golem_stdin is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput("command does not accept a stdin stream"),
+      )
+    }
+    if __golem_stdout is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stdout stream",
+        ),
+      )
+    }
+    if __golem_stderr is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stderr stream",
+        ),
+      )
+    }
+    __golem_reader.finish() catch {
+      __golem_error =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command ordinary: " + repr(__golem_error),
+          ),
+        )
+    }
+    return {
+      let __golem_value = Resources::ordinary()
+      Ok(
+        @tool.invocation_result_wire(__golem_value) catch {
+          @types.ToolError::InvalidResult(message) =>
+            return Err(@types.ToolError::InvalidResult(message))
+          error => raise error
+        },
+      )
+    }
+  }
+  if __golem_command_path.length() == 1 &&
+    ["download"].contains(__golem_command_path[0]) {
+    if __golem_stdout is None {
+      return @tool.reject_wire_invocation(
+        __golem_input,
+        __golem_stdin,
+        @types.ToolError::InvalidInput("required stdout stream is missing"),
+      )
+    }
+    let __golem_reader = @schema.WireReader::new(__golem_input.value)
+    let __golem_fields = @schema.wire_record(
+      __golem_reader,
+      __golem_input.value.root,
+      0,
+      "tool resources command download",
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command download: " + repr(__golem_error),
+          ),
+        )
+      }
+    }
+    if __golem_stdin is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput("command does not accept a stdin stream"),
+      )
+    }
+    if __golem_stderr is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stderr stream",
+        ),
+      )
+    }
+    __golem_reader.finish() catch {
+      __golem_error =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command download: " + repr(__golem_error),
+          ),
+        )
+    }
+    let stdout = match __golem_stdout {
+      Some(__golem_output) => __golem_output
+      None =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput("required stdout stream is missing"),
+        )
+    }
+    return match Resources::download(stdout) {
+      Ok(__golem_value) =>
+        Ok(
+          @tool.invocation_result_wire(__golem_value) catch {
+            @types.ToolError::InvalidResult(message) =>
+              return Err(@types.ToolError::InvalidResult(message))
+            error => raise error
+          },
+        )
+      Err(error) =>
+        match error {
+          ReportMissing => {
+            let payload = @tool.encode_wire_result(()) catch {
+              @types.ToolError::InvalidResult(message) =>
+                return Err(@types.ToolError::InvalidResult(message))
+              error => raise error
+            }
+            Err(
+              @types.ToolError::CustomError({ name: "report-missing", payload, }),
+            )
+          }
+          Unavailable => {
+            let payload = @tool.encode_wire_result(()) catch {
+              @types.ToolError::InvalidResult(message) =>
+                return Err(@types.ToolError::InvalidResult(message))
+              error => raise error
+            }
+            Err(
+              @types.ToolError::CustomError({ name: "unavailable", payload, }),
+            )
+          }
+        }
+    }
+  }
+  if __golem_command_path.length() == 1 &&
+    ["structured"].contains(__golem_command_path[0]) {
+    if __golem_stdout is None {
+      return @tool.reject_wire_invocation(
+        __golem_input,
+        __golem_stdin,
+        @types.ToolError::InvalidInput("required stdout stream is missing"),
+      )
+    }
+    let __golem_reader = @schema.WireReader::new(__golem_input.value)
+    let __golem_fields = @schema.wire_record(
+      __golem_reader,
+      __golem_input.value.root,
+      0,
+      "tool resources command structured",
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command structured: " + repr(__golem_error),
+          ),
+        )
+      }
+    }
+    if __golem_stdin is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput("command does not accept a stdin stream"),
+      )
+    }
+    if __golem_stderr is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stderr stream",
+        ),
+      )
+    }
+    __golem_reader.finish() catch {
+      __golem_error =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command structured: " + repr(__golem_error),
+          ),
+        )
+    }
+    let stdout = match __golem_stdout {
+      Some(__golem_output) => __golem_output
+      None =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput("required stdout stream is missing"),
+        )
+    }
+    return match Resources::structured(stdout) {
+      Ok(__golem_value) =>
+        Ok(
+          @tool.invocation_result_wire(__golem_value) catch {
+            @types.ToolError::InvalidResult(message) =>
+              return Err(@types.ToolError::InvalidResult(message))
+            error => raise error
+          },
+        )
+      Err(error) =>
+        match error {
+          ReportMissing => {
+            let payload = @tool.encode_wire_result(()) catch {
+              @types.ToolError::InvalidResult(message) =>
+                return Err(@types.ToolError::InvalidResult(message))
+              error => raise error
+            }
+            Err(
+              @types.ToolError::CustomError({ name: "report-missing", payload, }),
+            )
+          }
+          Unavailable => {
+            let payload = @tool.encode_wire_result(()) catch {
+              @types.ToolError::InvalidResult(message) =>
+                return Err(@types.ToolError::InvalidResult(message))
+              error => raise error
+            }
+            Err(
+              @types.ToolError::CustomError({ name: "unavailable", payload, }),
+            )
+          }
+        }
+    }
+  }
+  if __golem_command_path.length() == 1 &&
+    ["status"].contains(__golem_command_path[0]) {
+    let __golem_reader = @schema.WireReader::new(__golem_input.value)
+    let __golem_fields = @schema.wire_record(
+      __golem_reader,
+      __golem_input.value.root,
+      0,
+      "tool resources command status",
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command status: " + repr(__golem_error),
+          ),
+        )
+      }
+    }
+    if __golem_stdin is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput("command does not accept a stdin stream"),
+      )
+    }
+    if __golem_stdout is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stdout stream",
+        ),
+      )
+    }
+    if __golem_stderr is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stderr stream",
+        ),
+      )
+    }
+    __golem_reader.finish() catch {
+      __golem_error =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool resources command status: " + repr(__golem_error),
+          ),
+        )
+    }
+    return {
+      let __golem_value = Resources::status()
+      Ok(
+        @tool.invocation_result_wire(__golem_value) catch {
+          @types.ToolError::InvalidResult(message) =>
+            return Err(@types.ToolError::InvalidResult(message))
+          error => raise error
+        },
+      )
+    }
+  }
+  @tool.reject_wire_invocation(
+    __golem_input,
+    __golem_stdin,
+    @types.ToolError::InvalidCommandPath(__golem_command_path),
+  )
+}
+
+///|
+///
 fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
   try {
     let def : @tool.ToolDef = {
@@ -114,6 +793,7 @@ fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -178,6 +858,7 @@ fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -636,6 +1317,7 @@ fn __golem_tool_def_raw_Administration() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -693,6 +1375,7 @@ fn __golem_tool_def_raw_Administration() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -1301,6 +1984,7 @@ fn __golem_tool_def_raw_HttpOptions() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -1579,6 +2263,7 @@ fn __golem_tool_def_raw_EnvHints() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -1690,6 +2375,7 @@ fn __golem_tool_def_raw_EnvHints() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -2035,6 +2721,246 @@ async fn __golem_tool_invoke_EnvHints(
 
 ///|
 ///
+fn __golem_tool_wire_Resources() -> @toolCommon.Tool {
+  try {
+    let __golem_schema = @schema.WireTypeEncoder::new()
+    let nodes : Array[@toolCommon.CommandNode] = [
+      {
+        name: "resources",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
+        subcommands: [1, 2, 3, 4],
+        body: None,
+        http: None,
+      },
+      {
+        name: "ordinary",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
+        subcommands: [],
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          resource_read: None,
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+          prompt_hint: None,
+        }),
+        http: None,
+      },
+      {
+        name: "download",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
+        subcommands: [],
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: Some({
+            doc: { summary: "", description: "", examples: [], },
+            mime: [],
+            required: true,
+          }),
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          resource_read: Some({
+            payload: @tool.ResourcePayload::Stream("stdout"),
+            not_found: Some("report-missing"),
+          }),
+          errors: [
+            {
+              name: "report-missing",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+            {
+              name: "unavailable",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+          prompt_hint: None,
+        }),
+        http: None,
+      },
+      {
+        name: "structured",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
+        subcommands: [],
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: Some({
+            doc: { summary: "", description: "", examples: [], },
+            mime: [],
+            required: true,
+          }),
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          resource_read: Some({
+            payload: @tool.ResourcePayload::Result,
+            not_found: Some("unavailable"),
+          }),
+          errors: [
+            {
+              name: "report-missing",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+            {
+              name: "unavailable",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+          prompt_hint: None,
+        }),
+        http: None,
+      },
+      {
+        name: "status",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
+        subcommands: [],
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          resource_read: Some({
+            payload: @tool.ResourcePayload::Result,
+            not_found: None,
+          }),
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+          prompt_hint: None,
+        }),
+        http: None,
+      },
+    ]
+    let root = __golem_schema.push(@types.RecordType([]))
+    {
+      version: "0.0.0",
+      requires_filesystem: false,
+      http_mount: None,
+      commands: { nodes, },
+      schema: {
+        type_nodes: __golem_schema.nodes,
+        defs: __golem_schema.defs,
+        root,
+      },
+    }
+  } catch {
+    error => abort("invalid generated tool descriptor: " + repr(error))
+  }
+}
+
+///|
+///
 fn __golem_tool_wire_Report() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
@@ -2063,6 +2989,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2129,6 +3056,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2169,6 +3097,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2228,6 +3157,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2303,6 +3233,7 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2362,6 +3293,7 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2478,6 +3410,7 @@ fn __golem_tool_wire_HttpOptions() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2592,6 +3525,7 @@ fn __golem_tool_wire_EnvHints() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2706,6 +3640,7 @@ fn __golem_tool_wire_EnvHints() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2739,6 +3674,10 @@ fn __golem_tool_wire_EnvHints() -> @toolCommon.Tool {
 ///
 fn init {
   try {
+    @tool.register_wire_tool_invoker(
+      __golem_tool_wire_Resources(),
+      __golem_tool_invoke_Resources,
+    )
     @tool.register_wire_tool_invoker(
       __golem_tool_wire_Report(),
       __golem_tool_invoke_Report,

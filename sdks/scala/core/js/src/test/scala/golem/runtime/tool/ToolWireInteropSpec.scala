@@ -24,6 +24,8 @@ import golem.tool.{
   Doc,
   ErrorKind,
   Example,
+  ResourcePayload,
+  ResourceReadSpec,
   ToolBuildError,
   ToolMiddleware,
   ToolMiddlewareDescriptor,
@@ -49,6 +51,16 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
     SchemaWire.typedSchemaValueToWit(TypedSchemaValue(strGraph, SchemaValue.StringValue(s)))
 
   private def dyn(a: js.Any): js.Dynamic = a.asInstanceOf[js.Dynamic]
+
+  private def resourceReadJson(selection: Option[ResourceReadSpec]): js.Any = selection match {
+    case None       => null
+    case Some(spec) =>
+      val payload = spec.payload match {
+        case ResourcePayload.Result       => js.Dynamic.literal("kind" -> "result")
+        case ResourcePayload.Stream(name) => js.Dynamic.literal("kind" -> "stream", "value" -> name)
+      }
+      js.Dynamic.literal("payload" -> payload, "notFound" -> spec.notFound.fold[js.Any](null)(value => value))
+  }
 
   /** The rich tool with the root global option's `short` replaced. */
   private def withGlobalOptionShort(short: Option[Char]): WitTool = {
@@ -188,6 +200,18 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
       val roundtripped = ToolWireInterop.toolFromJs(ToolWireInterop.toolToJs(richWit))
       assertTrue(roundtripped == richWit)
     },
+    test("rich resource metadata has the canonical JSON projection") {
+      val decoded = ToolWireInterop.toolFromJs(ToolWireInterop.toolToJs(gol40RichTool.toTool))
+      val render  = decoded.commands.nodes(1).body.get.resourceRead
+      val status  = decoded.commands.nodes(2).body.get.resourceRead
+      assertTrue(
+        js.JSON.stringify(resourceReadJson(render)) ==
+          """{"payload":{"kind":"stream","value":"stdout"},"notFound":"render-failed"}""",
+        js.JSON.stringify(resourceReadJson(status)) ==
+          """{"payload":{"kind":"result"},"notFound":null}""",
+        js.JSON.stringify(resourceReadJson(None)) == "null"
+      )
+    },
     test("GOL-40 rich metadata represents the complete contract and exposes its invalid identifier") {
       val expected = gol40RichTool
       val root     = expected.commands(0)
@@ -231,6 +255,9 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         body.annotations.contains(
           CommandAnnotations(readOnly = false, destructive = false, idempotent = true, openWorld = false)
         ),
+        body.resourceRead.contains(ResourceReadSpec(ResourcePayload.Stream("stdout"), Some("render-failed"))),
+        status.body.get.resourceRead.contains(ResourceReadSpec(ResourcePayload.Result)),
+        ToolWireInterop.toolFromJs(ToolWireInterop.toolToJs(expected.toTool)) == expected.toTool,
         expected.canonicalInputFields(1).map(_.name) == List(
           "region",
           "trace",

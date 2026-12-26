@@ -154,6 +154,7 @@ fn body(
             .collect(),
         annotations: value.annotations,
         prompt_hint: value.prompt_hint,
+        resource_read: value.resource_read,
         positional_plan: Vec::new(),
     }
 }
@@ -303,6 +304,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "guest")]
+    #[test]
+    fn direct_wire_preserves_resource_selection_and_validates_references() {
+        use crate::{WireToolSchema, WireTypeRef};
+        let lower = |payload: ResourcePayload, not_found: Option<String>| {
+            let schema = WireToolSchema::default();
+            let definition = ExtendedToolType::<WireTypeRef> {
+                version: "1".into(),
+                requires_filesystem: false,
+                http_mount: None,
+                commands: vec![ExtendedCommandNode {
+                    name: "report".into(),
+                    aliases: vec![],
+                    doc: Doc::default(),
+                    http: None,
+                    globals: ExtendedGlobals::default(),
+                    subcommands: vec![],
+                    body: Some(ExtendedCommandBody {
+                        positionals: ExtendedPositionals::default(),
+                        options: vec![],
+                        flags: vec![],
+                        constraints: vec![],
+                        stdin: None,
+                        stderr: None,
+                        stdout: Some(StreamSpec {
+                            doc: Doc::default(),
+                            mime: vec!["text/plain".into()],
+                            required: false,
+                        }),
+                        result: Some(ExtendedResultSpec {
+                            type_: schema.schema::<u32>(),
+                            doc: Doc::default(),
+                            formatters: vec![ToolFormatter {
+                                name: "json".into(),
+                                doc: Doc::default(),
+                            }],
+                            default_formatter: "json".into(),
+                        }),
+                        errors: ["missing", "denied"]
+                            .into_iter()
+                            .map(|name| ExtendedErrorCase {
+                                name: name.into(),
+                                doc: Doc::default(),
+                                kind: ErrorKind::RuntimeError,
+                                exit_code: 1,
+                                payload: None,
+                            })
+                            .collect(),
+                        annotations: None,
+                        prompt_hint: None,
+                        positional_plan: vec![],
+                        resource_read: Some(ResourceReadSpec { payload, not_found }),
+                    }),
+                }],
+            };
+            definition.into_wire(schema)
+        };
+        for payload in [
+            ResourcePayload::Result,
+            ResourcePayload::Stream("stdout".into()),
+        ] {
+            let wire = lower(payload.clone(), Some("missing".into())).unwrap();
+            let body = wire.commands.nodes[0].body.as_ref().unwrap();
+            let selection = body.resource_read.as_ref().unwrap();
+            match payload {
+                ResourcePayload::Result => assert!(matches!(
+                    selection.payload,
+                    native::wit::wire::ResourcePayload::Result
+                )),
+                ResourcePayload::Stream(name) => assert!(
+                    matches!(&selection.payload, native::wit::wire::ResourcePayload::Stream(actual) if actual == &name)
+                ),
+            }
+            assert_eq!(selection.not_found.as_deref(), Some("missing"));
+            assert_eq!(body.errors[1].name, "denied");
+            assert!(body.annotations.is_none());
+        }
+        assert!(matches!(
+            lower(ResourcePayload::Result, Some("unknown".into())),
+            Err(ToolBuildError::InvalidResourceRead(_))
+        ));
+        assert!(matches!(
+            lower(ResourcePayload::Stream("stdin".into()), None),
+            Err(ToolBuildError::InvalidResourceRead(_))
+        ));
     }
 
     #[test]
@@ -481,6 +569,10 @@ mod tests {
                                 open_world: false,
                             }),
                             prompt_hint: Some("Read the selected path".into()),
+                            resource_read: Some(native::ResourceReadSpec {
+                                payload: native::ResourcePayload::Stream("stdout".into()),
+                                not_found: Some("failed".into()),
+                            }),
                         }),
                     },
                 ],

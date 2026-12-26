@@ -57,7 +57,7 @@
 
 use super::{
     CommandBody, CommandIndex, CommandNode, Constraint, Globals, OptionShape, OptionSpec,
-    Positional, Ref, Tool, ToolMiddleware, ToolMiddlewareScope,
+    Positional, Ref, ResourcePayload, ResourceReadSpec, Tool, ToolMiddleware, ToolMiddlewareScope,
 };
 use crate::schema::graph::{RefResolutionError, SchemaGraph};
 use crate::schema::metadata::TypeId;
@@ -77,6 +77,43 @@ pub fn is_valid_identifier(s: &str) -> bool {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         })
+}
+
+/// Checks static resource references without inspecting schemas or MCP eligibility.
+pub fn validate_resource_read<'a>(
+    spec: &ResourceReadSpec,
+    has_result: bool,
+    output_streams: impl IntoIterator<Item = &'a str>,
+    error_names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let resolved = match &spec.payload {
+        ResourcePayload::Result => has_result,
+        ResourcePayload::Stream(name) => {
+            output_streams
+                .into_iter()
+                .filter(|stream| *stream == name)
+                .count()
+                == 1
+        }
+    };
+    if !resolved {
+        return Err(format!(
+            "resource payload {:?} must select one existing output",
+            spec.payload
+        ));
+    }
+    if let Some(name) = &spec.not_found
+        && error_names
+            .into_iter()
+            .filter(|error| *error == name)
+            .count()
+            != 1
+    {
+        return Err(format!(
+            "resource not-found error {name:?} must name one declared error case"
+        ));
+    }
+    Ok(())
 }
 
 /// A single producer-side construction-invariant violation.
@@ -143,6 +180,8 @@ pub enum ToolValidationError {
     /// A command-tree node is referenced as a subcommand by more than one
     /// parent (the command graph is a DAG, not a tree).
     DuplicateCommandParent { index: i32 },
+    /// A resource declaration does not select existing, unambiguous references.
+    InvalidResourceRead { command: String, detail: String },
     /// An HTTP declaration is not valid for its command or input scope.
     InvalidHttpDeclaration {
         command: String,
@@ -157,6 +196,12 @@ pub enum ToolValidationError {
 impl Display for ToolValidationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            ToolValidationError::InvalidResourceRead { command, detail } => {
+                write!(
+                    f,
+                    "invalid resource declaration on command {command:?}: {detail}"
+                )
+            }
             ToolValidationError::EmptyVersion => write!(f, "the tool version is empty"),
             ToolValidationError::EmptyCommandTree => {
                 write!(f, "the command tree is empty")
@@ -995,6 +1040,24 @@ impl<'a> Validator<'a> {
     }
 
     fn check_body(&mut self, command: &str, body: &'a CommandBody, in_scope: &[&'a Globals]) {
+        if let Some(spec) = &body.resource_read
+            && let Err(detail) = validate_resource_read(
+                spec,
+                body.result.is_some(),
+                [
+                    body.stdout.as_ref().map(|_| "stdout"),
+                    body.stderr.as_ref().map(|_| "stderr"),
+                ]
+                .into_iter()
+                .flatten(),
+                body.errors.iter().map(|error| error.name.as_str()),
+            )
+        {
+            self.errors.push(ToolValidationError::InvalidResourceRead {
+                command: command.to_string(),
+                detail,
+            });
+        }
         // The tool's shared schema graph, used to resolve `value-is` comparands
         // through any `repeatable-map` `Ref` map types. Bound to the tool's `'a`
         // lifetime (independent of the `&mut self` borrow) so resolved types can

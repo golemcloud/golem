@@ -43,6 +43,37 @@ Tool handlers and middleware use the same output terminal rules:
 An implicit finish error or cleanup panic never replaces the handler outcome,
 skips cleanup of its sibling, or overwrites an explicit output terminal.
 
+## Static command resource reads
+
+A callable tool command can select an existing output for resource-serving
+surfaces in its `CommandSpec`:
+
+```go
+s.Resource(tool.ResourceReadSpec{Payload: "result", NotFound: "not-found"})
+s.Raises(notFound, offline)
+```
+
+`Payload: "result"` selects the structured result already declared by the
+command's result type. A `golem.Unit` result does not declare a result channel.
+`Payload: "stdout"` or `Payload: "stderr"` selects that existing stream, not
+the structured result. Declare the stream with `s.Stdout()` or `s.Stderr()` on
+an `OutputCommand` or `OutputBody`. The declaration order does not matter.
+
+`NotFound` is optional. When present, it must be the canonical name of an error
+listed with `s.Raises`, not a Go error type or a message. That error identifies
+an absent resource to a resource-serving surface; other errors remain failures.
+Leave `NotFound` empty to keep every error an ordinary failure.
+
+The SDK diagnoses invalid output and error references early. The host remains
+authoritative for metadata validation. This declaration does not export a
+resource, imply read-only behavior, enable caching, or change ordinary command
+calls. Calls still return the same structured result and declared errors, and
+stream readers still follow the output lifecycle described above.
+
+`reflection.Command.ResourceRead()` returns the declaration and a presence flag.
+Commands without a declaration, including namespace-only nodes, return false.
+Declarations apply only to their own command body; children do not inherit them.
+
 ## Compensable transactions
 
 `transaction.Fallible` and `transaction.Infallible` compensate successful steps in

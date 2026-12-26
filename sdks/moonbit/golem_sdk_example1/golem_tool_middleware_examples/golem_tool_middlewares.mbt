@@ -150,6 +150,7 @@ fn __golem_middleware_tool_def_raw_Messages() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -293,6 +294,7 @@ fn __golem_middleware_tool_def_raw_PublicFiles() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -436,6 +438,7 @@ fn __golem_middleware_tool_def_raw_Storage() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,

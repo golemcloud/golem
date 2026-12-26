@@ -286,37 +286,45 @@ describe("accepted tool invocations", () => {
     expect(resource[Symbol.dispose]).toHaveBeenCalledOnce()
   })
 
-  it("decodes a declared error on an accepted invocation", async () => {
-    const raw = {
-      id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async (): Promise<Core.InvocationOutput> => {
-        throw {
-          tag: "remote-tool-error",
-          val: {
-            tag: "custom-error",
-            val: { name: "failed", payload },
-          },
-        }
-      },
-      [Symbol.dispose]: vi.fn(),
-    }
-    const host = ToolClient.of({ rpc: () => ({ trigger: async () => raw }) } as never)
-    const method = client(
-      toolDefinition("probe").body((body) =>
-        body.returns(Schema.Void).error("failed", Schema.String),
-      ),
-    )
-    const failure = await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const handle = yield* method.trigger({})
-          return yield* Effect.flip(handle.awaitResult)
-        }),
-      ).pipe(Effect.provideService(ToolClient, host)),
-    )
-    expect(failure).toEqual({ _tag: "ToolFailure", name: "failed", value: "done" })
-    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce()
-  })
+  it.each(["failed", "missing"])(
+    "keeps declared errors unchanged when resource-read notFound is %s",
+    async (notFound) => {
+      const raw = {
+        id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
+        await_: async (): Promise<Core.InvocationOutput> => {
+          throw {
+            tag: "remote-tool-error",
+            val: {
+              tag: "custom-error",
+              val: { name: "failed", payload },
+            },
+          }
+        },
+        [Symbol.dispose]: vi.fn(),
+      }
+      const host = ToolClient.of({ rpc: () => ({ trigger: async () => raw }) } as never)
+      const method = client(
+        toolDefinition("probe")
+          .resource({ payload: "result", notFound })
+          .body((body) =>
+            body
+              .returns(Schema.String)
+              .error("missing", Schema.String)
+              .error("failed", Schema.String),
+          ),
+      )
+      const failure = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* method.trigger({})
+            return yield* Effect.flip(handle.awaitResult)
+          }),
+        ).pipe(Effect.provideService(ToolClient, host)),
+      )
+      expect(failure).toEqual({ _tag: "ToolFailure", name: "failed", value: "done" })
+      expect(raw[Symbol.dispose]).toHaveBeenCalledOnce()
+    },
+  )
 
   it("starts the native import eagerly and explicit cancel drops that subtask", async () => {
     __takeDroppedImports()

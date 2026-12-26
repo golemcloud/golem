@@ -143,6 +143,7 @@ fn __golem_tool_def_raw_Messages() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -383,6 +384,7 @@ fn __golem_tool_def_raw_PublicFiles() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -623,6 +625,7 @@ fn __golem_tool_def_raw_Storage() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -862,6 +865,7 @@ fn __golem_tool_wire_Messages() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -954,6 +958,7 @@ fn __golem_tool_wire_PublicFiles() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -1046,6 +1051,7 @@ fn __golem_tool_wire_Storage() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,

@@ -92,6 +92,19 @@ message CommandBody {
   optional CommandAnnotations annotations = 9;
   optional StreamSpec stderr = 10;
   optional string prompt_hint = 11;
+  optional ResourceReadSpec resource_read = 12;
+}
+
+message ResourcePayload {
+  oneof payload {
+    golem.common.Empty result = 1;
+    string stream = 2;
+  }
+}
+
+message ResourceReadSpec {
+  ResourcePayload payload = 1;
+  optional string not_found = 2;
 }
 
 message CommandAnnotations {

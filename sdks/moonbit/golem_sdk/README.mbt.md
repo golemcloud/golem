@@ -407,6 +407,28 @@ readers, but does not cancel the invocation. See the
 [`golem_sdk_tools` documentation](https://mooncakes.io/docs/#/golemcloud/golem_sdk_tools/) and the
 canonical `grep`/`git` examples for the complete annotation surface.
 
+#### Resource-read metadata
+
+Add `#derive.resource(payload="stdout", not_found="report-missing")` to a public tool
+method to identify an existing output as a resource read. `payload="stdout"` requires a
+declared `@tool.ProviderOutput` stdout parameter. `payload="result"` selects the existing
+structured result and requires a non-`Unit` success type. It does not select a result formatter.
+`payload="stderr"` selects a declared output parameter annotated with
+`#derive.arg("parameter-name", channel="stderr")`. The selectors remain distinct when a
+command declares several outputs.
+
+`not_found` is optional. When present, it names an error already declared by that command,
+using the error's lower-kebab-case wire name. Omitting it leaves `not_found` unset; the SDK
+does not create an error or change the command's error handling. An ordinary method has no
+resource-read metadata. A subtree mount without a command body cannot carry this annotation.
+
+Dynamic authoring uses `@tool.CommandBodyDef.resource_read` with
+`@tool.ResourceReadSpec` and `@tool.ResourcePayload::Result` or
+`@tool.ResourcePayload::Stream("stdout")` or `Stream("stderr")`. Reflection preserves the specification in
+`ToolCommand.body.resource_read` and in the tool definition. This metadata does not mark a
+command read-only, export it as a resource, cache its output, add an output or error channel,
+or change generated clients or invocation behavior.
+
 #### Call a tool discovered at runtime
 
 `@reflection.get_tool_type(name)` returns the tool descriptor visible to the caller. Select a

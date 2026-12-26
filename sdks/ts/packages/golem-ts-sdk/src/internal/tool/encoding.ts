@@ -200,6 +200,9 @@ function encodeGlobals(globals: ExtendedGlobals, context: EncodingContext): Glob
 function encodeBody(body: ExtendedCommandBody, context: EncodingContext): CommandBody {
   return {
     promptHint: body.promptHint,
+    resourceRead: body.resourceRead
+      ? { payload: { ...body.resourceRead.payload }, notFound: body.resourceRead.notFound }
+      : undefined,
     positionals: {
       fixed: body.positionals.fixed.map((positional) => encodePositional(positional, context)),
       tail: body.positionals.tail ? encodeTail(body.positionals.tail, context) : undefined,

@@ -289,30 +289,36 @@ describe('tool invocation handles and native calls', () => {
     expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
   });
 
-  it('decodes the command-specific declared error from an accepted terminal', async () => {
-    const raw = {
-      id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: async (): Promise<InvocationOutput> => {
-        throw {
-          tag: 'remote-tool-error',
-          val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
-        };
-      },
-    };
-    vi.mocked(ToolRpc).mockImplementationOnce(function () {
-      return { trigger: async () => raw } as never;
-    });
-    const method = client(
-      toolDefinition('probe').body((body) =>
-        body
-          .returns(z.void())
-          .error('failed', { kind: 'runtime', exitCode: 1, payload: z.string() }),
-      ),
-    ).probe;
-    await expect((await method.trigger({})).awaitResult()).rejects.toMatchObject({
-      cause: { tag: 'tool' },
-    });
-  });
+  it.each(['failed', 'missing'])(
+    'keeps declared errors unchanged when resource-read notFound is %s',
+    async (notFound) => {
+      const raw = {
+        id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+        await_: async (): Promise<InvocationOutput> => {
+          throw {
+            tag: 'remote-tool-error',
+            val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
+          };
+        },
+      };
+      vi.mocked(ToolRpc).mockImplementationOnce(function () {
+        return { trigger: async () => raw } as never;
+      });
+      const method = client(
+        toolDefinition('probe')
+          .resource({ payload: 'result', notFound })
+          .body((body) =>
+            body
+              .returns(z.string())
+              .error('missing', { kind: 'runtime', exitCode: 2 })
+              .error('failed', { kind: 'runtime', exitCode: 1, payload: z.string() }),
+          ),
+      ).probe;
+      await expect((await method.trigger({})).awaitResult()).rejects.toMatchObject({
+        cause: { tag: 'tool', error: { name: 'failed', payload: 'declared' } },
+      });
+    },
+  );
 
   it('cancels the actual imported subtask and never changes an already settled terminal', async () => {
     takeDroppedImports();

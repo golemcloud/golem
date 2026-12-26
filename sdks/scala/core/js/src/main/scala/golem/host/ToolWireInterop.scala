@@ -535,7 +535,14 @@ object ToolWireInterop {
       b.result.map(resultSpecToJs).orUndefined,
       b.errors.map(errorCaseToJs).toJSArray,
       b.annotations.map(annotationsToJs).orUndefined,
-      b.promptHint.orUndefined
+      b.promptHint.orUndefined,
+      b.resourceRead.map { spec =>
+        val payload = spec.payload match {
+          case ResourcePayload.Result       => JsResourcePayload.result
+          case ResourcePayload.Stream(name) => JsResourcePayload.stream(name)
+        }
+        JsResourceReadSpec(payload, spec.notFound.orUndefined)
+      }.orUndefined
     )
 
   private def commandBodyFromJs(j: JsCommandBody): WitCommandBody =
@@ -550,7 +557,15 @@ object ToolWireInterop {
       j.result.toOption.map(resultSpecFromJs),
       j.errors.toList.map(errorCaseFromJs),
       j.annotations.toOption.map(annotationsFromJs),
-      j.promptHint.toOption
+      j.promptHint.toOption,
+      j.resourceRead.toOption.map { spec =>
+        val payload = spec.payload.tag match {
+          case "result" => ResourcePayload.Result
+          case "stream" => ResourcePayload.Stream(valOf(spec.payload).asInstanceOf[String])
+          case other    => throw new IllegalArgumentException(s"unknown resource-payload tag: $other")
+        }
+        ResourceReadSpec(payload, spec.notFound.toOption)
+      }
     )
 
   private def commandNodeToJs(n: WitCommandNode): JsCommandNode =

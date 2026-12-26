@@ -55,6 +55,7 @@ fn sample_tool() -> ToolType raise {
     }),
     errors: [],
     annotations: None,
+    resource_read: None,
     prompt_hint: Some("Reflection hint"),
   }
   let definition : @toolCommon.Tool = {
@@ -90,6 +91,66 @@ fn sample_tool() -> ToolType raise {
     definition,
     implemented_by: { uuid: { high_bits: 0UL, low_bits: 0UL, }, },
     decoded: @model.schema_graph_roots_from_wit(graph),
+  }
+}
+
+///|
+test "reflected resource metadata preserves result stdout and declared error selection" {
+  let base = sample_tool()
+  let nodes = base.definition.commands.nodes
+  let node = nodes[1]
+  let body = node.body.unwrap()
+  assert_eq(base.command(["run"]).body.unwrap().resource_read, None)
+  for
+    payload in [
+      @tool.ResourcePayload::Result,
+      @tool.ResourcePayload::Stream("stdout"),
+    ] {
+    let resource_read = Some(@tool.ResourceReadSpec::{
+      payload,
+      not_found: Some("report-missing"),
+    })
+    let selected : ToolType = {
+      ..base,
+      definition: {
+        ..base.definition,
+        commands: {
+          nodes: [
+            nodes[0],
+            {
+              ..node,
+              body: Some({
+                ..body,
+                resource_read,
+                stdout: Some({
+                  doc: { summary: "", description: "", examples: [], },
+                  mime: [],
+                  required: false,
+                }),
+                errors: [
+                  {
+                    name: "report-missing",
+                    doc: { summary: "", description: "", examples: [], },
+                    kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+                    exit_code: 1,
+                    payload: None,
+                  },
+                ],
+              }),
+            },
+          ],
+        },
+      },
+    }
+    let command = selected.command(["r"])
+    assert_eq(command.body.unwrap().resource_read, resource_read)
+    assert_true(command.result() is Some(_))
+    assert_eq(command.path(), ["run"])
+    let reconstructed = @tool.ToolDef::from_wire(command.tool().definition).to_tool()
+    assert_eq(
+      reconstructed.commands.nodes[1].body.unwrap().resource_read,
+      resource_read,
+    )
   }
 }
 
@@ -657,6 +718,7 @@ fn bash_tool(repeatables~ : Bool = false) -> ToolType raise {
     result: None,
     errors: [],
     annotations: None,
+    resource_read: None,
     prompt_hint: None,
   }
   let definition : @toolCommon.Tool = {

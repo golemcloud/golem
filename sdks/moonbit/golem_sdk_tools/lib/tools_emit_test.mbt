@@ -2040,6 +2040,10 @@ test "GOL-40 artifact fixture preserves rich metadata and client call shape" {
     ),
   )
   assert_eq(render.errors[1].payload_field_labels, [true, true])
+  assert_eq(
+    render.resource_read,
+    Some({ payload: "stdout", not_found: Some("render-failed"), }),
+  )
   let status = canonical_command(render_tool, "status")
   assert_eq(status.aliases, ["show"])
   assert_eq(status.read_only, Some(true))
@@ -2048,6 +2052,7 @@ test "GOL-40 artifact fixture preserves rich metadata and client call shape" {
   assert_eq(status.args[0].name, Some("artifact-id"))
   assert_eq(status.result.unwrap().doc, Some("Current status"))
   assert_eq(status.result.unwrap().formatter_docs, [("json", "JSON status")])
+  assert_eq(status.resource_read, Some({ payload: "result", not_found: None, }))
   let registration = @formatter.impls_to_string(
     @lib.generate_tool_registration(tools) catch {
       error => fail("GOL-40 provider generation failed: " + repr(error))

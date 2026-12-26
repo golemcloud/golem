@@ -79,6 +79,7 @@ export const artifactDefinition = toolDefinition('artifact')
         doc: doc('Build profile', 'Inherited by render descendants.'),
       })
       .annotations({ readOnly: false, destructive: false, idempotent: true, openWorld: false })
+      .resource({ payload: 'stdout', notFound: 'render-failed' })
       .body((body) =>
         body
           .positional('request', ArtifactRequest, {
@@ -194,6 +195,7 @@ export const artifactDefinition = toolDefinition('artifact')
           .aliases('show')
           .doc(doc('Inspect render status'))
           .annotations({ readOnly: true, destructive: false, idempotent: true, openWorld: false })
+          .resource({ payload: 'result' })
           .body((body) =>
             body
               .positional('artifact-id', s.u64(), {

@@ -182,6 +182,20 @@ interface common {
     errors:      list<error-case>,
     annotations: option<command-annotations>,
     prompt-hint: option<string>,
+    resource-read: option<resource-read-spec>,
+  }
+
+  /// Selects an existing output; it does not add a result channel.
+  variant resource-payload {
+    %result,
+    %stream(string),
+  }
+
+  /// Static references interpreted by resource-serving surfaces.
+  /// This declaration alone does not export a resource.
+  record resource-read-spec {
+    payload: resource-payload,
+    not-found: option<string>,
   }
 
   /// Behavioral hints surfaced to MCP and other LLM-facing

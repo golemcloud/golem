@@ -306,6 +306,7 @@ impl From<CommandBody> for proto::CommandBody {
             errors: value.errors.into_iter().map(Into::into).collect(),
             annotations: value.annotations.map(Into::into),
             prompt_hint: value.prompt_hint,
+            resource_read: value.resource_read.map(Into::into),
         }
     }
 }
@@ -342,6 +343,40 @@ impl TryFrom<proto::CommandBody> for CommandBody {
                 .collect::<Result<_, _>>()?,
             annotations: value.annotations.map(Into::into),
             prompt_hint: value.prompt_hint,
+            resource_read: value.resource_read.map(TryInto::try_into).transpose()?,
+        })
+    }
+}
+
+impl From<ResourceReadSpec> for proto::ResourceReadSpec {
+    fn from(value: ResourceReadSpec) -> Self {
+        use proto::resource_payload::Payload;
+        Self {
+            payload: Some(proto::ResourcePayload {
+                payload: Some(match value.payload {
+                    ResourcePayload::Result => {
+                        Payload::Result(crate::proto::golem::common::Empty {})
+                    }
+                    ResourcePayload::Stream(name) => Payload::Stream(name),
+                }),
+            }),
+            not_found: value.not_found,
+        }
+    }
+}
+
+impl TryFrom<proto::ResourceReadSpec> for ResourceReadSpec {
+    type Error = String;
+
+    fn try_from(value: proto::ResourceReadSpec) -> Result<Self, Self::Error> {
+        use proto::resource_payload::Payload;
+        let payload = required(value.payload, "ResourceReadSpec.payload")?;
+        Ok(Self {
+            payload: match required(payload.payload, "ResourcePayload.payload")? {
+                Payload::Result(_) => ResourcePayload::Result,
+                Payload::Stream(name) => ResourcePayload::Stream(name),
+            },
+            not_found: value.not_found,
         })
     }
 }

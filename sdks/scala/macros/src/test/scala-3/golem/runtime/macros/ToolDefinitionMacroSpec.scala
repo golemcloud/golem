@@ -34,6 +34,38 @@ import java.time.Instant
  */
 object ToolDefinitionMacroSpec extends ZIOSpecDefault {
 
+  enum ResourceError {
+    @error(kind = "runtime", exitCode = 1)
+    case ReportMissing
+    @error(kind = "runtime", exitCode = 2)
+    case Failed
+  }
+
+  @toolDefinition
+  trait Resources {
+    @resource(payload = "stdout", notFound = "report-missing")
+    def read(output: ToolOutputStream): Either[ResourceError, Unit]
+    @resource(payload = "result")
+    def structured(): String
+    def plain(): String
+  }
+
+  final class ResourcesImpl extends Resources {
+    def read(output: ToolOutputStream): Either[ResourceError, Unit] = Left(ResourceError.ReportMissing)
+    def structured(): String                                        = "report"
+    def plain(): String                                             = "ordinary"
+  }
+
+  @toolDefinition trait MissingResourceStream {
+    @resource(payload = "stdout") def read(): String
+  }
+  @toolDefinition trait MissingResourceResult {
+    @resource(payload = "result") def read(): Unit
+  }
+  @toolDefinition trait MissingResourceError {
+    @resource(payload = "result", notFound = "ReportMissing") def read(): Either[ResourceError, String]
+  }
+
   @toolDefinition
   trait HintChild {
     @prompt("nested hint")
@@ -495,6 +527,35 @@ object ToolDefinitionMacroSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("ToolDefinitionMacroSpec")(
+      test("resource metadata selects existing outputs and canonical errors without changing command hints") {
+        val tool       = ToolDefinitionMacro.metadata[Resources]
+        val wire       = tool.toTool
+        val read       = wire.commands.nodes.find(_.name == "read").get.body.get
+        val structured = wire.commands.nodes.find(_.name == "structured").get.body.get
+        val ambiguous  = tool.copy(commands = tool.commands.map { node =>
+          if (node.name == "read")
+            node.copy(body = node.body.map(body => body.copy(errors = body.errors :+ body.errors.head)))
+          else node
+        })
+        assertTrue(
+          read.resourceRead.contains(ResourceReadSpec(ResourcePayload.Stream("stdout"), Some("report-missing"))),
+          read.errors.map(_.name) == List("report-missing", "failed"),
+          read.annotations.isEmpty,
+          structured.resourceRead.contains(ResourceReadSpec(ResourcePayload.Result)),
+          structured.result.isDefined,
+          wire.commands.nodes.find(_.name == "plain").get.body.get.resourceRead.isEmpty,
+          ToolReflection.fromWire(wire).toTool == wire,
+          WireToolMacro.handle[Resources, ResourcesImpl].descriptor == wire,
+          ToolDefinitionMacro.metadata[MissingResourceStream].tryToTool ==
+            Left(ToolBuildError.InvalidResourceRead("unknown output stream: stdout")),
+          ToolDefinitionMacro.metadata[MissingResourceResult].tryToTool ==
+            Left(ToolBuildError.InvalidResourceRead("result payload requires a structured result")),
+          ToolDefinitionMacro.metadata[MissingResourceError].tryToTool ==
+            Left(ToolBuildError.InvalidResourceRead("canonical error case must resolve once: ReportMissing")),
+          ambiguous.tryToTool ==
+            Left(ToolBuildError.InvalidResourceRead("canonical error case must resolve once: report-missing"))
+        )
+      },
       test("callable prompt hints and env metadata survive tool definition encoding and reflection") {
         val metadata           = ToolDefinitionMacro.metadata[HintTool]
         val wire               = metadata.toTool

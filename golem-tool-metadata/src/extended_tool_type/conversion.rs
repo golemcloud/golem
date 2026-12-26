@@ -287,6 +287,7 @@ fn native_command_body(body: &ExtendedCommandBody) -> Result<native::CommandBody
                 open_world: annotations.open_world,
             }),
         prompt_hint: body.prompt_hint.clone(),
+        resource_read: body.resource_read.clone(),
     })
 }
 

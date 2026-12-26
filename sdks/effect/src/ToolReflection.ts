@@ -128,6 +128,8 @@ export class ToolCommand {
   readonly stdin?: Common.StreamSpec
   readonly stdout?: Common.StreamSpec
   readonly stderr?: Common.StreamSpec
+  /** Static resource-read declaration with its original payload tag. @since 1.6.0 @category models */
+  readonly resourceRead?: Common.ResourceReadSpec
   readonly result?: SchemaRef
   readonly errors: ReadonlyArray<{ readonly name: string; readonly payload?: SchemaRef }>
   readonly annotations?: Common.CommandAnnotations
@@ -218,6 +220,7 @@ export class ToolCommand {
     this.stdin = body?.stdin
     this.stdout = body?.stdout
     this.stderr = body?.stderr
+    this.resourceRead = body?.resourceRead
     this.annotations = body?.annotations
     this.result = body?.result
       ? SchemaRef.fromImmutableGraph(graph, typeAt(body.result.type))

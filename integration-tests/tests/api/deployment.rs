@@ -121,6 +121,7 @@ fn cross_account_tool(version: &str) -> Tool {
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals::default(),
                     options: Vec::new(),
                     flags: Vec::new(),

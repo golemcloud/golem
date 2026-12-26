@@ -690,6 +690,24 @@ impl ExtendedToolType<WireTypeRef> {
 fn lower_command(
     node: ExtendedCommandNode<WireTypeRef>,
 ) -> Result<tool::CommandNode, ToolBuildError> {
+    if let Some(body) = &node.body
+        && let Some(spec) = &body.resource_read
+    {
+        golem_schema::schema::tool::validation::validate_resource_read(
+            spec,
+            body.result.is_some(),
+            [
+                body.stdout.as_ref().map(|_| "stdout"),
+                body.stderr.as_ref().map(|_| "stderr"),
+            ]
+            .into_iter()
+            .flatten(),
+            body.errors.iter().map(|error| error.name.as_str()),
+        )
+        .map_err(|detail| {
+            ToolBuildError::InvalidResourceRead(format!("command {:?}: {detail}", node.name))
+        })?;
+    }
     Ok(tool::CommandNode {
         name: node.name,
         aliases: node.aliases,
@@ -792,6 +810,7 @@ fn lower_body(body: ExtendedCommandBody<WireTypeRef>) -> Result<tool::CommandBod
             .collect(),
         annotations: body.annotations.as_ref().map(Into::into),
         prompt_hint: body.prompt_hint,
+        resource_read: body.resource_read.as_ref().map(Into::into),
     })
 }
 

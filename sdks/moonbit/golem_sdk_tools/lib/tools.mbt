@@ -94,6 +94,13 @@ pub(all) struct ToolResultInfo {
 
 ///|
 #derive(Debug, Eq)
+pub(all) struct ToolResourceInfo {
+  payload : String
+  not_found : String?
+}
+
+///|
+#derive(Debug, Eq)
 pub(all) struct ToolErrorCaseInfo {
   name : String
   payload : VariantPayload
@@ -124,6 +131,7 @@ pub(all) struct ToolCommandInfo {
   error_via_result : Bool
   errors : Array[ToolErrorCaseInfo]
   result : ToolResultInfo?
+  resource_read : ToolResourceInfo?
   constraints : Array[ToolConstraintInfo]
   examples : Array[ToolExample]
   description : String
@@ -223,7 +231,10 @@ fn attr_id(attr : @attribute.Attribute) -> (String?, String)? {
   match attr.parsed {
     Some(Ident(id) | Apply(id, _)) => Some((id.qual, id.name))
     _ => {
-      for name in ["arg", "constraint", "command", "result", "example"] {
+      for
+        name in [
+          "arg", "constraint", "command", "result", "resource", "example",
+        ] {
         if attr.raw.has_prefix("#derive." + name) {
           return Some((Some("derive"), name))
         }
@@ -237,9 +248,10 @@ fn attr_id(attr : @attribute.Attribute) -> (String?, String)? {
 fn tool_annotation_name(attr : @attribute.Attribute) -> String? {
   match attr_id(attr) {
     Some((Some("derive"), name)) =>
-      if ["tool", "arg", "constraint", "command", "result", "error", "example"].contains(
-          name,
-        ) {
+      if [
+          "tool", "arg", "constraint", "command", "result", "resource", "error",
+          "example",
+        ].contains(name) {
         Some(name)
       } else {
         None
@@ -1233,6 +1245,7 @@ fn parse_command(
   let idempotent : Ref[Bool?] = Ref(None)
   let open_world : Ref[Bool?] = Ref(None)
   let mut result : ToolResultInfo? = None
+  let mut resource_read : ToolResourceInfo? = None
   let mut command_seen = false
   for attr in decl.attrs {
     match attr_id(attr) {
@@ -1297,6 +1310,35 @@ fn parse_command(
               }
           }
         }
+      }
+      Some((Some("derive"), "resource")) => {
+        if resource_read is Some(_) {
+          tool_fail("Duplicate #derive.resource on " + owner)
+        }
+        let payload : Ref[String?] = Ref(None)
+        let not_found : Ref[String?] = Ref(None)
+        let props = match derive_props(attr, "resource") {
+          Some(props) => props
+          None => {
+            tool_fail("Malformed #derive.resource on " + owner)
+            abort("")
+          }
+        }
+        for p in props {
+          match prop_string(p) {
+            Some((Some("payload"), v)) => set_once(payload, v, "payload")
+            Some((Some("not_found"), v)) => set_once(not_found, v, "not_found")
+            _ =>
+              tool_fail(
+                "Malformed or unknown #derive.resource property on " + owner,
+              )
+          }
+        }
+        guard payload.val is Some(selector) else {
+          tool_fail("#derive.resource requires a payload on " + owner)
+          continue
+        }
+        resource_read = Some({ payload: selector, not_found: not_found.val, })
       }
       Some((Some("derive"), "result")) => {
         if result is Some(_) {
@@ -1495,6 +1537,45 @@ fn parse_command(
           )
       }
   }
+  let error_cases = parse_error_cases(error_type, errors)
+  if resource_read is Some(resource) {
+    if subtree.val is Some(_) {
+      tool_fail("resource is not allowed on a subtree command without a body")
+    }
+    match resource.payload {
+      "result" =>
+        if success_type is None || success_type == Some(Simple("Unit")) {
+          tool_fail(
+            "Resource payload 'result' requires a structured result on " + owner,
+          )
+        }
+      "stdout" =>
+        if output_streams == 0 {
+          tool_fail(
+            "Resource payload 'stdout' requires a declared stdout on " + owner,
+          )
+        }
+      "stderr" =>
+        if error_streams == 0 {
+          tool_fail(
+            "Resource payload 'stderr' requires a declared stderr on " + owner,
+          )
+        }
+      other => tool_fail("Unknown resource payload '" + other + "' on " + owner)
+    }
+    if resource.not_found is Some(name) &&
+      error_cases
+      .filter(e => moonbit_name_to_kebab_case(e.name) == name)
+      .length() !=
+      1 {
+      tool_fail(
+        "Resource not_found must name one declared error '" +
+        name +
+        "' on " +
+        owner,
+      )
+    }
+  }
   {
     source_name: decl.name.name,
     name,
@@ -1510,8 +1591,9 @@ fn parse_command(
     success_type,
     error_type,
     error_via_result,
-    errors: parse_error_cases(error_type, errors),
+    errors: error_cases,
     result,
+    resource_read,
     constraints,
     examples,
     description: tool_doc(decl.doc),
@@ -1557,7 +1639,16 @@ pub fn parse_tools(
       TopTypeDef(decl) =>
         for attr in decl.attrs {
           match attr_id(attr) {
-            Some((Some("derive"), "arg" | "constraint" | "command" | "result")) =>
+            Some(
+              (
+                Some("derive"),
+                "arg"
+                | "constraint"
+                | "command"
+                | "result"
+                | "resource",
+              ),
+            ) =>
               tool_fail(
                 "#derive." +
                 attr_id(attr).unwrap().1 +
@@ -1684,6 +1775,7 @@ pub fn parse_tools(
                 | "constraint"
                 | "command"
                 | "result"
+                | "resource"
                 | "example",
               ),
             ) =>

@@ -6032,6 +6032,11 @@ components:
         prompt_hint:
           type: string
           nullable: true
+        resource_read:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/ResourceReadSpec'
+          - nullable: true
     CommandHttp:
       type: object
       oneOf:
@@ -11239,6 +11244,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     RawSnapshotData:
       type: object
       title: RawSnapshotData
@@ -11570,6 +11579,38 @@ components:
             - Other
             example: Other
       - $ref: '#/components/schemas/ReplayStepDescription'
+    ResourcePayload:
+      type: object
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - result
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - stream
+          value:
+            type: string
+    ResourceReadSpec:
+      type: object
+      required:
+      - payload
+      properties:
+        payload:
+          $ref: '#/components/schemas/ResourcePayload'
+        not_found:
+          type: string
+          nullable: true
     ResultSpec:
       type: object
       properties:

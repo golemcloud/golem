@@ -71,6 +71,7 @@ fn tool_metadata_roundtrip_preserves_prompt_and_environment_annotations() {
             errors: vec![],
             annotations: None,
             prompt_hint: prompt_hint.map(str::to_string),
+            resource_read: None,
         });
         assert_eq!(validation::validate_tool(&tool), Ok(()));
         let wire = wire::Tool::try_from(&tool).unwrap();

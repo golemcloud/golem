@@ -21176,6 +21176,11 @@ components:
         prompt_hint:
           nullable: true
           type: string
+        resource_read:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/ResourceReadSpec'
+          - nullable: true
       required:
       - positionals
       - options
@@ -26383,6 +26388,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          nullable: true
+          type: string
+          format: uuid
       required:
       - environmentId
       - resourceName
@@ -26720,6 +26729,38 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/ReplayStepDescription'
+    ResourcePayload:
+      type: object
+      oneOf:
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - result
+        required:
+        - kind
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - stream
+          value:
+            type: string
+        required:
+        - kind
+        - value
+    ResourceReadSpec:
+      type: object
+      properties:
+        payload:
+          $ref: '#/components/schemas/ResourcePayload'
+        not_found:
+          nullable: true
+          type: string
+      required:
+      - payload
     ResultSpec:
       type: object
       properties:

@@ -492,6 +492,25 @@ object JsErrorCase {
 // === Command tree ===
 
 @js.native
+sealed trait JsResourcePayload extends js.Object {
+  def tag: String = js.native
+}
+object JsResourcePayload {
+  def result: JsResourcePayload               = JsShape.tagOnly[JsResourcePayload]("result")
+  def stream(name: String): JsResourcePayload = JsShape.tagged[JsResourcePayload]("stream", name)
+}
+
+@js.native
+sealed trait JsResourceReadSpec extends js.Object {
+  def payload: JsResourcePayload   = js.native
+  def notFound: js.UndefOr[String] = js.native
+}
+object JsResourceReadSpec {
+  def apply(payload: JsResourcePayload, notFound: js.UndefOr[String]): JsResourceReadSpec =
+    js.Dynamic.literal("payload" -> payload, "notFound" -> notFound).asInstanceOf[JsResourceReadSpec]
+}
+
+@js.native
 sealed trait JsCommandBody extends js.Object {
   def positionals: JsPositionals                    = js.native
   def options: js.Array[JsOptionSpec]               = js.native
@@ -504,6 +523,7 @@ sealed trait JsCommandBody extends js.Object {
   def errors: js.Array[JsErrorCase]                 = js.native
   def annotations: js.UndefOr[JsCommandAnnotations] = js.native
   def promptHint: js.UndefOr[String]                = js.native
+  def resourceRead: js.UndefOr[JsResourceReadSpec]  = js.native
 }
 object JsCommandBody {
   def apply(
@@ -517,7 +537,8 @@ object JsCommandBody {
     result: js.UndefOr[JsResultSpec],
     errors: js.Array[JsErrorCase],
     annotations: js.UndefOr[JsCommandAnnotations],
-    promptHint: js.UndefOr[String] = js.undefined
+    promptHint: js.UndefOr[String] = js.undefined,
+    resourceRead: js.UndefOr[JsResourceReadSpec] = js.undefined
   ): JsCommandBody = {
     val o = js.Dynamic.literal(
       "positionals" -> positionals,
@@ -532,6 +553,7 @@ object JsCommandBody {
     result.foreach(v => o.updateDynamic("result")(v))
     annotations.foreach(v => o.updateDynamic("annotations")(v))
     promptHint.foreach(v => o.updateDynamic("promptHint")(v))
+    resourceRead.foreach(v => o.updateDynamic("resourceRead")(v))
     o.asInstanceOf[JsCommandBody]
   }
 }

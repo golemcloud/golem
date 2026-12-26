@@ -23,6 +23,120 @@ const registered = {
 }
 
 describe("native tool reflection", () => {
+  it.each(["stdout", "stderr", "result"] as const)(
+    "preserves resource-read %s selection without changing outputs or errors",
+    (payload) => {
+      const definition = toolDefinition("reports")
+        .command("read", (c) =>
+          c
+            .resource({ payload, notFound: "report-missing" })
+            .body((b) =>
+              b
+                .output()
+                .stderr()
+                .returns(Schema.String)
+                .error("report-missing", Schema.String)
+                .error("ordinary-failure", Schema.String),
+            ),
+        )
+        .command("plain", (c) => c.body((b) => b.returns(Schema.String)))
+        .command("optional", (c) =>
+          c.body((b) => b.returns(Schema.String)).resource({ payload: "result" }),
+        )
+      const wire = compileDefinition(definition).wire
+      const tool = new ToolType({
+        lookupName: "reports",
+        definition: wire,
+        implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
+      })
+      const selected = tool.client.command(["read"])
+      expect(selected.resourceRead).toEqual({
+        payload: payload === "result" ? { tag: "result" } : { tag: "stream", val: payload },
+        notFound: "report-missing",
+      })
+      expect(selected.result).toBeDefined()
+      expect(selected.stdout).toBeDefined()
+      expect(selected.stderr).toBeDefined()
+      expect(selected.errors.map((e) => e.name)).toEqual(["report-missing", "ordinary-failure"])
+      expect(selected.annotations).toBeUndefined()
+      expect(tool.client.command(["plain"]).resourceRead).toBeUndefined()
+      expect(tool.client.command(["optional"]).resourceRead).toEqual({
+        payload: { tag: "result" },
+        notFound: undefined,
+      })
+    },
+  )
+
+  it.each(["stdout", "stderr", "result"] as const)(
+    "rejects undeclared resource-read %s references at the definition boundary",
+    (payload) => {
+      const definition = toolDefinition("reports").command("read", (c) =>
+        c.body((b) => b).resource({ payload }),
+      )
+      expect(() => compileDefinition(definition)).toThrow(/read.*resource-read.*undeclared/)
+    },
+  )
+
+  it("does not substitute stdout for result or result for stdout", () => {
+    expect(() =>
+      compileDefinition(
+        toolDefinition("stream")
+          .body((b) => b.output())
+          .resource({ payload: "stdout" }),
+      ),
+    ).not.toThrow()
+    expect(() =>
+      compileDefinition(
+        toolDefinition("structured")
+          .body((b) => b.returns(Schema.String))
+          .resource({ payload: "result" }),
+      ),
+    ).not.toThrow()
+    expect(() =>
+      compileDefinition(
+        toolDefinition("stream")
+          .body((b) => b.output())
+          .resource({ payload: "result" }),
+      ),
+    ).toThrow(/resource-read.*undeclared/)
+    expect(() =>
+      compileDefinition(
+        toolDefinition("structured")
+          .body((b) => b.returns(Schema.String))
+          .resource({ payload: "stdout" }),
+      ),
+    ).toThrow(/resource-read.*undeclared/)
+  })
+
+  it("rejects missing resource-read bodies and unresolved or ambiguous notFound errors", () => {
+    expect(() =>
+      compileDefinition(toolDefinition("reports").resource({ payload: "result" })),
+    ).toThrow(/reports.*resource-read.*body/)
+    expect(() =>
+      compileDefinition(
+        toolDefinition("reports").command("read", (c) =>
+          c
+            .body((b) => b.returns(Schema.String).error("ordinary-failure", Schema.String))
+            .resource({ payload: "result", notFound: "report-missing" }),
+        ),
+      ),
+    ).toThrow(/read.*notFound.*report-missing/)
+    expect(() =>
+      compileDefinition(
+        toolDefinition("reports").command("read", (c) =>
+          c
+            .body((b) =>
+              b
+                .returns(Schema.String)
+                .error("report-missing", Schema.String)
+                .error("report-missing", Schema.String),
+            )
+            .resource({ payload: "result", notFound: "report-missing" }),
+        ),
+      ),
+    ).toThrow(/read.*notFound.*report-missing/)
+  })
+
   it("decodes JSON results of triggered and scheduled invocation handles", async () => {
     const payload: Common.TypedSchemaValue = {
       graph: Effect.runSync(compile(Schema.String)).schemaGraph,

@@ -14,6 +14,7 @@ import type {
   OptionSpec,
   Ref as ToolRef,
   StreamSpec,
+  ResourceReadSpec,
 } from 'golem:tool/common@0.1.0';
 import {
   field,
@@ -96,6 +97,7 @@ export class ToolCommand {
   readonly stdin?: StreamSpec;
   readonly stdout?: StreamSpec;
   readonly stderr?: StreamSpec;
+  readonly resourceRead?: ResourceReadSpec;
   readonly result?: SchemaRef;
   readonly errors: readonly { readonly name: string; readonly payload?: SchemaRef }[];
   readonly children: readonly ToolCommand[];
@@ -174,6 +176,7 @@ export class ToolCommand {
     this.stdin = body?.stdin;
     this.stdout = body?.stdout;
     this.stderr = body?.stderr;
+    this.resourceRead = body?.resourceRead;
     this.result = body?.result
       ? SchemaRef.fromImmutableGraph(graph, typeAt(body.result.type))
       : undefined;

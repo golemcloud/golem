@@ -2,7 +2,10 @@ use super::*;
 use crate::schema::graph::{SchemaGraph, SchemaTypeDef};
 use crate::schema::metadata::TypeId;
 use crate::schema::schema_type::{NamedFieldType, VariantCaseType};
-use crate::schema::tool::{CommandTree, Doc, MonomorphicToolMiddlewareScope, ToolMiddlewareScope};
+use crate::schema::tool::{
+    CommandTree, Doc, ErrorCase, ErrorKind, Formatter, MonomorphicToolMiddlewareScope, Positionals,
+    ResultSpec, StreamSpec, ToolMiddlewareScope,
+};
 use test_r::test;
 
 fn tool(name: &str) -> Tool {
@@ -23,6 +26,140 @@ fn tool(name: &str) -> Tool {
         },
         schema: SchemaGraph::empty(),
     }
+}
+
+#[test]
+fn resource_read_resolves_existing_outputs_and_one_declared_error() {
+    let mut definition = tool("report");
+    definition.commands.nodes[0].body = Some(CommandBody {
+        positionals: Positionals::default(),
+        options: vec![],
+        flags: vec![],
+        constraints: vec![],
+        stdin: Some(StreamSpec {
+            doc: Doc::default(),
+            mime: vec![],
+            required: false,
+        }),
+        stdout: Some(StreamSpec {
+            doc: Doc::default(),
+            mime: vec!["text/plain".into()],
+            required: false,
+        }),
+        stderr: None,
+        result: Some(ResultSpec {
+            type_: SchemaType::u32(),
+            doc: Doc::default(),
+            formatters: vec![Formatter {
+                name: "json".into(),
+                doc: Doc::default(),
+            }],
+            default_formatter: "json".into(),
+        }),
+        errors: ["report-missing", "access-denied"]
+            .into_iter()
+            .map(|name| ErrorCase {
+                name: name.into(),
+                doc: Doc::default(),
+                kind: ErrorKind::RuntimeError,
+                exit_code: 1,
+                payload: None,
+            })
+            .collect(),
+        annotations: None,
+        prompt_hint: None,
+        resource_read: None,
+    });
+    // Reference validation permits a declaration without MCP eligibility or export.
+    assert_eq!(validate_tool(&definition), Ok(()));
+    for payload in [
+        ResourcePayload::Result,
+        ResourcePayload::Stream("stdout".into()),
+    ] {
+        for not_found in [None, Some("report-missing".into())] {
+            definition.commands.nodes[0]
+                .body
+                .as_mut()
+                .unwrap()
+                .resource_read = Some(ResourceReadSpec {
+                payload: payload.clone(),
+                not_found,
+            });
+            assert_eq!(validate_tool(&definition), Ok(()));
+            assert_eq!(
+                serde_json::from_str::<Tool>(&serde_json::to_string(&definition).unwrap()).unwrap(),
+                definition
+            );
+            #[cfg(all(
+                any(feature = "guest", feature = "host"),
+                not(all(feature = "guest", feature = "host"))
+            ))]
+            {
+                use crate::schema::tool::wit::wire;
+                let encoded = wire::Tool::try_from(&definition).unwrap();
+                let selected = encoded.commands.nodes[0]
+                    .body
+                    .as_ref()
+                    .unwrap()
+                    .resource_read
+                    .as_ref()
+                    .unwrap();
+                match &payload {
+                    ResourcePayload::Result => {
+                        assert!(matches!(selected.payload, wire::ResourcePayload::Result))
+                    }
+                    ResourcePayload::Stream(name) => assert!(
+                        matches!(&selected.payload, wire::ResourcePayload::Stream(actual) if actual == name)
+                    ),
+                }
+                assert_eq!(Tool::try_from(&encoded).unwrap(), definition);
+            }
+            #[cfg(feature = "full")]
+            {
+                use prost::Message;
+                let encoded =
+                    crate::proto::golem::tool::Tool::from(definition.clone()).encode_to_vec();
+                let decoded = crate::proto::golem::tool::Tool::decode(encoded.as_slice()).unwrap();
+                assert_eq!(Tool::try_from(decoded).unwrap(), definition);
+            }
+        }
+    }
+    for payload in [
+        ResourcePayload::Stream("stdin".into()),
+        ResourcePayload::Stream("stderr".into()),
+        ResourcePayload::Stream("missing".into()),
+    ] {
+        definition.commands.nodes[0]
+            .body
+            .as_mut()
+            .unwrap()
+            .resource_read = Some(ResourceReadSpec {
+            payload,
+            not_found: None,
+        });
+        assert!(matches!(validate_tool(&definition).unwrap_err().as_slice(),
+            [ToolValidationError::InvalidResourceRead { command, .. }] if command == "report"));
+    }
+    let body = definition.commands.nodes[0].body.as_mut().unwrap();
+    body.resource_read = Some(ResourceReadSpec {
+        payload: ResourcePayload::Result,
+        not_found: Some("missing".into()),
+    });
+    assert!(validate_tool(&definition).is_err());
+    let body = definition.commands.nodes[0].body.as_mut().unwrap();
+    body.resource_read.as_mut().unwrap().not_found = Some("report-missing".into());
+    body.errors.push(body.errors[0].clone());
+    assert!(validate_tool(&definition).is_err());
+    let body = definition.commands.nodes[0].body.as_mut().unwrap();
+    body.errors.pop();
+    body.result = None;
+    assert!(validate_tool(&definition).is_err());
+    definition.commands.nodes[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .resource_read = None;
+    assert_eq!(validate_tool(&definition), Ok(()));
 }
 
 #[test]

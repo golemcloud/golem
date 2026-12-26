@@ -490,6 +490,7 @@ fn arb_command_body() -> impl Strategy<Value = CommandBody> {
             )| {
                 CommandBody {
                     prompt_hint,
+                    resource_read: None,
                     positionals,
                     options,
                     flags,

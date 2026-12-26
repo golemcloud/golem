@@ -1462,6 +1462,22 @@ fn emit_body(
   emit_stream(command, ErrorStream) +
   ", result: " +
   emit_result(command, wire~) +
+  ", resource_read: " +
+  (match command.resource_read {
+    None => "None"
+    Some(resource) =>
+      "Some({ payload: " +
+      (if resource.payload == "result" {
+        "@tool.ResourcePayload::Result"
+      } else {
+        "@tool.ResourcePayload::Stream(\"" +
+        escape_string_lit(resource.payload) +
+        "\")"
+      }) +
+      ", not_found: " +
+      emit_opt_string(resource.not_found) +
+      " })"
+  }) +
   ", errors: " +
   (if wire {
     emit_error_cases(command.errors, wire=true)
