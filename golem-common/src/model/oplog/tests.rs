@@ -1549,6 +1549,76 @@ fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
 }
 
 #[test]
+fn secret_verify_mac_payloads_round_trip() {
+    use crate::base_model::oplog::secret::SecretStandInIdentity;
+    use crate::model::agent_secret::AgentSecretRevision;
+    use crate::model::oplog::payload::types::{
+        SecretEgressError, SecretMacAlgorithm, SecretMacVerdict, SecretSignatureEncoding,
+        SecretVerifyMacError,
+    };
+    use crate::model::oplog::payload::{HostRequestSecretVerifyMac, HostResponseSecretMacVerified};
+    use crate::schema::schema_value::SecretOwner;
+    use crate::schema::{FromSchema, IntoTypedSchemaValue};
+
+    for (algorithm, encoding) in [
+        (
+            SecretMacAlgorithm::HmacSha1,
+            Some(SecretSignatureEncoding::Base64),
+        ),
+        (
+            SecretMacAlgorithm::HmacSha256,
+            Some(SecretSignatureEncoding::Hex),
+        ),
+        (SecretMacAlgorithm::HmacSha256, None),
+    ] {
+        let request = HostRequestSecretVerifyMac {
+            identity: SecretStandInIdentity {
+                environment_id: Uuid::from_u128(13).into(),
+                owner: SecretOwner::Environment,
+                secret_id: Uuid::from_u128(31),
+            },
+            config_key: Some(vec!["service".into(), "token".into()]),
+            algorithm,
+            encoding,
+        };
+        let typed = request.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            HostRequestSecretVerifyMac::from_value(typed.value()).unwrap(),
+            request
+        );
+        let restored: HostRequestSecretVerifyMac =
+            crate::serialization::deserialize(&crate::serialization::serialize(&request).unwrap())
+                .unwrap();
+        assert_eq!(restored, request);
+    }
+
+    let verdict = |valid| {
+        Ok(SecretMacVerdict {
+            path: vec!["service".into(), "token".into()],
+            revision: AgentSecretRevision::new(5).unwrap(),
+            valid,
+        })
+    };
+    for result in [
+        verdict(true),
+        verdict(false),
+        Err(SecretVerifyMacError::Refused(SecretEgressError::HoldDenied)),
+        Err(SecretVerifyMacError::UnsupportedKey),
+    ] {
+        let response = HostResponseSecretMacVerified { result };
+        let typed = response.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            HostResponseSecretMacVerified::from_value(typed.value()).unwrap(),
+            response
+        );
+        let restored: HostResponseSecretMacVerified =
+            crate::serialization::deserialize(&crate::serialization::serialize(&response).unwrap())
+                .unwrap();
+        assert_eq!(restored, response);
+    }
+}
+
+#[test]
 fn matcher_matches_secret_stand_in_hint_names_and_path() {
     let entry = PublicOplogEntry::SecretStandInCreated(
         crate::model::oplog::public_oplog_entry::SecretStandInCreatedParams {

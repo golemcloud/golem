@@ -15,6 +15,7 @@
 pub(crate) mod disguise;
 pub(crate) mod resolver;
 pub mod types;
+mod verify_mac;
 
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::context::OperatorBypass;

@@ -185,7 +185,7 @@ pub mod bindings {
         }
 
         pub mod secrets {
-            pub use crate::raw_bindings::golem::secrets::{disguise, reveal, types};
+            pub use crate::raw_bindings::golem::secrets::{disguise, reveal, types, verify_mac};
         }
 
         pub mod agent {
@@ -237,6 +237,7 @@ pub mod load_snapshot {
             "golem:secrets/types@0.1.0": crate::bindings::golem::secrets::types,
             "golem:secrets/reveal@0.1.0": crate::bindings::golem::secrets::reveal,
             "golem:secrets/disguise@0.1.0": crate::bindings::golem::secrets::disguise,
+            "golem:secrets/verify-mac@0.1.0": crate::bindings::golem::secrets::verify_mac,
             "golem:permissions/types@0.1.0": crate::bindings::golem::permissions::types,
             "golem:permissions/derive@0.1.0": crate::bindings::golem::permissions::derive,
             "golem:permissions/inspect@0.1.0": crate::bindings::golem::permissions::inspect,
@@ -288,6 +289,7 @@ pub mod save_snapshot {
             "golem:secrets/types@0.1.0": crate::bindings::golem::secrets::types,
             "golem:secrets/reveal@0.1.0": crate::bindings::golem::secrets::reveal,
             "golem:secrets/disguise@0.1.0": crate::bindings::golem::secrets::disguise,
+            "golem:secrets/verify-mac@0.1.0": crate::bindings::golem::secrets::verify_mac,
             "golem:permissions/types@0.1.0": crate::bindings::golem::permissions::types,
             "golem:permissions/derive@0.1.0": crate::bindings::golem::permissions::derive,
             "golem:permissions/inspect@0.1.0": crate::bindings::golem::permissions::inspect,
@@ -339,6 +341,7 @@ pub mod golem_agentic {
             "golem:secrets/types@0.1.0": crate::bindings::golem::secrets::types,
             "golem:secrets/reveal@0.1.0": crate::bindings::golem::secrets::reveal,
             "golem:secrets/disguise@0.1.0": crate::bindings::golem::secrets::disguise,
+            "golem:secrets/verify-mac@0.1.0": crate::bindings::golem::secrets::verify_mac,
             "golem:permissions/types@0.1.0": crate::bindings::golem::permissions::types,
             "golem:permissions/derive@0.1.0": crate::bindings::golem::permissions::derive,
             "golem:permissions/inspect@0.1.0": crate::bindings::golem::permissions::inspect,
@@ -424,6 +427,7 @@ pub mod oplog_processor {
             "golem:secrets/types@0.1.0": crate::bindings::golem::secrets::types,
             "golem:secrets/reveal@0.1.0": crate::bindings::golem::secrets::reveal,
             "golem:secrets/disguise@0.1.0": crate::bindings::golem::secrets::disguise,
+            "golem:secrets/verify-mac@0.1.0": crate::bindings::golem::secrets::verify_mac,
             "golem:permissions/types@0.1.0": crate::bindings::golem::permissions::types,
             "golem:permissions/derive@0.1.0": crate::bindings::golem::permissions::derive,
             "golem:permissions/inspect@0.1.0": crate::bindings::golem::permissions::inspect,

@@ -26,6 +26,7 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	reveal "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_reveal"
+	verifymac "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_verify_mac"
 )
 
 // The host side of secrets: reading and revealing them, and minting handles to
@@ -116,6 +117,19 @@ func (s *Secret[T]) secretAdopt(h *types.Secret) {
 			*held = h
 		}, nil
 	}
+}
+
+// verifyMacHost asks the host to check a MAC with a borrowed key.
+var verifyMacHost = func(key *types.Secret, algorithm MacAlgorithm, message []byte, signature MacSignature) (bool, error) {
+	hostAlgorithm, encoding, err := macToHost(algorithm, signature)
+	if err != nil {
+		return false, err
+	}
+	res := verifymac.VerifyMac(key, hostAlgorithm, message, signature.bytes, encoding)
+	if res.IsErr() {
+		return false, secretErrorToGo(nil, res.Err())
+	}
+	return res.Ok(), nil
 }
 
 // readSecretValue fetches, reveals, and decodes a config secret's CURRENT value.

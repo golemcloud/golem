@@ -274,6 +274,7 @@ serde_derive = "1.0.219"
 serde_json = { version = "1.0", features = ["raw_value"] }
 serde_with = "3.24.0"
 serde_yaml = { version = "0.9.34" }
+sha1 = "0.10.6"
 sha2 = { version = "0.10.8", features = ["compress"] }
 shadow-rs = { version = "1.2.0", default-features = false, features = ["build"] }
 shlex = "2.0.1"

@@ -1,11 +1,14 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/config"
 
 import {
   "golemcloud/golem_sdk/agents",
   "golemcloud/golem_sdk/interface/golem/agent/common",
   "golemcloud/golem_sdk/interface/golem/core/types",
+  "golemcloud/golem_sdk/interface/golem/secrets/verify-mac",
   "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/debug",
 }
 
 // Values
@@ -23,6 +26,8 @@ pub fn[T : ConfigField] load_snapshot_config(@agents.SnapshotRestoreContext, @sc
 
 pub fn[T : @schema.IntoSchema] local_entry(@schema.TypeTag[T], Array[String], default_value? : String) -> Array[@agents.AgentConfigDef] raise @types.AgentError
 
+pub async fn verify_mac(@schema_model.GuestSecretHandle, @verify-mac.MacAlgorithm, Bytes, MacSignature) -> Bool
+
 pub fn[T : @schema.WireSchema] wire_local_entry(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String], default_value? : String) -> Array[@common.AgentConfigDeclaration] raise @types.AgentError
 
 // Errors
@@ -32,15 +37,24 @@ pub(all) struct Config[T] {
   value : T
 }
 
+#derive(Eq, @debug.Debug)
+pub(all) enum MacSignature {
+  Hex(String)
+  Base64(String)
+  Raw(Bytes)
+}
+
 pub(all) struct Secret[T] {
   key : Array[String]
 }
 pub async fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(Self[T]) -> T
+pub async fn[T : @schema.WireSchema] Secret::verify_mac(Self[T], @verify-mac.MacAlgorithm, Bytes, MacSignature) -> Bool
 pub async fn[T : @schema.WireSchema, R] Secret::with_handle(Self[T], async (@types.Secret) -> R) -> R
 pub impl[T : @schema.IntoSchema] ConfigField for Secret[T]
 pub impl[T : @schema.WireSchema] WireConfigField for Secret[T]
 
 // Type aliases
+pub using @verify-mac {type MacAlgorithm}
 
 // Traits
 pub(open) trait ConfigField {

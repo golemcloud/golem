@@ -33,6 +33,7 @@ vi.mock("golem:secrets/reveal@0.1.0", () => ({
   reveal: async (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
   id: () => ({}),
   metadata: () => ({}),
+  verifyMac: async () => false,
 }))
 
 const Person = Schema.Struct({

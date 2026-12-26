@@ -3459,6 +3459,44 @@ fn invocation_handle_public_result_retains_tool_values_and_errors() {
 }
 
 #[test]
+fn secret_verify_mac_public_result_shows_the_key_revision_and_verdict() {
+    use golem_common::model::agent_secret::AgentSecretRevision;
+    use golem_common::model::oplog::payload::HostResponseSecretMacVerified;
+    use golem_common::model::oplog::payload::types::{
+        PublicSecretMacVerdict, PublicSecretMacVerified, SecretEgressError, SecretMacVerdict,
+        SecretVerifyMacError,
+    };
+    use golem_common::schema::FromSchema;
+
+    let project = |result| {
+        let public =
+            host_response_to_public_value(HostResponseSecretMacVerified { result }.into()).unwrap();
+        PublicSecretMacVerified::from_value(public.value())
+            .unwrap()
+            .result
+    };
+    for valid in [true, false] {
+        assert_eq!(
+            project(Ok(SecretMacVerdict {
+                path: vec!["service".into(), "token".into()],
+                revision: AgentSecretRevision::new(5).unwrap(),
+                valid,
+            })),
+            Ok(PublicSecretMacVerdict {
+                key: "‹secret service.token r5›".into(),
+                valid,
+            })
+        );
+    }
+    for error in [
+        SecretVerifyMacError::Refused(SecretEgressError::HoldDenied),
+        SecretVerifyMacError::UnsupportedKey,
+    ] {
+        assert_eq!(project(Err(error)), Err(error));
+    }
+}
+
+#[test]
 async fn secret_disguise_public_result_redacts_the_stand_in() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
     use golem_common::model::oplog::payload::HostResponseSecretDisguised;

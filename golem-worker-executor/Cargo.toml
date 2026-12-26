@@ -70,6 +70,7 @@ half = { workspace = true }
 heck = { workspace = true }
 hex = { workspace = true }
 hickory-resolver = { workspace = true }
+hmac = { workspace = true }
 ignite-v2-client = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
@@ -103,6 +104,8 @@ rustls = { workspace = true, features = [ "ring" ] }
 scc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
 sqlparser = { workspace = true }
 sqlx = { workspace = true }
 sqlx-core = { workspace = true }

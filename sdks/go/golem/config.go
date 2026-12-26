@@ -553,6 +553,8 @@ func configValueErrorToGo(path []string, e host.ConfigValueError) error {
 // distinguishable rather than flattening it to a bare string.
 func secretErrorToGo(path []string, e secrets.SecretError) error {
 	switch e.Tag() {
+	case secrets.SecretErrorEgressAuth:
+		return fmt.Errorf("golem/secret %v: %s", path, egressAuthErrorName(e.EgressAuth()))
 	case secrets.SecretErrorUnavailable:
 		return fmt.Errorf("golem/secret %v: unavailable: %s", path, e.Unavailable())
 	case secrets.SecretErrorInternal:
@@ -560,6 +562,26 @@ func secretErrorToGo(path []string, e secrets.SecretError) error {
 	default:
 		return fmt.Errorf("golem/secret %v: secret error (tag %d)", path, e.Tag())
 	}
+}
+
+// egressAuthErrorNames are the WIT case names of egress-auth-error, by tag.
+var egressAuthErrorNames = [...]string{
+	secrets.EgressAuthErrorUnsupportedInvocation: "unsupported-invocation",
+	secrets.EgressAuthErrorUnsupportedOwner:      "unsupported-owner",
+	secrets.EgressAuthErrorInvalidHandle:         "invalid-handle",
+	secrets.EgressAuthErrorHoldDenied:            "hold-denied",
+	secrets.EgressAuthErrorNetworkDenied:         "network-denied",
+	secrets.EgressAuthErrorUnavailable:           "unavailable",
+	secrets.EgressAuthErrorDestinationRejected:   "destination-rejected",
+	secrets.EgressAuthErrorStandInUnavailable:    "stand-in-unavailable",
+	secrets.EgressAuthErrorCanonical:             "egress refused",
+}
+
+func egressAuthErrorName(e secrets.EgressAuthError) string {
+	if int(e.Tag()) < len(egressAuthErrorNames) {
+		return egressAuthErrorNames[e.Tag()]
+	}
+	return fmt.Sprintf("egress error (tag %d)", e.Tag())
 }
 
 // ---------------------------------------------------------------------------

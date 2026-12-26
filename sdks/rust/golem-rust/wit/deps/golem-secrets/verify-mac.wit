@@ -1,0 +1,35 @@
+package golem:secrets@0.1.0;
+
+/// Verifies message authentication codes, such as webhook signatures, without
+/// exposing the key to the guest.
+interface verify-mac {
+  use types.{secret-error};
+  use golem:core/types@2.0.0.{secret};
+
+  enum mac-algorithm {
+    hmac-sha1,
+    hmac-sha256,
+  }
+
+  enum signature-encoding {
+    /// Upper-case and lower-case digits are both accepted.
+    hex,
+    /// The standard alphabet with required padding.
+    base64,
+  }
+
+  /// Requires hold permission, and uses the current revision of the key. A
+  /// string key is used as its UTF-8 bytes, and a binary or `list<u8>` key as
+  /// its raw bytes. A key that is empty or has another type is `unavailable`.
+  ///
+  /// Without an encoding, `signature` is the raw MAC. The result is `false`
+  /// when the signature does not match, does not decode, or does not have the
+  /// exact length of the MAC. The computed MAC is never returned.
+  verify-mac: async func(
+    key: borrow<secret>,
+    algorithm: mac-algorithm,
+    message: list<u8>,
+    signature: list<u8>,
+    encoding: option<signature-encoding>,
+  ) -> result<bool, secret-error>;
+}

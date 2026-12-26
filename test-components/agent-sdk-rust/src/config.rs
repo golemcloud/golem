@@ -1,6 +1,6 @@
 use golem_rust::agentic::{Config, Secret};
 use golem_rust::bindings::golem::secrets::{disguise, reveal, types};
-use golem_rust::secrets::GuestSecretHandle;
+use golem_rust::secrets::{GuestSecretHandle, MacAlgorithm, MacSignature, verify_mac};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, Schema, WireSchema, agent_definition,
     agent_implementation, decode_schema_value, encode_schema_graph, read_only,
@@ -519,6 +519,45 @@ impl LocalCasingSharedConfigAgent for LocalCasingSharedConfigAgentImpl {
 }
 
 #[derive(ConfigSchema)]
+pub struct MacVerifierConfig {
+    #[config_schema(secret)]
+    pub key: Secret<String>,
+}
+
+#[agent_definition]
+pub trait MacVerifierAgent {
+    fn new(name: String, #[agent_config] config: Config<MacVerifierConfig>) -> Self;
+
+    /// Checks the hexadecimal HMAC-SHA256 signature of `message` with the configured key.
+    async fn verify(&self, message: String, signature: String) -> bool;
+}
+
+struct MacVerifierAgentImpl {
+    config: Config<MacVerifierConfig>,
+}
+
+#[agent_implementation]
+impl MacVerifierAgent for MacVerifierAgentImpl {
+    fn new(_name: String, #[agent_config] config: Config<MacVerifierConfig>) -> Self {
+        Self { config }
+    }
+
+    async fn verify(&self, message: String, signature: String) -> bool {
+        self.config
+            .get()
+            .expect("config access should be allowed")
+            .key
+            .verify_mac(
+                MacAlgorithm::HmacSha256,
+                message,
+                MacSignature::Hex(&signature),
+            )
+            .await
+            .expect("the key should be usable")
+    }
+}
+
+#[derive(ConfigSchema)]
 pub struct SecretHandleAgentConfig {
     #[config_schema(secret)]
     pub secret_path: Secret<String>,
@@ -554,6 +593,17 @@ pub trait SecretHandleAgent {
     async fn disguise_secret_read_only(&mut self) -> Vec<Result<String, String>>;
 
     fn saved_secret_stand_in(&self) -> Option<String>;
+
+    /// Checks a raw HMAC-SHA256 signature with the held secret, and saves the result. The caller
+    /// masks both arguments with [`MASK`], so that the recorded arguments hold neither value.
+    async fn verify_masked_mac(
+        &mut self,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<bool, String>;
+
+    /// The results of the `verify_masked_mac` calls, in call order.
+    fn saved_mac_results(&self) -> Vec<Result<bool, String>>;
 
     fn check_disguise_during_snapshots(&mut self);
 
@@ -625,9 +675,17 @@ pub struct OutgoingRequest {
     pub max_redirects: u8,
 }
 
+/// Every byte of a masked argument of `SecretHandleAgent::verify_masked_mac` is XORed with this.
+const MASK: u8 = 0x5a;
+
+fn unmask(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.into_iter().map(|byte| byte ^ MASK).collect()
+}
+
 struct SecretHandleAgentImpl {
     secret: GuestSecretHandle,
     stand_in: Option<String>,
+    mac_results: Vec<Result<bool, String>>,
     snapshot_disguise: bool,
     snapshot_reveal: bool,
 }
@@ -643,6 +701,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .handle()
                 .expect("secret handle access should be allowed"),
             stand_in: None,
+            mac_results: Vec::new(),
             snapshot_disguise: false,
             snapshot_reveal: false,
         }
@@ -762,6 +821,27 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         self.stand_in.clone()
     }
 
+    async fn verify_masked_mac(
+        &mut self,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<bool, String> {
+        let result = verify_mac(
+            &self.secret,
+            MacAlgorithm::HmacSha256,
+            unmask(message),
+            MacSignature::Raw(&unmask(signature)),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"));
+        self.mac_results.push(result.clone());
+        result
+    }
+
+    fn saved_mac_results(&self) -> Vec<Result<bool, String>> {
+        self.mac_results.clone()
+    }
+
     fn check_disguise_during_snapshots(&mut self) {
         self.snapshot_disguise = true;
     }
@@ -854,6 +934,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .handle()
                 .expect("secret handle access should be allowed"),
             stand_in,
+            mac_results: Vec::new(),
             snapshot_disguise,
             snapshot_reveal,
         };

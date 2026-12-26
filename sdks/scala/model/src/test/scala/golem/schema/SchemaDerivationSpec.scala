@@ -379,7 +379,8 @@ object SchemaDerivationSpec extends ZIOSpecDefault {
             new Secret[String](
               Nil,
               () => scala.concurrent.Future.successful("s"),
-              () => throw new IllegalStateException("not configured")
+              () => throw new IllegalStateException("not configured"),
+              (_, _, _) => throw new IllegalStateException("not configured")
             )
           )
         )

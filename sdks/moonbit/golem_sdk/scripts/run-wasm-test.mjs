@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { createHmac } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 
@@ -697,6 +698,30 @@ const importObject = {
     "[resource-drop]wasm-rpc"(handle) {
       if (handle !== RPC_HOST_HANDLE) throw new Error("dropped a different RPC resource")
       rpcHost.drops++
+    },
+  },
+  "golem:secrets/verify-mac@0.1.0": {
+    // Every secret handle holds the key `key`, except 78, which the agent may
+    // not hold.
+    "[async-lower]verify-mac"(params, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const bytes = at =>
+        Buffer.from(memory.buffer, memory.getInt32(at, true), memory.getInt32(at + 4, true))
+      new Uint8Array(memory.buffer, retPtr, 16).fill(0)
+      if (memory.getInt32(params, true) === 78) {
+        memory.setUint8(retPtr, 1)
+        memory.setUint8(retPtr + 4, 0)
+        memory.setUint8(retPtr + 8, 3)
+        return 2
+      }
+      const algorithm = ["sha1", "sha256"][memory.getUint8(params + 4)]
+      const mac = createHmac(algorithm, "key").update(bytes(params + 8)).digest()
+      const encoding = memory.getUint8(params + 24) === 0
+        ? null
+        : ["hex", "base64"][memory.getUint8(params + 25)]
+      const expected = encoding === null ? mac : Buffer.from(mac.toString(encoding))
+      memory.setUint8(retPtr + 4, expected.equals(bytes(params + 16)) ? 1 : 0)
+      return 2
     },
   },
   "wasi:logging/logging": {

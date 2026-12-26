@@ -29,7 +29,7 @@ use golem_common::model::oplog::payload::public_egress::{
     PublicDurableStreamAppend, PublicDurableStreamRead, PublicP3HttpClientSend,
     PublicWebsocketConnect,
 };
-use golem_common::model::oplog::payload::types::PublicRpcResponse;
+use golem_common::model::oplog::payload::types::{PublicRpcResponse, PublicSecretMacVerified};
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemAgentGetConfigValue, HostRequestGolemApiForkAgent,
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
@@ -93,6 +93,16 @@ where
 {
     let mut graphs = pair::<P>(Bare::Request)?;
     graphs.request = try_into_schema_graph::<R>().ok();
+    Some(graphs)
+}
+
+fn projected_response<P: HostPayloadPair, R: IntoSchema>() -> Option<PairGraphs>
+where
+    P::Req: IntoSchema,
+    P::Resp: IntoSchema,
+{
+    let mut graphs = pair::<P>(Bare::Response)?;
+    graphs.response = try_into_schema_graph::<R>().ok();
     Some(graphs)
 }
 
@@ -560,6 +570,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemSecretsDisguise => {
             pair::<host_functions::GolemSecretsDisguise>(Bare::Neither)
         }
+        HostFunctionName::GolemSecretsVerifyMac => {
+            projected_response::<host_functions::GolemSecretsVerifyMac, PublicSecretMacVerified>()
+        }
         HostFunctionName::GolemApiDeriveCard => {
             pair::<host_functions::GolemApiDeriveCard>(Bare::Neither)
         }
@@ -837,6 +850,22 @@ fn egress_request_trust_requires_the_projected_graph() {
     );
     check::<host_functions::GolemAgentDurableStreamWriterAppend, PublicDurableStreamAppend>(
         HostFunctionName::GolemAgentDurableStreamWriterAppend,
+    );
+}
+
+#[cfg(test)]
+#[test_r::test]
+fn verify_mac_response_trust_requires_the_projected_graph() {
+    use golem_common::model::oplog::HostRequestSecretVerifyMac;
+
+    let function = HostFunctionName::GolemSecretsVerifyMac.to_string();
+    assert_eq!(
+        trusted_graph(&function, Direction::Request).unwrap(),
+        try_into_schema_graph::<HostRequestSecretVerifyMac>().unwrap()
+    );
+    assert_eq!(
+        trusted_graph(&function, Direction::Response).unwrap(),
+        try_into_schema_graph::<PublicSecretMacVerified>().unwrap()
     );
 }
 
