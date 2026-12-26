@@ -4475,12 +4475,49 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
     }
     crate::durable_host::quota::schedule_quota_retry_for_trap(store.data().durable_ctx(), &err)
         .await;
-    Ok(InvokeResult::from_error::<Ctx>(
-        consumed_fuel,
-        &err,
-        retry_from,
-        agent_mode,
-    ))
+    let mut result = InvokeResult::from_error::<Ctx>(consumed_fuel, &err, retry_from, agent_mode);
+    if let InvokeResult::Failed {
+        error: OplogAgentError::DeterministicTrap(trap),
+        ..
+    } = &mut result
+    {
+        let frames = unnamed_frames(&err);
+        if !frames.is_empty() {
+            trap.push_str(&format!(
+                "\nCore Wasm frames without names, as module:function: {frames}\n\
+                 For a JavaScript component built with a `preinitializeJs` step, resolve them with the \
+                 `wasm-rquickjs` CLI 0.5.8 or later: \
+                 `wasm-rquickjs decode-names --input <component.wasm> --table <guest.names.json> \
+                 --table-digest <BLAKE3 of the table> {frames}`, using the name table published next \
+                 to the guest template of the component's SDK version, such as \
+                 `agent_guest.names.json` or `oplog_processor_guest.names.json`. A frame of an \
+                 adapter that Wasmtime generated between components has no entry in any table and \
+                 stays unresolved."
+            ));
+        }
+    }
+    Ok(result)
+}
+
+/// The frames of a guest trap whose function has no name, as `module:function` pairs separated by
+/// spaces: Wasmtime's static module index and the function index in that module. For a core
+/// module of the component binary, the static module index is its ordinal in binary order. An
+/// adapter that Wasmtime generates to connect two components also has no name, but it is not in
+/// the binary, so its index is no ordinal of the binary. Empty when every frame has a name.
+fn unnamed_frames(error: &anyhow::Error) -> String {
+    let Some(backtrace) = error.downcast_ref::<wasmtime::WasmBacktrace>() else {
+        return String::new();
+    };
+    backtrace
+        .frames()
+        .iter()
+        .filter(|frame| frame.func_name().is_none())
+        .filter_map(|frame| {
+            let module = frame.module().functions().next()?.module.as_u32();
+            Some(format!("{module}:{}", frame.func_index()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn replay_divergence_from_trap(
@@ -7811,5 +7848,37 @@ mod tests {
             panic!("tail-work timeout must be an infrastructure failure");
         };
         assert!(error.to_string().contains("did not settle within 2s"));
+    }
+
+    #[test]
+    async fn unnamed_frames_identify_the_core_module_of_the_trap() -> anyhow::Result<()> {
+        let engine = wasmtime::Engine::new(
+            &golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache(),
+        )?;
+        let component = wasmtime::component::Component::new(
+            &engine,
+            r#"(component
+                (core module (func (export "ok")))
+                (core module (func) (func (export "boom") unreachable))
+                (core instance $first (instantiate 0))
+                (core instance $second (instantiate 1))
+                (func (export "boom") (canon lift (core func $second "boom"))))"#,
+        )?;
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_fuel(u64::MAX)?;
+        store.set_epoch_deadline(u64::MAX);
+        let instance = wasmtime::component::Linker::new(&engine)
+            .instantiate_async(&mut store, &component)
+            .await?;
+        let boom = instance.get_typed_func::<(), ()>(&mut store, "boom")?;
+
+        let trap: anyhow::Error = boom
+            .call_async(&mut store, ())
+            .await
+            .expect_err("the second module traps")
+            .into();
+
+        assert_eq!(unnamed_frames(&trap), "1:1");
+        Ok(())
     }
 }

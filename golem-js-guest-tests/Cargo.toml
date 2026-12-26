@@ -23,6 +23,7 @@ golem-component-host = { workspace = true, features = ["javascript"] }
 
 anyhow = { workspace = true }
 camino = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 test-r = { workspace = true }
 tokio = { workspace = true }

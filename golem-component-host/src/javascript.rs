@@ -15,6 +15,9 @@ pub const JS_COMPILATION_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Preinitializes the current JavaScript source in an unchanged guest template.
 /// Only compiled native code is cached; each call initializes a fresh instance.
+/// With `strip_core_names`, the output has no core Wasm `name` sections: trap backtraces show
+/// function indexes, which `wasm-rquickjs decode-names` resolves with the name table extracted
+/// from the output of the same call without it.
 ///
 /// A failure names the component. When the initializer traps, the error keeps the guest's
 /// diagnostics, such as a JavaScript exception and its stack, and the trap cause, such as
@@ -27,6 +30,7 @@ pub async fn preinitialize_js(
     output: &Utf8Path,
     source: String,
     cache_dir: Option<&Path>,
+    strip_core_names: bool,
 ) -> anyhow::Result<OptimizeResult> {
     let engine_config = create_wasmtime_config_without_fs_cache();
     let cache_dir = if let Some(directory) = cache_dir {
@@ -67,7 +71,7 @@ pub async fn preinitialize_js(
             sources: Some(&sources),
             engine_config: Some(&engine_config),
             cache_config: cache_config.as_ref(),
-            strip_core_names: false,
+            strip_core_names,
         },
     )
     .await;
@@ -82,6 +86,47 @@ pub async fn preinitialize_js(
         }
     }
     result.map_err(|error| preinitialization_error(component_name, error))
+}
+
+/// An application module that satisfies the guest slot of the agent and oplog processor templates
+/// of TypeScript (default export), Effect and Scala (named exports). Initialization only evaluates
+/// it.
+const NAME_TABLE_STUB_APPLICATION: &str = r#"
+export const golemAgent200Guest = {};
+export const guest = golemAgent200Guest;
+export const golemTool010Guest = {};
+export const tool = golemTool010Guest;
+export const toolMiddlewareGuest = {};
+export const golemTool010ToolMiddlewareGuest = toolMiddlewareGuest;
+export const saveSnapshot = {};
+export const loadSnapshot = {};
+export const oplogProcessor = {};
+export default { guest, tool, toolMiddlewareGuest, saveSnapshot, loadSnapshot };
+"#;
+
+/// Extracts the name table of a JavaScript guest template, such as `agent_guest.wasm`.
+///
+/// It preinitializes the template like [`preinitialize_js`] with a stub application, keeping the
+/// core names. The table depends only on the template, so `wasm-rquickjs decode-names` resolves the
+/// trap frames of every application that the same optimizer preinitialized from it.
+pub async fn template_name_table(
+    template: &Utf8Path,
+) -> anyhow::Result<wasm_rquickjs::names::ExtractedNames> {
+    let directory = tempfile::tempdir().context("Failed to create a temporary directory")?;
+    let named = Utf8Path::from_path(directory.path())
+        .with_context(|| format!("Non-UTF-8 temporary path {}", directory.path().display()))?
+        .join("named.wasm");
+    preinitialize_js(
+        &ComponentName("name-table:guest".to_string()),
+        template,
+        &named,
+        NAME_TABLE_STUB_APPLICATION.to_string(),
+        None,
+        false,
+    )
+    .await?;
+    let bytes = std::fs::read(&named).with_context(|| format!("Failed to read {named}"))?;
+    wasm_rquickjs::names::extract(&bytes)
 }
 
 fn preinitialization_error(component_name: &ComponentName, error: anyhow::Error) -> anyhow::Error {

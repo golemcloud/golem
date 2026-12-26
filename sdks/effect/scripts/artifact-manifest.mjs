@@ -36,9 +36,14 @@ const inputRoots = [
   "scripts/copy-agent-template.mjs",
   "scripts/template-matrix.mjs",
   "scripts/artifact-manifest.mjs",
+  "../../golem-component-host/src/javascript.rs",
+  "../../golem-component-host/src/bin/golem-js-name-table.rs",
 ]
 const outputPaths = [
-  ...templateMatrix.map(({ wasmFile }) => join(packageDir, "wasm", wasmFile)),
+  ...templateMatrix.flatMap(({ wasmFile, nameTableFile }) => [
+    join(packageDir, "wasm", wasmFile),
+    join(packageDir, "wasm", nameTableFile),
+  ]),
   ...bundleFiles.map((path) => join(packageDir, path)),
 ]
 
@@ -51,6 +56,7 @@ export function currentProvenance() {
       wasmRquickjs: versionOf("wasm-rquickjs", ["--version"]),
       rustc: versionOf("rustc", ["--version", "--verbose"]),
       cargo: versionOf("cargo", ["--version"]),
+      nameTableOptimizer: nameTableOptimizer(),
     },
     outputs: hashes(outputPaths),
   }
@@ -88,6 +94,19 @@ function hashes(paths) {
       ]
     }),
   )
+}
+
+// The name tables come from the root workspace's `wasm-rquickjs`, not from the standalone CLI.
+function nameTableOptimizer() {
+  const root = resolve(packageDir, "../..")
+  const read = (file) => readFileSync(join(root, file), "utf8").replace(/\r\n/g, "\n")
+  const dependency = read("Cargo.toml")
+    .split("\n")
+    .find((line) => line.startsWith("wasm-rquickjs = "))
+  const locked = read("Cargo.lock")
+    .split("\n\n")
+    .find((entry) => entry.includes('\nname = "wasm-rquickjs"\n'))
+  return { dependency: dependency ?? null, locked: locked?.trim() ?? null }
 }
 
 function versionOf(command, args) {

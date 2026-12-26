@@ -5,7 +5,9 @@ use anyhow::{Context, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use golem_common::model::component::ComponentName;
 use golem_component_host::extraction::extract_agent_type_schemas;
-use golem_component_host::javascript::{JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js};
+use golem_component_host::javascript::{
+    JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js, template_name_table,
+};
 use std::path::{Path, PathBuf};
 use test_r::{test, timeout};
 use wasmtime::component::{
@@ -228,6 +230,7 @@ async fn smoke_test(
         Utf8Path::from_path(&initialized).context("Non-UTF-8 temporary path")?,
         source,
         None,
+        true,
     )
     .await?;
 
@@ -257,6 +260,7 @@ async fn preinitialization_failure(component: &str, source: &str) -> anyhow::Res
         Utf8Path::from_path(&initialized).context("Non-UTF-8 temporary path")?,
         source.to_string(),
         None,
+        true,
     )
     .await
     .expect_err("preinitialization must fail");
@@ -387,6 +391,7 @@ async fn non_trap_failure_keeps_original_error() -> anyhow::Result<()> {
         &output,
         String::new(),
         None,
+        true,
     )
     .await
     .expect_err("a corrupt component must fail");
@@ -434,6 +439,59 @@ async fn effect_guest() -> anyhow::Result<()> {
     .await
 }
 
+/// The table that `golem-js-name-table` makes from the TypeScript template with its stub
+/// application resolves the trap frames of another application built from that template, whose
+/// core names the build removed.
+#[test]
+#[timeout("300s")]
+async fn template_name_table_decodes_stripped_application() -> anyhow::Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let template = Utf8PathBuf::from_path_buf(
+        root.join("sdks/ts/packages/golem-ts-sdk/wasm/agent_guest.wasm"),
+    )
+    .unwrap();
+    let source = std::fs::read_to_string(bundle("ts")?)?;
+    let dir = tempfile::tempdir()?;
+    let dir = Utf8Path::from_path(dir.path()).unwrap();
+    let component = ComponentName("js-guest:names".to_string());
+    let (stripped, named) = (dir.join("stripped.wasm"), dir.join("named.wasm"));
+
+    let table = template_name_table(&template).await?;
+    preinitialize_js(&component, &template, &stripped, source.clone(), None, true).await?;
+    preinitialize_js(&component, &template, &named, source, None, false).await?;
+    let stripped = std::fs::read(&stripped)?;
+
+    assert_eq!(
+        wasm_rquickjs::names::strip_core_names(&stripped)?,
+        stripped,
+        "the build must remove every core name section"
+    );
+    // The application's own names give the expected frame independently of the stub.
+    let own_names: serde_json::Value =
+        serde_json::from_slice(&wasm_rquickjs::names::extract(&std::fs::read(&named)?)?.table)?;
+    let frame = own_names["modules"]
+        .as_array()
+        .context("no modules in the name table")?
+        .iter()
+        .enumerate()
+        .find_map(|(module, names)| {
+            names["functions"]
+                .as_object()?
+                .iter()
+                .find(|(_, name)| *name == "JS_NewRuntime")
+                .map(|(function, _)| format!("{module}:{function}"))
+        })
+        .context("the named application has no JS_NewRuntime")?;
+    let decoded = wasm_rquickjs::names::decode(
+        &stripped,
+        &table.table,
+        &table.digest.to_hex(),
+        std::slice::from_ref(&frame),
+    )?;
+    assert_eq!(decoded, [format!("{frame} JS_NewRuntime")]);
+    Ok(())
+}
+
 #[test]
 #[timeout("300s")]
 async fn typescript_compilation_cache() -> anyhow::Result<()> {
@@ -464,6 +522,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &cold,
         source.clone(),
         Some(cache.as_std_path()),
+        true,
     )
     .await?
     .compilation_cache
@@ -475,6 +534,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &warm,
         source.clone(),
         Some(cache.as_std_path()),
+        true,
     )
     .await?
     .compilation_cache
@@ -482,7 +542,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
     assert!(stats.hits > 0);
     assert_eq!(stats.misses, 0);
     assert!(
-        preinitialize_js(&cache_test, &guest, &uncached, source.clone(), None)
+        preinitialize_js(&cache_test, &guest, &uncached, source.clone(), None, true)
             .await?
             .compilation_cache
             .is_none()
@@ -499,7 +559,8 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
             &guest,
             &fallback,
             source.clone(),
-            Some(blocked.as_std_path())
+            Some(blocked.as_std_path()),
+            true
         )
         .await?
         .compilation_cache
@@ -513,6 +574,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &edited_cached,
         edited.clone(),
         Some(cache.as_std_path()),
+        true,
     )
     .await?
     .compilation_cache
@@ -522,7 +584,15 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         "a JS edit must reuse compiled template code"
     );
     assert_eq!(stats.misses, 0);
-    preinitialize_js(&cache_test, &guest, &edited_uncached, edited.clone(), None).await?;
+    preinitialize_js(
+        &cache_test,
+        &guest,
+        &edited_uncached,
+        edited.clone(),
+        None,
+        true,
+    )
+    .await?;
     assert_eq!(
         std::fs::read(&edited_cached)?,
         std::fs::read(&edited_uncached)?
@@ -541,14 +611,16 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
             &guest,
             &parallel_a,
             source.clone(),
-            Some(cache.as_std_path())
+            Some(cache.as_std_path()),
+            true
         ),
         preinitialize_js(
             &cache_test,
             &guest,
             &parallel_b,
             edited,
-            Some(cache.as_std_path())
+            Some(cache.as_std_path()),
+            true
         ),
     );
     a?;
@@ -597,6 +669,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &recovered,
         source,
         Some(cache.as_std_path()),
+        true,
     )
     .await?
     .compilation_cache
@@ -644,6 +717,7 @@ async fn compilation_cache_evicts_cold_entries_together() -> anyhow::Result<()> 
         &output,
         source,
         Some(cache.as_std_path()),
+        true,
     )
     .await?;
     for name in [
