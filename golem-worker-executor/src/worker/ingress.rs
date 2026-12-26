@@ -1714,6 +1714,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context_spans,
                 Box::new(ancestors),
                 caller_waits,
+                None,
             ),
         ))
     }
@@ -1849,6 +1850,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             let caller_payload = invocation.clone().into_parts().1;
+            let caller = invocation.caller().cloned();
             // Only callers' requests are checked: a method or a tool, not a manual update or work
             // of the executor itself. A scheduled invocation is never refused, and an ephemeral
             // agent runs only the invocation that created it.
@@ -1988,6 +1990,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .state_actor
                         .append_invocation_if_version(
                             entry.clone(),
+                            caller.clone(),
                             invocation_admission.clone(),
                             attachment.clone(),
                             *idempotency_key,

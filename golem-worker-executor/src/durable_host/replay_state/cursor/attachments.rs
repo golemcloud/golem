@@ -590,6 +590,7 @@ mod read_error_tests {
                     durable_function_type: DurableFunctionType::ReadLocal,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 },
                 OplogEntry::End {
                     timestamp: Timestamp::now_utc(),

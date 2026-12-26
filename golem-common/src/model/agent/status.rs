@@ -22,6 +22,7 @@ use desert_rust::{
 use im::{OrdMap, Vector};
 
 use super::{AgentMode, OwnedAgentId, PendingInvocationRef};
+use crate::base_model::InvocationCreationRecord;
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
@@ -336,6 +337,8 @@ pub struct InvocationResultPosition {
     pub operation: Option<InvocationOperation>,
     /// The timestamp of the acceptance entry, when the fold saw it.
     pub accepted_at: Option<Timestamp>,
+    /// The creation record of the acceptance entry, when it has one and the fold saw it.
+    pub creation_record: Option<InvocationCreationRecord>,
     /// The timestamp of the last change: of `terminal`, or of the give-up entry of a background
     /// failure.
     pub changed_at: Timestamp,
@@ -364,6 +367,8 @@ pub struct InvocationRequestRef {
     pub accepted_at: Timestamp,
     /// `None` for a manual update.
     pub operation: Option<InvocationOperation>,
+    /// The creation record of the `PendingAgentInvocation` entry, when it has one.
+    pub creation_record: Option<InvocationCreationRecord>,
 }
 
 /// An invocation that started and has not settled.
@@ -496,6 +501,7 @@ impl RunningInvocations {
                     index: result.request.unwrap_or(result.terminal),
                     accepted_at: result.accepted_at.unwrap_or(result.changed_at),
                     operation: result.operation.clone(),
+                    creation_record: result.creation_record.clone(),
                 };
                 self.by_start.insert(
                     request.index,
@@ -812,9 +818,15 @@ impl InvocationResultMembership {
         Some(position)
     }
 
-    /// The bytes of an exact entry beyond the fixed overhead: its key and its operation.
+    /// The bytes of an exact entry beyond the fixed overhead: its key, its operation and its
+    /// creation record.
     fn entry_bytes(position: &InvocationResultPosition) -> usize {
-        size_of::<InvocationId>() + InvocationOperation::kept_bytes(&position.operation)
+        size_of::<InvocationId>()
+            + InvocationOperation::kept_bytes(&position.operation)
+            + position
+                .creation_record
+                .as_ref()
+                .map_or(0, |record| record.0.len())
     }
 
     fn promote_if_needed(&mut self) {
@@ -1170,6 +1182,10 @@ pub struct AgentStatusRecord {
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
+    /// The creation records of the agent's tool invocations, by their `Start` entry. A record
+    /// stays after its invocation ended, also when a snapshot lets replay skip the `Start`; only
+    /// a revert of the `Start` removes it.
+    pub tool_creation_records: OrdMap<OplogIndex, InvocationCreationRecord>,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
     /// raw-socket connects as in the run that recorded the lookups.
@@ -1297,6 +1313,7 @@ impl Default for AgentStatusRecord {
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
+            tool_creation_records: OrdMap::new(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
             awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),

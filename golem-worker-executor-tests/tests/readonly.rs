@@ -2375,6 +2375,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 },
             )
             .await?;

@@ -257,6 +257,7 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -276,6 +277,9 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: Some("access denied".to_string()),
+            creation_record: Some(Box::new(crate::base_model::InvocationCreationRecord(vec![
+                1, 0, 255,
+            ]))),
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -322,6 +326,7 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: Some(Box::new(started)),
             denial: None,
+            creation_record: None,
         }
         .rounded();
         let end = OplogEntry::End {

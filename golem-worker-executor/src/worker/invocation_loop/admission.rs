@@ -579,6 +579,7 @@ mod tests {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -600,6 +601,7 @@ mod tests {
                     index: OplogIndex::from_u64(index),
                     accepted_at: Timestamp::from(1000),
                     operation: Some(operation.clone()),
+                    creation_record: None,
                 },
                 Timestamp::from(1000),
             );
@@ -618,6 +620,7 @@ mod tests {
                 operation: None,
                 accepted_at: None,
                 changed_at: Timestamp::from(1500),
+                creation_record: None,
             }),
         );
     }

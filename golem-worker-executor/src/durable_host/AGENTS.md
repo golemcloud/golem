@@ -406,3 +406,9 @@ so store tasks it spawns capture the same cut-off state
 background work stay the method's, and the scope card stays installed until the drain ends.
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
+
+Data that an owner attaches to an invocation follows the hooks of `InvocationData`
+(`invocation_lifecycle.rs`): start, recovery, final outcome, next invocation and fork. Change it
+only there. A suspension, a crash or a retried trap is not a final outcome: end such a guest call
+with `GuestCallEnd::Undecided`. A hook records nothing, so derive its data from the recorded
+acceptance on recovery and call no external service.

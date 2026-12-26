@@ -384,6 +384,7 @@ fn initialization_position(
         operation: Some(operation),
         accepted_at: Some(Timestamp::from(1_u64)),
         changed_at: Timestamp::from(2_u64),
+        creation_record: None,
     }
 }
 
@@ -1345,6 +1346,7 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
             context.to_oplog_data(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -2328,6 +2330,7 @@ async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_com
             context.to_oplog_data(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();

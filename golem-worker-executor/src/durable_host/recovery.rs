@@ -638,9 +638,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 "AgentInitialization for ephemeral initialization replay",
             ));
         }
-        let scope_card = agent_invocation.scope_card().cloned();
         let recorded_scope_card_id = wallet_pin.scope_card_id;
-        let payload_scope_card_id = scope_card.as_ref().map(|card| card.scope_card_id);
+        let payload_scope_card_id = agent_invocation.scope_card().map(|card| card.scope_card_id);
         if payload_scope_card_id != recorded_scope_card_id {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
                 oplog_index,
@@ -662,8 +661,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .as_context_mut()
             .exclusive()?
             .durable_ctx_mut()
-            .install_invocation_scope_card(scope_card, Vec::new(), None)
-            .await;
+            .recover_invocation_authority(&agent_invocation);
 
         let preparation = async {
             store

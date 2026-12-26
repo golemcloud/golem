@@ -74,6 +74,7 @@ fn manual_invocation(target: u64) -> OplogEntry {
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
         caller_waits: true,
+        creation_record: None,
     }
 }
 
@@ -355,6 +356,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 manual_update_target_revision: None,
                 operation: None,
                 caller_waits: true,
+                creation_record: None,
             },
             PendingInvocationRef {
                 ancestors_here: Default::default(),
@@ -365,6 +367,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 manual_update_target_revision: Some(revision(4)),
                 operation: None,
                 caller_waits: true,
+                creation_record: None,
             },
         ],
         ..AgentStatusRecord::default()

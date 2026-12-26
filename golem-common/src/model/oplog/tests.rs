@@ -139,6 +139,7 @@ fn durable_function_type_contract() {
             durable_function_type: function_type,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
         let bytes = crate::serialization::serialize(&entry).unwrap();
         assert_eq!(
@@ -202,6 +203,7 @@ fn start_desert_roundtrip() {
             kind: SpanKind::Client,
         })),
         denial: None,
+        creation_record: None,
     };
 
     let bytes = crate::serialization::serialize(&entry).unwrap();
@@ -2452,6 +2454,8 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
             invocation_context: vec![],
             ancestors: Box::new(sample_ancestors()),
             caller_waits: true,
+            creation_record: not_before
+                .map(|_| Box::new(crate::base_model::InvocationCreationRecord(vec![1, 0, 255]))),
         };
         assert!(raw.is_hint());
         let bytes = crate::serialization::serialize(&raw).unwrap();
@@ -2709,6 +2713,7 @@ fn request_entries_keep_their_operation_outside_the_payload() {
             invocation_context: vec![],
             ancestors: Default::default(),
             caller_waits: true,
+            creation_record: None,
         };
         let decoded: OplogEntry =
             crate::serialization::deserialize(&crate::serialization::serialize(&pending).unwrap())
@@ -4264,6 +4269,7 @@ mod scope_projection {
             durable_function_type,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 

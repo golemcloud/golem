@@ -2050,6 +2050,7 @@ async fn append_prepared_pending(
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .expect("oplog write")
@@ -11442,6 +11443,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -12125,6 +12127,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -12672,6 +12675,7 @@ async fn local_topology_cannot_activate_before_exact_session_attachment() {
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -13158,6 +13162,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -13393,6 +13398,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -13943,6 +13949,7 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();

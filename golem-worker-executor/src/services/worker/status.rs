@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::oplog::{
     AwaitedRpcAcknowledgement, AwaitedRpcBinding, AwaitedRpcReservation, AwaitedRpcState,
 };
@@ -75,6 +76,9 @@ const STATUS_AWAITED_RPC_BINDING_PREFIX: &str = "ab:";
 /// Prefix for the fields of the acknowledged awaited RPC cancellations
 /// (`ak:{start_index}` -> acknowledgement).
 const STATUS_AWAITED_RPC_ACKNOWLEDGEMENT_PREFIX: &str = "ak:";
+/// Prefix for the fields of the creation records of tool invocations (`tc:{start_index}` ->
+/// record).
+const STATUS_TOOL_CREATION_RECORD_PREFIX: &str = "tc:";
 /// Hash field holding the recent finished webhooks and promises. Written only when they change.
 pub(super) const STATUS_FINISHED_TARGETS_FIELD: &str = "finished-targets";
 /// Moves the separately persisted fields out of `status`, leaving the small `core` that is
@@ -102,6 +106,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
         awaited_rpc_reservations: std::mem::take(&mut status.awaited_rpc.reservations),
         awaited_rpc_binding_records: std::mem::take(&mut status.awaited_rpc.binding_records),
         awaited_rpc_acknowledgements: std::mem::take(&mut status.awaited_rpc.acknowledgements),
+        tool_creation_records: std::mem::take(&mut status.tool_creation_records),
     }
 }
 
@@ -125,6 +130,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         received_card_transfers: ReceivedCardTransferIndex::default(),
         source_card_transfers: SourceCardTransferIndex::default(),
         entity_replay_progress: EntityReplayProgress::default(),
+        tool_creation_records: Default::default(),
         resolved_names: Default::default(),
         secret_stand_ins: status.secret_stand_ins.clone(),
         durable_stream_sessions: status.durable_stream_sessions.clone(),
@@ -276,6 +282,15 @@ pub(super) fn compute_status_field_writes(
         existing_split_fields,
         STATUS_AWAITED_RPC_ACKNOWLEDGEMENT_PREFIX,
         |index| u64::from(*index).to_string(),
+        &mut sets,
+        &mut dels,
+    )?;
+    write_persistent_map_fields(
+        previous.map(|previous| &previous.tool_creation_records),
+        &parts.tool_creation_records,
+        existing_split_fields,
+        STATUS_TOOL_CREATION_RECORD_PREFIX,
+        |start_index| u64::from(*start_index).to_string(),
         &mut sets,
         &mut dels,
     )?;
@@ -542,6 +557,7 @@ pub(super) fn reassemble_cached_status(
     let mut awaited_rpc_reservations = im::OrdMap::new();
     let mut awaited_rpc_binding_records = im::OrdMap::new();
     let mut awaited_rpc_acknowledgements = im::OrdMap::new();
+    let mut tool_creation_records = im::OrdMap::new();
 
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
@@ -622,6 +638,11 @@ pub(super) fn reassemble_cached_status(
                 OplogIndex::from_u64(index.parse().ok()?),
                 decode::<AwaitedRpcAcknowledgement>(&bytes).ok()?,
             );
+        } else if let Some(index) = name.strip_prefix(STATUS_TOOL_CREATION_RECORD_PREFIX) {
+            tool_creation_records.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode::<InvocationCreationRecord>(&bytes).ok()?,
+            );
         } else if name == STATUS_FINISHED_TARGETS_FIELD {
             finished_targets = Some(decode::<FinishedTargets>(&bytes).ok()?);
         } else if let Some(transfer_id) = name.strip_prefix(STATUS_RECEIVED_CARD_TRANSFER_PREFIX) {
@@ -673,6 +694,7 @@ pub(super) fn reassemble_cached_status(
     {
         return None;
     }
+    status.tool_creation_records = tool_creation_records;
     Some(status)
 }
 
@@ -680,8 +702,9 @@ impl DefaultWorkerService {
     /// Namespace holding the agent's split cached status (one per-agent hash whose fields are
     /// `core`, `membership`, `regions`, `updates`, per-transfer `tr:`/`ts:` fields, one `ar:` field
     /// per awaited RPC reservation, one `ab:` field per open awaited RPC binding, one `ak:` field
-    /// per acknowledged awaited RPC cancellation, and the `entity-replay` marker with per-entry
-    /// `er:`/`eo:`/`ep:`/`em:`/`ec:` replay indexes).
+    /// per acknowledged awaited RPC cancellation, one `tc:` field per creation record of a tool
+    /// invocation, and the `entity-replay` marker with per-entry `er:`/`eo:`/`ep:`/`em:`/`ec:`
+    /// replay indexes).
     pub(super) fn status_namespace(
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,

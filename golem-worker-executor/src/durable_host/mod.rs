@@ -28,6 +28,7 @@ mod execution_state;
 mod file_lock;
 mod filesystem;
 mod invocation;
+pub mod invocation_lifecycle;
 pub(crate) mod never_live;
 mod recovery;
 mod replay_to_live;
@@ -253,9 +254,9 @@ use crate::worker::start_outcome::{self, BaselineRole, SnapshotRecoveryResult};
 use crate::worker::status::{StatusError, calculate_last_known_status_with_checkpoint};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
 use crate::workerctx::{
-    ExternalOperations, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement, UpdateManagement,
-    WorkerCtx,
+    ExternalOperations, GuestCallEnd, InvocationContextManagement, InvocationHooks,
+    InvocationManagement, PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement,
+    UpdateManagement, WorkerCtx,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;

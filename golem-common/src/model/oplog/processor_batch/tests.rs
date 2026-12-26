@@ -258,6 +258,7 @@ fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
         caller_waits: true,
+        creation_record: None,
     }
 }
 
@@ -311,6 +312,7 @@ fn tool_call_start(request: OplogPayload<HostRequest>) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 

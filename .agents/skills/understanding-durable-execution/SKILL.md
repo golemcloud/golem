@@ -3177,13 +3177,13 @@ keyed by start index and scope ID, and each record names its owner key.
   `trap_retry_scopes`, written only through the invocation's own entry.
 - **Authority.** `InvocationAuthority` holds the scope card, its root cards and handles, its card
   interest and the effective surface with its cache state. Its fields are private. The scope
-  transitions (`install_scope`, `clear_scope`, `remove_scope_for_revoked_roots`,
-  `reach_final_outcome`) keep the card, its handles and its interest consistent; `invalidate` and
+  transitions (the lifecycle hooks below, `clear_scope` and
+  `remove_scope_for_revoked_roots`) keep the card, its handles and its interest consistent; `invalidate` and
   `synchronize_at` change the cache state. The setters for the surface, its expiry, the root cards
   and an entity Store's interest leave invalidation to the caller. Wallet-wide changes
   (re-derivation, root revocation, `interested_card_ids`, invalidation) loop over every entry.
   Two states are explicit. `ScopeBinding` is `Unscoped`, `Bound(card)` or
-  `FinalOutcome { admitted }`: `reach_final_outcome` enters `FinalOutcome` at the export's return
+  `FinalOutcome { admitted }`: the final-outcome hook enters `FinalOutcome` at the export's return
   or when its failure gives up, so `bound_scope_card()` is none and the invocation has the agent's
   authority only. The export call's return signal marks the invocation's `ExportReturned` inside
   `task.return` (the waker of its `StagedCall` oneshot; a dropped sender counts too), and the
@@ -3198,13 +3198,25 @@ keyed by start index and scope ID, and each record names its owner key.
   handle to the hidden card, or to a scope card derived from it (whose `lineage` names the hidden
   card), after the cut-off; cards derived from the agent's own wallet stay usable. Code that must
   see the installed card for every caller, such as replay application of root cards, reads the
-  admitted card explicitly. Removing the card keeps the reached final outcome. `install_scope`
-  binds a new card; `begin` after a reached final outcome binds the admitted card again, if any,
+  admitted card explicitly. Removing the card keeps the reached final outcome. The start and
+  recovery hooks bind a new card; `begin` after a reached final outcome binds the admitted card again, if any,
   and marks the surface stale. `Synchronization` is `Stale { last_generation }` or
   `Synchronized { generation }`; a stale surface keeps the generation it was last synchronized at,
   which a durable call's admission reads. `is_current_at` lets the cached surface authorize only
   when it is synchronized at the published generation, card authority is open and none of its
   cards expired.
+- **Lifecycle hooks.** An owner keeps data per invocation by implementing `InvocationData`
+  (`durable_host/invocation_lifecycle.rs`); the entry holds it in an `InvocationLifecycle`, and the
+  loop calls the hooks without reading the data. `InvocationAuthority` is the first such data.
+  `start` runs for a live invocation before its first host call and validates the card
+  (`start_invocation_authority`). `recover` replaces it for a replayed invocation, before its first
+  replayed host call and without a card-service call (`recover_invocation_authority`).
+  `reach_final_outcome` runs once, at the result, the failure or the cancellation. A suspension,
+  an interrupt, a crash or a trap that is retried calls no hook: `GuestCallEnd::Undecided` ends
+  the guest call without an outcome, and `on_invocation_failure` reports the outcome of a trap
+  that gives up. Nothing about the hooks is recorded: replay passes the same export return or
+  recorded terminal and reaches the outcome again. `fork` gives the data of a forked copy, without
+  what the owner excludes; for the authority that is the lent card and all that depends on it.
 - **Card decisions** name the attributed invocation in their request
   (see "Card authorization decisions").
 
@@ -3227,6 +3239,20 @@ result and waits for the commit receipt before waiters are notified. Durable age
 handoff, without waiting for storage). Completion does not await the status fold; freshness-sensitive
 reads queued on the same state actor wait behind it. Actual traps and constructor errors go through
 `on_invocation_failure`; decoded outer method errors take the separate path below.
+
+**Creation records.** `ExternalOperations::on_invocation_accepted` lets the owner of the
+`WorkerCtx` supply an opaque `InvocationCreationRecord` for a new invocation. It runs once per
+acceptance, after the dedupe and the admission checks, inside the step that writes the acceptance
+entry: the append job, the streaming acceptance under the lifecycle lock, or the append of the
+`Start` of a tool or middleware invocation. The raw entry stores the record in the same write; the
+public oplog omits it. A same-key retry, a scheduled wake and replay do not run the hook.
+The fold keeps the record with the pending, running or finished invocation, and in
+`tool_creation_records` by `Start` index for tools, so `Worker::invocation_creation_record` and
+`Worker::tool_creation_record` read it without starting the agent. The executor's own work,
+webhook deliveries, manual updates and refused tool calls have no record. Tests:
+`tests/creation_records.rs`,
+`tests/scheduled_durable.rs::scheduled_invocation_carries_the_creation_record_of_its_pending_entry`,
+`tests/tool_streaming/caller_chains.rs::a_tool_invocation_keeps_the_creation_record_of_its_start`.
 
 **Call-tree admission.** `PendingAgentInvocation` and `AgentInvocationStarted` carry the raw
 `ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the

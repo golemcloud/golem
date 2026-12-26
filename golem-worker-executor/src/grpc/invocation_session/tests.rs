@@ -261,6 +261,7 @@ async fn routed_stream_session_on(
             vec![],
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();

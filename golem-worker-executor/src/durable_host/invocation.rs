@@ -615,12 +615,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return false;
         }
         if let Some(entry) = self.state.invocations.own_mut(Some(invocation))
-            && !entry.authority.final_outcome_reached()
+            && entry.authority.reach_final_outcome()
         {
-            entry.authority.reach_final_outcome();
             self.rederive_agent_effective_surface_from_wallet();
         }
         true
+    }
+
+    /// Records that the loop's invocation reached its final outcome.
+    fn reach_loop_final_outcome(&mut self) {
+        if self
+            .state
+            .loop_invocation_state_mut()
+            .authority
+            .reach_final_outcome()
+        {
+            self.rederive_agent_effective_surface_from_wallet();
+        }
     }
 
     /// Called from the Store's call hook before every host call: applies the cut-off of
@@ -1641,32 +1652,8 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         if !self.state.durability_is_suppressed() {
             let stack = self.get_current_invocation_context().await;
 
-            let scope_card = match &invocation {
-                AgentInvocation::AgentMethod { scope_card, .. }
-                | AgentInvocation::ExternalTool { scope_card, .. } => scope_card.clone(),
-                _ => None,
-            };
-            let scope_interest = scope_card.as_ref().map(|scope| {
-                self.state
-                    .owner_wallet
-                    .interest
-                    .contribute(None, &scope.root_card_ids)
-            });
-            let scope_root_cards = if let Some(scope_card) = &scope_card {
-                crate::services::card::validate_scope_card(
-                    self.state.card_service.as_ref(),
-                    scope_card,
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            self.install_invocation_scope_card(
-                scope_card.clone(),
-                scope_root_cards,
-                scope_interest,
-            )
-            .await;
+            let scope_card_id = invocation.scope_card().map(|card| card.scope_card_id);
+            self.start_invocation_authority(&invocation).await?;
 
             if let Some(input) = input
                 && !self.secret_holds_allowed_for_value(input).await?
@@ -1697,7 +1684,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                             generation: wallet.generation,
                         },
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
-                        scope_card_id: scope_card.map(|card| card.scope_card_id),
+                        scope_card_id,
                     },
                     ancestors,
                     selected_preparation,
@@ -1711,11 +1698,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         Ok(true)
     }
 
-    async fn on_agent_invocation_finished(&mut self) {
-        self.state
-            .loop_invocation_state_mut()
-            .authority
-            .reach_final_outcome();
+    async fn on_agent_invocation_finished(&mut self, end: GuestCallEnd) {
+        if end == GuestCallEnd::FinalOutcome {
+            self.reach_loop_final_outcome();
+        }
         self.clear_invocation_scope_card().await;
     }
 
@@ -1798,11 +1784,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 &policies,
                 streaming_session,
                 || async {
-                    self.state
-                        .loop_invocation_state_mut()
-                        .authority
-                        .reach_final_outcome();
-                    self.rederive_agent_effective_surface_from_wallet();
+                    self.reach_loop_final_outcome();
                     self.clear_invocation_scope_card().await;
                 },
             )

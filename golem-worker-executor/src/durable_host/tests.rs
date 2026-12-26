@@ -588,6 +588,7 @@ fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
                             index: OplogIndex::INITIAL,
                             accepted_at: Timestamp::from(0),
                             operation: None,
+                            creation_record: None,
                         },
                         Timestamp::from(0),
                     );
@@ -2826,6 +2827,7 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
         caller_waits: true,
+        creation_record: None,
     });
 
     assert!(should_restart_after_shard_assignment_change(&status));
@@ -2874,6 +2876,7 @@ fn owner_with_pending(status: AgentStatus, key: InvocationId, delivery: bool) ->
         operation: None,
         ancestors_here: Default::default(),
         caller_waits: false,
+        creation_record: None,
     });
     if delivery {
         status.webhook_deliveries.insert(
@@ -3014,6 +3017,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
             index: golem_common::model::OplogIndex::INITIAL,
             accepted_at: golem_common::model::Timestamp::from(0),
             operation: None,
+            creation_record: None,
         },
         golem_common::model::Timestamp::from(0),
     );
@@ -3028,6 +3032,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     });
     status.pending_updates.push_back(PendingUpdateRef {
         timestamp: Timestamp::now_utc(),

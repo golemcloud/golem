@@ -290,6 +290,7 @@ mod retained_admission {
                     context.to_oplog_data(),
                     Box::new(ancestors),
                     true,
+                    None,
                 ))
                 .await
                 .unwrap(),

@@ -184,6 +184,8 @@ struct SplitStatusParts {
         im::OrdMap<OplogIndex, Arc<golem_common::model::oplog::AwaitedRpcBinding>>,
     awaited_rpc_acknowledgements:
         im::OrdMap<OplogIndex, golem_common::model::oplog::AwaitedRpcAcknowledgement>,
+    tool_creation_records:
+        im::OrdMap<OplogIndex, golem_common::base_model::InvocationCreationRecord>,
 }
 
 #[derive(Debug, Clone)]

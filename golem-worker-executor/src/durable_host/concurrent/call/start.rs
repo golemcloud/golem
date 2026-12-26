@@ -559,6 +559,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let observational_owner = execution_scope.observational_owner;
                 let invocation_id = execution_scope.invocation_id;
                 let denial = prepared.claim_options.denial.clone();
+                let creation_record = prepared.claim_options.creation_record.take();
                 let function_name = prepared.claim_options.function_name::<Pair>();
                 let custom = prepared.claim_options.custom_function_name.is_some();
                 let request_denied = denial.is_some();
@@ -665,6 +666,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 observational_owner,
                                 durable_function_type: function_type,
                                 denial,
+                                creation_record,
                             },
                             move |start_index| match request {
                                 StartRequest::Ready(request) => {
@@ -1038,7 +1040,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     }
 
     async fn start_live_with_host_request_index(
-        self,
+        mut self,
         ctx: &mut DurableWorkerCtx<Ctx>,
         denial: Option<String>,
         build_request: impl FnOnce(
@@ -1070,6 +1072,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     observational_owner: self.execution_scope.observational_owner,
                     durable_function_type: self.retry.function_type().clone(),
                     denial,
+                    creation_record: self.claim_options.creation_record.take(),
                 },
                 build_request,
                 |_, _| {},
@@ -1173,6 +1176,7 @@ pub(super) struct StartHeader {
     pub(super) observational_owner: Option<OplogIndex>,
     pub(super) durable_function_type: DurableFunctionType,
     pub(super) denial: Option<String>,
+    pub(super) creation_record: Option<CreationRecordSource>,
 }
 
 /// Appends a call's host-call `Start` in one serialized writer step. `build` runs after the
@@ -1192,21 +1196,26 @@ pub(super) async fn append_start(
     + 'static,
     on_appended: impl FnOnce(OplogIndex, &OplogEntry) + Send + 'static,
 ) -> Result<(OplogIndex, PendingUpload), WorkerExecutorError> {
-    let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None)));
-    let span = built.clone();
+    let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None, None)));
+    let taken = built.clone();
+    let record_source = header.creation_record;
     oplog
         .add_start_with_indexed_reserved_payload(
             move |start_index| {
                 let (request, span_started) =
                     build(start_index).map_err(|error| error.to_string())?;
-                *built.lock().unwrap() = (start_index, span_started.map(Box::new));
+                let creation_record = record_source
+                    .map(|source| source(start_index))
+                    .transpose()
+                    .map_err(|error| error.to_string())?
+                    .flatten()
+                    .map(Box::new);
+                *built.lock().unwrap() = (start_index, span_started.map(Box::new), creation_record);
                 Ok(request)
             },
             move |request_payload| {
-                let (start_index, span_started) = {
-                    let mut built = span.lock().unwrap();
-                    (built.0, built.1.take())
-                };
+                let (start_index, span_started, creation_record) =
+                    std::mem::take(&mut *taken.lock().unwrap());
                 let entry = OplogEntry::Start {
                     timestamp: Timestamp::now_utc(),
                     parent_start_index: header.parent_start_index,
@@ -1217,6 +1226,7 @@ pub(super) async fn append_start(
                     durable_function_type: header.durable_function_type,
                     span_started,
                     denial: header.denial,
+                    creation_record,
                 };
                 on_appended(start_index, &entry);
                 entry
