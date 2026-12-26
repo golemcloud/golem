@@ -46,13 +46,13 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, the server default applies, which is `'application'`. Set it in the object form, next to `policy`, `state` or `multipart`; a kind alone, a kind inside a policy object such as `{ periodicSeconds: 30, kind }`, or a kind with a `'disabled'` policy is a definition error. The `multipart` form needs both hooks, also with `'runtime-image'`.
+`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, an implementation with a `snapshot` block and the `multipart` form take `'application'`, and a bare policy or a `state` schema without hooks takes `'runtime-image'`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. Set it in the object form, next to `policy`, `state` or `multipart`; a kind alone, a kind inside a policy object such as `{ periodicSeconds: 30, kind }`, or a kind with a `'disabled'` policy is a definition error. The `multipart` form needs both hooks, also with `'runtime-image'`.
 
 ```typescript
 snapshotting: { policy: { periodicSeconds: 30 }, kind: 'runtime-image' },
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block; without one, the agent cannot take a manual snapshot-based update. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update uses the save and load that the agent has, generated or custom, whatever its kind, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A `snapshot` block, a `state` schema or the `multipart` hooks still serve manual snapshot-based updates, so to take images and keep custom hooks for updates, add `kind: 'runtime-image'` next to the `snapshot` block. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ## Typed State Snapshotting (recommended)
 
@@ -71,7 +71,7 @@ export const CounterAgentImpl = CounterAgent.implement({
 });
 ```
 
-A bare enabled policy without a `state` schema (e.g. `snapshotting: 'default'` or `snapshotting: { everyNInvocations: 5 }`) requires a custom `snapshot: { save, load }` implementation. Automatic loading is generated only when a `state` schema provides a JSON-deserializable state contract.
+A typed `state` schema without a `snapshot` block takes runtime images unless it declares `kind: 'application'`; declare it when the periodic snapshots must hold the schema's JSON, for example `snapshotting: { state, policy: { everyNInvocations: 1 }, kind: 'application' }`. A bare enabled policy without a `state` schema (e.g. `snapshotting: 'default'` or `snapshotting: { everyNInvocations: 5 }`) and without a `snapshot` block takes runtime images and needs no hooks. With `kind: 'application'`, it requires a custom `snapshot: { save, load }` implementation. A `snapshot: { load }` block without `save` is valid only next to a `state` schema, and a `save` without `load` is invalid. Automatic loading is generated only when a `state` schema provides a JSON-deserializable state contract.
 
 ### Evolving the State Schema
 

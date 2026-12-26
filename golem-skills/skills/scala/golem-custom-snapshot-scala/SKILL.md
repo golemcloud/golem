@@ -43,14 +43,14 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`snapshotKind` chooses what a periodic snapshot holds: `"application"` (the state that `Snapshotted[S]` or the custom hooks save) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs enabled `snapshotting`. `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime` hold the two values.
+`snapshotKind` chooses what a periodic snapshot holds: `"application"` (the state that `Snapshotted[S]` or the custom hooks save) or `"runtime-image"`. Without it, an implementation with `saveSnapshot`/`loadSnapshot` byte hooks or `saveSnapshotParts`/`loadSnapshotParts` takes `"application"`, and any other implementation, also one that mixes in `Snapshotted[S]`, takes `"runtime-image"`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. It needs enabled `snapshotting`. `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime` hold the two values.
 
 ```scala
 @agentDefinition(snapshotting = "periodic(30 seconds)", snapshotKind = SnapshotKind.runtimeImage)
 trait ImageAgent extends BaseAgent { ... }
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the implementation needs neither `Snapshotted[S]` nor `saveSnapshot`/`loadSnapshot`; add them if the agent takes manual snapshot-based updates. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update uses the save and load that the agent has, generated or custom, whatever its kind, because an image restores only into the component revision that took it. With `"runtime-image"` the implementation needs neither `Snapshotted[S]` nor `saveSnapshot`/`loadSnapshot`; when it has one of them, a manual snapshot-based update uses it. To take images and keep byte hooks for updates, add `snapshotKind = SnapshotKind.runtimeImage` next to the hooks. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ```scala
 @agentDefinition(snapshotting = "periodic(30s)")

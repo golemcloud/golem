@@ -126,20 +126,23 @@ const (
 )
 
 // SnapshotKind is what a periodic snapshot of an agent holds. The zero value
-// leaves the choice to the server default.
+// chooses the kind from the state type.
 type SnapshotKind uint8
 
 const (
-	// SnapshotServerDefault leaves the snapshot kind to the server default.
-	SnapshotServerDefault SnapshotKind = iota
+	// SnapshotKindFromState chooses the kind from the state type: a state that
+	// implements [Snapshotter] or [MultipartSnapshotter] takes
+	// [SnapshotApplication], and any other state takes [SnapshotRuntimeImage].
+	SnapshotKindFromState SnapshotKind = iota
 	// SnapshotApplication makes a periodic snapshot the state that the agent
 	// saves (see [SnapshotPolicy]).
 	SnapshotApplication
 	// SnapshotRuntimeImage makes a periodic snapshot an image of the agent's
 	// Wasm state, so periodic snapshots do not save or load the agent's state.
-	// Snapshot-based manual updates still do, and need a state that implements
-	// [Snapshotter] or [MultipartSnapshotter]: without one, the save returns
-	// an error instead of the JSON default.
+	// Snapshot-based manual updates still save and load the state, in the same
+	// way as for [SnapshotApplication]: through [Snapshotter] or
+	// [MultipartSnapshotter] when the state implements one, else as the JSON of
+	// its exported fields.
 	SnapshotRuntimeImage
 )
 
@@ -173,7 +176,7 @@ func (p SnapshotPolicy) WithKind(kind SnapshotKind) SnapshotPolicy {
 	switch {
 	case kind > SnapshotRuntimeImage:
 		p.invalid = fmt.Sprintf("WithKind(%d): unknown snapshot kind", kind)
-	case p.trigger == snapDisabled && kind != SnapshotServerDefault:
+	case p.trigger == snapDisabled && kind != SnapshotKindFromState:
 		p.invalid = "SnapshotDisabled.WithKind: a snapshot kind needs an enabled snapshot policy"
 	}
 	return p

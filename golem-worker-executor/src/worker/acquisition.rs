@@ -2118,6 +2118,34 @@ pub(crate) fn resolve_snapshot_kind(
     }
 }
 
+/// Whether the periodic snapshots of an agent are runtime images. An agent whose effective
+/// snapshot policy is disabled takes no periodic snapshots, so it takes no images, whatever
+/// `default_kind` is: an agent type with disabled snapshotting, an ephemeral agent, and an agent
+/// type with the default trigger when `default_policy` is disabled.
+pub(crate) fn takes_runtime_images(
+    default_policy: &SnapshotPolicy,
+    default_kind: SnapshotKind,
+    owner_context: &ResolvedOwnerContext,
+    metadata: &golem_common::model::component_metadata::ComponentMetadata,
+) -> bool {
+    let ResolvedOwnerContext::Agent(agent_id) = owner_context else {
+        return false;
+    };
+    metadata
+        .find_agent_type_by_name_ref(&agent_id.agent_type)
+        .is_some_and(|agent_type| match &agent_type.snapshotting {
+            Snapshotting::Enabled(enabled) => {
+                let policy = snapshot_policy_of_mode(
+                    agent_type.mode,
+                    resolve_snapshot_policy(default_policy, Some(&agent_type.snapshotting)),
+                );
+                !matches!(policy, SnapshotPolicy::Disabled)
+                    && enabled.kind.unwrap_or(default_kind) == SnapshotKind::RuntimeImage
+            }
+            Snapshotting::Disabled(_) => false,
+        })
+}
+
 pub fn merge_agent_env_with_default_env(
     agent_env: Option<Vec<(String, String)>>,
     default_agent_env: BTreeMap<String, String>,

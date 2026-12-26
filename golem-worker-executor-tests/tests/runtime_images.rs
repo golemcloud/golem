@@ -28,7 +28,7 @@ use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
+use golem_common::model::agent::SnapshotKind;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     AgentError, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
@@ -128,8 +128,7 @@ struct ProbeStatus {
     load_calls_now: u32,
 }
 
-/// An executor whose server default snapshot kind is the runtime image, and a test component
-/// whose probe agent leaves the kind to the server.
+/// An executor and a test component whose agents take runtime images.
 struct ImageFixture {
     executor: TestWorkerExecutor,
     component: ComponentDto,
@@ -152,23 +151,25 @@ async fn start_image_executor(
     .await
 }
 
+/// The Rust SDK test component on an executor whose server default is the application snapshot.
+/// Its `RuntimeImageProbe` declares runtime images, so the declared kind wins.
 async fn start_image_fixture(
     deps: &WorkerExecutorTestDependencies,
     last_unique_id: &LastUniqueId,
     agent_sdk_rust: &PrecompiledComponent,
 ) -> anyhow::Result<ImageFixture> {
     let context = TestContext::new(last_unique_id);
-    let marker = format!("image-{}", context.redis_prefix());
-    let executor = start_image_executor(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = SnapshotKind::Application;
+        }),
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .with_agent_config(
-            "SnapshotLoadProbe",
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: serde_json::Value::String(marker).into(),
-            }],
-        )
         .store()
         .await?;
     Ok(ImageFixture {
@@ -351,6 +352,11 @@ async fn restart_and_start(
     executor: TestWorkerExecutor,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<Restarted> {
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let executor = executor.restart(Teardown::Drop).await?;
     let events = executor.capture_output(worker_id).await?;
     executor.resume(worker_id, false).await?;
@@ -418,7 +424,7 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "image");
+    let agent_id = agent_key!("RuntimeImageProbe", "image");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -453,6 +459,100 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     assert_settled(&executor, &worker_id).await
 }
 
+/// The kind chooses only what periodic snapshots hold. An agent of the runtime image kind with
+/// snapshot hooks takes images periodically, and a manual snapshot-based update still saves its
+/// state through the source revision's save hook and loads it with the target revision's load
+/// hook.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_manual_update_of_a_runtime_image_agent_uses_its_snapshot_hooks(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
+    let agent_id = agent_key!("RuntimeImageProbe", "update");
+    let worker_id = fixture
+        .executor
+        .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
+
+    increment(&fixture, &agent_id, 1, 3).await?;
+    fixture
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the second increment",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+
+    let target = fixture
+        .executor
+        .update_component(&fixture.component.id, agent_sdk_rust.wasm_name.as_str())
+        .await?;
+    fixture
+        .executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    fixture
+        .executor
+        .wait_for_component_revision(&worker_id, target.revision, STATUS_TIMEOUT)
+        .await?;
+
+    let status = status(&fixture.executor, &target, &agent_id).await?;
+    assert_eq!(
+        status.value, 3,
+        "the save hook of the source saved 3 and the load hook of the target restored it"
+    );
+    assert_eq!(
+        status.load_calls_now, 1,
+        "the target revision ran the load hook once"
+    );
+    assert_eq!(
+        status.constructor_calls_now, 0,
+        "the target revision restored the state without running the constructor"
+    );
+    let oplog = fixture
+        .executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?;
+    let position = |what: &str, found: fn(&PublicOplogEntry) -> bool| {
+        oplog
+            .iter()
+            .position(|entry| found(&entry.entry))
+            .unwrap_or_else(|| panic!("the oplog has no {what}: {oplog:#?}"))
+    };
+    let pending_update = position("PendingUpdate", |entry| {
+        matches!(entry, PublicOplogEntry::PendingUpdate(_))
+    });
+    let successful_update = position("SuccessfulUpdate", |entry| {
+        matches!(entry, PublicOplogEntry::SuccessfulUpdate(_))
+    });
+    let bootstrap = pending_update
+        + 1
+        + oplog[pending_update + 1..successful_update]
+            .iter()
+            .position(|entry| matches!(entry.entry, PublicOplogEntry::Start(_)))
+            .unwrap_or_else(|| {
+                panic!("the update has no bootstrap call before its SuccessfulUpdate: {oplog:#?}")
+            });
+    let PublicOplogEntry::Start(start) = &oplog[bootstrap].entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.function_name, "random::insecure_seed::insecure_seed",
+        "the bootstrap of the target instance is the initializer's seed call"
+    );
+    // The bootstrap of the target instance follows the last settled invocation of the source, so
+    // each side of it is a settled history of its own.
+    OplogShape::of(&oplog[..bootstrap]).assert_settled();
+    OplogShape::of(&oplog[bootstrap..]).assert_settled();
+    Ok(())
+}
+
 /// The host state that only the guest's host calls set survives a restore from an image, which
 /// skips those calls: the retry policy that the guest set and its choice not to forward trace
 /// context headers.
@@ -466,7 +566,7 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "host-state");
+    let agent_id = agent_key!("RuntimeImageProbe", "host-state");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -570,7 +670,7 @@ async fn a_second_executor_restores_the_image_and_links_its_next_image_on_it(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "moved");
+    let agent_id = agent_key!("RuntimeImageProbe", "moved");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -714,7 +814,7 @@ async fn an_effect_agent_restarts_from_its_last_runtime_image_and_replays_only_t
 }
 
 /// The scenario of [`a_restart_restores_the_last_runtime_image_and_replays_only_the_tail`] on
-/// the TypeScript SDK's `SnapshotMismatchAgent`. Its `add` returns `approx`, the sum of the
+/// the TypeScript SDK's `ImageSnapshotMismatchAgent`. Its `add` returns `approx`, the sum of the
 /// lengths of the added strings. Its custom `load` sets `approx` to the length of the items'
 /// JSON instead, and its `init` sets it to 0, so `approx` after the restart shows whether
 /// either of them ran.
@@ -728,7 +828,7 @@ async fn a_typescript_agent_restarts_from_its_last_runtime_image_and_replays_onl
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_sdk_image_fixture(deps, last_unique_id, agent_sdk_ts).await?;
-    let agent_id = agent_key!("SnapshotMismatchAgent", "image");
+    let agent_id = agent_key!("ImageSnapshotMismatchAgent", "image");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -764,7 +864,7 @@ async fn a_typescript_agent_restarts_from_its_last_runtime_image_and_replays_onl
 }
 
 /// The scenario of [`a_restart_restores_the_last_runtime_image_and_replays_only_the_tail`] on
-/// the Go SDK's `SnapAgent`. Its constructor sets `origin` to `constructed;`, and its restore
+/// the Go SDK's `ImageSnapAgent`. Its constructor sets `origin` to `constructed;`, and its restore
 /// hook, which the SDK's load-snapshot runs, appends `restored`. A second constructor would
 /// reset the counter.
 #[test]
@@ -777,7 +877,7 @@ async fn a_go_agent_restarts_from_its_last_runtime_image_and_replays_only_the_ta
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_sdk_image_fixture(deps, last_unique_id, agent_sdk_go).await?;
-    let agent_id = agent_key!("SnapAgent", "image");
+    let agent_id = agent_key!("ImageSnapAgent", "image");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -830,7 +930,7 @@ async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_be
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
-    let agent_id = agent_key!("SnapshotLoadProbe", "corrupt");
+    let agent_id = agent_key!("RuntimeImageProbe", "corrupt");
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
@@ -1023,6 +1123,97 @@ async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_i
         images[1].0,
         "the start restores the image after the release"
     );
+    assert_settled(&executor, &worker_id).await
+}
+
+/// An agent type without a declared kind takes the kind of the server default. When an operator
+/// changes that default to application snapshots, the agent keeps no bases of runtime images, but
+/// its next start still restores the image that it took, and its later snapshots are application
+/// snapshots.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_kind_less_agent_restores_its_image_after_the_server_default_changes_to_application(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let with_default_kind = |kind: SnapshotKind| {
+        TestExecutorOverrides::configured(move |config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = kind;
+        })
+    };
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        with_default_kind(SnapshotKind::RuntimeImage),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotDecline");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+    let call = async |executor: &TestWorkerExecutor, method: &str| -> anyhow::Result<u32> {
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, method, data_value!())
+            .await
+    };
+
+    assert_eq!(call(&executor, "increment").await?, 1);
+    assert_eq!(call(&executor, "increment").await?, 2);
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the second invocation",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+    let image = image_records(&oplog)[0].0;
+    // The tail after the image, which the restart replays.
+    assert_eq!(call(&executor, "increment").await?, 3);
+
+    let executor = executor
+        .restart_with(Teardown::Drop, with_default_kind(SnapshotKind::Application))
+        .await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        call(&executor, "get").await?,
+        3,
+        "the image holds 2 and the replayed tail adds 1"
+    );
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        image,
+        "the start restores the image without bases kept for captures"
+    );
+
+    // The component declines application saves until `allow`.
+    assert_eq!(call(&executor, "allow").await?, 3);
+    assert_eq!(call(&executor, "increment").await?, 4);
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "an application snapshot after the restart",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > image
+                        && matches!(
+                            &entry.entry,
+                            PublicOplogEntry::Snapshot(params)
+                                if matches!(params.state, PublicSnapshotState::Application(_))
+                        )
+                })
+            },
+        )
+        .await?;
     assert_settled(&executor, &worker_id).await
 }
 
@@ -1391,6 +1582,11 @@ pub(crate) async fn restart_and_resume(
     executor: TestWorkerExecutor,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<(TestWorkerExecutor, UnboundedReceiver<LogEvent>)> {
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let executor = executor.restart(Teardown::Drop).await?;
     let events = executor.capture_output(worker_id).await?;
     executor.resume(worker_id, false).await?;
@@ -2225,7 +2421,7 @@ async fn restores_the_authenticated_durable_streams(
         .component_dep(&context.default_environment_id, external_durable_streams)
         .store()
         .await?;
-    let agent = agent_key!("AuthenticatedDurableStreams", "image-restart");
+    let agent = agent_key!("ImageDurableStreams", "image-restart");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     executor
         .invoke_and_await_agent(

@@ -34,7 +34,6 @@ use crate::services::oplog::{OplogOps, OplogPayloadDownloadError};
 use crate::services::{HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
-use golem_common::model::agent::SnapshotKind;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
 use std::time::{Duration, Instant};
@@ -44,11 +43,12 @@ use wasmtime::component::Instance;
 /// Whether the periodic snapshots of the agent of `ctx` are runtime images.
 pub(crate) fn takes_runtime_images<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> bool {
     ctx.component_metadata().is_some_and(|component| {
-        crate::worker::acquisition::resolve_snapshot_kind(
+        crate::worker::acquisition::takes_runtime_images(
+            &ctx.state.config.oplog.default_snapshotting,
             ctx.state.config.oplog.default_snapshot_kind,
             ctx.owner_context(),
             &component.metadata,
-        ) == SnapshotKind::RuntimeImage
+        )
     })
 }
 
@@ -81,7 +81,8 @@ pub(crate) fn recorded_binding<Ctx: WorkerCtx>(
 }
 
 /// Keeps the memories of `instance`, whose core initializer has just run, as the base of the
-/// full images of an agent whose snapshots are runtime images.
+/// full images of an agent that takes runtime images. Other agents keep no bases, so their starts
+/// copy no memory.
 pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
@@ -155,21 +156,24 @@ impl std::fmt::Display for RestoreFailure {
 }
 
 /// Restores the image record at `index` into `instance`, whose core initializer has just run.
+/// An agent that takes no runtime images, such as one whose agent type has disabled snapshotting
+/// or the application kind since it took the image, keeps no bases: the restore then takes the
+/// bases from the instance, in which no guest code ran since the initializer, and drops them
+/// after it.
 pub(crate) async fn restore<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
     index: OplogIndex,
 ) -> Result<RestoreTimes, RestoreFailure> {
-    let Some(mut images) = store
+    let kept = store
         .as_context_mut()
         .data_mut()
         .durable_ctx_mut()
         .runtime_images
-        .take()
-    else {
-        return Err(RestoreFailure::Miss(ImageMiss::Shape(
-            "the agent keeps no bases of runtime images".to_string(),
-        )));
+        .take();
+    let Some(mut images) = kept else {
+        let mut images = AgentImages::after_initializer(&mut store.as_context_mut(), instance);
+        return restore_with(store, instance, index, &mut images).await;
     };
     let result = restore_with(store, instance, index, &mut images).await;
     store

@@ -48,6 +48,7 @@ export const StaticDefaultsAgent = defineAgent({
   snapshotting: Snapshot.define({
     schema: Schema.Struct({}),
     policy: Snapshot.policy.everyN(1),
+    kind: "application",
   }),
   methods: {
     read: method({ input: {}, success: Schema.String }),

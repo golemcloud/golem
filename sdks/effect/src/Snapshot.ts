@@ -3,6 +3,7 @@ import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type { AgentId } from "./AgentId.js"
 import type { DatabaseSync } from "node:sqlite"
 import { normalizeSnapshotContentType, SnapshotEnvelopeError } from "./internal/snapshotEnvelope.js"
+import { builtIn } from "./internal/snapshotStrategy.js"
 import {
   __getUnderlyingDatabase,
   isSqliteClient,
@@ -112,8 +113,12 @@ const policyToWit = (
 
 /**
  * What a periodic snapshot of the agent holds, mirroring the WIT
- * `golem:agent/common.snapshot-kind` enum. Without a kind, the server default
- * applies.
+ * `golem:agent/common.snapshot-kind` enum. Without a declared kind,
+ * {@link custom} and {@link multipart} take `"application"`, because their
+ * save and restore strategies are custom code. {@link define} takes
+ * `"application"` when the implementation gives a handwritten save or restore
+ * strategy, and `"runtime-image"` when the schema-shaped state or
+ * {@link ref} derives the snapshot.
  *
  * - `"application"`: the state that the agent's snapshot strategy saves.
  * - `"runtime-image"`: an image of the agent's Wasm state. Periodic snapshots
@@ -130,7 +135,10 @@ void ({ application: true, "runtime-image": true } satisfies Record<AgentCommon.
 
 /**
  * Produce the WIT-side `enabled-snapshotting` of a snapshot definition: its
- * trigger and its declared kind.
+ * trigger and its kind. A declared kind wins; otherwise the kind is
+ * `"application"` for {@link custom} and {@link multipart}, and for a
+ * definition whose implementation has a handwritten save or restore strategy
+ * (`customStrategy`), and `"runtime-image"` otherwise.
  *
  * @since 1.6.0
  * @category metadata
@@ -138,6 +146,7 @@ void ({ application: true, "runtime-image": true } satisfies Record<AgentCommon.
 export const snapshottingToWit = (
   agentName: string,
   def: SnapshotDef,
+  customStrategy = false,
 ): Effect.Effect<AgentCommon.EnabledSnapshotting, InvalidSnapshotError> => {
   const kind: unknown = def.kind
   if (kind !== undefined && kind !== "application" && kind !== "runtime-image") {
@@ -147,10 +156,15 @@ export const snapshottingToWit = (
       ),
     )
   }
-  return Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) =>
-    // Without a kind, the server default decides what a periodic snapshot holds.
-    def.kind === undefined ? { trigger } : { trigger, kind: def.kind },
-  )
+  const resolved: SnapshotKind =
+    def.kind ??
+    (customStrategy || def._tag === "CustomSnapshotDef" || def._tag === "MultipartSnapshotDef"
+      ? "application"
+      : "runtime-image")
+  return Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) => ({
+    trigger,
+    kind: resolved,
+  }))
 }
 
 // ---------------------------------------------------------------------------
@@ -496,8 +510,8 @@ export const strategy = <
  * @category constructors
  */
 export const ref = <Saved>(): Strategy<Ref.Ref<Saved>, Saved> => ({
-  save: Ref.get,
-  restore: (saved) => Ref.make(saved),
+  save: builtIn((state: Ref.Ref<Saved>) => Ref.get(state)),
+  restore: builtIn((saved: Saved) => Ref.make(saved)),
 })
 
 // ---------------------------------------------------------------------------

@@ -2955,4 +2955,46 @@ fn the_snapshot_kind_of_an_agent_type_overrides_the_server_default_and_an_unset_
         Application,
         "an oplog processor has no agent type and takes application snapshots"
     );
+
+    use crate::services::golem_config::SnapshotPolicy;
+    let every_second = SnapshotPolicy::EveryNInvocation { count: 2 };
+    for (declared, default, expected) in [
+        (None, RuntimeImage, true),
+        (None, Application, false),
+        (Some(RuntimeImage), Application, true),
+        (Some(Application), RuntimeImage, false),
+    ] {
+        assert_eq!(
+            acquisition::takes_runtime_images(&every_second, default, &counter, &enabled(declared)),
+            expected,
+            "enabled snapshotting with the declared {declared:?} and the server default {default:?}"
+        );
+    }
+    assert!(
+        !acquisition::takes_runtime_images(
+            &SnapshotPolicy::Disabled,
+            RuntimeImage,
+            &counter,
+            &enabled(Some(RuntimeImage))
+        ),
+        "the default trigger takes no images when the server default policy is disabled"
+    );
+    assert!(
+        !acquisition::takes_runtime_images(
+            &every_second,
+            RuntimeImage,
+            &counter,
+            &metadata(Snapshotting::Disabled(Empty {}))
+        ),
+        "an agent type with disabled snapshotting takes no images under the image default"
+    );
+    assert!(
+        !acquisition::takes_runtime_images(
+            &every_second,
+            RuntimeImage,
+            &ResolvedOwnerContext::OplogProcessor,
+            &enabled(Some(RuntimeImage))
+        ),
+        "an oplog processor takes no images"
+    );
 }

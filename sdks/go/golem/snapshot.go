@@ -97,18 +97,19 @@ func saveState(state any) (host.Snapshot, error) {
 	return host.Snapshot{Payload: payload, MimeType: snapshotJSONMIME}, nil
 }
 
-// noSnapshotHooks explains why an instance declines to save a snapshot: its
-// agent type has runtime image snapshots and its state implements neither
-// [Snapshotter] nor [MultipartSnapshotter]. It is empty when the instance saves.
-func noSnapshotHooks(inst *instance) string {
-	if inst.def.snapshot.kind != SnapshotRuntimeImage {
-		return ""
+// snapshotPolicy is the snapshot policy of the agent type with its kind
+// resolved: a kind that the definition does not declare comes from the state
+// type (see [SnapshotKindFromState]).
+func (e *agentEntry) snapshotPolicy() SnapshotPolicy {
+	p := e.snapshot
+	if p.trigger != snapDisabled && p.kind == SnapshotKindFromState {
+		if e.customSnapshot {
+			p.kind = SnapshotApplication
+		} else {
+			p.kind = SnapshotRuntimeImage
+		}
 	}
-	switch inst.state.(type) {
-	case Snapshotter, MultipartSnapshotter:
-		return ""
-	}
-	return fmt.Sprintf("golem: agent type %q has no snapshot hooks, so it can only have runtime image snapshots", inst.def.name)
+	return p
 }
 
 // savedState is the state a snapshot carries: the payload [loadState]

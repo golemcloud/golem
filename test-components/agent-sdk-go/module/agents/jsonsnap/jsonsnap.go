@@ -13,7 +13,7 @@ var Agent = golem.DefineAgent[Id](golem.Spec{
 	Name:        "JSONSnapAgent",
 	Description: "Exercises the Go SDK default JSON snapshot",
 	Mode:        golem.Durable,
-	Snapshot:    golem.SnapshotEveryN(2),
+	Snapshot:    golem.SnapshotEveryN(2).WithKind(golem.SnapshotApplication),
 })
 
 var (

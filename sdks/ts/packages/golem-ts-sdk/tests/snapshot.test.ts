@@ -357,6 +357,64 @@ describe('snapshot — typed state', () => {
     ).rejects.toThrow('restoration failed');
   });
 
+  it('saves and loads a runtime image agent through its hooks or state schema', async () => {
+    defineAgent({
+      name: 'RuntimeImageWithHooks',
+      id: { name: z.string() },
+      snapshotting: { policy: 'default', kind: 'runtime-image' },
+      methods: { get: method({ input: {}, returns: z.number() }) },
+    }).implement({
+      init: () => ({ count: 7 }),
+      methods: {
+        get() {
+          return this.count;
+        },
+      },
+      snapshot: {
+        save() {
+          return new TextEncoder().encode(`count=${this.count}`);
+        },
+        load(bytes) {
+          return { count: Number(new TextDecoder().decode(bytes).split('=')[1]) };
+        },
+      },
+    });
+    const hooks = simpleSnapshot(await (await initiate('RuntimeImageWithHooks')).saveSnapshot());
+    expect(new TextDecoder().decode(hooks.data)).toBe('count=7');
+    const restoredFromHooks = await restore('RuntimeImageWithHooks', hooks.data);
+    expect(
+      new TextDecoder().decode(simpleSnapshot(await restoredFromHooks.saveSnapshot()).data),
+    ).toBe('count=7');
+
+    defineAgent({
+      name: 'RuntimeImageWithState',
+      id: { name: z.string() },
+      snapshotting: { state: z.object({ count: z.number() }), kind: 'runtime-image' },
+      methods: {},
+    }).implement({ init: () => ({ count: 9 }), methods: {} });
+    const state = simpleSnapshot(await (await initiate('RuntimeImageWithState')).saveSnapshot());
+    expect(jsonOf(state.data)).toEqual({ count: 9 });
+    const restoredFromState = await restore('RuntimeImageWithState', state.data);
+    expect(jsonOf(simpleSnapshot(await restoredFromState.saveSnapshot()).data)).toEqual({
+      count: 9,
+    });
+
+    defineAgent({
+      name: 'RuntimeImageMultipart',
+      id: { name: z.string() },
+      snapshotting: { policy: 'default', kind: 'runtime-image', multipart: { state: z.null() } },
+      methods: {},
+    }).implement({
+      init: () => ({}),
+      methods: {},
+      snapshot: {
+        save: () => ({ state: null, parts: new Map() }),
+        load: () => ({}),
+      },
+    });
+    expect((await (await initiate('RuntimeImageMultipart')).saveSnapshot()).kind).toBe('multipart');
+  });
+
   it('declines to save a runtime image agent without snapshot hooks', async () => {
     const name = 'RuntimeImageNoHooksSave';
     defineAgent({

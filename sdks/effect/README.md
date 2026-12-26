@@ -432,8 +432,11 @@ the SDK hydrates in-memory/temp images before constructing methods. DDL must be 
 bytes. Snapshot schema evolution remains the application's responsibility.
 
 Pass `kind: "runtime-image"` to `Snapshot.define(...)`, `Snapshot.custom(...)` or `Snapshot.multipart(...)` to make
-periodic snapshots images of the agent's WebAssembly state; `kind: "application"` keeps the saved state, and no kind
-leaves the choice to the server default. `Snapshot.runtimeImage({ policy })` takes runtime images with no snapshot
+periodic snapshots images of the agent's WebAssembly state; `kind: "application"` keeps the saved state. Without a
+kind, `Snapshot.custom(...)` and `Snapshot.multipart(...)` take application snapshots, because their strategies are
+custom code. `Snapshot.define(...)` takes application snapshots when the implementation's snapshot strategy has a
+handwritten `save` or `restore`, and runtime images when the state is schema-shaped or uses `Snapshot.ref()`. A snapshot-assisted automatic update needs application
+snapshots. `Snapshot.runtimeImage({ policy })` takes runtime images with no snapshot
 strategy at all; such an agent cannot take a manual snapshot-based update, which still uses save and restore.
 
 Auto snapshots can declare `databases: ["main"] as const`; expose the corresponding SDK

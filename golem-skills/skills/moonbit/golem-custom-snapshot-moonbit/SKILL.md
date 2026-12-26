@@ -56,13 +56,13 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the JSON or custom state) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs enabled `snapshotting`.
+`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the JSON or custom state) or `"runtime-image"`. Without it, an actor that implements `@agents.Snapshottable` or `@agents.MultipartSnapshottable` takes `application`, and any other actor, also one that derives `ToJson` and `FromJson`, takes `runtime-image`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. It needs enabled `snapshotting`.
 
 ```moonbit
 #derive.agent(snapshotting="every_n(5)", snapshot_kind="runtime-image")
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent needs neither `derive(ToJson, @json.FromJson)` nor a `Snapshottable` implementation; add one if the agent takes manual snapshot-based updates. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update uses the save and load that the agent has, generated or custom, whatever its kind, because an image restores only into the component revision that took it. With `"runtime-image"` the agent needs neither `derive(ToJson, @json.FromJson)` nor a `Snapshottable` implementation; when it has one of them, a manual snapshot-based update uses it. To take images and keep custom hooks for updates, add `snapshot_kind="runtime-image"` next to the `Snapshottable` implementation. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ## Custom Snapshotting
 

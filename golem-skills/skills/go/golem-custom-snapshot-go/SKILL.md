@@ -50,13 +50,13 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot kind (`WithKind`)
 
-`WithKind` chooses what a periodic snapshot holds: `golem.SnapshotApplication` (the state that `Snapshotter` or the JSON default saves) or `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotServerDefault`, leaves it to the server default, which is `application`. A kind on `golem.SnapshotDisabled` is a definition error.
+`WithKind` chooses what a periodic snapshot holds: `golem.SnapshotApplication` (the state that `Snapshotter` or the JSON default saves) or `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotKindFromState`, chooses from the state type: a state that implements `golem.Snapshotter` or `golem.MultipartSnapshotter` takes `application`, and any other state, also one saved as the JSON of its exported fields, takes `runtime-image`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. A kind on `golem.SnapshotDisabled` is a definition error.
 
 ```go
 Snapshot: golem.SnapshotPeriodic(30 * time.Second).WithKind(golem.SnapshotRuntimeImage),
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. A `runtime-image` agent type saves for them only when its state implements `golem.Snapshotter` or `golem.MultipartSnapshotter`; without one, the save returns an error that says the agent type has no snapshot hooks, instead of the JSON default, so a manual snapshot-based update of the agent fails.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update uses the save and load that the agent has, generated or custom, whatever its kind, because an image restores only into the component revision that took it. The kind does not change how a save encodes the state: also for `runtime-image`, a save uses `golem.Snapshotter`, `golem.MultipartSnapshotter` or the JSON of the exported fields. To take images and keep a snapshotter for updates, add `WithKind(golem.SnapshotRuntimeImage)` to the policy of a state that implements it.
 
 ```go
 Snapshot: golem.SnapshotEveryN(1)                     // every invocation
@@ -65,7 +65,11 @@ Snapshot: golem.SnapshotPeriodic(30 * time.Second)    // at most once per 30s
 
 ## Step 2a: automatic (default) snapshotting
 
-If you set a policy and do nothing else, the SDK JSON-encodes the state's **exported** fields. Because of the default JSON recovery limitation above, use the custom path below for recovery.
+If you set a policy with `WithKind(golem.SnapshotApplication)` and implement no snapshotter, the SDK JSON-encodes the state's **exported** fields. Without the `application` kind, such an agent takes runtime images, and a save for a manual snapshot-based update still uses this JSON. Because of the default JSON recovery limitation above, use the custom path below for recovery.
+
+```go
+Snapshot: golem.SnapshotEveryN(1).WithKind(golem.SnapshotApplication),
+```
 
 > **Caveat:** Go reflection cannot see **unexported** fields. The idiomatic private state (e.g. an unexported `count`) is invisible to the default snapshot and would be **dropped**. To capture unexported state, implement `golem.Snapshotter` (Step 2b).
 

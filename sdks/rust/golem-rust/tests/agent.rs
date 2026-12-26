@@ -2183,6 +2183,68 @@ mod tests {
         }
     }
 
+    #[agent_definition(snapshotting = "every(2)", snapshot_kind = "runtime-image")]
+    trait AgentSnapshottingHooksRuntimeImage {
+        fn new(init: String) -> Self;
+        fn echo(&self, message: String) -> String;
+    }
+
+    struct AgentSnapshottingHooksRuntimeImageImpl {
+        id: String,
+    }
+
+    #[agent_implementation]
+    impl AgentSnapshottingHooksRuntimeImage for AgentSnapshottingHooksRuntimeImageImpl {
+        fn new(id: String) -> Self {
+            Self { id }
+        }
+        fn echo(&self, message: String) -> String {
+            message
+        }
+        async fn load_snapshot(
+            bytes: Vec<u8>,
+            _context: golem_rust::agentic::SnapshotRestoreContext,
+        ) -> Result<Self, String> {
+            Ok(Self {
+                id: String::from_utf8(bytes).map_err(|e| e.to_string())?,
+            })
+        }
+        async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+            Ok(self.id.as_bytes().to_vec())
+        }
+    }
+
+    #[agent_definition(snapshotting = "periodic(1s)")]
+    trait ByteHooksAgent {
+        fn new(init: String) -> Self;
+        fn echo(&self, message: String) -> String;
+    }
+
+    struct ByteHooksAgentImpl {
+        id: String,
+    }
+
+    #[agent_implementation]
+    impl ByteHooksAgent for ByteHooksAgentImpl {
+        fn new(id: String) -> Self {
+            Self { id }
+        }
+        fn echo(&self, message: String) -> String {
+            message
+        }
+        async fn load_snapshot(
+            bytes: Vec<u8>,
+            _context: golem_rust::agentic::SnapshotRestoreContext,
+        ) -> Result<Self, String> {
+            Ok(Self {
+                id: String::from_utf8(bytes).map_err(|e| e.to_string())?,
+            })
+        }
+        async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+            Ok(self.id.as_bytes().to_vec())
+        }
+    }
+
     #[test]
     fn declared_snapshot_kind_reaches_the_agent_type() {
         use golem_rust::agentic::get_all_agent_types;
@@ -2212,10 +2274,33 @@ mod tests {
             })
         ));
         assert!(matches!(
+            snapshotting("AgentSnapshottingHooksRuntimeImage"),
+            Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::EveryNInvocation(2),
+                kind: Some(SnapshotKind::RuntimeImage),
+            })
+        ));
+        // Without a declared kind, serde state alone selects runtime images, and hooks
+        // select application snapshots.
+        assert!(matches!(
             snapshotting("AgentSnapshottingPeriodic"),
             Snapshotting::Enabled(EnabledSnapshotting {
                 trigger: SnapshottingConfig::Periodic(5000000000),
-                kind: None,
+                kind: Some(SnapshotKind::RuntimeImage),
+            })
+        ));
+        assert!(matches!(
+            snapshotting("MultipartIndexAgent"),
+            Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::Default,
+                kind: Some(SnapshotKind::Application),
+            })
+        ));
+        assert!(matches!(
+            snapshotting("ByteHooksAgent"),
+            Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::Periodic(1000000000),
+                kind: Some(SnapshotKind::Application),
             })
         ));
     }
@@ -2250,9 +2335,84 @@ mod tests {
         assert_eq!(saved.err().as_deref(), Some(expected));
     }
 
+    /// The kind chooses only what periodic snapshots hold: a runtime image agent type still saves
+    /// and loads for a manual snapshot-based update, with its serde JSON codec or its hooks.
+    #[test]
+    async fn runtime_image_agent_saves_and_loads_with_serde_or_hooks() {
+        use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};
+
+        let restore = async |type_name: &str, snapshot: SnapshotData| {
+            let agent_type = AgentTypeName(type_name.to_string());
+            let context = SnapshotRestoreContext {
+                agent_type: agent_type.0.clone(),
+                parameters: wire_input(vec![SchemaValue::String("created".to_string())]),
+                agent_id: golem_rust::AgentId::new(golem_rust::Uuid::nil()),
+            };
+            with_agent_initiator(
+                |initiator| async move { initiator.restore(snapshot, context).await },
+                &agent_type,
+            )
+            .await
+        };
+
+        // Serde state without hooks resolves to runtime images and keeps its JSON codec.
+        AgentSnapshottingPeriodicImpl::__register_agent_type();
+        let serde_agent = AgentSnapshottingPeriodicImpl {
+            _id: "serde".to_string(),
+        };
+        let SnapshotData::Json(saved) = serde_agent.save_snapshot_base().await.unwrap() else {
+            panic!("expected a JSON snapshot");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["_id"],
+            "serde"
+        );
+        let restored = restore("AgentSnapshottingPeriodic", SnapshotData::Json(saved))
+            .await
+            .unwrap();
+        let SnapshotData::Json(resaved) = restored.agent.save_snapshot_base().await.unwrap() else {
+            panic!("expected a JSON snapshot");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&resaved).unwrap()["_id"],
+            "serde",
+            "the JSON load restores the saved state"
+        );
+
+        // A declared runtime image kind with byte hooks saves and loads through the hooks.
+        AgentSnapshottingHooksRuntimeImageImpl::__register_agent_type();
+        let hooks_agent = AgentSnapshottingHooksRuntimeImageImpl {
+            id: "hooks".to_string(),
+        };
+        let saved = hooks_agent.save_snapshot_base().await.unwrap();
+        assert!(matches!(&saved, SnapshotData::Bytes(bytes) if bytes == b"hooks"));
+        let restored = restore("AgentSnapshottingHooksRuntimeImage", saved)
+            .await
+            .unwrap();
+        assert!(matches!(
+            restored.agent.save_snapshot_base().await.unwrap(),
+            SnapshotData::Bytes(bytes) if bytes == b"hooks"
+        ));
+
+        // A runtime image agent without hooks and without serde has nothing to restore from.
+        AgentSnapshottingRuntimeImageImpl::__register_agent_type();
+        let declined = restore(
+            "AgentSnapshottingRuntimeImage",
+            SnapshotData::Json(b"{}".to_vec()),
+        )
+        .await;
+        assert_eq!(
+            declined.err().as_deref(),
+            Some(
+                "agent type 'AgentSnapshottingRuntimeImage' has no snapshot hooks, so it can only have runtime image snapshots"
+            )
+        );
+    }
+
     #[test]
     fn test_agent_snapshotting() {
         use golem_rust::agentic::get_all_agent_types;
+        use golem_rust::golem_agentic::golem::agent::common::SnapshotKind;
 
         let agent_types = get_all_agent_types();
 
@@ -2279,7 +2439,7 @@ mod tests {
                     agent.snapshotting,
                     Snapshotting::Enabled(EnabledSnapshotting {
                         trigger: SnapshottingConfig::Default,
-                        kind: None,
+                        kind: Some(SnapshotKind::RuntimeImage),
                     })
                 ),
                 "Enabled should use Default config"
@@ -2292,7 +2452,7 @@ mod tests {
                     agent.snapshotting,
                     Snapshotting::Enabled(EnabledSnapshotting {
                         trigger: SnapshottingConfig::Periodic(5000000000),
-                        kind: None,
+                        kind: Some(SnapshotKind::RuntimeImage),
                     })
                 ),
                 "Periodic should have correct duration"
@@ -2305,7 +2465,7 @@ mod tests {
                     agent.snapshotting,
                     Snapshotting::Enabled(EnabledSnapshotting {
                         trigger: SnapshottingConfig::EveryNInvocation(10),
-                        kind: None,
+                        kind: Some(SnapshotKind::RuntimeImage),
                     })
                 ),
                 "EveryNInvocation should have correct count"
@@ -2321,7 +2481,7 @@ mod tests {
 
     // Agent with serde derives but no custom snapshot methods:
     // should auto-serialize/deserialize via JSON
-    #[agent_definition(snapshotting = "enabled")]
+    #[agent_definition(snapshotting = "enabled", snapshot_kind = "application")]
     trait SerializableAgent {
         fn new(name: String) -> Self;
         fn get_name(&self) -> String;
@@ -2440,7 +2600,7 @@ mod tests {
         assert_eq!(agent2.name, "test-agent");
     }
 
-    #[agent_definition(snapshotting = "enabled")]
+    #[agent_definition(snapshotting = "enabled", snapshot_kind = "application")]
     trait CreatorAgent {
         fn new(name: String) -> Self;
         fn creator(&self) -> golem_rust::caller::PrincipalRef;

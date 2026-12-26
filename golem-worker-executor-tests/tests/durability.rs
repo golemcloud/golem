@@ -22,7 +22,7 @@ use futures::StreamExt as _;
 use golem_api_grpc::proto::golem::worker::{LogEvent, OplogEntryWithIndex};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{GetOplogRequest, get_oplog_response};
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
+use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey, SnapshotKind};
 use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -43,9 +43,9 @@ use golem_test_framework::oplog::{Calls, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, assert_snapshot_recovery_loaded, assert_worker_error, start,
-    start_with_snapshot_policy,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_snapshot_recovery_loaded,
+    assert_worker_error, start, start_with_snapshot_policy,
 };
 use pretty_assertions::assert_eq;
 use prost::Message;
@@ -4044,11 +4044,15 @@ async fn declined_snapshots_retry_after_the_next_invocation(
         executor,
         component,
         ..
-    } = ExecutorTest::start_with_snapshot_policy(
+    } = ExecutorTest::start_with_overrides(
         deps,
         last_unique_id,
         snapshot_decline,
-        SnapshotPolicy::EveryNInvocation { count: 2 },
+        // The component declares no snapshot kind, so the executor default decides it.
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 2 };
+            config.oplog.default_snapshot_kind = SnapshotKind::Application;
+        }),
     )
     .await?;
     let key = agent_key!("SnapshotDecline");

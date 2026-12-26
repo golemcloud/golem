@@ -20,6 +20,25 @@
 import { z } from 'zod';
 import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
 
+type MismatchState = { items: string[]; approx: number };
+
+const init = (): MismatchState => ({ items: [], approx: 0 });
+
+function add(state: MismatchState, s: string): number {
+  state.items.push(s);
+  state.approx += s.length;
+  return state.approx;
+}
+
+const save = (state: MismatchState): Uint8Array =>
+  new TextEncoder().encode(JSON.stringify(state.items));
+
+function load(bytes: Uint8Array): MismatchState {
+  const json = new TextDecoder().decode(bytes);
+  const items = JSON.parse(json) as string[];
+  return { items, approx: json.length };
+}
+
 export const SnapshotMismatchAgent = defineAgent({
   name: 'SnapshotMismatchAgent',
   id: { name: z.string() },
@@ -30,22 +49,46 @@ export const SnapshotMismatchAgent = defineAgent({
 });
 
 export const SnapshotMismatchAgentImpl = SnapshotMismatchAgent.implement({
-  init: () => ({ items: [] as string[], approx: 0 }),
+  init,
   methods: {
     add({ s }) {
-      this.items.push(s);
-      this.approx += s.length;
-      return this.approx;
+      return add(this, s);
     },
   },
   snapshot: {
     save() {
-      return new TextEncoder().encode(JSON.stringify(this.items));
+      return save(this);
     },
     load(bytes, _context) {
-      const json = new TextDecoder().decode(bytes);
-      const items = JSON.parse(json) as string[];
-      return { items, approx: json.length };
+      return load(bytes);
+    },
+  },
+});
+
+// The same agent with runtime image periodic snapshots. Its `approx` after a restart shows
+// whether the restore ran the custom load or `init`.
+export const ImageSnapshotMismatchAgent = defineAgent({
+  name: 'ImageSnapshotMismatchAgent',
+  id: { name: z.string() },
+  snapshotting: { policy: { everyNInvocations: 2 }, kind: 'runtime-image' },
+  methods: {
+    add: method({ input: { s: z.string() }, returns: z.number() }),
+  },
+});
+
+export const ImageSnapshotMismatchAgentImpl = ImageSnapshotMismatchAgent.implement({
+  init,
+  methods: {
+    add({ s }) {
+      return add(this, s);
+    },
+  },
+  snapshot: {
+    save() {
+      return save(this);
+    },
+    load(bytes, _context) {
+      return load(bytes);
     },
   },
 });

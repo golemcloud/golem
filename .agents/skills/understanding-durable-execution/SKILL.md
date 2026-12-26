@@ -3911,13 +3911,24 @@ bytes and MIME type that `save-snapshot` returned, or `RuntimeImage`, an image o
 state in the payload with its size, a `base` (`Full`, or `Link` to an earlier image), a `binding`
 (component revision, Wasm hash, image format version) and the BLAKE3 `digest` of the bytes. The
 public oplog shows an image without its bytes. An agent type declares the kind of its periodic
-snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_snapshot_kind`
-(`Application`), resolved per agent by `acquisition.rs::resolve_snapshot_kind`. The
-`AutomaticSnapshot` of the status records the kind, and the base of a link. For an agent of the
-`RuntimeImage` kind (`durable_host/runtime_image`), instance creation keeps the memories right
-after the core initializer as the base of full images (`recovery::keep_initial_bases`, right after
-`finish_bootstrap_phase` in `worker/runtime.rs`), before any load, so an agent that starts on a
-snapshot-based update captures images too.
+snapshots in `enabled-snapshotting.kind`. Every SDK writes a concrete kind: a declared one, or
+`Application` when the user wrote custom save and load hooks and `RuntimeImage` otherwise. `None`
+takes the executor's `default_snapshot_kind` (`RuntimeImage`), resolved per agent by
+`acquisition.rs::resolve_snapshot_kind`. A snapshot-assisted automatic update cannot use an image,
+so it needs `Application` snapshots; with images it replays the full oplog. The kind chooses
+only what periodic snapshots hold: a manual snapshot-based update calls `save-snapshot` on the
+source and `load-snapshot` on the target whatever the kind, so the SDKs keep their save and load
+(custom hooks or a derived snapshot) also for a `RuntimeImage` type. The `AutomaticSnapshot` of
+the status records the kind, and the base of a link. For a durable agent whose effective
+snapshot policy is enabled and whose kind resolves to `RuntimeImage`
+(`acquisition.rs::takes_runtime_images`, `durable_host/runtime_image`), instance creation keeps
+the memories right after the core initializer as the base of full images
+(`recovery::keep_initial_bases`, right after `finish_bootstrap_phase` in `worker/runtime.rs`),
+before any load, so an agent that starts on a snapshot-based update captures images too. Other
+agents keep no bases, so the image default costs them no copy, and a capture without bases
+declines. A start that restores an image without kept bases, for example after its kind changed
+to `Application`, takes temporary bases from the fresh instance in `recovery::restore` and drops
+them after the restore.
 A base (`memory::MemoryBase`) is the memory's data image, which the module keeps and the fork's
 `Memory::snapshot_data_image` gives without a copy, and the pages in which the base differs from
 it. Keeping the initial bases copies only the pages that pagemap shows written, so a cold start

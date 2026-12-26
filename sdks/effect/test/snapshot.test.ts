@@ -268,9 +268,10 @@ describe("snapshotting", () => {
     Effect.gen(function* () {
       const types = yield* Effect.sync(() => guest.discoverAgentTypes())
       const t = types.find((t) => t.typeName === "AutoSnapshotCounter")!
+      // A schema-derived snapshot without a declared kind takes runtime images.
       expect(t.snapshotting).toEqual({
         tag: "enabled",
-        val: { trigger: { tag: "every-n-invocation", val: 5 } },
+        val: { trigger: { tag: "every-n-invocation", val: 5 }, kind: "runtime-image" },
       })
     }),
   )
@@ -281,7 +282,8 @@ describe("snapshotting", () => {
       const t = types.find((t) => t.typeName === "CustomSnapshotAgent")!
       expect(t.snapshotting.tag).toBe("enabled")
       if (t.snapshotting.tag !== "enabled") throw new Error()
-      expect(t.snapshotting.val.kind).toBeUndefined()
+      // Custom save and restore strategies without a declared kind take application snapshots.
+      expect(t.snapshotting.val.kind).toBe("application")
       const trigger = t.snapshotting.val.trigger
       expect(trigger.tag).toBe("periodic")
       if (trigger.tag !== "periodic") throw new Error()
@@ -338,9 +340,59 @@ describe("snapshotting", () => {
         tag: "enabled",
         val: { trigger: { tag: "default" }, kind: "application" },
       })
-      const unset = snapshotting("AutoSnapshotCounter")
-      if (unset.tag !== "enabled") throw new Error("expected enabled snapshotting")
-      expect("kind" in unset.val).toBe(false)
+      expect(snapshotting("AutoSnapshotCounter")).toEqual({
+        tag: "enabled",
+        val: { trigger: { tag: "every-n-invocation", val: 5 }, kind: "runtime-image" },
+      })
+    }),
+  )
+
+  it.effect("resolves a schema snapshot with handwritten strategies to application", () =>
+    Effect.gen(function* () {
+      const schemaSnapshot = (kind?: Snapshot.SnapshotKind) =>
+        Snapshot.define({
+          schema: Schema.Struct({ count: Schema.Number }),
+          policy: Snapshot.policy.everyN(3),
+          ...(kind === undefined ? {} : { kind }),
+        })
+      const implementation = {
+        init: () => Effect.succeed({ count: 0 }),
+        methods: () => ({ ping: () => Effect.void }),
+        snapshot: {
+          save: (state: { readonly count: number }) => Effect.succeed({ count: state.count }),
+          restore: (saved: { readonly count: number }) => Effect.succeed({ count: saved.count }),
+        },
+      }
+      defineAgent({
+        name: "HandwrittenDefineAgent",
+        id: {},
+        snapshotting: schemaSnapshot(),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement(implementation)
+      defineAgent({
+        name: "HandwrittenDefineImageAgent",
+        id: {},
+        snapshotting: schemaSnapshot("runtime-image"),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement(implementation)
+      defineAgent({
+        name: "DirectDefineAgent",
+        id: {},
+        snapshotting: schemaSnapshot(),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement({
+        init: () => Effect.succeed({ count: 0 }),
+        methods: () => ({ ping: () => Effect.void }),
+      })
+      const types = yield* Effect.sync(() => guest.discoverAgentTypes())
+      const kindOf = (name: string) => {
+        const snapshotting = types.find((t) => t.typeName === name)!.snapshotting
+        return snapshotting.tag === "enabled" ? snapshotting.val.kind : undefined
+      }
+      expect(kindOf("HandwrittenDefineAgent")).toBe("application")
+      expect(kindOf("HandwrittenDefineImageAgent")).toBe("runtime-image")
+      expect(kindOf("DirectDefineAgent")).toBe("runtime-image")
+      expect(kindOf("AutoSnapshotCounter")).toBe("runtime-image")
     }),
   )
 
@@ -447,6 +499,51 @@ describe("snapshotting", () => {
     await expect(dispatchSaveSnapshot()).rejects.toBe(
       "agent type 'RuntimeImageSaveAgent' has no snapshot hooks, so it can only have runtime image snapshots",
     )
+  })
+
+  it("saves and restores a runtime image agent through its schema or custom strategy", async () => {
+    defineAgent({
+      name: "RuntimeImageRefAgent",
+      id: {},
+      snapshotting: Snapshot.define({
+        schema: Schema.Struct({ count: Schema.Number }),
+        policy: Snapshot.policy.default,
+        kind: "runtime-image",
+      }),
+      methods: { value: method({ input: {}, success: Schema.Number }) },
+    }).implement({
+      init: () => Ref.make({ count: 4 }),
+      methods: (state) => ({ value: () => Ref.get(state).pipe(Effect.map((s) => s.count)) }),
+      snapshot: Snapshot.ref(),
+    })
+    defineAgent({
+      name: "RuntimeImageCustomAgent",
+      id: {},
+      snapshotting: Snapshot.custom({ policy: Snapshot.policy.default, kind: "runtime-image" }),
+      methods: { value: method({ input: {}, success: Schema.Number }) },
+    }).implement({
+      init: () => Effect.succeed(new Uint8Array([5])),
+      methods: (state) => ({ value: () => Effect.succeed(state[0]!) }),
+      snapshot: {
+        save: (state) => Effect.succeed(state),
+        restore: (saved) => Effect.succeed(new Uint8Array(saved)),
+      },
+    })
+
+    for (const [name, mimeType, value] of [
+      ["RuntimeImageRefAgent", "application/json", 4],
+      ["RuntimeImageCustomAgent", "application/octet-stream", 5],
+    ] as const) {
+      await withCaller(anonymous, () => guest.initialize(name, wire()))
+      const snapshot = await dispatchSaveSnapshot()
+      expect(snapshot.mimeType).toBe(mimeType)
+      await __resetAgents()
+      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", name]])
+      await dispatchLoadSnapshot(snapshot, wire())
+      const out = await withCaller(anonymous, () => guest.invoke("value", wire()))
+      expect(read<number>(out!)).toBe(value)
+      await __resetAgents()
+    }
   })
 
   // -------------------------------------------------------------------------
