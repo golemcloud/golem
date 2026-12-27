@@ -378,7 +378,13 @@ impl DurableInputProducer {
             runtime_teardown: Arc::new(|| false),
             producer_cancel: None,
             pending_past_a_completed_record: false,
+            open: None,
         }
+    }
+
+    /// The stream as a runtime image records it. Only a stream with a completion has one.
+    pub(crate) fn open(&self) -> Option<&Arc<OpenInput>> {
+        self.open.as_ref()
     }
 
     /// Reports the reason of a cancel by the input's producer through `reason`. The reader still

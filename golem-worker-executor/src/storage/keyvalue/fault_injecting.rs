@@ -22,6 +22,7 @@
 use crate::storage::keyvalue::{KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace};
 use async_trait::async_trait;
 use bytes::Bytes;
+use golem_common::model::OwnedAgentId;
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
@@ -40,6 +41,7 @@ pub struct KeyValueStorageFaults {
 #[derive(Default)]
 struct FaultState {
     armed: Vec<ArmedFault>,
+    session_index_faults: Vec<SessionIndexFault>,
     calls: HashMap<&'static str, usize>,
     entity_calls: HashMap<(&'static str, &'static str), usize>,
     bytes_read: HashMap<&'static str, usize>,
@@ -48,6 +50,14 @@ struct FaultState {
     /// reported - the lost-response case, where the backend did the work and the answer never
     /// arrived.
     apply_before_failing: bool,
+}
+
+/// A fault of the stream session index of one agent, which no other agent can use up.
+struct SessionIndexFault {
+    owned_agent_id: OwnedAgentId,
+    selector: Selector,
+    remaining: usize,
+    error: KeyValueStorageError,
 }
 
 /// Which operations a fault selects, by their `api_name` label.
@@ -162,6 +172,68 @@ impl KeyValueStorageFaults {
         );
     }
 
+    /// Fails the next `failures` compare-and-mutate writes labelled `api_name` to the stream
+    /// session index of `owned_agent_id` with `error`.
+    pub fn fail_session_index_writes(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        api_name: &'static str,
+        failures: usize,
+        error: KeyValueStorageError,
+    ) {
+        self.arm_session_index(owned_agent_id, Selector::Label(api_name), failures, error);
+    }
+
+    /// Fails every read and compare-and-mutate write of the stream session index of
+    /// `owned_agent_id` with `error` until [`clear`](Self::clear).
+    pub fn fail_session_index(&self, owned_agent_id: &OwnedAgentId, error: KeyValueStorageError) {
+        self.arm_session_index(owned_agent_id, Selector::Any, usize::MAX, error);
+    }
+
+    fn arm_session_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        selector: Selector,
+        remaining: usize,
+        error: KeyValueStorageError,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .session_index_faults
+            .push(SessionIndexFault {
+                owned_agent_id: owned_agent_id.clone(),
+                selector,
+                remaining,
+                error,
+            });
+    }
+
+    fn check_session_index(
+        &self,
+        api_name: &str,
+        namespace: &KeyValueStorageNamespace,
+    ) -> Result<(), KeyValueStorageError> {
+        let KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. } =
+            namespace
+        else {
+            return Ok(());
+        };
+        let mut state = self.state.lock().unwrap();
+        let fault = state.session_index_faults.iter_mut().find(|fault| {
+            fault.remaining > 0
+                && fault.owned_agent_id == *owned_agent_id
+                && fault.selector.matches(api_name)
+        });
+        match fault {
+            Some(fault) => {
+                fault.remaining -= 1;
+                Err(fault.error.clone())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Pauses the next operation labelled `api_name` until the returned gate is released, then
     /// fails it with `error`.
     pub fn gate_next(&self, api_name: &'static str, error: KeyValueStorageError) -> Gate {
@@ -230,7 +302,9 @@ impl KeyValueStorageFaults {
 
     /// Disarms every fault. Operations already paused at a gate stay paused until released.
     pub fn clear(&self) {
-        self.state.lock().unwrap().armed.clear();
+        let mut state = self.state.lock().unwrap();
+        state.armed.clear();
+        state.session_index_faults.clear();
     }
 
     /// How many operations labelled `api_name` have been attempted, failed or not.
@@ -517,6 +591,7 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         deletions: &[&str],
         expiry: Duration,
     ) -> Result<bool, KeyValueStorageError> {
+        self.faults.check_session_index(api_name, &namespace)?;
         self.run(
             api_name,
             entity_name,
@@ -561,6 +636,7 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         key: &str,
     ) -> Result<Option<Bytes>, KeyValueStorageError> {
+        self.faults.check_session_index(api_name, &namespace)?;
         let value = self
             .run(
                 api_name,
@@ -582,6 +658,7 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         keys: Arc<[String]>,
     ) -> Result<Vec<Option<Bytes>>, KeyValueStorageError> {
+        self.faults.check_session_index(api_name, &namespace)?;
         let values = self
             .run(
                 api_name,

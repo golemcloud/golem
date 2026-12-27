@@ -64,9 +64,9 @@ impl From<UnreadableOplog> for Error {
 impl From<DurableStreamRemoteError<WorkerExecutorError>> for Error {
     fn from(error: DurableStreamRemoteError<WorkerExecutorError>) -> Self {
         match error {
-            DurableStreamRemoteError::Unavailable => Self::Worker(WorkerExecutorError::runtime(
-                "durable stream producer is unavailable",
-            )),
+            DurableStreamRemoteError::Unavailable => Self::Worker(
+                WorkerExecutorError::recovery_required("durable stream producer is unavailable"),
+            ),
             DurableStreamRemoteError::Other(error) => Self::Worker(error),
         }
     }

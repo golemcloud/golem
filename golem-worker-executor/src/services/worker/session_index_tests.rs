@@ -684,6 +684,127 @@ async fn source_loss_eof_does_not_advance_the_cascade_producer_prefix() {
     }
 }
 
+/// A producer asks for the state of an attachment while the storage fails the read of the consumer's
+/// identity or of its session index. When the storage does not answer, the remote caller tries
+/// again. When it refuses the read, the caller gets the error, because it would wait for ever.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_failed_read_of_the_consumer_probe_is_unavailable_unless_the_storage_refuses_it() {
+    use crate::durable_host::durable_stream::{
+        ConsumerAttachmentStatus, DbDirectStreamAttachmentConsumerProbe,
+        StreamAttachmentConsumerProbe, StreamStoreError,
+    };
+    use crate::services::oplog::tests::ReadCountingIndexedStorage;
+    use crate::services::rpc::DurableStreamRemoteError;
+    use crate::storage::indexed::IndexedStorageError;
+    use crate::storage::keyvalue::KeyValueStorageError;
+    use golem_common::model::durable_stream::{StreamAttachmentKey, StreamId};
+
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let oplog_service = Arc::new(
+        PrimaryOplogService::new(
+            indexed.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            RetryConfig::max_attempts_3(),
+        )
+        .await,
+    );
+    let faults = KeyValueStorageFaults::default();
+    let service = DefaultWorkerService::new(
+        Arc::new(FaultInjectingKeyValueStorage::new(
+            Arc::new(InMemoryKeyValueStorage::new()),
+            faults.clone(),
+        )),
+        Arc::new(ShardServiceDefault::new()),
+        oplog_service.clone(),
+        Arc::new(UnusedComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let consumer = owned_agent("unread-consumer");
+    let source = owned_agent("unread-source");
+    let oplog = create_oplog(oplog_service.as_ref(), &consumer).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let invocation = session_key(&consumer, &test_invocation_id("consume".into()));
+    let attachment = StreamAttachmentKey {
+        attachment_id: AttachmentId::primary(
+            consumer.environment_id,
+            &consumer.agent_id,
+            &invocation.idempotency_key,
+        )
+        .unwrap(),
+        stream_id: StreamId(uuid::Uuid::new_v4()),
+        epoch: 1,
+        session_key: invocation.clone(),
+        producer_environment_id: source.environment_id,
+        producer: source.agent_id,
+        expected_producer_fingerprint: AgentFingerprint::new(),
+        consumer_environment_id: consumer.environment_id,
+        consumer: consumer.agent_id,
+        expected_consumer_fingerprint: invocation.callee_fingerprint,
+        consumer_invocation: invocation.clone(),
+    };
+    let probe = DbDirectStreamAttachmentConsumerProbe::new(Arc::new(service), oplog_service);
+
+    let assert_unavailable = |status: Result<ConsumerAttachmentStatus, StreamStoreError>| {
+        let error = status.unwrap_err();
+        assert!(
+            matches!(&error, StreamStoreError::Unreadable(unreadable)
+                if unreadable.agent_id == consumer.agent_id
+                    && unreadable.to_string().contains("read timed out")),
+            "{error:?}"
+        );
+        assert_eq!(
+            DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime),
+            DurableStreamRemoteError::Unavailable
+        );
+    };
+    let assert_refused = |status: Result<ConsumerAttachmentStatus, StreamStoreError>| {
+        let error = DurableStreamRemoteError::from_producer(
+            status.unwrap_err(),
+            WorkerExecutorError::runtime,
+        );
+        assert!(
+            matches!(
+                &error,
+                DurableStreamRemoteError::Other(WorkerExecutorError::Runtime { details })
+                    if details.contains("permission denied")
+            ),
+            "{error:?}"
+        );
+    };
+
+    indexed.set_read_error(Some(IndexedStorageError::Transient(
+        "read timed out".into(),
+    )));
+    assert_unavailable(probe.status(&attachment).await);
+    indexed.set_read_error(Some(IndexedStorageError::Other("permission denied".into())));
+    assert_refused(probe.status(&attachment).await);
+    indexed.set_read_error(None);
+
+    faults.fail_session_index(
+        &consumer,
+        KeyValueStorageError::Transient("read timed out".into()),
+    );
+    assert_unavailable(probe.status(&attachment).await);
+    faults.clear();
+    faults.fail_session_index(
+        &consumer,
+        KeyValueStorageError::Other("permission denied".into()),
+    );
+    assert_refused(probe.status(&attachment).await);
+    faults.clear();
+
+    assert_eq!(
+        probe.status(&attachment).await,
+        Ok(ConsumerAttachmentStatus::Missing),
+        "the consumer has no such session"
+    );
+}
+
 /// The consumer probe reads the journal of the consumer from the retained start. The record of
 /// the reader and its source-unavailable overlay are after the start, and an entry before the
 /// start is gone from the retained oplog.
@@ -7327,6 +7448,59 @@ async fn a_failed_projection_read_ends_the_catch_up_only_while_the_marker_is_unc
                 assert_eq!(reads, 1, "the catch-up must not fold the same range again");
             }
         });
+}
+
+/// A write of the index that the storage does not answer is a temporary failure of the agent's
+/// oplog: a start that needs the index does not blame the history or its snapshot. A write that the
+/// storage refuses is an ordinary failure, because it can fail each time. In both cases the next
+/// catch-up publishes the index when the storage takes the write.
+#[test]
+async fn a_failed_publication_is_temporary_unless_the_storage_refuses_it() {
+    use crate::durable_host::durable_stream::SessionError;
+    use crate::storage::keyvalue::KeyValueStorageError;
+
+    let unanswered = || KeyValueStorageError::Transient("index write timed out".into());
+    let not_attempted = || KeyValueStorageError::NotAttempted("no connection".into());
+    let refused = || KeyValueStorageError::Other("permission denied".into());
+    for (label, error, temporary) in [
+        ("initialize", unanswered(), true),
+        ("advance", unanswered(), true),
+        ("initialize", not_attempted(), true),
+        ("advance", not_attempted(), true),
+        ("initialize", refused(), false),
+        ("advance", refused(), false),
+    ] {
+        let (_service, kv, oplog_service) = service_with_oplog().await;
+        let id = owned_agent(label);
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = test_invocation_id("publication".into());
+        append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let horizon = oplog.current_oplog_index().await;
+        let faults = KeyValueStorageFaults::default();
+        let index = independent_stream_index(
+            Arc::new(FaultInjectingKeyValueStorage::new(kv, faults.clone())),
+            &oplog_service,
+        );
+        faults.fail(label, 1, error.clone());
+
+        let failed = index
+            .catch_up(&id, AgentMode::Durable, test_fingerprint(), horizon)
+            .await;
+        assert!(
+            match &failed {
+                Err(SessionError::Unreadable(unreadable)) =>
+                    temporary && unreadable.agent_id == id.agent_id && unreadable.is_transient(),
+                Err(SessionError::Failed(text)) => !temporary && *text == error.to_string(),
+                _ => false,
+            },
+            "{label}, {error:?}: {failed:?}"
+        );
+        index
+            .catch_up(&id, AgentMode::Durable, test_fingerprint(), horizon)
+            .await
+            .unwrap();
+    }
 }
 
 #[test]

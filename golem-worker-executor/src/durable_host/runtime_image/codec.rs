@@ -34,10 +34,11 @@ use desert_rust::{
 use golem_common::base_model::diff::Hash;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::durable_stream::{SessionStreamRole, StreamRegistrationInvocation};
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::{DurableInvocationId, OplogIndex};
 use golem_common::model::retry_policy::NamedRetryPolicy;
-use golem_common::model::{AgentFingerprint, AgentId};
+use golem_common::model::{AgentFingerprint, AgentId, InvocationId};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::io::{Read, Write};
@@ -45,7 +46,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -572,6 +573,24 @@ pub enum HostPart {
     /// Tells the guest that the invocation with this `AgentInvocationStarted` has a cancel
     /// request.
     CancelRequested(OplogIndex),
+    /// Produces the items of the durable stream at this position in [`StoreImage::inputs`].
+    InputStream(u32),
+    /// Produces the outcome of that stream.
+    InputOutcome(u32),
+}
+
+/// A durable stream that the guest reads, or whose outcome future it still holds.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StreamInputImage {
+    /// The `AgentInvocationStarted` and the ID of the invocation that reads the stream.
+    pub invocation: OplogIndex,
+    pub consumer: InvocationId,
+    /// The session whose journal has the items that the guest consumed.
+    pub session: StreamRegistrationInvocation,
+    pub role: SessionStreamRole,
+    pub transport_stream_id: u64,
+    /// How many items, with the terminal, the guest has.
+    pub consumed: u64,
 }
 
 /// An HTTP response body that the guest has not read to its end, or whose trailers future it
@@ -741,6 +760,8 @@ pub struct StoreImage {
     pub bodies: Vec<ResponseBodyImage>,
     /// The HTTP requests whose transmission future the guest holds.
     pub transmissions: Vec<TransmissionImage>,
+    /// The durable streams that the guest holds an end of.
+    pub inputs: Vec<StreamInputImage>,
 }
 
 /// Twice the serialized length of `value`, which bounds the memory of its maps, lists and strings.
@@ -800,6 +821,7 @@ impl StoreImage {
             + twice_serialized(&self.invocations)?
             + twice_serialized(&self.bodies)?
             + twice_serialized(&self.transmissions)?
+            + twice_serialized(&self.inputs)?
             - self.unread_bytes();
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())

@@ -546,7 +546,10 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledKeyValueStorage<'a, S> {
             .map_err(Into::into)
     }
 
-    pub async fn keys(&self, namespace: KeyValueStorageNamespace) -> Result<Vec<String>, String> {
+    pub async fn keys(
+        &self,
+        namespace: KeyValueStorageNamespace,
+    ) -> Result<Vec<String>, KeyValueStorageError> {
         golem_service_base::metrics::storage::record_logical_operation(
             "keyvalue",
             "keys",
@@ -557,7 +560,6 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledKeyValueStorage<'a, S> {
         self.storage
             .keys(self.svc_name, self.api_name, namespace)
             .await
-            .map_err(Into::into)
     }
 }
 
@@ -763,7 +765,7 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
         sets: &[(&str, &[u8])],
         deletions: &[&str],
         expiry: Duration,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, KeyValueStorageError> {
         self.storage
             .compare_and_mutate_many(
                 self.svc_name,
@@ -777,7 +779,6 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
                 expiry,
             )
             .await
-            .map_err(Into::into)
     }
 
     pub(crate) async fn get<V: BinaryDeserializer>(
@@ -787,7 +788,7 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
     ) -> Result<Option<V>, KeyValueReadError> {
         self.get_attempt_deserialize(namespace, key)
             .await
-            .map_err(KeyValueReadError::Storage)?
+            .map_err(KeyValueReadError::from)?
             .transpose()
             .map_err(|error| self.undecodable(error))
     }
@@ -798,7 +799,7 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
         &self,
         namespace: KeyValueStorageNamespace,
         key: &str,
-    ) -> Result<Option<Result<V, DecodeError>>, String> {
+    ) -> Result<Option<Result<V, DecodeError>>, KeyValueStorageError> {
         self.record("get");
         let maybe_bytes = self
             .storage
@@ -817,7 +818,7 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
         &self,
         namespace: KeyValueStorageNamespace,
         key: &str,
-    ) -> Result<Option<Bytes>, String> {
+    ) -> Result<Option<Bytes>, KeyValueStorageError> {
         self.record("get");
         self.storage
             .get(
@@ -828,7 +829,6 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
                 key,
             )
             .await
-            .map_err(Into::into)
     }
 
     pub async fn get_many<V: BinaryDeserializer>(
@@ -864,7 +864,7 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
         &self,
         namespace: KeyValueStorageNamespace,
         keys: Arc<[String]>,
-    ) -> Result<Vec<Option<Bytes>>, String> {
+    ) -> Result<Vec<Option<Bytes>>, KeyValueStorageError> {
         self.record("get_many");
         self.storage
             .get_many(
@@ -875,7 +875,6 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
                 keys,
             )
             .await
-            .map_err(Into::into)
     }
 
     pub async fn get_all_raw(

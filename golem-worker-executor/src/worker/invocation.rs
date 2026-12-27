@@ -976,6 +976,11 @@ impl InvocationCall {
             crate::durable_host::p3::http::in_flight::start_tasks(store)
                 .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))
         });
+        if invocation_identity.is_ok() {
+            let durable_ctx = store.data_mut().durable_ctx_mut();
+            let inputs = durable_ctx.take_restored_inputs();
+            crate::durable_host::durable_session::start_restored(durable_ctx, inputs);
+        }
         Ok((
             Self {
                 key,
@@ -4872,6 +4877,19 @@ impl LoweredInvocation {
             }
             LoweredCall::ExternalTool { input, .. } => Some(input.value()),
             _ => None,
+        }
+    }
+
+    /// Drops the input of an invocation that continues from a runtime image. The guest has it, so
+    /// the export call ignores this one, and handles in it would stay in the resource table without
+    /// an owner.
+    pub(crate) fn drop_input(&mut self) {
+        if let LoweredCall::Initialize { input, .. } | LoweredCall::Invoke { input, .. } =
+            &mut self.call
+        {
+            *input = SchemaValue::Tuple {
+                elements: Vec::new(),
+            };
         }
     }
 }

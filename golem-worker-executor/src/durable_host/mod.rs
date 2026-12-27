@@ -1554,6 +1554,20 @@ impl PrivateDurableWorkerState {
         events
     }
 
+    /// Whether the guest dropped a durable stream whose source the agent has yet to cancel. Only
+    /// the queue knows of it.
+    pub(crate) fn has_dropped_input(&mut self) -> bool {
+        while let Ok(event) = self.dropped_call_events.1.try_recv() {
+            self.dropped_call_event_backlog.push_back(event);
+        }
+        self.dropped_call_event_backlog.iter().any(|event| {
+            matches!(
+                event,
+                concurrent::DropEvent::CancelDroppedDurableInput { .. }
+            )
+        })
+    }
+
     fn take_next_dropped_call_event(&mut self) -> Option<concurrent::DropEvent> {
         self.dropped_call_event_backlog
             .pop_front()

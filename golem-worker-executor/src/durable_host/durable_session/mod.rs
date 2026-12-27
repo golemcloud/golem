@@ -27,6 +27,7 @@ use crate::durable_host::durable_stream::{
     RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl, SessionControlMetadata,
     SessionError, SourceWaitWake, StreamAttachmentConsumerProbe, StreamAttachmentControl,
     StreamSegmentSource, StreamStoreError, StreamWriteAdmission, StreamWriteContext,
+    download_history_record,
 };
 use crate::durable_host::input_observation::{
     EnqueueInputObservation, InputObservationDelivery, InputReadObserver as StreamReadObserver,
@@ -38,7 +39,7 @@ use crate::durable_host::stream_transport::{LiveStreamEndpoint, SourceLifecycle}
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::{BeginReplayToLive, DurableWorkerCtx, DurableWorkerCtxView};
 use crate::preview2::golem::tool::host::ByteStreamFailure;
-use crate::services::oplog::{Oplog, OplogOps};
+use crate::services::oplog::Oplog;
 use crate::services::rpc::Rpc;
 use crate::worker::suspension::{ExternalActivity, RuntimeSource, RuntimeStore};
 use crate::workerctx::WorkerCtx;
@@ -105,6 +106,7 @@ mod attachment;
 mod cancellation;
 mod forwarding;
 mod input;
+mod input_image;
 mod input_outcome;
 mod input_producer;
 mod input_receive;
@@ -120,6 +122,8 @@ pub use forwarding::{
     durable_stream_mapping_from_proto, durable_stream_mapping_to_proto, strip_streams,
     with_input_server_terminals,
 };
+pub(crate) use input_image::{OpenInput, ReopenedInput, RestoredInput, reopen, start_restored};
+use input_outcome::InputCompletionSender;
 pub use input_producer::InputProducerTask;
 #[cfg(test)]
 use input_producer::durable_stream_cancel_error;
@@ -623,9 +627,12 @@ impl StreamSession {
 
     async fn download_record(
         &self,
+        index: OplogIndex,
         record: OplogPayload<StreamSessionRecord>,
     ) -> Result<StreamSessionRecord, SessionError> {
-        let record = self.oplog.download_payload(record).await?;
+        let record =
+            download_history_record(self.oplog.as_ref(), self.producer.agent_id(), index, record)
+                .await?;
         if record.has_supported_format() {
             Ok(record)
         } else {
@@ -871,7 +878,7 @@ pub struct DurableInputProducer {
     /// The recorded observation of the read that `guest_delivery` delivers.
     recorded_delivery: RecordedDelivery,
     pending_observation: Option<PendingConsumerObservation>,
-    completion: Option<input_outcome::InputCompletionSender>,
+    completion: Option<InputCompletionSender>,
     finished: bool,
     dropping: bool,
     drop_event_sink: Option<mpsc::UnboundedSender<DropEvent>>,
@@ -880,6 +887,8 @@ pub struct DurableInputProducer {
     producer_cancel: Option<Arc<OnceLock<StreamError>>>,
     /// See [`Self::with_pending_reads_past_a_completed_record`].
     pending_past_a_completed_record: bool,
+    /// Keeps the stream in reach of a runtime image.
+    open: Option<Arc<OpenInput>>,
 }
 
 struct PrepareInputObservation {

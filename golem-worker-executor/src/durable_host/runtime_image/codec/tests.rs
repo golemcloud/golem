@@ -80,6 +80,7 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
             invocations: vec![],
             bodies: vec![],
             transmissions: vec![],
+            inputs: vec![],
         }],
         host_state: HostState::default(),
     }
@@ -316,6 +317,16 @@ fn populated() -> RuntimeImage {
                     state: HostEndState::Readable { pending: None },
                     host: Some(HostPart::Transmission(0)),
                 },
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Stream(4),
+                    end: StreamEnd {
+                        handle: 14,
+                        set: None,
+                    },
+                    state: HostEndState::Readable { pending: None },
+                    host: Some(HostPart::InputStream(0)),
+                },
             ],
         },
         invocations: vec![InvocationImage {
@@ -346,6 +357,14 @@ fn populated() -> RuntimeImage {
             start: Some(OplogIndex::from_u64(26)),
             demanded: true,
             transmitted: true,
+        }],
+        inputs: vec![StreamInputImage {
+            invocation: OplogIndex::from_u64(20),
+            consumer: InvocationId(uuid::Uuid::from_u128(5)),
+            session: StreamRegistrationInvocation::Local(InvocationId(uuid::Uuid::from_u128(5))),
+            role: SessionStreamRole::Input,
+            transport_stream_id: 3,
+            consumed: 9,
         }],
     };
     RuntimeImage {

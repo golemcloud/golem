@@ -605,6 +605,21 @@ impl<P> Attributed<P> {
         }
     }
 
+    /// As [`Self::new`], for an end that a guest already reads: a read of the invocation `key`, by a
+    /// guest task with `context`, may wait.
+    pub fn continuing(
+        attribution: InvocationAttribution,
+        key: InvocationKey,
+        context: Option<Arc<GuestTaskContext>>,
+        inner: P,
+    ) -> Self {
+        Self {
+            last: Some(key),
+            context,
+            ..Self::new(attribution, inner)
+        }
+    }
+
     fn poll_attributed<'s, D, R>(
         self: Pin<&mut Self>,
         mut store: wasmtime::StoreContextMut<'s, D>,

@@ -392,6 +392,51 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         Ok(Some((prepared, streams)))
     }
+    /// Opens the session with the streaming input of a started invocation.
+    pub(crate) async fn open_streaming_input_session(
+        &self,
+        idempotency_key: &InvocationId,
+    ) -> Result<StreamSession, WorkerExecutorError> {
+        let prepared = self
+            .prepared_stream_session(idempotency_key)
+            .await?
+            .ok_or_else(|| {
+                WorkerExecutorError::runtime(format!(
+                    "the invocation {idempotency_key} has no stream session"
+                ))
+            })?;
+        self.open_prepared_input(&prepared).await
+    }
+
+    async fn open_prepared_input(
+        &self,
+        prepared: &StreamSessionPreparedRecord,
+    ) -> Result<StreamSession, WorkerExecutorError> {
+        let producer = self.durable_stream_producer().await?;
+        let session_reference = StreamRegistrationInvocation::Local(prepared.session_key);
+        let _ = self
+            .recover_durable_stream_topologies(
+                false,
+                Some(&producer.qualify_session(&session_reference)),
+            )
+            .await?;
+        let streams = StreamSession::open(
+            producer,
+            self.oplog.clone(),
+            session_reference,
+            prepared.stream_mappings.iter().cloned(),
+        )
+        .await
+        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+        .with_rpc(self.rpc())
+        .with_consumer_journal(self.durable_stream_consumer_journal())
+        .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
+        streams
+            .recover_session_mappings()
+            .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        Ok(streams)
+    }
     /// Reconstructs execution input without replacing the original request.
     pub async fn rehydrate_durable_streaming_input(
         &self,
@@ -409,35 +454,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if prepared.stream_mappings.is_empty() {
             return Ok(None);
         }
-        let producer = self.durable_stream_producer().await?;
-        let session_reference = StreamRegistrationInvocation::Local(prepared.session_key);
-        let _ = self
-            .recover_durable_stream_topologies(
-                false,
-                Some(&producer.qualify_session(&session_reference)),
-            )
-            .await?;
-        let mappings = producer
+        let streams = self.open_prepared_input(&prepared).await?;
+        let mappings = self
+            .durable_stream_producer()
+            .await?
             .materialize_bindings(&prepared.stream_mappings)
-            .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        let streams = StreamSession::open(
-            producer,
-            self.oplog.clone(),
-            session_reference,
-            prepared.stream_mappings.iter().cloned(),
-        )
-        .await
-        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
-        .with_rpc(self.rpc())
-        .with_consumer_journal(self.durable_stream_consumer_journal())
-        .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
-        streams
-            .recover_nested_input_mappings()
-            .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        streams
-            .recover_session_mappings()
             .await
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         // The input is part of the Prepared entry. A decoder error can hold stored values, so the

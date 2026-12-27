@@ -176,6 +176,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let worker = match Self::get_exact_existing_suspended(deps, owned_agent_id).await {
                 Ok(worker) => worker,
                 Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(None),
+                Err(WorkerExecutorError::RecoveryRequired { .. }) => {
+                    return Err(DurableStreamRemoteError::Unavailable);
+                }
                 Err(error) => return Err(error.into()),
             };
             if worker.agent_mode() != AgentMode::Ephemeral {

@@ -353,11 +353,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .into());
             }
             return self
-                .load_durable_stream_producer()
-                .await
-                .map_err(|error| {
-                    DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
-                })?
+                .remote_durable_stream_producer()
+                .await?
                 .commit_source_unavailable_overlay(
                     None,
                     key.clone(),
@@ -394,9 +391,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .into());
         }
-        let producer = self.load_durable_stream_producer().await.map_err(|error| {
-            DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
-        })?;
+        let producer = self.remote_durable_stream_producer().await?;
         producer
             .validate_handle(&mapping.handle)
             .await
@@ -424,7 +419,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 probe.status_exact(key, Some(mapping)).await
             }
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+            .map_err(|error| {
+                DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
+            })?;
         let authorized = match &request.operation {
             StreamAttachmentControlOperation::Prepare { .. } => matches!(
                 consumer_status,
@@ -542,11 +539,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .into());
         }
         let result = self
-            .load_durable_stream_producer()
-            .await
-            .map_err(|error| {
-                DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
-            })?
+            .remote_durable_stream_producer()
+            .await?
             .read_by_handle(request)
             .await
             .map_err(|error| {
@@ -578,9 +572,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .into());
         }
-        let producer = self.load_durable_stream_producer().await.map_err(|error| {
-            DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
-        })?;
+        let producer = self.remote_durable_stream_producer().await?;
         producer
             .validate_handle(&request.mapping.handle)
             .await
@@ -592,7 +584,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if probe
             .status_exact(key, Some(&request.mapping))
             .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+            .map_err(|error| {
+                DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
+            })?
             != ConsumerAttachmentStatus::Active
         {
             return Err(WorkerExecutorError::invalid_request(
@@ -641,7 +635,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             && probe
                 .status_exact(key, Some(&request.mapping))
                 .await
-                .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+                .map_err(|error| {
+                    DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
+                })?
                 != ConsumerAttachmentStatus::Active
         {
             return Err(WorkerExecutorError::invalid_request(

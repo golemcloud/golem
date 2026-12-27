@@ -4,8 +4,10 @@
 use crate::raw_wasi_http::read_body;
 use crate::snapshot_card_recovery::raw::{derive_scope_card, id};
 use futures_concurrency::prelude::*;
+use golem_rust::agentic::{AgentStream, spawn_local};
 use golem_rust::bindings::golem::agent::invocation_context::cancel_requested;
 use golem_rust::golem_schema::CardId;
+use golem_rust::schema::wit::direct;
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::wit_bindgen::{FutureReader, StreamReader, StreamResult};
 use golem_rust::wasip3::{wit_future, wit_stream};
@@ -13,6 +15,7 @@ use golem_rust::{
     PromiseId, agent_definition, agent_implementation, await_promise, create_promise, oplog_commit,
 };
 use std::cell::{Cell, RefCell};
+use std::pin::pin;
 use std::task::{Poll, Waker};
 
 const HEAP_WORDS: usize = 1 << 17;
@@ -144,6 +147,40 @@ impl SerialSleeper for SerialSleeperImpl {
     }
 }
 
+/// A stream of `item-0` to `item-<count - 1>`, with a timer of `millis` before each.
+fn slow_items(count: u32, millis: u64) -> AgentStream<String> {
+    let (mut writer, items) = AgentStream::new();
+    spawn_local(async move {
+        for index in 0..count {
+            nap(millis).await;
+            writer.write_one(format!("item-{index}")).await.unwrap();
+        }
+        writer.close().await.unwrap();
+    });
+    items
+}
+
+/// Reads the items and sends a request for each, and gives `observe` the answer. Then waits for a
+/// timer of `millis` with the outcome of the stream unread.
+async fn read_with_requests(
+    prefix: &str,
+    items: AgentStream<String>,
+    millis: u64,
+    observe: impl Fn(&str),
+) -> String {
+    let (mut items, outcome) = items.into_raw().await.unwrap();
+    let mut answers = Vec::new();
+    while let Some(item) = items.next().await {
+        let item: String = direct::decode(item).unwrap();
+        let answer = request(&format!("{prefix}{item}")).await;
+        observe(&answer);
+        answers.push(answer);
+    }
+    nap(millis).await;
+    outcome.await.expect("the stream ends without an error");
+    answers.join(";")
+}
+
 /// An agent whose overlapping invocations share the agent value.
 #[agent_definition(
     snapshotting = "enabled",
@@ -160,6 +197,16 @@ pub trait OverlappingWalkers {
     async fn requests_until_a_walk_finished(&self, path: String) -> u32;
     /// Waits, without a host call of its own, until `count` walks finished, and gives the log.
     async fn walks_finished(&self, count: u32) -> Vec<String>;
+    /// Gives a stream of `count` items, with a timer of `millis` before each.
+    fn items(&self, count: u32, millis: u64) -> AgentStream<String>;
+    /// Calls `read_items` of the waiter `target` with such a stream, and gives its result.
+    async fn send_items(&self, target: String, count: u32, millis: u64) -> String;
+    /// Calls `read_groups` of the waiter `target` with two groups of two items, of which it sends
+    /// the second one long after the first, and three other items. Gives its result.
+    async fn send_groups(&self, target: String, millis: u64) -> String;
+    /// Fills a heap, reads the `items` of the walkers `target` and sends a request with the `tag`
+    /// for each. Each answer also goes to the shared log.
+    async fn read_items_of(&self, tag: String, target: String, count: u32, millis: u64) -> String;
     /// The shared log.
     fn log(&self) -> Vec<String>;
 }
@@ -216,6 +263,44 @@ impl OverlappingWalkers for OverlappingWalkersImpl {
         })
         .await;
         self.log.borrow().clone()
+    }
+
+    fn items(&self, count: u32, millis: u64) -> AgentStream<String> {
+        slow_items(count, millis)
+    }
+
+    async fn send_items(&self, target: String, count: u32, millis: u64) -> String {
+        SerialWaiterClient::upsert(target)
+            .await
+            .read_items(slow_items(count, millis), millis)
+            .await
+    }
+
+    async fn send_groups(&self, target: String, millis: u64) -> String {
+        let (mut writer, groups) = AgentStream::new();
+        spawn_local(async move {
+            writer.write_one(slow_items(2, millis)).await.unwrap();
+            nap(4 * millis).await;
+            writer.write_one(slow_items(2, millis)).await.unwrap();
+            writer.close().await.unwrap();
+        });
+        SerialWaiterClient::upsert(target)
+            .await
+            .read_groups(groups, slow_items(3, millis))
+            .await
+    }
+
+    async fn read_items_of(&self, tag: String, target: String, count: u32, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let items = OverlappingWalkersClient::upsert(target)
+            .await
+            .items(count, millis)
+            .await;
+        let answers = read_with_requests(&format!("{tag}-"), items, millis, |answer| {
+            self.log.borrow_mut().push(answer.to_string())
+        })
+        .await;
+        format!("{:x} {answers}", checksum(&heap))
     }
 
     fn log(&self) -> Vec<String> {
@@ -282,6 +367,30 @@ pub trait SerialWaiter {
     /// Requests `path` with contents in two writes, which the host does not send for a `GET`.
     /// Gives how many of the writes ended within `millis`, before the response.
     async fn write_unsent_contents(&mut self, path: String, millis: u64) -> String;
+    /// Reads the items of `input` to the end and sends a request for each. Then waits for a
+    /// timer of `millis` before it reads the outcome of the stream.
+    async fn read_items(&mut self, input: AgentStream<String>, millis: u64) -> String;
+    /// As `read_items`, for the `items` of the walkers `target`.
+    async fn read_items_of(&mut self, target: String, count: u32, millis: u64) -> String;
+    /// As `read_items_of`, but cancels a read that gives no item within `patience`, and reads
+    /// again.
+    async fn read_items_with_cancels(
+        &mut self,
+        target: String,
+        count: u32,
+        millis: u64,
+        patience: u64,
+    ) -> String;
+    /// Reads one of the `items` of the walkers `target` and drops the stream. Waits for a timer of
+    /// `millis`, and then as long for the outcome of the stream.
+    async fn drop_items_of(&mut self, target: String, count: u32, millis: u64) -> String;
+    /// Reads the items of the first group and the `others` at the same time, and then those of the
+    /// second group. Sends a request for each.
+    async fn read_groups(
+        &mut self,
+        groups: AgentStream<AgentStream<String>>,
+        others: AgentStream<String>,
+    ) -> String;
     /// The results of the methods above so far.
     fn finished(&self) -> Vec<String>;
     /// The IDs of the scope cards that `derive_around_timer` derived.
@@ -338,6 +447,89 @@ impl SerialWaiter for SerialWaiterImpl {
         let walk = invocation.await_result().await.unwrap();
         let answer = request("returned").await;
         self.finish(format!("{:x} {walk} {answer}", checksum(&heap)))
+    }
+
+    async fn read_items(&mut self, input: AgentStream<String>, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let answers = read_with_requests("", input, millis, |_| ()).await;
+        self.finish(format!("{:x} {answers}", checksum(&heap)))
+    }
+
+    async fn read_items_of(&mut self, target: String, count: u32, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let walkers = OverlappingWalkersClient::upsert(target).await;
+        let items = walkers.items(count, millis).await;
+        let answers = read_with_requests("", items, millis, |_| ()).await;
+        self.finish(format!("{:x} {answers}", checksum(&heap)))
+    }
+
+    async fn read_items_with_cancels(
+        &mut self,
+        target: String,
+        count: u32,
+        millis: u64,
+        patience: u64,
+    ) -> String {
+        let heap = computed_heap(1);
+        let walkers = OverlappingWalkersClient::upsert(target).await;
+        let (mut items, outcome) = walkers.items(count, millis).await.into_raw().await.unwrap();
+        let mut answers = Vec::new();
+        while answers.len() < count as usize {
+            let mut read = pin!(items.read(Vec::with_capacity(1)));
+            let mut patience = pin!(nap(patience));
+            let done = std::future::poll_fn(|cx| match read.as_mut().poll(cx) {
+                Poll::Ready((_, got)) => Poll::Ready(Some(got)),
+                Poll::Pending => patience.as_mut().poll(cx).map(|_| None),
+            })
+            .await;
+            let mut got = match done {
+                Some(got) => got,
+                None => read.as_mut().cancel().1,
+            };
+            if let Some(item) = got.pop() {
+                let item: String = direct::decode(item).unwrap();
+                answers.push(request(&item).await);
+            }
+        }
+        assert!(items.next().await.is_none());
+        outcome.await.expect("the stream ends without an error");
+        self.finish(format!("{:x} {}", checksum(&heap), answers.join(";")))
+    }
+
+    async fn drop_items_of(&mut self, target: String, count: u32, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let walkers = OverlappingWalkersClient::upsert(target).await;
+        let (mut items, outcome) = walkers.items(count, millis).await.into_raw().await.unwrap();
+        let item: String = direct::decode(items.next().await.unwrap()).unwrap();
+        drop(items);
+        let answer = request(&item).await;
+        nap(millis).await;
+        let outcome = (async { format!("{:?}", outcome.await) }, async {
+            nap(millis).await;
+            "no outcome".to_string()
+        })
+            .race()
+            .await;
+        self.finish(format!("{:x} {answer} {outcome}", checksum(&heap)))
+    }
+
+    async fn read_groups(
+        &mut self,
+        mut groups: AgentStream<AgentStream<String>>,
+        others: AgentStream<String>,
+    ) -> String {
+        let heap = computed_heap(1);
+        let first = groups.next().await.unwrap().unwrap();
+        let (first, others) = (
+            read_with_requests("first-", first, 1, |_| ()),
+            read_with_requests("other-", others, 1, |_| ()),
+        )
+            .join()
+            .await;
+        let second = groups.next().await.unwrap().unwrap();
+        let second = read_with_requests("second-", second, 1, |_| ()).await;
+        assert!(groups.next().await.is_none());
+        self.finish(format!("{:x} {first} {others} {second}", checksum(&heap)))
     }
 
     async fn derive_around_timer(&mut self, millis: u64) -> String {

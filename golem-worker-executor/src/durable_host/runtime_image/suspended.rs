@@ -29,13 +29,14 @@
 use super::agent::PendingImage;
 use super::codec::{
     Decline, GuestStream, GuestTaskImage, GuestTasks, HostCallImage, HostEndRecord, HostEndState,
-    ImageMiss, InvocationImage, LentHandle, RetryScopeImage, StoreImage, StreamEnd, StreamRead,
-    StreamWrite, TransmissionImage, TransmitType, WaitableSet,
+    HostPart, ImageMiss, InvocationImage, LentHandle, RetryScopeImage, StoreImage, StreamEnd,
+    StreamRead, StreamWrite, TransmissionImage, TransmitType, WaitableSet,
 };
 use super::open_entries;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InvocationKey;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
+use crate::durable_host::durable_session::ReopenedInput;
 use crate::durable_host::execution_state::InvocationExecutionState;
 use crate::durable_host::golem::recipe::{record_chain, restore_chain};
 use crate::durable_host::golem::v1x::GetPromiseResultEntry;
@@ -190,6 +191,7 @@ fn check_entries(
         invocations,
         bodies,
         transmissions,
+        inputs,
         ..
     } = image;
     let started = entries
@@ -238,6 +240,19 @@ fn check_entries(
     }
     for transmission in transmissions {
         check_transmission(transmission, image, entries)?;
+    }
+    for input in inputs {
+        let is_reader = matches!(
+            entries.get(&input.invocation),
+            Some(OplogEntry::AgentInvocationStarted { invocation_id, .. })
+                if *invocation_id == input.consumer
+        );
+        if !is_reader {
+            return Err(format!(
+                "the durable stream {} is read by no invocation of the image",
+                input.transport_stream_id
+            ));
+        }
     }
     Ok(())
 }
@@ -298,13 +313,15 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
 
 /// Puts the guest tasks of an image into `instance`, whose memories and handle tables are
 /// restored, so that the next export calls continue them. Keeps the state of each invocation
-/// for [`continue_invocation`]. `host_reps` gives the representation of each recreated host
-/// resource, by (sub)instance and guest handle.
+/// for [`continue_invocation`]. `inputs` are the durable streams of the image, opened again.
+/// `host_reps` gives the representation of each recreated host resource, by (sub)instance and
+/// guest handle.
 pub(crate) fn restore<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     instance: &Instance,
     saved: &StoreImage,
     recorded: Vec<RecordedCall>,
+    inputs: Vec<ReopenedInput>,
     host_reps: &HashMap<(u32, u32), u32>,
 ) -> Result<(), String> {
     let guest = &saved.guest_tasks;
@@ -312,14 +329,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
     let contexts = guest
         .tasks
         .iter()
-        .map(|task| {
-            (!task.retry_scopes.is_empty()).then(|| {
-                Arc::new(GuestTaskContext {
-                    scopes: Vec::new(),
-                    retry_scopes: retry_scopes(&task.retry_scopes),
-                }) as Arc<dyn Any + Send + Sync>
-            })
-        })
+        .map(|task| task_context(task).map(|context| context as Arc<dyn Any + Send + Sync>))
         .collect();
     let mut calls = Vec::with_capacity(recorded.len());
     for (call, recorded) in image.calls.iter().zip(recorded) {
@@ -351,6 +361,8 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
         guest,
         &saved.bodies,
         &saved.transmissions,
+        &saved.inputs,
+        inputs,
     )?;
     instance
         .restore_suspended(&mut *store, &image, contexts, calls, host_ends)
@@ -361,6 +373,16 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
         .map(|invocation| (invocation.start, invocation.clone()))
         .collect();
     Ok(())
+}
+
+/// The context of a guest task of an image.
+pub(crate) fn task_context(task: &GuestTaskImage) -> Option<Arc<GuestTaskContext>> {
+    (!task.retry_scopes.is_empty()).then(|| {
+        Arc::new(GuestTaskContext {
+            scopes: Vec::new(),
+            retry_scopes: retry_scopes(&task.retry_scopes),
+        })
+    })
 }
 
 fn retry_scopes(scopes: &[RetryScopeImage]) -> Vec<RetryPolicyScope> {
@@ -661,7 +683,12 @@ pub(crate) struct InFlight {
 impl InFlight {
     /// Reads the invocations in flight in the Store of `ctx`, whose event loop does not run.
     /// Declines when one of them has state that an image does not hold.
-    pub(crate) fn of<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Result<InFlight, Decline> {
+    pub(crate) fn of<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>) -> Result<InFlight, Decline> {
+        if ctx.state.has_dropped_input() {
+            return Err(Decline(
+                "the source of a dropped durable stream is not cancelled yet".to_string(),
+            ));
+        }
         let mut in_flight = InFlight {
             http_tasks: ctx.state.host_ends.live_tasks(),
             unread_bytes: ctx.state.host_ends.unread_bytes(),
@@ -966,11 +993,28 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     pending.image.open_entries_through = entries
         .last_key_value()
         .map_or(OplogIndex::NONE, |(index, _)| *index);
+    for end in &guest_tasks.host_ends {
+        if let Some(HostPart::InputStream(position) | HostPart::InputOutcome(position)) = end.host
+            && let HostEndState::Readable {
+                pending: Some(read),
+            } = &end.state
+            && in_flight
+                .invocations
+                .get(read.task as usize)
+                .map(|open| open.start)
+                != Some(http.inputs[position as usize].invocation)
+        {
+            return Err(Decline(
+                "an invocation waits for an item of the stream of another one".to_string(),
+            ));
+        }
+    }
     let store = pending.image.store_mut();
     store.guest_tasks = guest_tasks;
     store.invocations = in_flight.invocations;
     store.bodies = http.bodies;
     store.transmissions = http.transmissions;
+    store.inputs = http.inputs;
     Ok(())
 }
 

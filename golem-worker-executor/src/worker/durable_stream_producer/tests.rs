@@ -564,6 +564,55 @@ async fn failed_recovery_load_keeps_the_owner_fenced() {
     assert!(!slot.try_retire_quiescent());
 }
 
+/// The storage does not answer once while the producer loads. A remote caller waits for the next
+/// load only when there is one: a failed reload is final for the owner, so waiting would not end.
+#[test]
+async fn a_remote_caller_waits_for_a_failed_first_load_but_not_for_a_failed_reload() {
+    use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+    use crate::services::rpc::DurableStreamRemoteError;
+
+    let unanswered = || {
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &identity().agent_id,
+            OplogReadError::source_unavailable(OplogReadSource::Primary, "storage unavailable"),
+        )))
+    };
+    let slot = Arc::new(DurableStreamProducerSlot::default());
+    let first_load = slot
+        .get_or_load(unused_commit(), move || async move { unanswered() })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        slot.remote_error(first_load),
+        DurableStreamRemoteError::Unavailable
+    );
+
+    slot.get_or_load(unused_commit(), load)
+        .await
+        .unwrap()
+        .poison();
+    let reload = slot
+        .get_or_load(Arc::new(|_| Box::pin(async {})), move || async move {
+            unanswered()
+        })
+        .await
+        .err()
+        .unwrap();
+    let after_reload = slot.get_or_load(unused_commit(), load).await.err().unwrap();
+    for error in [reload, after_reload] {
+        let error = slot.remote_error(error);
+        assert!(
+            matches!(
+                &error,
+                DurableStreamRemoteError::Other(WorkerExecutorError::Runtime { details })
+                    if details.contains("storage unavailable")
+            ),
+            "{error:?}"
+        );
+    }
+}
+
 #[test]
 #[test_r::timeout("10s")]
 async fn cancelled_initial_waiter_does_not_cancel_load_or_detached_metadata() {
@@ -679,8 +728,9 @@ async fn corrupt_recovery_stays_fenced_without_automatic_retries() {
 
 /// A producer request that reads below the retained start, such as a routed attach or a routed
 /// source-unavailable overlay of a reader that a record below the start introduced, gives the
-/// caller the expired error with the start, not a runtime error. A store that awaits recovery
-/// stays unavailable. A transient or corrupt read gives a runtime error with the read error text.
+/// caller the expired error with the start, not a runtime error. A store that awaits recovery and
+/// a read that a later request can repeat are unavailable, so the caller tries again. A corrupt
+/// read gives a runtime error with the read error text.
 #[test]
 fn a_producer_request_keeps_only_the_expired_read_error_typed() {
     use crate::durable_host::durable_stream::StreamStoreError;
@@ -711,17 +761,20 @@ fn a_producer_request_keeps_only_the_expired_read_error_typed() {
             StreamStoreError::InvalidHandle.to_string()
         ))
     );
-    [
-        OplogReadError::source_unavailable(OplogReadSource::Primary, "storage unavailable"),
+    assert_eq!(
+        producer_error(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &agent_id,
+            OplogReadError::source_unavailable(OplogReadSource::Primary, "storage unavailable"),
+        ))),
+        DurableStreamRemoteError::Unavailable
+    );
+    let corrupt = StreamStoreError::Unreadable(UnreadableOplog::new(
+        &agent_id,
         OplogReadError::corruption(OplogReadSource::Primary, "corrupt entry"),
-    ]
-    .into_iter()
-    .for_each(|error| {
-        let error = StreamStoreError::Unreadable(UnreadableOplog::new(&agent_id, error));
-        let expected = WorkerExecutorError::runtime(error.to_string());
-        assert_eq!(
-            producer_error(error),
-            DurableStreamRemoteError::Other(expected)
-        );
-    });
+    ));
+    let expected = WorkerExecutorError::runtime(corrupt.to_string());
+    assert_eq!(
+        producer_error(corrupt),
+        DurableStreamRemoteError::Other(expected)
+    );
 }

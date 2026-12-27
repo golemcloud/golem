@@ -705,8 +705,16 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                     let (producer, outcome) = DurableInputProducer::new(endpoint)
                         .with_drop_cleanup(drop_event_sink, runtime_teardown)
                         .with_completion(&mut access.as_context_mut())?;
+                    let id = producer
+                        .open()
+                        .cloned()
+                        .map(|open| access.get().state.host_ends.input_stream(&open));
                     let producer = Attributed::new(access.get().attribution.clone(), producer);
-                    Ok((StreamReader::new(&mut access, producer)?, outcome))
+                    let mut reader = StreamReader::new(&mut access, producer)?;
+                    if let Some(id) = id {
+                        reader.set_host_end_id(&mut access, id)?;
+                    }
+                    Ok((reader, outcome))
                 } else {
                     let endpoint = stream
                         .take_host_endpoint::<LiveStreamEndpoint>()

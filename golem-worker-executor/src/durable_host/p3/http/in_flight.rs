@@ -29,12 +29,14 @@ use super::send::HttpSendAccess;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::InvocationKey;
 use crate::durable_host::concurrent::InvocationIdSource;
+use crate::durable_host::durable_session::{OpenInput, ReopenedInput, RestoredInput};
 use crate::durable_host::golem::agent_invocation_context::restored_cancel_requested;
 use crate::durable_host::p3::{DurableP3, durable_p3_view, durable_worker_ctx};
 use crate::durable_host::runtime_image::codec::{
-    Decline, GuestTasks, HostPart, ResponseBodyImage, TransmissionImage,
+    Decline, GuestTaskImage, GuestTasks, HostEndRecord, HostEndState, HostPart, ResponseBodyImage,
+    StreamInputImage, TransmissionImage,
 };
-use crate::durable_host::runtime_image::suspended::FeedingCall;
+use crate::durable_host::runtime_image::suspended::{FeedingCall, task_context};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
 use golem_common::model::oplog::{DurableInvocationId, OplogEntry, OplogIndex};
@@ -72,6 +74,8 @@ pub(crate) struct HostEnds {
     /// of the send.
     restored_wiring: BTreeMap<OplogIndex, TransmissionWiring>,
     sends: Sends,
+    /// The restored durable streams, by the invocation that reads them.
+    restored_inputs: BTreeMap<OplogIndex, Vec<RestoredInput>>,
     /// The request resources that [`send_again`] made.
     sent_again: HashMap<u32, SentAgain>,
 }
@@ -109,6 +113,8 @@ enum OpenPart {
     BodyTrailers(Weak<OpenBody>),
     Transmission(Weak<OpenTransmission>),
     CancelRequested(Weak<OplogIndex>),
+    InputStream(Weak<OpenInput>),
+    InputOutcome(Weak<OpenInput>),
 }
 
 impl OpenPart {
@@ -116,6 +122,7 @@ impl OpenPart {
         match self {
             Self::BodyStream(body) | Self::BodyTrailers(body) => body.strong_count() > 0,
             Self::CancelRequested(invocation) => invocation.strong_count() > 0,
+            Self::InputStream(input) | Self::InputOutcome(input) => input.strong_count() > 0,
             Self::Transmission(transmission) => transmission
                 .upgrade()
                 .is_some_and(|transmission| transmission.has_reader()),
@@ -154,6 +161,21 @@ impl HostEnds {
     /// `AgentInvocationStarted` `invocation`. The producer keeps `invocation`.
     pub(crate) fn cancel_requested(&mut self, invocation: &Arc<OplogIndex>) -> u64 {
         self.add(OpenPart::CancelRequested(Arc::downgrade(invocation)))
+    }
+
+    /// The identifier of the stream that gives the items of `input` to the guest.
+    pub(crate) fn input_stream(&mut self, input: &Arc<OpenInput>) -> u64 {
+        self.add(OpenPart::InputStream(Arc::downgrade(input)))
+    }
+
+    /// The identifier of the future that gives the outcome of `input` to the guest.
+    pub(crate) fn input_outcome(&mut self, input: &Arc<OpenInput>) -> u64 {
+        self.add(OpenPart::InputOutcome(Arc::downgrade(input)))
+    }
+
+    /// Takes the restored durable streams of the invocation that started at `start`.
+    pub(crate) fn take_restored_inputs(&mut self, start: OplogIndex) -> Vec<RestoredInput> {
+        self.restored_inputs.remove(&start).unwrap_or_default()
     }
 
     /// Counts a task that is about to be spawned in the Store.
@@ -226,13 +248,14 @@ impl HostEnds {
     }
 }
 
-/// The HTTP part of an image.
+/// The part of an image that is for the host's ends.
 #[derive(Default)]
-pub(crate) struct OpenHttp {
+pub(crate) struct OpenHostEnds {
     /// What the host does at each end, in the order of the ends.
     pub(crate) parts: Vec<Option<HostPart>>,
     pub(crate) bodies: Vec<ResponseBodyImage>,
     pub(crate) transmissions: Vec<TransmissionImage>,
+    pub(crate) inputs: Vec<StreamInputImage>,
     /// The durable calls of the bodies and transmissions.
     pub(crate) feeding: Vec<FeedingCall>,
 }
@@ -247,10 +270,11 @@ pub(crate) fn record<Ctx: WorkerCtx>(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     start_of: impl Fn(Option<InvocationKey>) -> Option<OplogIndex>,
     is_in_flight: impl Fn(OplogIndex) -> bool,
-) -> Result<OpenHttp, Decline> {
+) -> Result<OpenHostEnds, Decline> {
     let http = &ctx.state.host_ends;
-    let mut open = OpenHttp::default();
+    let mut open = OpenHostEnds::default();
     let mut positions = HashMap::new();
+    let mut input_positions = HashMap::new();
     let mut tasks = 0;
     for (end, id) in ends.iter().zip(ids) {
         if end.state.is_done() {
@@ -277,6 +301,27 @@ pub(crate) fn record<Ctx: WorkerCtx>(
                     })?;
                 open.parts
                     .push(Some(HostPart::CancelRequested(*invocation)));
+                continue;
+            }
+            OpenPart::InputStream(input) | OpenPart::InputOutcome(input) => {
+                let input = input
+                    .upgrade()
+                    .ok_or_else(|| Decline("a durable stream is gone".to_string()))?;
+                let position = match input_positions.get(&Arc::as_ptr(&input)) {
+                    Some(position) => *position,
+                    None => {
+                        let position = open.inputs.len() as u32;
+                        open.inputs.push(input.record(|consumer| {
+                            start_of(Some(InvocationKey::Invocation(consumer)))
+                        })?);
+                        input_positions.insert(Arc::as_ptr(&input), position);
+                        position
+                    }
+                };
+                open.parts.push(Some(match part {
+                    OpenPart::InputStream(_) => HostPart::InputStream(position),
+                    _ => HostPart::InputOutcome(position),
+                }));
                 continue;
             }
             OpenPart::Transmission(transmission) => {
@@ -344,6 +389,8 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
     guest: &GuestTasks,
     bodies: &[ResponseBodyImage],
     transmissions: &[TransmissionImage],
+    inputs: &[StreamInputImage],
+    reopened: Vec<ReopenedInput>,
 ) -> Result<Vec<HostEnd>, String> {
     let hook = store.data().p3_http_body_producer_hook();
     let mut restored = bodies
@@ -354,6 +401,11 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut transmissions = transmissions.iter().map(Some).collect::<Vec<_>>();
+    let mut inputs = inputs
+        .iter()
+        .zip(reopened)
+        .map(|(image, reopened)| RestoredInput::new(image, reopened))
+        .collect::<Vec<_>>();
     let mut host_ends = Vec::with_capacity(guest.host_ends.len());
     for (image, end) in images.iter().zip(&guest.host_ends) {
         host_ends.push(match end.host {
@@ -411,6 +463,32 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             Some(HostPart::CancelRequested(invocation)) => {
                 restored_cancel_requested(store, image, invocation)
             }
+            Some(part @ (HostPart::InputStream(position) | HostPart::InputOutcome(position))) => {
+                let input = inputs.get_mut(position as usize).ok_or_else(|| {
+                    format!("no durable stream {position} for an end of the image")
+                })?;
+                let context = waiting_task(guest, end)?.and_then(task_context);
+                let ends = &mut store.data_mut().durable_ctx_mut().state.host_ends;
+                let twice = || format!("two ends of the image read the durable stream {position}");
+                if matches!(part, HostPart::InputStream(_)) {
+                    let id = ends.input_stream(&input.open);
+                    let producer = input.stream_end(context).ok_or_else(twice)?;
+                    image.produce_stream(store.as_context_mut(), producer, move |store, reader| {
+                        reader.set_host_end_id(store, id)
+                    })
+                } else {
+                    let id = ends.input_outcome(&input.open);
+                    let (producer, observer) = input.outcome_end(context).ok_or_else(twice)?;
+                    image.produce_future(
+                        store.as_context_mut(),
+                        producer,
+                        move |mut store, reader| {
+                            reader.set_host_end_id(store.as_context_mut(), id)?;
+                            observer.register(store, reader)
+                        },
+                    )
+                }
+            }
             Some(HostPart::BodyResult) => image.consume_future::<Ctx, Result<(), ErrorCode>>(
                 store.as_context_mut(),
                 |mut store, mut reader| {
@@ -420,14 +498,38 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             ),
         });
     }
-    let tasks = &mut store.data_mut().durable_ctx_mut().state.host_ends.restored;
+    let ends = &mut store.data_mut().durable_ctx_mut().state.host_ends;
+    for input in inputs {
+        ends.restored_inputs
+            .entry(input.invocation())
+            .or_default()
+            .push(input);
+    }
     for (body, image) in restored.into_iter().zip(bodies) {
-        tasks
+        ends.restored
             .entry(image.invocation)
             .or_default()
             .push(RestoredTask::Body(body.into_task()));
     }
     Ok(host_ends)
+}
+
+/// The guest task whose read of `end` waits, if any.
+fn waiting_task<'a>(
+    guest: &'a GuestTasks,
+    end: &HostEndRecord,
+) -> Result<Option<&'a GuestTaskImage>, String> {
+    let HostEndState::Readable {
+        pending: Some(read),
+    } = &end.state
+    else {
+        return Ok(None);
+    };
+    guest
+        .tasks
+        .get(read.task as usize)
+        .map(Some)
+        .ok_or_else(|| format!("a read of the image names the missing task {}", read.task))
 }
 
 fn restore_transmission<Ctx: WorkerCtx>(
