@@ -1453,7 +1453,8 @@ pub struct PublicRuntimeImage {
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeImageOpenEntries {
-    /// The `AgentInvocationStarted` entry of each invocation in flight, in ascending order.
+    /// The `AgentInvocationStarted` entry of each invocation in flight, and the entry of its result
+    /// if its export returned before the image, in ascending order.
     pub invocations: Vec<OplogIndex>,
     /// The entries of the durable calls in flight that the guest had not received, in ascending
     /// order.

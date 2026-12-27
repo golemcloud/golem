@@ -27032,7 +27032,9 @@ components:
       type: object
       properties:
         invocations:
-          description: The `AgentInvocationStarted` entry of each invocation in flight, in ascending order.
+          description: |-
+            The `AgentInvocationStarted` entry of each invocation in flight, and the entry of its result
+            if its export returned before the image, in ascending order.
           type: array
           items:
             type: integer

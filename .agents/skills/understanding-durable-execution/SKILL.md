@@ -3911,7 +3911,8 @@ bytes and MIME type that `save-snapshot` returned, or `RuntimeImage`, an image o
 state in the payload with its size, a `base` (`Full`, or `Link` to an earlier image), a `binding`
 (component revision, Wasm hash, image format version), the BLAKE3 `digest` of the bytes and the
 `open_entries`: the indexes of the earlier entries that were still open, split into the
-`AgentInvocationStarted` entries of running invocations and the entries of calls in flight. They are
+`AgentInvocationStarted` entries of the open invocations, with the entries of the results that some of
+them already returned, and the entries of calls in flight. They are
 in the record so that a start knows what to replay before it reads the image. Both lists are empty
 in an image of an idle agent; "Images of invocations in flight" below describes the others. The payload holds a list of Stores (`codec::StoreImage`) with
 exactly one, the agent's own. The public oplog shows an image without its bytes. An agent type declares the kind of its periodic
@@ -4024,6 +4025,16 @@ replay would: it takes a terminal that lies after the record, or runs again live
 a call therefore can lie after a `Snapshot` that lies after its `Start`. HTTP and RPC call counts
 of an invocation start at zero after a restore, as in a full replay. A new kind of reissued call
 must keep its identity in its `Start`, and must not depend on host state outside the image.
+
+An invocation whose export returned stays open while its background work runs, and an image holds it
+too (`InvocationImage::terminal`). Its record names the `AgentInvocationFinished` or
+`AgentInvocationFailed` next to its start. Replay begins the invocation as returned: the authority
+cut-off applies at once, and the invocation takes its result from the recorded terminal without
+waiting for its export (`recorded_result` in `worker/invocation.rs`), because Wasmtime runs no
+restored task before every open invocation started. The export call of its task then ends with
+`TaskAlreadyReturned`; a tail activity keeps the invocation from settling until that task runs. Each
+waiting call keeps whether the guest made it before the cut-off (`HostCallImage::before_cut_off`).
+Between the return and the recorded result, an image is postponed.
 
 The executor gives an identifier to each host end of a stream or future that the guest gets and an
 image can hold (`HostEnds` in `p3/http/in_flight.rs`, `set_host_end_id`). A capture turns each

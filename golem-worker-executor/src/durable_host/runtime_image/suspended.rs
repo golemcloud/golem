@@ -25,6 +25,10 @@
 //! began, every host call of the image runs again through its normal host function
 //! ([`reissue`]). It claims its own recorded `Start`, so it gets its recorded result, or runs
 //! under the rules that recovery has for an incomplete call.
+//!
+//! An export can return its result while its task goes on with background work. The record then
+//! also names the entry of the result. Replay takes the result from that entry and continues the
+//! task.
 
 use super::agent::PendingImage;
 use super::codec::{
@@ -49,6 +53,7 @@ use crate::services::oplog::{Oplog, OplogOps, OplogPayloadDownloadError};
 use crate::worker::owner_lane::OwnerInvocationId;
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
+use golem_common::model::InvocationId;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
 use golem_common::model::oplog::{DurableInvocationId, HostRequest, OplogEntry, OplogIndex};
@@ -65,6 +70,7 @@ use wasmtime_wasi::p3::bindings::clocks::monotonic_clock::HostWithStore;
 /// The recorded host call that a call of an image makes again.
 pub(crate) struct RecordedCall {
     start: OplogIndex,
+    before_cut_off: bool,
     id: DurableInvocationId,
     function: HostFunctionName,
     again: CallAgain,
@@ -174,6 +180,7 @@ pub(crate) async fn recorded_calls(
             .map_err(|reason| ReadCallsError::Miss(ImageMiss::Shape(reason)))?;
         calls.push(RecordedCall {
             start: call.start,
+            before_cut_off: call.before_cut_off,
             id: *id,
             function: function_name.clone(),
             again,
@@ -194,11 +201,17 @@ fn check_entries(
         inputs,
         ..
     } = image;
-    let started = entries
+    // Each start in the entries, with the result of its invocation.
+    let recorded = entries.iter().filter_map(|(index, entry)| match entry {
+        OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+            Some((*index, find_result(entries, *invocation_id)))
+        }
+        _ => None,
+    });
+    if !recorded.eq(invocations
         .iter()
-        .filter(|(_, entry)| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-        .map(|(index, _)| *index);
-    if !started.eq(invocations.iter().map(|invocation| invocation.start)) {
+        .map(|invocation| (invocation.start, invocation.terminal)))
+    {
         return Err("the record names other invocations than the image".to_string());
     }
     if guest.tasks.len() != invocations.len() {
@@ -207,6 +220,12 @@ fn check_entries(
             guest.tasks.len(),
             invocations.len()
         ));
+    }
+    if !guest.tasks.iter().map(|task| task.returned).eq(invocations
+        .iter()
+        .map(|invocation| invocation.terminal.is_some()))
+    {
+        return Err("a guest task and its invocation do not agree on their return".to_string());
     }
     let mut roots = guest
         .calls
@@ -255,6 +274,17 @@ fn check_entries(
         }
     }
     Ok(())
+}
+
+/// The entry in `entries` of the result that the export of `invocation` returned.
+fn find_result(
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    invocation: InvocationId,
+) -> Option<OplogIndex> {
+    entries
+        .iter()
+        .find(|(_, entry)| open_entries::result_of(entry) == Some(invocation))
+        .map(|(index, _)| *index)
 }
 
 /// Checks that the transmission belongs to a send that runs again, or to an invocation in flight
@@ -395,17 +425,18 @@ fn retry_scopes(scopes: &[RetryScopeImage]) -> Vec<RetryPolicyScope> {
         .collect()
 }
 
-/// Gives the invocation that the loop just began the state that the restored image holds for it.
-/// Does nothing for an invocation that began after the image.
+/// Gives the invocation that the loop just began the state that the restored image holds for it, and
+/// tells whether its export returned before the image. Does nothing for an invocation that began
+/// after the image.
 pub(crate) fn continue_invocation<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let entry = ctx.state.invocations.loop_entry_mut();
     let Some(saved) = entry
         .start_index
         .and_then(|start| ctx.image_invocations.remove(&start))
     else {
-        return Ok(());
+        return Ok(false);
     };
     entry
         .import_ordinals
@@ -436,7 +467,7 @@ pub(crate) fn continue_invocation<Ctx: WorkerCtx>(
     context.retain_spans(|span| held.contains(span));
     context.get(&saved.current_span_id)?;
     entry.current_span_id = saved.current_span_id;
-    Ok(())
+    Ok(saved.terminal.is_some())
 }
 
 /// Makes the recorded call `recorded` again as `call` of the image. `borrowed` are the
@@ -449,15 +480,17 @@ fn reissue<Ctx: WorkerCtx>(
 ) -> Result<ReissuedCall, String> {
     let RecordedCall {
         start,
+        before_cut_off,
         id,
         function,
         again,
     } = recorded;
-    // The call keeps the identity that it reserved when the guest made it. Its task had not
-    // returned at the image, so the call was made before the cut-off of its invocation.
+    // The call keeps the identity that it reserved and the authority that it had when the guest
+    // made it.
     let before = move |mut store: StoreContextMut<'_, Ctx>| {
         let ctx = store.data_mut().durable_ctx_mut();
-        ctx.attribution.mark_next_import_before_cut_off(true);
+        ctx.attribution
+            .mark_next_import_before_cut_off(before_cut_off);
         ctx.guest_imports
             .number_next_import(ImportNumbering::Recorded(id));
         Ok(())
@@ -610,6 +643,7 @@ impl TryFrom<&GuestTasks> for SuspendedImage {
                         })?,
                         thread: task.thread,
                         set: task.set,
+                        returned: task.returned,
                     })
                 })
                 .collect::<Result<_, String>>()?,
@@ -674,6 +708,8 @@ pub(crate) struct InFlight {
     /// Their state, in the order they started.
     invocations: Vec<InvocationImage>,
     starts: HashMap<InvocationKey, OplogIndex>,
+    /// How many of them have not returned.
+    running: usize,
     /// The HTTP tasks in the Store.
     http_tasks: usize,
     /// The stream data that the guest has not read, which the image copies.
@@ -699,6 +735,7 @@ impl InFlight {
                 continue;
             }
             let image = invocation_image(entry)?;
+            in_flight.running += usize::from(!entry.result_recorded_at_return);
             in_flight.starts.insert(*key, image.start);
             in_flight.invocations.push(image);
         }
@@ -709,9 +746,9 @@ impl InFlight {
     }
 
     /// The futures that the executor has in the Store for these invocations: the task that
-    /// drives each export call, and the HTTP tasks that an image can hold.
+    /// drives each export call until its return, and the HTTP tasks that an image can hold.
     pub(crate) fn host_futures(&self) -> usize {
-        self.invocations.len() + self.http_tasks
+        self.running + self.http_tasks
     }
 
     pub(crate) fn unread_bytes(&self) -> usize {
@@ -734,8 +771,8 @@ fn invocation_image(entry: &InvocationExecutionState) -> Result<InvocationImage,
         .filter(|index| *index != OplogIndex::NONE)
         .ok_or_else(|| Decline("an invocation in flight has no recorded start".to_string()))?;
     let decline = |reason: &str| Err(Decline(format!("the invocation at {start} {reason}")));
-    if entry.result_recorded_at_return || entry.authority.final_outcome_reached() {
-        return decline("returned its result and still runs background work");
+    if entry.authority.final_outcome_reached() && !entry.result_recorded_at_return {
+        return decline("returned and its result is not recorded yet");
     }
     if !entry.streams().is_empty() {
         return decline("has open streams");
@@ -755,6 +792,8 @@ fn invocation_image(entry: &InvocationExecutionState) -> Result<InvocationImage,
     spans.sort_unstable_by_key(|span| span.span_id().0);
     Ok(InvocationImage {
         start,
+        // Set from the entries of the oplog.
+        terminal: None,
         import_ordinals: entry.import_ordinals.next_ordinals(),
         retry_point: entry.retry_point,
         scope_card_mint_ordinal: entry.scope_card_mint_ordinal,
@@ -787,7 +826,7 @@ fn retry_scope_images(scopes: &[RetryPolicyScope]) -> Vec<RetryScopeImage> {
 pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     pending: &mut PendingImage,
-    in_flight: InFlight,
+    mut in_flight: InFlight,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<(), Decline> {
     let guest = &pending.guest_tasks;
@@ -799,9 +838,12 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             in_flight.invocations.len()
         )));
     }
-    for invocation in &in_flight.invocations {
-        let Some(OplogEntry::AgentInvocationStarted { wallet_pin, .. }) =
-            entries.get(&invocation.start)
+    for (invocation, task) in in_flight.invocations.iter_mut().zip(&guest.tasks) {
+        let Some(OplogEntry::AgentInvocationStarted {
+            wallet_pin,
+            invocation_id,
+            ..
+        }) = entries.get(&invocation.start)
         else {
             return Err(Decline(format!(
                 "the entry at {} does not start an invocation",
@@ -813,7 +855,7 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             .invocations
             .entries()
             .find(|(_, entry)| entry.start_index == Some(invocation.start))
-            .and_then(|(_, entry)| entry.authority.bound_scope_card())
+            .and_then(|(_, entry)| entry.authority.admitted_scope_card())
             .map(|card| card.scope_card_id);
         // Replay installs the scope card of the start again.
         if bound != wallet_pin.scope_card_id {
@@ -822,13 +864,27 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
                 invocation.start
             )));
         }
+        invocation.terminal = find_result(entries, *invocation_id);
+        if task.returned != invocation.terminal.is_some() {
+            return Err(Decline(format!(
+                "the invocation at {} returned and its result is not in the replayed entries",
+                invocation.start
+            )));
+        }
     }
-    let ids = locals
+    let (ids, before_cut_off): (Vec<_>, Vec<_>) = locals
         .activities
         .iter()
-        .map(|activity| activity.and_then(|activity| ctx.guest_imports.reserved_id(activity)))
+        .map(|activity| {
+            let activity = (*activity)?;
+            Some((
+                ctx.guest_imports.reserved_id(activity)?,
+                ctx.attribution.import_made_before_cut_off(activity),
+            ))
+        })
         .collect::<Option<Vec<_>>>()
-        .filter(|ids| ids.len() == guest.calls.len())
+        .filter(|calls| calls.len() == guest.calls.len())
+        .map(|calls| calls.into_iter().unzip())
         .ok_or_else(|| Decline("a host call in flight has no durable identity".to_string()))?;
     let ends = &ctx.state.host_ends;
     // The guest holds the transmission future that such a raw one decides, which `record` checks,
@@ -889,6 +945,7 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             context_slots: task.context.to_vec(),
             thread: task.thread,
             set: task.set,
+            returned: task.returned,
             retry_scopes,
         });
     }
@@ -920,8 +977,10 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             .calls
             .iter()
             .zip(trees.roots)
-            .map(|(call, start)| HostCallImage {
+            .zip(before_cut_off)
+            .map(|((call, start), before_cut_off)| HostCallImage {
                 start,
+                before_cut_off,
                 task: call.task,
                 handle: call.handle,
                 set: call.set,
@@ -979,12 +1038,15 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             })
             .collect(),
     };
+    let mut invocations = in_flight
+        .invocations
+        .iter()
+        .flat_map(|invocation| [Some(invocation.start), invocation.terminal])
+        .flatten()
+        .collect::<Vec<_>>();
+    invocations.sort_unstable();
     let open_entries = RuntimeImageOpenEntries {
-        invocations: in_flight
-            .invocations
-            .iter()
-            .map(|invocation| invocation.start)
-            .collect(),
+        invocations,
         calls: trees.entries,
     };
     // A body can outlive the invocation that opened it, and then no start could use the record.

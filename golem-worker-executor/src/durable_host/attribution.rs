@@ -182,9 +182,11 @@ impl ExportReturned {
     /// The export future waits only on the channel that its task's result is sent through, so its
     /// waker fires when the result is sent or the sender is dropped. A poll that finds the future
     /// still pending after the signal was set means something else woke it, and the signal was set
-    /// too early; it is reported as an error.
+    /// too early; it is reported as an error. The signal of an invocation that returned before the
+    /// runtime image it continues from is set from the start.
     pub(crate) async fn observe<F: Future>(&self, future: F) -> F::Output {
         let mut future = pin!(future);
+        let returned_before = self.is_marked();
         let signal = Arc::new(ReturnWaker {
             returned: self.clone(),
             outer: futures::task::AtomicWaker::new(),
@@ -192,7 +194,7 @@ impl ExportReturned {
         let waker = Waker::from(signal.clone());
         std::future::poll_fn(move |cx| {
             signal.outer.register(cx.waker());
-            let woken = self.is_marked();
+            let woken = !returned_before && self.is_marked();
             match future.as_mut().poll(&mut Context::from_waker(&waker)) {
                 Poll::Ready(output) => {
                     self.mark();
@@ -425,6 +427,16 @@ impl InvocationAttribution {
         if state.next_import_before_cut_off.take() == Some(true) {
             state.imports_before_cut_off.insert(activity);
         }
+    }
+
+    /// Whether the guest import `activity`, which is in progress, was made before the cut-off of
+    /// its invocation.
+    pub(crate) fn import_made_before_cut_off(&self, activity: RuntimeActivityId) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .imports_before_cut_off
+            .contains(&activity)
     }
 
     /// Called from the runtime observer when an activity finishes.
@@ -909,6 +921,8 @@ mod tests {
         attribution.mark_next_import_before_cut_off(false);
         attribution.import_started(after);
 
+        assert!(attribution.import_made_before_cut_off(before));
+        assert!(!attribution.import_made_before_cut_off(after));
         assert!(!attribution.issued_before_cut_off(), "outside any import");
         assert!(with_import_activity(Some(before), || attribution.issued_before_cut_off()));
         assert!(!with_import_activity(Some(after), || attribution.issued_before_cut_off()));

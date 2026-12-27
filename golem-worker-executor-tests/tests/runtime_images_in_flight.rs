@@ -36,9 +36,9 @@ use golem_common::model::durable_stream::{
     StreamAttachmentControlRequest, StreamForkCutRecord, StreamSessionRecord,
 };
 use golem_common::model::oplog::{
-    AgentError, DurableStreamEventSummary, OplogEntry, OplogIndex, OplogPayload, PayloadId,
-    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex, PublicSnapshotState,
-    RuntimeImageOpenEntries, SnapshotState,
+    AgentError, DurableStreamEventSummary, FinishedResult, OplogEntry, OplogIndex, OplogPayload,
+    PayloadId, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicSnapshotState, RuntimeImageOpenEntries, SnapshotState,
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{
@@ -71,7 +71,7 @@ use golem_worker_executor_test_utils::{
 };
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -104,12 +104,22 @@ struct ImageStorage {
     unavailable: Mutex<Vec<PayloadId>>,
     /// The next upload of an image waits here.
     held_upload: Mutex<Option<UploadGate>>,
+    /// Each read of this payload takes [`SLOW_READ`].
+    slow: Mutex<Option<PayloadId>>,
+    slow_reads: AtomicUsize,
 }
 
 #[derive(Debug)]
 struct UploadGate {
     entered: oneshot::Sender<()>,
     released: oneshot::Receiver<()>,
+}
+
+fn is_one_of(path: &NormalizedBlobPath<'_>, payloads: &[PayloadId]) -> bool {
+    let name = path.to_path_buf().to_string_lossy().into_owned();
+    payloads
+        .iter()
+        .any(|payload| name.contains(&payload.to_string()))
 }
 
 impl ImageStorage {
@@ -123,12 +133,11 @@ impl ImageStorage {
     }
 
     fn is_unavailable(&self, path: &NormalizedBlobPath<'_>) -> bool {
-        let name = path.to_path_buf().to_string_lossy().into_owned();
-        self.unavailable
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|payload| name.contains(&payload.to_string()))
+        is_one_of(path, &self.unavailable.lock().unwrap())
+    }
+
+    fn is_slow(&self, path: &NormalizedBlobPath<'_>) -> bool {
+        is_one_of(path, self.slow.lock().unwrap().as_slice())
     }
 }
 
@@ -145,6 +154,10 @@ impl BlobStorageDecorator for ImageStorage {
         let is_image = matches!(namespace, BlobStorageNamespace::OplogPayload { .. });
         if is_image && self.is_unavailable(path) {
             anyhow::bail!("the image is unavailable");
+        }
+        if is_image && self.is_slow(path) {
+            self.slow_reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(SLOW_READ).await;
         }
         let damaged = is_image && self.damaged.load(Ordering::SeqCst);
         let mut data = inner
@@ -320,6 +333,19 @@ fn images_each_second(config: &mut GolemConfig) {
     config.oplog.default_snapshotting = SnapshotPolicy::Periodic { period: SECOND };
 }
 
+/// The longest time from the start of an invocation to its result, with [`short_invocations`].
+const INVOCATION_LIMIT: Duration = Duration::from_secs(3);
+
+/// Longer than [`INVOCATION_LIMIT`].
+const SLOW_READ: Duration = Duration::from_secs(5);
+
+/// As [`frequent_images`], with a limit for each invocation. The payloads are in the blob storage.
+fn short_invocations(config: &mut GolemConfig) {
+    frequent_images(config);
+    config.limits.max_invocation_duration = Some(INVOCATION_LIMIT);
+    config.oplog.max_payload_size = 1;
+}
+
 /// As [`frequent_images`], but only between the invocations.
 fn frequent_images_at_idle(config: &mut GolemConfig) {
     frequent_images(config);
@@ -493,6 +519,59 @@ impl InFlightFixture {
             )
             .await?;
         Ok(first_image_in_flight(&oplog, invocations).expect("the awaited image"))
+    }
+
+    /// Waits for an image with `invocations` invocations in flight, one of which returned its result,
+    /// and at least one host call, and gives its index.
+    async fn image_after_return(&self, invocations: usize) -> anyhow::Result<OplogIndex> {
+        let image = |oplog: &[PublicOplogEntryWithIndex]| {
+            oplog
+                .iter()
+                .find(|image| {
+                    open_entries(image).is_some_and(|open| {
+                        let results = oplog
+                            .iter()
+                            .filter(|entry| open.invocations.contains(&entry.oplog_index))
+                            .filter(|entry| is_result(entry))
+                            .count();
+                        results == 1
+                            && open.invocations.len() == invocations + 1
+                            && !open.calls.is_empty()
+                    })
+                })
+                .map(|image| image.oplog_index)
+        };
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                format!("an image with {invocations} invocations, one of them returned"),
+                |oplog| image(oplog).is_some(),
+            )
+            .await?;
+        Ok(image(&oplog).expect("the awaited image"))
+    }
+
+    /// Waits until each invocation that returned a result has settled.
+    async fn assert_walkers_settled(&self) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                "the end of the background work",
+                |oplog| {
+                    let settled = oplog
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry.entry, PublicOplogEntry::AgentInvocationSettled(_))
+                        })
+                        .count();
+                    settled == oplog.iter().filter(|entry| is_result(entry)).count()
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// Waits for an image with one invocation that waits for a timer, and gives its index.
@@ -891,6 +970,14 @@ fn is_image_in_item_read(
         read.terminals == 0 && open.calls.is_empty()
     };
     open.invocations.len() == 1 && read.items >= items && is_wanted
+}
+
+/// Whether the entry records the result of an invocation.
+fn is_result(entry: &PublicOplogEntryWithIndex) -> bool {
+    matches!(
+        entry.entry,
+        PublicOplogEntry::AgentInvocationFinished(_) | PublicOplogEntry::AgentInvocationFailed(_)
+    )
 }
 
 fn open_entries(entry: &PublicOplogEntryWithIndex) -> Option<&RuntimeImageOpenEntries> {
@@ -3858,5 +3945,373 @@ async fn cancelled_reads_continue_from_an_image_after_a_crash(
         "the guest cancelled a read after the image too"
     );
     fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// Checks what `return_then_work` and `return_then_walk` keep: the heap that their background work
+/// has since before the image, and the answer to each request, which the peer got once.
+fn background_result(tag: &str, steps: u32) -> String {
+    let answers = (0..steps)
+        .map(|step| format!("[{tag}-{step}#1]"))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{} {answers}", heap_checksum(1))
+}
+
+/// Crashes the serial agent while the background work of `method`, whose result the caller already
+/// has, waits for a timer in an image. Checks that the work goes on from the image, and that the
+/// history has one result of the invocation.
+async fn assert_background_work_continues_from_an_image(
+    fixture: InFlightFixture,
+    method: &str,
+    is_expected: fn(&anyhow::Result<AgentResult>) -> bool,
+) -> anyhow::Result<()> {
+    let result = fixture.spawn(method, data_value!(1500u64, 3u32)).await?;
+    assert!(is_expected(&result), "{result:?}");
+    let image = fixture.image_after_return(1).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let finished = [background_result("background", 3)];
+    assert_eq!(fixture.finished().await?, finished);
+    fixture.assert_requested_once(&["background-0", "background-1", "background-2"]);
+    assert!(
+        first_recovery(&mut events).await? >= image,
+        "the start after the crash used an image taken after the return"
+    );
+    let oplog = fixture.oplog().await?;
+    let results = oplog[..position_of(&oplog, image)]
+        .iter()
+        .filter(|entry| is_result(entry))
+        .count();
+    let settled = position_of(&oplog, image)
+        + oplog[position_of(&oplog, image)..]
+            .iter()
+            .position(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationSettled(_)))
+            .expect("the background work ended");
+    assert_eq!(
+        oplog[..settled]
+            .iter()
+            .filter(|entry| is_result(entry))
+            .count(),
+        results,
+        "the restored invocation records no second result"
+    );
+    fixture.assert_full_replay_gives(&finished).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn background_work_after_a_result_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    assert_background_work_continues_from_an_image(fixture, "return_then_work", Result::is_ok).await
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn background_work_after_a_failure_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    assert_background_work_continues_from_an_image(fixture, "cancel_then_work", Result::is_err)
+        .await
+}
+
+/// The invocation gave its result in time. A start from an image that reads this result for longer
+/// than the limit does not make a timeout of it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_recorded_result_does_not_time_out_in_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        short_invocations,
+    )
+    .await?;
+    fixture
+        .spawn("return_then_work", data_value!(1500u64, 3u32))
+        .await??;
+    let image = fixture.image_after_return(1).await?;
+    let stored = fixture
+        .executor
+        .stored_oplog(&fixture.worker_id.agent_id)
+        .await;
+    let result = stored
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            OplogEntry::AgentInvocationFinished {
+                result: FinishedResult::Payload(OplogPayload::External { payload_id, .. }),
+                ..
+            } => Some(payload_id.clone()),
+            _ => None,
+        })
+        .expect("the result is in the blob storage");
+    *fixture.image_storage.slow.lock().unwrap() = Some(result);
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    assert_eq!(
+        fixture.finished().await?,
+        [background_result("background", 3)]
+    );
+    fixture.assert_requested_once(&["background-0", "background-1", "background-2"]);
+    assert!(first_recovery(&mut events).await? >= image);
+    assert!(
+        fixture.image_storage.slow_reads.load(Ordering::SeqCst) > 0,
+        "the start read the result from the blob storage"
+    );
+    let failed = fixture
+        .oplog()
+        .await?
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
+        .count();
+    assert_eq!(failed, 0, "no attempt of the invocation failed");
+    Ok(())
+}
+
+/// The agent suspends in each timer of the background work. Each start continues from the image of
+/// the suspension before it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn suspended_background_work_continues_from_the_image_of_its_suspension(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        images_at_suspension,
+    )
+    .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture
+        .spawn("return_then_work", data_value!(4000u64, 2u32))
+        .await??;
+    let finished = [background_result("background", 2)];
+    assert_eq!(fixture.finished().await?, finished);
+    fixture.assert_requested_once(&["background-0", "background-1"]);
+    let images = images_in_flight(&fixture.oplog().await?);
+    assert!(images.len() >= 2, "an image in each timer: {images:?}");
+    assert_eq!(
+        recoveries(&mut events),
+        images
+            .into_iter()
+            .map(|image| (image, None))
+            .collect::<Vec<_>>(),
+        "each start restores the image of the suspension before it"
+    );
+    fixture.assert_full_replay_gives(&finished).await?;
+    Ok(())
+}
+
+/// An invocation that returned is between two that run: one started before it, and one after its
+/// result. All three continue from the image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_invocation_between_running_ones_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_images,
+    )
+    .await?;
+    let first = fixture.spawn("walk", data_value!("first", 20u64, 2500u64, 2u32));
+    fixture.image_in_flight(1).await?;
+    fixture
+        .spawn("return_then_walk", data_value!("returned", 2100u64, 2u32))
+        .await??;
+    let last = fixture.spawn("walk", data_value!("last", 40u64, 2300u64, 2u32));
+    let image = fixture.image_after_return(3).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    assert_walk(first.await??, "first", 20, 2)?;
+    assert_walk(last.await??, "last", 40, 2)?;
+    fixture.assert_walkers_settled().await?;
+    let log = fixture.log().await?;
+    let mut sorted = log.clone();
+    sorted.sort();
+    let mut expected = ["[first-0#1]", "[first-1#1]", "[last-0#1]", "[last-1#1]"]
+        .map(str::to_string)
+        .to_vec();
+    expected.push(background_result("returned", 2));
+    expected.sort();
+    assert_eq!(sorted, expected);
+    assert!(
+        first_recovery(&mut events).await? >= image,
+        "the start after the crash used an image taken after the return"
+    );
+    fixture.assert_settled().await?;
+
+    fixture.image_storage.damaged.store(true, Ordering::SeqCst);
+    fixture.executor = fixture.executor.restart(Teardown::Release).await?;
+    assert_eq!(
+        fixture.log().await?,
+        log,
+        "a full replay interleaves the walks as the restored agent did"
+    );
+    Ok(())
+}
+
+/// The invocation started a request and a timer before it returned. The background work gets both
+/// results after the crash.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn calls_from_before_the_return_continue_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    fixture
+        .spawn(
+            "return_with_open_calls",
+            data_value!("slow-answer", 2500u64),
+        )
+        .await??;
+    let after_return = fixture.image_after_return(1).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let finished = [format!("{} <> [after#1]", heap_checksum(1))];
+    assert_eq!(fixture.finished().await?, finished);
+    let image = first_recovery(&mut events).await?;
+    assert!(
+        image >= after_return,
+        "the start after the crash used an image taken after the return"
+    );
+    let oplog = fixture.oplog().await?;
+    let open = oplog
+        .iter()
+        .filter(|entry| entry.oplog_index == image)
+        .find_map(open_entries)
+        .expect("the start after the crash used an image");
+    // The background work makes its own call only after it has the results of both.
+    let calls = oplog
+        .iter()
+        .filter(|entry| open.calls.contains(&entry.oplog_index))
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) => Some(start.function_name.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for function in ["client::send", "wait-for"] {
+        assert!(
+            calls.iter().any(|name| name.ends_with(function)),
+            "the image holds the call of {function}: {calls:?}"
+        );
+    }
+    let fixture = fixture.assert_full_replay_gives(&finished).await?;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.get("after"), Some(&1));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(tag, _)| *tag != "after")
+            .map(|(_, count)| *count)
+            .collect::<Vec<_>>(),
+        [2],
+        "the peer got the open request again with the same key, and no third time"
+    );
+    Ok(())
+}
+
+/// The caller lends a scope card, which the invocation no longer has after its return. The wallet
+/// does not list it either when the background work continues from an image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_lent_scope_card_stays_cut_off_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let listed = fixture
+        .executor
+        .invoke_and_await_typed::<u32>(
+            &fixture.component,
+            &agent_key!("SerialWaiter", "lender"),
+            "lend_scope_card",
+            data_value!("in-flight", 4000u64),
+        )
+        .await?;
+    assert_eq!(
+        listed, 1,
+        "the invocation has the lent card before its return"
+    );
+    let image = fixture.image_after_return(1).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let finished = [format!("{} 0", heap_checksum(1))];
+    assert_eq!(fixture.finished().await?, finished);
+    assert!(first_recovery(&mut events).await? >= image);
+    fixture.assert_full_replay_gives(&finished).await?;
     Ok(())
 }

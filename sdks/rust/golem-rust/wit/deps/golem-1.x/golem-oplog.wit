@@ -1012,7 +1012,8 @@ interface oplog {
     /// holds them so that they can be read without the image. Both lists are empty for an image
     /// of an idle agent
     record runtime-image-open-entries {
-        /// The `agent-invocation-started` entry of each invocation in flight, in ascending order
+        /// The `agent-invocation-started` entry of each invocation in flight, and the entry of its
+        /// result if its export returned before the image, in ascending order
         invocations: list<oplog-index>,
         /// The entries of the durable calls in flight that the guest had not received, in
         /// ascending order

@@ -557,6 +557,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         })
     }
 
+    /// The replay of the oplog, which reads the payloads of the entries it consumed.
+    pub(crate) fn replay_state(&self) -> ReplayState {
+        self.state.replay_state.clone()
+    }
+
     /// Keeps the terminal that replay consumed when the export of the invocation returned, for
     /// the result reader of the invocation.
     pub(crate) fn stash_replayed_invocation_terminal(

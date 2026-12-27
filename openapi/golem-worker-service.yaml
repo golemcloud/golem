@@ -11886,7 +11886,9 @@ components:
       properties:
         invocations:
           type: array
-          description: The `AgentInvocationStarted` entry of each invocation in flight, in ascending order.
+          description: |-
+            The `AgentInvocationStarted` entry of each invocation in flight, and the entry of its result
+            if its export returned before the image, in ascending order.
           items:
             type: integer
             format: uint64

@@ -857,6 +857,8 @@ struct InvocationCall {
     read_only: bool,
     operator_authorized: bool,
     defers_producer_settlement: bool,
+    /// Whether the export returned before the runtime image that the invocation continues from.
+    returned_before_image: bool,
     primary_body: Option<crate::durable_host::PrimaryInvocationBody>,
     deadline: Option<crate::durable_host::InvocationDeadline>,
     /// Held while a snapshot load or save runs, with its hooks.
@@ -924,15 +926,6 @@ impl InvocationCall {
                 .await;
         }
 
-        // Arm the optional per-invocation wall-clock deadline (`limits.max_invocation_duration`).
-        // When it fires, a synthetic interrupt wakes every cooperative host park point and traps
-        // executing wasm via the epoch callback; the resulting `InvokeResult::Interrupted` is
-        // converted at the end of the call into a typed timeout failure, so the timeout follows
-        // the normal `TrapType::Error` retry handling instead of leaving the worker externally
-        // `Interrupted`. An invocation that records its result at the export's return disarms
-        // it there.
-        let deadline = Some(store.data().durable_ctx().arm_invocation_deadline());
-
         // If the invocation targets a read-only AgentMethod, enable the read-only invocation
         // strictness for the duration of the call. The end of the call restores the mode on
         // every exit path: normal `Ok` / `Err` returns from the wasmtime call site as well as
@@ -968,10 +961,22 @@ impl InvocationCall {
             .await;
         // Before the state of a runtime image, which sets the counts of an invocation it continues.
         durable_ctx.reset_invocation_call_counts();
-        let invocation_identity = invocation_identity.and_then(|()| {
+        let continued = invocation_identity.and_then(|()| {
             suspended::continue_invocation(durable_ctx).map_err(WorkerExecutorError::runtime)
         });
+        let returned_before_image = matches!(continued, Ok(true));
+        let invocation_identity = continued.map(|_| ());
         let key = durable_ctx.invocation_key();
+
+        // Arm the optional per-invocation wall-clock deadline (`limits.max_invocation_duration`).
+        // When it fires, a synthetic interrupt wakes every cooperative host park point and traps
+        // executing wasm via the epoch callback; the resulting `InvokeResult::Interrupted` is
+        // converted at the end of the call into a typed timeout failure, so the timeout follows
+        // the normal `TrapType::Error` retry handling instead of leaving the worker externally
+        // `Interrupted`. An invocation that records its result at the export's return disarms
+        // it there, so one that returned before the runtime image it continues from has none.
+        let deadline = (!returned_before_image).then(|| durable_ctx.arm_invocation_deadline());
+
         let invocation_identity = invocation_identity.and_then(|()| {
             crate::durable_host::p3::http::in_flight::start_tasks(store)
                 .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))
@@ -988,6 +993,7 @@ impl InvocationCall {
                 read_only,
                 operator_authorized,
                 defers_producer_settlement,
+                returned_before_image,
                 primary_body,
                 deadline,
                 _agent_work: agent_work_window,
@@ -1246,12 +1252,13 @@ enum InFlightPhase {
     /// The return of its export.
     Running(InFlightExport),
     /// In replay, after its export returned with `result`, or after the own work of a method
-    /// that uses streams ended with `result`: its recorded terminal. The other work of the
-    /// agent (the background work and the tool children of the invocation, and the other
-    /// invocations in flight) keeps replaying meanwhile and consumes the entries recorded before
-    /// the terminal.
+    /// that uses streams ended with `result`: its recorded terminal. Without a `result`, the
+    /// export returned before the runtime image that the invocation continues from, and the
+    /// terminal gives the result. The other work of the agent (the background work and the tool
+    /// children of the invocation, and the other invocations in flight) keeps replaying meanwhile
+    /// and consumes the entries recorded before the terminal.
     ReadingTerminal {
-        result: Result<InvokeResult, WorkerExecutorError>,
+        result: Option<Result<InvokeResult, WorkerExecutorError>>,
         read: WaitFor<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>,
     },
     /// The end of its own work, or the agent's idle; then it continues with `then`. `own`
@@ -1408,13 +1415,48 @@ impl InFlightInvocation {
             .data_mut()
             .durable_ctx_mut()
             .set_invocation_in_flight(call.key, true);
-        match spawn_export(store, instance, call.key, prepared, &call.display_name).await {
-            Ok((export, usage)) => Started::InFlight(Self(Box::new(InFlightState {
+        if call.returned_before_image {
+            let ctx = store.data_mut().durable_ctx_mut();
+            ctx.attribution.export_returned(call.key).mark();
+            ctx.apply_return_cut_off(call.key);
+        }
+        let spawned = spawn_export(
+            store,
+            instance,
+            call.key,
+            prepared,
+            &call.display_name,
+            call.returned_before_image,
+        )
+        .await
+        .and_then(|(export, usage)| {
+            if !call.returned_before_image {
+                return Ok((InFlightPhase::Running(export), usage));
+            }
+            let reader = store
+                .data()
+                .durable_ctx()
+                .invocation_terminal_reader(TerminalRead::AtReturn)
+                .ok_or_else(|| {
+                    WorkerExecutorError::runtime(
+                        "an invocation that returned before its image has no result to replay",
+                    )
+                })?;
+            Ok((
+                InFlightPhase::ReadingTerminal {
+                    result: None,
+                    read: Box::pin(async move { reader.read().await }),
+                },
+                usage,
+            ))
+        });
+        match spawned {
+            Ok((phase, usage)) => Started::InFlight(Self(Box::new(InFlightState {
                 call,
                 usage,
                 overlap,
                 uses_streams,
-                phase: InFlightPhase::Running(export),
+                phase,
             }))),
             Err(error) => Started::Ended(call.end(store, overlap, Ok(Err(error))).await),
         }
@@ -1606,7 +1648,7 @@ impl InFlightInvocation {
                         .filter(|_| returned)
                     {
                         Some(reader) => Next::Phase(InFlightPhase::ReadingTerminal {
-                            result,
+                            result: Some(result),
                             read: Box::pin(async move { reader.read().await }),
                         }),
                         None => {
@@ -1623,31 +1665,35 @@ impl InFlightInvocation {
                         }
                     }
                 }
-                InFlightPhase::ReadingTerminal { mut result, .. } => {
-                    match waited {
+                InFlightPhase::ReadingTerminal { result, .. } => {
+                    let result = match waited {
                         Ok(Waited::TerminalRead(read)) => {
-                            if let Some(terminal) = read.transpose() {
+                            let terminal = read.transpose();
+                            let result = match result {
+                                Some(result) => result,
+                                None => recorded_result(store, terminal.as_ref()).await,
+                            };
+                            if let Some(terminal) = terminal {
                                 store
                                     .data_mut()
                                     .durable_ctx_mut()
                                     .stash_replayed_invocation_terminal(terminal);
                             }
+                            result
                         }
                         Ok(_) => unreachable!("a terminal read waits for the terminal"),
-                        Err(GuestCallSettlementError::Infrastructure(error)) => {
-                            result = Err(error);
-                        }
+                        Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
                         Err(
                             GuestCallSettlementError::Trap(error)
                             | GuestCallSettlementError::Interrupted(error),
                         ) => {
-                            let consumed_fuel = result
-                                .as_ref()
-                                .map(InvokeResult::consumed_fuel)
-                                .unwrap_or_default();
-                            result = invoke_result_from_trap(store, consumed_fuel, error).await;
+                            let consumed_fuel = match &result {
+                                Some(Ok(result)) => result.consumed_fuel(),
+                                Some(Err(_)) | None => 0,
+                            };
+                            invoke_result_from_trap(store, consumed_fuel, error).await
                         }
-                    }
+                    };
                     if uses_streams {
                         Next::End(result)
                     } else {
@@ -1988,6 +2034,38 @@ async fn record_after_terminal<Ctx: WorkerCtx>(
     }
 }
 
+/// The result in `terminal`, the recorded terminal of an invocation whose export returned before the
+/// runtime image that the invocation continues from.
+async fn recorded_result<Ctx: WorkerCtx>(
+    store: &StoreContextMut<'_, Ctx>,
+    terminal: Option<&Result<(OplogIndex, OplogEntry), WorkerExecutorError>>,
+) -> Result<InvokeResult, WorkerExecutorError> {
+    let terminal = terminal.ok_or_else(|| {
+        WorkerExecutorError::runtime("the result of an invocation of the image is not replayed")
+    })?;
+    match terminal.clone()? {
+        (index, entry @ OplogEntry::AgentInvocationFinished { consumed_fuel, .. }) => {
+            let replay_state = store.data().durable_ctx().replay_state();
+            let (_, result) = replay_state
+                .agent_invocation_finished((index, entry))
+                .await?;
+            Ok(InvokeResult::Succeeded {
+                consumed_fuel: consumed_fuel.max(0) as u64,
+                result: Box::new(result),
+            })
+        }
+        (_, OplogEntry::AgentInvocationFailed { error, .. }) => Ok(InvokeResult::MethodFailed {
+            consumed_fuel: 0,
+            error,
+        }),
+        (index, entry) => Err(WorkerExecutorError::unexpected_oplog_entry(
+            index,
+            "the result of an invocation",
+            format!("{entry:?}"),
+        )),
+    }
+}
+
 /// Starts the materialization of `result`, the successful result of the method that uses
 /// streams `key`, in the durable streaming session of its invocation: a task of the Store
 /// materializes it while the Store's event loop runs, and a supervisor task watches the
@@ -2182,7 +2260,7 @@ fn terminal_after_own_work<Ctx: WorkerCtx>(
         .filter(|_| records)
     {
         Some(reader) => Next::Phase(InFlightPhase::ReadingTerminal {
-            result,
+            result: Some(result),
             read: Box::pin(async move { reader.read().await }),
         }),
         None => Next::End(result),
@@ -3526,6 +3604,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
     invocation_key: crate::durable_host::InvocationKey,
     call: PreparedCall,
     display_name: &str,
+    returned_before_image: bool,
 ) -> Result<
     (
         InFlightExport,
@@ -3590,6 +3669,10 @@ async fn spawn_export<Ctx: WorkerCtx>(
     let guest = load_agent_guest(store, instance)?;
     let usage = prepare_metered_guest_call(store, display_name, false).await?;
     let returned = attribution.export_returned(invocation_key);
+    // The Store continues the restored tasks once all their export calls started. Until then the
+    // invocation has no guest task, and this activity keeps it from being settled.
+    let continues =
+        returned_before_image.then(|| store.data().durable_ctx().tail_work_tracker().activity());
     let export = match call {
         PreparedCall::Initialize {
             agent_type, input, ..
@@ -3607,6 +3690,9 @@ async fn spawn_export<Ctx: WorkerCtx>(
                         guest.call_initialize(accessor, agent_type, input),
                     ));
                     let output = attribution.scoped(Some(invocation_key), call).await;
+                    if continues.is_some() {
+                        return continued_after_return(output);
+                    }
                     let _ = sender.send(output.map(ExportOutput::Initialize));
                     Ok(())
                 })
@@ -3635,6 +3721,9 @@ async fn spawn_export<Ctx: WorkerCtx>(
                         guest.call_invoke(accessor, method_name, input),
                     ));
                     let output = attribution.scoped(Some(invocation_key), call).await;
+                    if continues.is_some() {
+                        return continued_after_return(output);
+                    }
                     let _ = sender.send(output.map(ExportOutput::Invoke));
                     Ok(())
                 })
@@ -3651,6 +3740,18 @@ async fn spawn_export<Ctx: WorkerCtx>(
         }
     };
     Ok((export, usage))
+}
+
+/// The end of an export call that continues a task which returned before the runtime image: the call
+/// gives no result again.
+fn continued_after_return<T>(output: wasmtime::Result<T>) -> wasmtime::Result<()> {
+    match output {
+        Err(error) if error.is::<wasmtime::snapshot::TaskAlreadyReturned>() => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(wasmtime::Error::msg(
+            "a task that returned before the runtime image returned again",
+        )),
+    }
 }
 
 /// The export task of an invocation in flight, and the channel its result arrives on.
