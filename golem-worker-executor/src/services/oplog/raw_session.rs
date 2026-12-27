@@ -15,7 +15,7 @@
 use crate::durable_host::durable_stream::SessionError;
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use crate::services::stream_session_index::StreamSessionIndexService;
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{AgentMode, InvocationPayloadRef};
 use golem_common::model::durable_stream::{StreamInvocationId, StreamSessionRecord};
 use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
 use golem_common::model::{AgentFingerprint, AgentId, DurableStreamSessionStatus, OwnedAgentId};
@@ -64,24 +64,33 @@ impl RawSessionCache {
         let mut status = service
             .lookup_persisted(id, mode, fingerprint, committed, &key.idempotency_key)
             .await?;
+        let mut pending = None;
+        let mut pending_consumed = false;
         for (offset, entry) in buffer.iter().enumerate() {
             let index = OplogIndex::from_u64(committed.as_u64() + offset as u64 + 1);
-            if let OplogEntry::PendingAgentInvocation {
-                invocation_id: idempotency_key,
-                ..
-            } = entry
-            {
-                if status
-                    .as_ref()
-                    .and_then(|status| status.session_key.as_ref())
-                    .is_some_and(|session| session == idempotency_key)
+            match entry {
+                OplogEntry::PendingAgentInvocation { invocation_id, .. }
+                    if *invocation_id == key.idempotency_key =>
                 {
-                    status
-                        .as_mut()
-                        .unwrap()
-                        .apply_pending_invocation(index, idempotency_key);
+                    let request = InvocationPayloadRef::from_entry(entry).unwrap();
+                    if let Some(status) = status.as_mut() {
+                        status.apply_pending_request(index, &request);
+                    }
+                    pending = Some((index, request));
+                    continue;
                 }
-                continue;
+                OplogEntry::AgentInvocationStarted { invocation_id, .. }
+                | OplogEntry::CancelPendingInvocation { invocation_id, .. }
+                    if *invocation_id == key.idempotency_key =>
+                {
+                    pending = None;
+                    pending_consumed = true;
+                    if let Some(status) = status.as_mut() {
+                        status.consume_pending_request();
+                    }
+                    continue;
+                }
+                _ => {}
             }
             if let OplogEntry::AgentInvocationReturned { invocation_id, .. }
             | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry
@@ -98,6 +107,30 @@ impl RawSessionCache {
                         .local_session_key()
                         .is_some_and(|idempotency_key| idempotency_key == &key.idempotency_key))
             {
+                if let StreamSessionRecord::Attached(attached) = record.as_ref() {
+                    let session = status.get_or_insert_with(Default::default);
+                    if session.validated_initial_pending_invocation.is_none() {
+                        if pending.is_none()
+                            && !pending_consumed
+                            && attached.pending_invocation_oplog_index <= committed
+                        {
+                            pending = service
+                                .lookup_pending(
+                                    id,
+                                    mode,
+                                    fingerprint,
+                                    committed,
+                                    &key.idempotency_key,
+                                )
+                                .await?;
+                        }
+                        if let Some((position, request)) = pending.take()
+                            && position == attached.pending_invocation_oplog_index
+                        {
+                            session.apply_pending_request(position, &request);
+                        }
+                    }
+                }
                 apply(&mut status, index, &record);
             }
         }
@@ -120,6 +153,18 @@ impl RawSessionCache {
     }
 
     pub fn apply_entry(&mut self, index: OplogIndex, entry: &OplogEntry) {
+        if let OplogEntry::AgentInvocationStarted { invocation_id, .. }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. } = entry
+        {
+            for (session, (status, _)) in &mut self.entries {
+                if session.idempotency_key == *invocation_id
+                    && let Some(status) = status
+                {
+                    status.consume_pending_request();
+                }
+            }
+            return;
+        }
         if let OplogEntry::PendingAgentInvocation {
             invocation_id: idempotency_key,
             ..
@@ -131,10 +176,10 @@ impl RawSessionCache {
                     .and_then(|status| status.session_key.as_ref())
                     .is_some_and(|key| key == idempotency_key)
                 {
-                    status
-                        .as_mut()
-                        .unwrap()
-                        .apply_pending_invocation(index, idempotency_key);
+                    status.as_mut().unwrap().apply_pending_request(
+                        index,
+                        &InvocationPayloadRef::from_entry(entry).unwrap(),
+                    );
                 }
             }
             return;
@@ -169,7 +214,10 @@ impl RawSessionCache {
         let Some(key) = record.local_session_key() else {
             return;
         };
-        if matches!(record.as_ref(), StreamSessionRecord::Prepared(_)) {
+        if matches!(
+            record.as_ref(),
+            StreamSessionRecord::Prepared(_) | StreamSessionRecord::Attached(_)
+        ) {
             self.entries
                 .retain(|session, (status, _)| status.is_some() || &session.idempotency_key != key);
         }

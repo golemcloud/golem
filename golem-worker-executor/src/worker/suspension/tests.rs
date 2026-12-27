@@ -41,12 +41,42 @@ fn guest_block(runtime: &Arc<RuntimeStore>, run: RuntimeRunId) {
     );
 }
 
+/// Runs `root` as the root of a run of `runtime` until it returns. The run blocks at every poll
+/// that leaves `root` pending.
+pub(crate) async fn drive_to_blocks<T>(
+    runtime: &Arc<RuntimeStore>,
+    root: impl Future<Output = T>,
+) -> T {
+    let run = runtime_run_ids(1)[0];
+    let mut root = std::pin::pin!(root);
+    let run_to_block = std::future::poll_fn(|cx| {
+        let generation = {
+            let state = runtime.owner.state.lock().unwrap();
+            state.stores[&runtime.store_id].driver.generation as usize
+        };
+        runtime.observe(RuntimeObservation::DriverInvalidated {
+            run,
+            generation,
+            reason: RuntimeInvalidation::Poll,
+        });
+        let polled = root.as_mut().poll(cx);
+        if polled.is_pending() {
+            runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
+        }
+        polled.map(Ok)
+    });
+    runtime
+        .drive(run_to_block, None, None, false)
+        .await
+        .unwrap()
+}
+
 #[test]
 async fn guest_delivery_consumes_an_already_published_block() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
     guest_block(&runtime, run);
-    let mut delivery = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut delivery = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(delivery.as_mut().now_or_never().is_some());
 }
 
@@ -54,8 +84,8 @@ async fn guest_delivery_consumes_an_already_published_block() {
 async fn guest_deliveries_consume_distinct_blocks() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
-    let mut first = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
-    let mut second = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut first = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut second = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(first.as_mut().now_or_never().is_none());
     assert!(second.as_mut().now_or_never().is_none());
     guest_block(&runtime, run);
@@ -69,11 +99,11 @@ async fn guest_deliveries_consume_distinct_blocks() {
 async fn consumed_guest_block_cannot_release_a_later_delivery() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
-    let mut first = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut first = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(first.as_mut().now_or_never().is_none());
     guest_block(&runtime, run);
     assert!(first.as_mut().now_or_never().is_some());
-    let mut later = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut later = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(later.as_mut().now_or_never().is_none());
     guest_block(&runtime, run);
     assert!(later.as_mut().now_or_never().is_some());
@@ -85,9 +115,9 @@ async fn next_guest_block_waits_for_a_block_after_the_call_and_consumes_it() {
     let run = runtime_run_ids(1)[0];
     // A block that no input consumed is published before the call.
     guest_block(&runtime, run);
-    let mut next = Box::pin(runtime.next_guest_block());
+    let mut next = std::pin::pin!(runtime.next_guest_block());
     assert!(next.as_mut().now_or_never().is_none());
-    let mut delivery = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut delivery = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     guest_block(&runtime, run);
     assert!(next.as_mut().now_or_never().is_some());
     assert!(delivery.as_mut().now_or_never().is_none());
@@ -111,7 +141,7 @@ async fn a_cancel_delivery_does_not_take_a_free_block_from_before_a_synchronous_
 
     let mut hold = runtime.hold_cancel_delivery();
     {
-        let mut delivery = Box::pin(hold.guest_block());
+        let mut delivery = std::pin::pin!(hold.guest_block());
         assert!(delivery.as_mut().now_or_never().is_none());
         guest_block(&runtime, run);
         assert!(
@@ -130,7 +160,7 @@ async fn a_cancel_delivery_does_not_take_a_block_of_a_run_that_ended() {
     let run = runtime_run_ids(1)[0];
     let mut hold = runtime.hold_cancel_delivery();
     {
-        let mut delivery = Box::pin(hold.guest_block());
+        let mut delivery = std::pin::pin!(hold.guest_block());
         assert!(delivery.as_mut().now_or_never().is_none());
         guest_block(&runtime, run);
         // The next run starts before the delivery is polled again.
@@ -160,8 +190,8 @@ async fn a_cancel_delivery_whose_block_another_input_took_polls_the_run_again() 
     let run = runtime_run_ids(1)[0];
     let mut first = runtime.hold_cancel_delivery();
     let mut second = runtime.hold_cancel_delivery();
-    let mut first_delivery = Box::pin(first.guest_block());
-    let mut second_delivery = Box::pin(second.guest_block());
+    let mut first_delivery = std::pin::pin!(first.guest_block());
+    let mut second_delivery = std::pin::pin!(second.guest_block());
     assert!(first_delivery.as_mut().now_or_never().is_none());
     assert!(second_delivery.as_mut().now_or_never().is_none());
 
@@ -195,10 +225,11 @@ async fn a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work
         });
     }
     runtime.observe(RuntimeObservation::ImportHoldsCaller { activity: held });
-    let mut input = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
-    let mut other_import = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Import(other)));
-    let mut start = Box::pin(runtime.next_guest_block());
-    let mut own = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Import(held)));
+    let mut input = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut other_import =
+        std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Import(other)));
+    let mut start = std::pin::pin!(runtime.next_guest_block());
+    let mut own = std::pin::pin!(runtime.await_guest_blocked(GuestBlockWaiter::Import(held)));
     guest_block(&runtime, run);
     assert!(input.as_mut().now_or_never().is_none());
     assert!(other_import.as_mut().now_or_never().is_none());
@@ -214,6 +245,27 @@ async fn a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work
     assert!(other_import.as_mut().now_or_never().is_some());
     guest_block(&runtime, run);
     assert!(start.as_mut().now_or_never().is_some());
+}
+
+#[test]
+async fn only_a_failed_run_stops_the_guest() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    runtime
+        .drive(async { Ok(()) }, None, None, false)
+        .await
+        .unwrap();
+    assert!(!runtime.guest_stopped());
+
+    runtime
+        .drive(
+            async { Err::<(), _>(wasmtime::Trap::UnreachableCodeReached.into()) },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(runtime.guest_stopped());
 }
 
 /// Drives a run that blocks at every poll, with deadlock detection, after `kinds` started.
@@ -269,7 +321,7 @@ fn idle_after_a_blocked_poll_with(
     roots: &[usize],
     quiet: bool,
 ) -> bool {
-    let mut idle = Box::pin(runtime.idle(move || quiet));
+    let mut idle = std::pin::pin!(runtime.idle(move || quiet));
     assert!(
         idle.as_mut().now_or_never().is_none(),
         "a run that has not blocked is not idle"
@@ -497,7 +549,7 @@ fn the_end_of_another_stores_last_activity_wakes_a_root_only_run_into_a_deadlock
         runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
         Poll::<wasmtime::Result<()>>::Pending
     });
-    let mut driven = Box::pin(runtime.drive(block, None, None, true));
+    let mut driven = std::pin::pin!(runtime.drive(block, None, None, true));
     let wakes = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
     let waker = std::task::Waker::from(wakes.clone());
     let mut cx = std::task::Context::from_waker(&waker);
@@ -543,7 +595,7 @@ fn the_end_of_another_stores_last_activity_wakes_a_draining_run_into_idle() {
         kind: RuntimeActivityKind::Import,
     });
 
-    let mut idle = Box::pin(runtime.idle(|| true));
+    let mut idle = std::pin::pin!(runtime.idle(|| true));
     assert!(idle.as_mut().now_or_never().is_none());
     let run = runtime_run_ids(1)[0];
     runtime.observe(RuntimeObservation::ActivityStarted {
@@ -563,7 +615,7 @@ fn the_end_of_another_stores_last_activity_wakes_a_draining_run_into_idle() {
         runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
         Poll::<wasmtime::Result<()>>::Pending
     });
-    let mut driven = Box::pin(runtime.drive(block, None, None, false));
+    let mut driven = std::pin::pin!(runtime.drive(block, None, None, false));
     let wakes = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
     let waker = std::task::Waker::from(wakes.clone());
     let mut cx = std::task::Context::from_waker(&waker);
@@ -662,7 +714,7 @@ fn runtime_run_ids(count: usize) -> Vec<RuntimeRunId> {
         }))
         .unwrap();
     for _ in 0..count {
-        let mut driver = Box::pin(store.run_concurrent(async |_| ()));
+        let mut driver = std::pin::pin!(store.run_concurrent(async |_| ()));
         assert!(poll_once(driver.as_mut()).is_ready());
     }
     let result = ids.lock().unwrap().clone();
@@ -815,7 +867,7 @@ fn external_receive_rejects_buffered_ready_and_wake_during_poll() {
     assert_eq!(poll_once(receive.as_mut()), Poll::Ready(91));
     assert!(owner.prepare(now, Duration::ZERO).is_none());
     drop(receive);
-    let mut receive = Box::pin(activity.receive(
+    let mut receive = std::pin::pin!(activity.receive(
         &source,
         std::future::poll_fn(|cx| {
             cx.waker().wake_by_ref();
@@ -850,7 +902,7 @@ fn external_receive_saved_wake_invalidates_later_polls_and_replacements() {
     assert!(poll_once(receive.as_mut()).is_pending());
     assert!(owner.prepare(now, Duration::ZERO).is_none());
     drop(receive);
-    let mut receive = Box::pin(activity.receive(
+    let mut receive = std::pin::pin!(activity.receive(
         &source,
         std::future::poll_fn(|_| {
             saved.borrow().as_ref().unwrap().wake_by_ref();
@@ -869,7 +921,7 @@ fn external_receive_repoll_revokes_commit_before_readiness() {
     let source = store.source();
     let mut activity = owner.register_external();
     let attempt = std::cell::RefCell::new(None::<Attempt>);
-    let mut receive = Box::pin(activity.receive(
+    let mut receive = std::pin::pin!(activity.receive(
         &source,
         std::future::poll_fn(|_| match attempt.borrow().as_ref() {
             None => Poll::Pending,
@@ -902,7 +954,7 @@ fn external_receive_requires_live_same_owner_source_and_a_real_wait() {
     assert!(owner.prepare(now, Duration::ZERO).is_none());
     drop(receive);
     let source = store.source();
-    let mut receive = Box::pin(activity.receive(&source, pending::<()>()));
+    let mut receive = std::pin::pin!(activity.receive(&source, pending::<()>()));
     assert!(poll_once(receive.as_mut()).is_pending());
     assert!(owner.prepare(now, Duration::ZERO).is_some());
     drop(timer);
@@ -1321,7 +1373,7 @@ fn neutral_caller_cannot_hide_body_wake_or_cleanup() {
         pending::<wasmtime::Result<()>>().await
     });
     let mut child = Box::pin(child_runtime.drive(child, Some(&invocation), None, false));
-    let mut parent = Box::pin(parent_runtime.drive(parent, None, None, false));
+    let mut parent = std::pin::pin!(parent_runtime.drive(parent, None, None, false));
     assert!(poll_once(child.as_mut()).is_pending());
     assert!(poll_once(parent.as_mut()).is_pending());
     let attempt = owner
@@ -1385,7 +1437,7 @@ fn rpc_remote_phase_freezes_grace_and_durable_recheck_deadline() {
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
     let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
-    let mut task = Box::pin(
+    let mut task = std::pin::pin!(
         rpc.coordinate(async move { remote.remote_wait(pending::<anyhow::Result<()>>()).await }),
     );
     assert!(poll_once(task.as_mut()).is_pending());
@@ -1442,9 +1494,9 @@ fn retained_completed_remote_wait_cannot_lend_grace_to_a_new_phase() {
     let rpc = store.rpc_activity(Duration::from_secs(5), Duration::from_secs(3), None);
     let remote = rpc.revoker();
     rpc.shared.poll.lock().unwrap().passive_since = Some(now - Duration::from_secs(10));
-    let mut completed = Box::pin(remote.remote_wait(std::future::ready(())));
+    let mut completed = std::pin::pin!(remote.remote_wait(std::future::ready(())));
     assert!(poll_once(completed.as_mut()).is_ready());
-    let mut next = Box::pin(remote.remote_wait(pending::<()>()));
+    let mut next = std::pin::pin!(remote.remote_wait(pending::<()>()));
     assert!(poll_once(next.as_mut()).is_pending());
     rpc.shared.finish_poll(true, 0);
     assert!(
@@ -1469,7 +1521,7 @@ fn wake_during_rpc_poll_prevents_stale_passive_publication() {
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
     let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
-    let mut task = Box::pin(rpc.coordinate(async move {
+    let mut task = std::pin::pin!(rpc.coordinate(async move {
         remote
             .remote_wait(std::future::poll_fn(|cx| {
                 cx.waker().wake_by_ref();
@@ -1495,7 +1547,7 @@ fn remote_repoll_does_not_restart_rpc_suspension_grace() {
     let remote = rpc.revoker();
     let captured = Arc::new(Mutex::new(None));
     let task_waker = captured.clone();
-    let mut task = Box::pin(rpc.coordinate(async move {
+    let mut task = std::pin::pin!(rpc.coordinate(async move {
         remote
             .remote_wait(std::future::poll_fn(|cx| {
                 *task_waker.lock().unwrap() = Some(cx.waker().clone());
@@ -1566,7 +1618,7 @@ fn rpc_commit_rejects_expired_persisted_deadline_and_returns_typed_stop() {
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
     let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
-    let mut task = Box::pin(rpc.coordinate(async move {
+    let mut task = std::pin::pin!(rpc.coordinate(async move {
         let _guard = guard;
         remote.remote_wait(pending::<anyhow::Result<()>>()).await
     }));
@@ -1612,7 +1664,7 @@ fn cancelled_remote_phase_cannot_certify_local_pending_work() {
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
     let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
-    let mut task = Box::pin(rpc.coordinate(async move {
+    let mut task = std::pin::pin!(rpc.coordinate(async move {
         {
             let mut wait = Box::pin(remote.remote_wait(pending::<()>()));
             std::future::poll_fn(|cx| {
@@ -1908,7 +1960,7 @@ fn ready_receive_outlives_its_runtime_activity_but_not_owner_suspension() {
             None
         };
         assert!(eligible_now(&owner));
-        let mut result = Box::pin(wait.wait_result(std::future::ready(37), pending()));
+        let mut result = std::pin::pin!(wait.wait_result(std::future::ready(37), pending()));
         assert!(matches!(poll_once(result.as_mut()), Poll::Ready(Ok(37))));
         assert!(eligible_now(&owner));
     }
@@ -1916,7 +1968,7 @@ fn ready_receive_outlives_its_runtime_activity_but_not_owner_suspension() {
     let owner = OwnerSuspension::new();
     let (_store, promise) = blocked_promise(&owner);
     assert!(commit_now(&owner));
-    let mut result = Box::pin(promise.wait_result(std::future::ready(37), pending()));
+    let mut result = std::pin::pin!(promise.wait_result(std::future::ready(37), pending()));
     assert!(matches!(
         poll_once(result.as_mut()),
         Poll::Ready(Err(InterruptKind::Suspend(_)))
@@ -2018,7 +2070,7 @@ fn an_entity_delegated_to_another_store_keeps_a_root_only_run_from_a_deadlock() 
         runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
         Poll::<wasmtime::Result<()>>::Pending
     });
-    let mut driven = Box::pin(runtime.drive(block, None, None, true));
+    let mut driven = std::pin::pin!(runtime.drive(block, None, None, true));
     assert!(
         poll_once(driven.as_mut()).is_pending(),
         "the other Store's open root can still wake the root"

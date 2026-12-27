@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::durable_stream::SessionError;
+use crate::services::activity::ActivityGate;
 use crate::services::oplog::tests::{
     create_test_entry, default_execution_status, default_last_known_status, make_agent_metadata,
 };
@@ -25,12 +26,21 @@ use crate::storage::keyvalue::KeyValueStorageError;
 use crate::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
+use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use golem_common::base_model::durable_stream::{
-    DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionCancelRequestedRecord,
+    DURABLE_STREAM_FORMAT_VERSION, DurableStreamHandle, STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+    SessionStreamRole, StreamBindingRecord, StreamConsumerItemValueRecord,
+    StreamConsumerObservation, StreamForkCutRecord, StreamId, StreamOffset,
+    StreamRegistrationInvocation, StreamSessionCancelRequestedRecord, StreamSessionMappingRecord,
 };
-use golem_common::model::RetryConfig;
 use golem_common::model::account::AccountId;
+use golem_common::model::caller::Caller;
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::TraceId;
+use golem_common::model::regions::OplogRegion;
+use golem_common::model::{AgentInvocationPayload, RetryConfig};
+use golem_schema::schema::SchemaFingerprintV1;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use test_r::test;
 
@@ -120,6 +130,49 @@ async fn add_create_entry(fixture: &Fixture, oplog: &Arc<dyn Oplog>) {
 fn unanswered_read(error: &SessionError, id: &OwnedAgentId) -> bool {
     matches!(error, SessionError::Unreadable(unreadable)
         if unreadable.agent_id == id.agent_id && unreadable.is_transient())
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_manual_update_has_no_pending_stream_request() {
+    let fixture = fixture("index-manual-update").await;
+    let oplog = open_oplog(&fixture).await;
+    add_create_entry(&fixture, &oplog).await;
+    let storage_key = InvocationId::new();
+    let (operation, payload) = AgentInvocationPayload::ManualUpdate {
+        target_revision: ComponentRevision::new(2).unwrap(),
+        requester: Caller::anonymous(),
+    }
+    .into_stored();
+    let admission = oplog
+        .add(OplogEntry::pending_agent_invocation(
+            None,
+            storage_key,
+            Box::new(operation),
+            OplogPayload::Inline(Box::new(payload)),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+            false,
+        ))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let pending = fixture
+        .index
+        .lookup_pending(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            admission,
+            &storage_key,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(pending, None);
 }
 
 #[test]
@@ -321,6 +374,251 @@ fn session_key(fixture: &Fixture, key: u128) -> StreamSessionKey {
         callee: fixture.id.agent_id,
         callee_fingerprint: fixture.fingerprint,
         idempotency_key: InvocationId(Uuid::from_u128(key)),
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_failed_discard_preserves_the_private_read_error() {
+    let fixture = fixture("index-failed-read-and-discard").await;
+    let oplog = open_oplog(&fixture).await;
+    let key = session_key(&fixture, 1);
+    let horizon = prepare_horizon(&fixture, &oplog, &key).await;
+    fixture
+        .faults
+        .fail("lookup", 1, KeyValueStorageError::other("read failed"));
+    fixture.faults.fail(
+        "refold_discard",
+        1,
+        KeyValueStorageError::other("discard failed"),
+    );
+
+    let error = fixture
+        .index
+        .scratch_lookup(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            &key.idempotency_key,
+            SessionLookup::Exact(horizon),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(unanswered_read(&error, &fixture.id), "{error:?}");
+    assert_eq!(fixture.faults.calls("refold_discard"), 1);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_failed_discard_preserves_the_private_snapshot() {
+    let fixture = fixture("index-failed-discard").await;
+    let oplog = open_oplog(&fixture).await;
+    let key = session_key(&fixture, 1);
+    let horizon = prepare_horizon(&fixture, &oplog, &key).await;
+    fixture.faults.fail(
+        "refold_discard",
+        1,
+        KeyValueStorageError::other("discard failed"),
+    );
+
+    let status = fixture
+        .index
+        .scratch_lookup(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            &key.idempotency_key,
+            SessionLookup::Exact(horizon),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(status.first_prepared, Some(horizon));
+    assert_eq!(fixture.faults.calls("refold_discard"), 1);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn cancelling_a_private_fold_discards_the_staged_rows() {
+    let fixture = fixture("index-cancel-private-fold").await;
+    let oplog = open_oplog(&fixture).await;
+    let key = session_key(&fixture, 1);
+    let horizon = prepare_horizon(&fixture, &oplog, &key).await;
+    let activity = ActivityGate::new();
+    let read = fixture.faults.pause_next("lookup");
+
+    activity
+        .try_enter()
+        .unwrap()
+        .scope(async {
+            let lookup = fixture.index.scratch_lookup(
+                &fixture.id,
+                AgentMode::Durable,
+                fixture.fingerprint,
+                &key.idempotency_key,
+                SessionLookup::Exact(horizon),
+            );
+            tokio::pin!(lookup);
+            tokio::select! {
+                _ = read.entered() => assert!(!fixture.kv.kvs().is_empty()),
+                result = &mut lookup => panic!("private read finished before the gate: {result:?}"),
+            }
+        })
+        .await;
+    activity.wait_drained().await;
+
+    assert_eq!(fixture.faults.calls("refold_discard"), 1);
+    assert!(fixture.kv.kvs().is_empty());
+}
+
+#[test]
+#[test_r::timeout("2 minutes")]
+async fn paired_revert_above_64_mib_has_the_same_consumer_positions_warm_and_cold() {
+    const PACKED_BYTES: usize = 52 * 1024;
+    const RETAINED: usize = 1261;
+    const REMOVED: usize = 3;
+    const { assert!(RETAINED * PACKED_BYTES > 64 * 1024 * 1024) };
+    let fixture = fixture("index-large-revert").await;
+    let oplog = open_oplog(&fixture).await;
+    add_create_entry(&fixture, &oplog).await;
+    let key = session_key(&fixture, 1);
+    let mut input = session_key(&fixture, 2);
+    input.callee = crate::test_agent_id("foreign-producer");
+    let handle = DurableStreamHandle {
+        format_version: DURABLE_STREAM_FORMAT_VERSION,
+        stream_id: StreamId(Uuid::from_u128(3)),
+        producer_environment_id: input.callee_environment_id,
+        producer: input.callee,
+        expected_producer_fingerprint: input.callee_fingerprint,
+        producer_generation: OplogIndex::NONE,
+        source_invocation: input,
+        component_revision: ComponentRevision::INITIAL,
+        element_schema_fingerprint: SchemaFingerprintV1([0; 32]),
+    };
+    let mut request = prepared(&key);
+    request
+        .attempt
+        .invocation
+        .stream_handles
+        .push(handle.clone());
+    request
+        .stream_mappings
+        .push(StreamBindingRecord::foreign(&StreamSessionMappingRecord {
+            transport_stream_id: 0,
+            handle,
+            role: SessionStreamRole::Input,
+        }));
+    let prepared_index = oplog
+        .add(
+            DurableStreamOplogRecord::Session(
+                None,
+                Box::new(StreamSessionRecord::Prepared(request)),
+            )
+            .into_inline_entry(),
+        )
+        .await
+        .unwrap();
+    let reader = LocalStreamReaderId {
+        introducing_oplog_index: prepared_index,
+        binding_slot: 0,
+    };
+    let mut positions = Vec::new();
+    let mut ordinal = 0;
+    for batch in 0..RETAINED + REMOVED {
+        let item = StreamConsumerItemValueRecord {
+            format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+            observation: StreamConsumerObservation::Host,
+            reobserves: None,
+            session_key: StreamRegistrationInvocation::Local(key.idempotency_key),
+            reader_id: reader,
+            source_offset: StreamOffset::new(OplogIndex::from_u64(batch as u64 + 1), 0),
+            consumer_read_ordinal: ordinal,
+            value: vec![batch as u8; PACKED_BYTES],
+            packed_u8: true,
+            recursive_mappings: Vec::new(),
+        };
+        ordinal += item.logical_item_count() as u64;
+        let record = StreamSessionRecord::ConsumerItemValue(item);
+        positions.push(
+            oplog
+                .add(DurableStreamOplogRecord::Session(None, Box::new(record)).into_inline_entry())
+                .await
+                .unwrap(),
+        );
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let id = &fixture.id;
+    let fingerprint = fixture.fingerprint;
+    let mode = AgentMode::Durable;
+    let region = OplogRegion {
+        start: positions[RETAINED],
+        end: *positions.last().unwrap(),
+    };
+    fixture
+        .index
+        .catch_up(id, mode, fingerprint, region.end)
+        .await
+        .unwrap();
+    let page_size = CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize;
+    let last_page = RETAINED / page_size;
+    assert_eq!(
+        fixture
+            .index
+            .read_consumer_page(id, mode, fingerprint, &key, reader, last_page as u64)
+            .await
+            .unwrap(),
+        positions[last_page * page_size..]
+    );
+
+    let cut = StreamSessionRecord::ForkCut(StreamForkCutRecord {
+        format_version: DURABLE_STREAM_FORMAT_VERSION,
+        request_hash: vec![2; 32],
+        creation_fingerprint: fingerprint,
+        export: None,
+        cut_index: positions[RETAINED - 1],
+        revert: Some(region.clone()),
+        epoch_floor: 2,
+        selected_stream_id: None,
+        retained_through: None,
+    });
+    let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
+    oplog
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let cold = StreamSessionIndexService::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        Arc::downgrade(&fixture.oplog_service),
+    );
+    let horizon = oplog.current_oplog_index().await;
+    for index in [&fixture.index, &cold] {
+        index
+            .catch_up(id, mode, fingerprint, horizon)
+            .await
+            .unwrap();
+        let control = index
+            .lookup_control_metadata(id, mode, fingerprint, &key)
+            .await
+            .unwrap();
+        assert_eq!(control.consumer_record_count(reader), RETAINED as u64);
+        for (page, expected) in positions[..RETAINED].chunks(page_size).enumerate() {
+            let actual = index
+                .read_consumer_page(id, mode, fingerprint, &key, reader, page as u64)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 }
 

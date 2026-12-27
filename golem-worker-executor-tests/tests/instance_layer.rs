@@ -105,7 +105,7 @@ use golem_worker_executor::services::active_agents::ActiveAgent;
 use golem_worker_executor::services::card::{
     CardRevokeResult, CardService, CardState, RuntimeCardCreation,
 };
-use golem_worker_executor::services::oplog::CommitLevel;
+use golem_worker_executor::services::oplog::{CommitLevel, TEST_READ};
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -410,7 +410,7 @@ async fn owner_entries(
     let oplog = owner.active.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     let entries = oplog
-        .read_exact(after.next(), u64::from(tip) - u64::from(after))
+        .read_exact(TEST_READ, after.next(), u64::from(tip) - u64::from(after))
         .await
         .unwrap();
     (tip, entries)
@@ -764,7 +764,7 @@ async fn recorded_entity_calls(
     let oplog = active.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap();
     entries
@@ -1146,7 +1146,7 @@ async fn cross_store_wallet_change(
     let oplog = active.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap();
     if change.is_transfer() {
@@ -1419,7 +1419,7 @@ async fn concurrent_installs_of_one_wallet_card_transfer_it_once(
     let oplog = active.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap();
     let started = entries
@@ -1646,7 +1646,7 @@ async fn install_racing_a_revoke_of_one_wallet_card_is_refused(
     let oplog = active.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap();
     assert!(
@@ -2196,7 +2196,7 @@ async fn last_recorded(
     let oplog = active.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap()
         .into_values()
@@ -2251,7 +2251,7 @@ async fn settle_staged_invocation(
 ) -> Result<(), WorkerExecutorError> {
     let oplog = active.execution().oplog();
     let OplogEntry::AgentInvocationStarted { invocation_id, .. } =
-        oplog.read(anchor).await.unwrap()
+        oplog.read(TEST_READ, anchor).await.unwrap()
     else {
         panic!("expected a staged AgentInvocationStarted at {anchor}");
     };
@@ -3926,6 +3926,7 @@ async fn transient_caller_cancellation_does_not_cancel_execution(
                 if latest > before_sleep {
                     let entries = owner_oplog
                         .read_exact(
+                            TEST_READ,
                             before_sleep.next(),
                             u64::from(latest) - u64::from(before_sleep),
                         )

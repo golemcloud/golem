@@ -156,7 +156,42 @@ pub(crate) struct AgentFilesystems {
     admission: Arc<WorkAdmission>,
 }
 
+/// Only creation needs the executor directory. The anonymous file has no name left for
+/// directory cleanup to race with, even if an old Store still holds a replay reference.
+#[derive(Clone, Debug)]
+pub struct ReplayScratch {
+    scratch: Arc<HostDirectory>,
+    admission: Arc<WorkAdmission>,
+}
+
+impl ReplayScratch {
+    pub fn enter(&self) -> std::io::Result<tokio_util::task::task_tracker::TaskTrackerToken> {
+        self.admission
+            .enter()
+            .ok_or_else(|| std::io::Error::other("executor filesystem shutdown during replay"))
+    }
+
+    pub fn create_blocking(&self) -> std::io::Result<std::fs::File> {
+        tempfile::tempfile_in(self.scratch.path().as_path())
+    }
+
+    #[cfg(test)]
+    pub async fn temporary() -> Self {
+        Self {
+            scratch: scratch_directory().await,
+            admission: Arc::default(),
+        }
+    }
+}
+
 impl AgentFilesystems {
+    pub fn replay_scratch(&self) -> ReplayScratch {
+        ReplayScratch {
+            scratch: self.scratch.clone(),
+            admission: self.admission.clone(),
+        }
+    }
+
     pub(crate) fn track_shutdown(
         self: &Arc<Self>,
         shutdown: &Shutdown,

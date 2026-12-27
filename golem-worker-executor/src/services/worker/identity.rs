@@ -14,6 +14,8 @@
 
 use super::*;
 
+pub struct IdentityRead(());
+
 impl DefaultWorkerService {
     pub(super) async fn read_agent_identity_in_mode(
         &self,
@@ -22,7 +24,13 @@ impl DefaultWorkerService {
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
         let entry = self
             .oplog_service
-            .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+            .read_source(
+                &IdentityRead(()).into(),
+                owned_agent_id,
+                agent_mode,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL);
         match entry {

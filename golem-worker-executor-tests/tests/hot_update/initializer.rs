@@ -451,7 +451,11 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
         deps,
         last_unique_id,
         agent_counters,
-        TestExecutorOverrides::default().with_component_service_outage(&outage),
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| config.oplog.max_payload_size = 1)),
+            ..Default::default()
+        }
+        .with_component_service_outage(&outage),
     )
     .await?;
     let agent_id = agent_key!("SnapshotCounter", "failed-update");

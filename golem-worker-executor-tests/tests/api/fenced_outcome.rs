@@ -4,6 +4,7 @@ use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_common::model::{InvocationRequestKey, ShardEpoch};
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::HasOplog;
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::start_with_concurrent_agent_limit;
 use pretty_assertions::assert_eq;
@@ -110,7 +111,7 @@ async fn selected_writer_fence(
     let entries = agent_oplog_length(deps, &context, &owned).await?;
     let prefix = worker
         .oplog()
-        .read_exact(OplogIndex::INITIAL, entries)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, entries)
         .await?;
     assert_eq!(count_started(prefix.values(), &stored_key), 1);
     let finished = prefix
@@ -172,7 +173,7 @@ async fn selected_writer_fence(
     assert_eq!(
         worker
             .oplog()
-            .read_exact(OplogIndex::INITIAL, entries)
+            .read_exact(TEST_READ, OplogIndex::INITIAL, entries)
             .await?,
         prefix
     );
@@ -227,6 +228,7 @@ async fn selected_writer_fence(
     let history = replacement
         .oplog()
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             replacement.oplog().current_oplog_index().await.as_u64(),
         )

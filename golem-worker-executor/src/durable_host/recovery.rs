@@ -739,15 +739,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Err(error);
         }
 
-        debug!("Replaying function {}", &full_function_name);
         debug!(
-            "Replay state: {:?}",
-            store
+            function = %full_function_name,
+            oplog_index = %oplog_index,
+            replay_target = %store
                 .as_context_mut()
                 .exclusive_ref()?
                 .durable_ctx()
                 .state
                 .replay_state
+                .replay_target(),
+            "Replaying function"
         );
         let span = span!(
             Level::INFO,
@@ -1428,7 +1430,33 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
 
                         match attempt {
                             Ok(result) => Ok(result),
-                            Err(failure) => {
+                            Err(mut failure) => {
+                                // An entity body can end the replay of a never-live agent. Its
+                                // stop then reaches this Store before the Store applied the end
+                                // of the replay, which performs the update.
+                                let stopped = matches!(
+                                    &failure,
+                                    AttemptFailure::Replay(ReplayFailure {
+                                        error: WorkerExecutorError::Interrupted {
+                                            kind: InterruptKind::NeverLive,
+                                        },
+                                        ..
+                                    })
+                                );
+                                if stopped
+                                    && let Err(error) = store
+                                        .as_context_mut()
+                                        .exclusive()?
+                                        .durable_ctx_mut()
+                                        .process_pending_replay_events()
+                                        .await
+                                {
+                                    failure = AttemptFailure::Replay(ReplayFailure {
+                                        error,
+                                        diverged: false,
+                                        provenance: None,
+                                    });
+                                }
                                 // A failure before the update point fails the update or retries
                                 // it, as the outcome table decides. A failure after the update
                                 // point consumed the update: the update point performed the

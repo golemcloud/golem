@@ -1,5 +1,6 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{AgentStream, Secret, spawn_local};
+use golem_rust::golem_agentic::golem::tool::streams::{ByteStreamCloseCause, StreamWriteError};
 use golem_rust::schema::tool::{ErrorCase, ErrorKind};
 use golem_rust::schema::try_into_schema_graph;
 use golem_rust::secrets::GuestSecretHandle;
@@ -408,6 +409,7 @@ impl
     }
 }
 
+/// Passes the call, its outputs and a cancel request of this layer through to the next layer.
 #[universal_tool_middleware(name = "streaming-universal-pass-through")]
 async fn universal_pass_through(
     _tool_name: String,
@@ -417,12 +419,62 @@ async fn universal_pass_through(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _context: InvocationContext,
+    context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
-    underlying
-        .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
-        .await
+    let mut invocation = underlying.start(command_path, input, stdin).await?;
+    let stdout = forward_output(invocation.stdout.take(), stdout);
+    let stderr = forward_output(invocation.stderr.take(), stderr);
+    let completed = (invocation.get(), stdout, stderr).join();
+    let forward_cancellation = async {
+        context.signal().cancelled().await;
+        invocation.cancel();
+        std::future::pending().await
+    };
+    let (result, stdout, stderr) = (completed, forward_cancellation).race().await;
+    let result = result?;
+    stdout?;
+    stderr?;
+    Ok(InvocationResult {
+        result,
+        stdout: None,
+        stderr: None,
+    })
+}
+
+async fn forward_output(
+    source: Option<InputStream>,
+    target: Option<OutputStream>,
+) -> Result<(), ToolInvokeError<RawCustomToolError>> {
+    match copy_output(source, target).await {
+        // The reader of this layer stopped reading.
+        Err(StreamWriteError::Closed(ByteStreamCloseCause::ConsumerCancelled)) => Ok(()),
+        result => result.map_err(|error| {
+            ToolInvokeError::InvalidResult(format!("failed to forward an output: {error:?}"))
+        }),
+    }
+}
+
+async fn copy_output(
+    source: Option<InputStream>,
+    mut target: Option<OutputStream>,
+) -> Result<(), StreamWriteError> {
+    if let Some(mut source) = source {
+        while let Some(item) = source.next().await {
+            match (item, &mut target) {
+                (Ok(bytes), Some(target)) => target.write(bytes).await?,
+                (Ok(_), None) => {}
+                (Err(_), None) => return Ok(()),
+                (Err(failure), Some(_)) => {
+                    return target.take().expect("matched target").fail(failure).await;
+                }
+            }
+        }
+    }
+    match target {
+        Some(target) => target.finish().await,
+        None => Ok(()),
+    }
 }
 
 /// The provider's agent that records the caller of each call to it, its creation included.

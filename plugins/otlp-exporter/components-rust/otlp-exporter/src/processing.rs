@@ -1502,6 +1502,7 @@ mod tests {
             trace_id: trace_id.to_string(),
             trace_states: Vec::new(),
             invocation_context: context,
+            ancestors: Vec::new(),
             wallet_pin: RawInvocationWalletPin {
                 wallet_token: WalletVersionToken {
                     wallet_id_hash: Vec::new(),
