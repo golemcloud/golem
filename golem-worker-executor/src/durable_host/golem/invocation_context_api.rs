@@ -321,9 +321,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             "allow-forwarding-trace-context-headers",
         );
 
-        let result = self.state.forward_trace_context_headers;
-        self.state.forward_trace_context_headers = allow;
-        Ok(result)
+        let invocation = self.state.invocation_state_mut();
+        Ok(std::mem::replace(
+            &mut invocation.forward_trace_context_headers,
+            allow,
+        ))
     }
 }
 

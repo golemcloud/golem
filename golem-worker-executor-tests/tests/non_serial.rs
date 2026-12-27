@@ -15600,6 +15600,34 @@ async fn a_request_of_a_settled_invocations_task_does_not_use_the_wakers_call_li
     Ok(())
 }
 
+/// Alice's woken work turns the trace context headers off for its own requests. Bob's invocation
+/// runs at that moment, and its request still carries them.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_task_that_turns_trace_headers_off_leaves_them_on_for_the_running_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = TracedPosts::start().await?;
+    post_beside_woken_work(
+        last_unique_id,
+        deps,
+        agent_sdk_rust,
+        "http-untraced",
+        &peer,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    assert_eq!(
+        peer.received(),
+        vec![("woken".to_string(), false), ("waker".to_string(), true)]
+    );
+    Ok(())
+}
+
 /// Alice's woken work reads its invocation ID while Bob's invocation runs. The host answers with
 /// Alice's invocation. A real restart replays the same.
 #[test]

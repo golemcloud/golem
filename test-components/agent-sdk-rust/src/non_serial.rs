@@ -396,8 +396,9 @@ pub trait SharedTally {
     /// line `late woken line` to stdout, and `read-cancel` keeps in the probe reports whether
     /// the host says that its invocation is asked to cancel, and whether the cancel future
     /// completes within 200 milliseconds. `identify` keeps in the probe reports what the host
-    /// attributes to it. Then it completes the channels of the methods that wait for woken work,
-    /// adds 1 and commits the oplog.
+    /// attributes to it, and `http-untraced` turns the trace context headers off and then does
+    /// `http`. Then it completes the channels of the methods that wait for woken work, adds 1 and
+    /// commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
 
     /// `leave_worker` as a read-only method.
@@ -2839,6 +2840,12 @@ impl SharedTally for SharedTallyImpl {
                     assert_eq!(result, "woken");
                 }
                 "http" => post_and_read(url, b"woken").await,
+                "http-untraced" => {
+                    golem_rust::bindings::golem::api::context::allow_forwarding_trace_context_headers(
+                        false,
+                    );
+                    post_and_read(url, b"woken").await
+                }
                 "identify" => probe_reports.borrow_mut().push(observed_attribution()),
                 "print" => println!("woken line"),
                 "print-later" => {

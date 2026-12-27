@@ -566,6 +566,9 @@ pub struct InvocationExecutionState {
     /// The delivery of the invocation's cancel request to its guest code. Closing the entry
     /// closes it.
     cancel_delivery: Option<Arc<CancelDelivery>>,
+    /// Whether outgoing HTTP requests of the invocation carry its trace context headers. Every
+    /// invocation starts with the headers on.
+    pub forward_trace_context_headers: bool,
     /// What the end of the export call took from the entry while the entry stays open.
     ended_call: Option<Box<EndedCall>>,
 }
@@ -729,6 +732,7 @@ impl Default for InvocationExecutionState {
             streams: InvocationStreams::default(),
             in_flight: false,
             cancel_delivery: None,
+            forward_trace_context_headers: true,
             ended_call: None,
         }
     }
@@ -829,6 +833,7 @@ impl Invocations {
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
             entry.close_cancel_delivery();
+            entry.forward_trace_context_headers = true;
         }
         self.entries.insert(key, entry);
     }
@@ -1316,6 +1321,7 @@ mod tests {
         let entry = invocations.loop_entry_mut();
         entry.retry_point = OplogIndex::from_u64(3);
         entry.http_call_count = 2;
+        entry.forward_trace_context_headers = false;
         invocations.close(alice);
 
         // Before the next invocation begins, the loop's own state stays apart from Alice's work.
@@ -1331,6 +1337,8 @@ mod tests {
         invocations.begin(bob);
         invocations.loop_entry_mut().http_call_count = 1;
         invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(9);
+        assert!(invocations.get(Some(bob)).forward_trace_context_headers);
+        assert!(!invocations.get(Some(alice)).forward_trace_context_headers);
         assert_eq!(invocations.get(Some(alice)).http_call_count, 5);
         assert_eq!(
             [

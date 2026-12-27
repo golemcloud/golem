@@ -1252,7 +1252,6 @@ struct PrivateDurableWorkerState {
     wallet_generation: u64,
     published_authority_generation: Arc<AtomicU64>,
 
-    forward_trace_context_headers: bool,
     set_outgoing_http_idempotency_key: bool,
 
     worker_fork: Arc<dyn WorkerForkService>,

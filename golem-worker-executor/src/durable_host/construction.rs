@@ -650,7 +650,6 @@ impl PrivateDurableWorkerState {
             wallet_generation,
             published_authority_generation,
             replay_state,
-            forward_trace_context_headers: true,
             set_outgoing_http_idempotency_key: true,
             worker_fork,
             file_loader,
