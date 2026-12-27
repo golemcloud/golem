@@ -111,6 +111,7 @@ mod input_outcome;
 mod input_producer;
 mod input_receive;
 mod output;
+mod output_image;
 mod output_replay;
 
 pub(crate) use forwarding::strip_typed_streams;
@@ -129,6 +130,9 @@ pub use input_producer::InputProducerTask;
 use input_producer::durable_stream_cancel_error;
 #[cfg(test)]
 use input_receive::await_first_durable_source;
+pub(crate) use output_image::{
+    OpenOutput, ReopenedResult, RestoredResult, reopen_results, restore_results,
+};
 
 const PACKED_U8_OUTPUT_FLUSH_DELAY: Duration = Duration::from_millis(50);
 

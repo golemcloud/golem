@@ -15,8 +15,8 @@
 use golem_common::model::InvocationId;
 use golem_common::model::caller::{Caller, Principal};
 use golem_common::model::durable_stream::{
-    SessionFailure, StreamCancellationRequest, StreamEndpointSide, StreamInvocationId,
-    StreamSessionAcceptance, StreamTerminal, StreamTerminalAuthor,
+    PersistedInvocationTarget, SessionFailure, StreamCancellationRequest, StreamEndpointSide,
+    StreamInvocationId, StreamSessionAcceptance, StreamTerminal, StreamTerminalAuthor,
 };
 use golem_common::serialization::DecodeError;
 
@@ -500,8 +500,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         preparation: Option<suspension::ExternalActivity>,
         tasks: &crate::worker::tasks::NativeReconstructionSpawner,
     ) -> Result<golem_common::schema::SchemaValue, WorkerExecutorError> {
-        let Some((prepared_index, prepared)) = self
-            .indexed_prepared_stream_session(idempotency_key)
+        let Some((_, streams)) = self
+            .open_result_session(idempotency_key, runtime_source)
             .await?
         else {
             if contains_stream(&value) {
@@ -510,6 +510,45 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 ));
             }
             return Ok(value);
+        };
+        streams
+            .spawn_materialize_result(value, graph, root, component_revision, preparation, tasks)?
+            .await
+            .map_err(|_| WorkerExecutorError::runtime("schema output task owner was discarded"))?
+    }
+
+    /// Opens the session of an invocation of an agent method that returned streams, whose result
+    /// the session has. Gives the name of the method too.
+    pub(crate) async fn open_streaming_result_session(
+        &self,
+        idempotency_key: &InvocationId,
+        runtime_source: Option<suspension::RuntimeSource>,
+    ) -> Result<(String, StreamSession), WorkerExecutorError> {
+        match self
+            .open_result_session(idempotency_key, runtime_source)
+            .await?
+        {
+            Some((PersistedInvocationTarget::AgentMethod { method_name }, streams)) => {
+                Ok((method_name, streams))
+            }
+            _ => Err(WorkerExecutorError::runtime(format!(
+                "the invocation {idempotency_key} has no stream session of an agent method"
+            ))),
+        }
+    }
+
+    /// Opens the session of an invocation for the streams in its result. Gives the target of the
+    /// invocation too.
+    async fn open_result_session(
+        &self,
+        idempotency_key: &InvocationId,
+        runtime_source: Option<suspension::RuntimeSource>,
+    ) -> Result<Option<(PersistedInvocationTarget, StreamSession)>, WorkerExecutorError> {
+        let Some((prepared_index, prepared)) = self
+            .indexed_prepared_stream_session(idempotency_key)
+            .await?
+        else {
+            return Ok(None);
         };
         // The original agent or tool consumer can reattach after revert, but never to a new fork.
         let requires_attachment =
@@ -532,10 +571,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if requires_attachment {
             streams = streams.require_root_attachment_before_production();
         }
-        streams
-            .spawn_materialize_result(value, graph, root, component_revision, preparation, tasks)?
-            .await
-            .map_err(|_| WorkerExecutorError::runtime("schema output task owner was discarded"))?
+        Ok(Some((prepared.attempt.invocation.target, streams)))
     }
 
     /// Records a failed terminal for the invocation's durable stream session.

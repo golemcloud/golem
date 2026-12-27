@@ -98,7 +98,10 @@ completion waits for every input terminal, including forwarded inputs. Snapshot 
 invocations keep the settled path: their terminal comes after their work, and they
 write no `AgentInvocationSettled`. Methods whose declared result type contains a stream also
 record their terminal after their work and write no `AgentInvocationSettled`. On a serial
-agent they keep the settled path, which runs the Store until every guest task exited. On an agent
+agent they run until every guest task of the Store exited, and keep the authority of the invocation
+until then: on the settled path, or, when the agent takes images while its invocations run, in a
+busy period of their own, which writes the same entries. An invocation that a start continues from
+an image in flight has such a busy period also when the agent takes no more of them. On an agent
 that is not serial they join the busy period: after the export's return the invocation waits for
 its own work (its export task group, which holds the guest tasks that produce its streams, and its
 own store tasks) or the agent's idle (`InFlightPhase::Draining`), materializes its result in its
@@ -131,7 +134,9 @@ stays inline.
 - **Replay** consumes the terminal at the return, where the live run wrote it. The invocation's
   replay anchor stays open until its `AgentInvocationSettled` or the replay tail, so its
   `Start`/`End` entries may follow its terminal; abandoned-`Start` and closed-anchor checks run
-  when the anchor closes. On an agent that is not serial, replay runs the same busy period:
+  when the anchor closes. On an agent that is not serial or takes images while
+  its invocations run, and for an invocation that continues from such an image, replay runs the
+  same busy period:
   it starts each recorded invocation at its `AgentInvocationStarted`, drives the invocations in
   flight in one event-loop run until the next `AgentInvocationStarted` is at the cursor's head
   and then until the guest blocks, and on a durable agent hands the invocations still in flight

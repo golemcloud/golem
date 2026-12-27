@@ -28,19 +28,21 @@
 //!
 //! An export can return its result while its task goes on with background work. The record then
 //! also names the entry of the result. Replay takes the result from that entry and continues the
-//! task.
+//! task. An export that returned streams has no such entry until the guest has written them: its
+//! result is in the session of the invocation, and replay continues the streams of that session.
 
 use super::agent::PendingImage;
 use super::codec::{
     Decline, GuestStream, GuestTaskImage, GuestTasks, HostCallImage, HostEndRecord, HostEndState,
-    HostPart, ImageMiss, InvocationImage, LentHandle, RetryScopeImage, StoreImage, StreamEnd,
-    StreamRead, StreamWrite, TransmissionImage, TransmitType, WaitableSet,
+    HostPart, ImageMiss, InvocationImage, InvocationReturn, LentHandle, RetryScopeImage,
+    StoreImage, StreamEnd, StreamOutputImage, StreamRead, StreamWrite, TransmissionImage,
+    TransmitType, WaitableSet,
 };
 use super::open_entries;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InvocationKey;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
-use crate::durable_host::durable_session::ReopenedInput;
+use crate::durable_host::durable_session::OpenOutput;
 use crate::durable_host::execution_state::InvocationExecutionState;
 use crate::durable_host::golem::recipe::{record_chain, restore_chain};
 use crate::durable_host::golem::v1x::GetPromiseResultEntry;
@@ -199,6 +201,7 @@ fn check_entries(
         bodies,
         transmissions,
         inputs,
+        outputs,
         ..
     } = image;
     // Each start in the entries, with the result of its invocation.
@@ -210,7 +213,7 @@ fn check_entries(
     });
     if !recorded.eq(invocations
         .iter()
-        .map(|invocation| (invocation.start, invocation.terminal)))
+        .map(|invocation| (invocation.start, invocation.returned.terminal())))
     {
         return Err("the record names other invocations than the image".to_string());
     }
@@ -223,9 +226,30 @@ fn check_entries(
     }
     if !guest.tasks.iter().map(|task| task.returned).eq(invocations
         .iter()
-        .map(|invocation| invocation.terminal.is_some()))
+        .map(|invocation| invocation.returned != InvocationReturn::Running))
     {
         return Err("a guest task and its invocation do not agree on their return".to_string());
+    }
+    for image in invocations {
+        if let InvocationReturn::Streaming { invocation, .. } = image.returned
+            && !is_start_of(entries, image.start, invocation)
+        {
+            return Err(format!(
+                "the invocation at {} is not the one whose result has streams",
+                image.start
+            ));
+        }
+    }
+    for output in outputs {
+        if !invocations.iter().any(|open| {
+            open.start == output.invocation
+                && matches!(open.returned, InvocationReturn::Streaming { .. })
+        }) {
+            return Err(format!(
+                "the stream {} is in the result of no returned invocation of the image",
+                output.transport_stream_id
+            ));
+        }
     }
     let mut roots = guest
         .calls
@@ -261,12 +285,7 @@ fn check_entries(
         check_transmission(transmission, image, entries)?;
     }
     for input in inputs {
-        let is_reader = matches!(
-            entries.get(&input.invocation),
-            Some(OplogEntry::AgentInvocationStarted { invocation_id, .. })
-                if *invocation_id == input.consumer
-        );
-        if !is_reader {
+        if !is_start_of(entries, input.invocation, input.consumer) {
             return Err(format!(
                 "the durable stream {} is read by no invocation of the image",
                 input.transport_stream_id
@@ -274,6 +293,19 @@ fn check_entries(
         }
     }
     Ok(())
+}
+
+/// Whether the entry at `start` starts `invocation`.
+fn is_start_of(
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    start: OplogIndex,
+    invocation: InvocationId,
+) -> bool {
+    matches!(
+        entries.get(&start),
+        Some(OplogEntry::AgentInvocationStarted { invocation_id, .. })
+            if *invocation_id == invocation
+    )
 }
 
 /// The entry in `entries` of the result that the export of `invocation` returned.
@@ -343,7 +375,7 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
 
 /// Puts the guest tasks of an image into `instance`, whose memories and handle tables are
 /// restored, so that the next export calls continue them. Keeps the state of each invocation
-/// for [`continue_invocation`]. `inputs` are the durable streams of the image, opened again.
+/// for [`continue_invocation`]. `streams` are the durable streams of the image, opened again.
 /// `host_reps` gives the representation of each recreated host resource, by (sub)instance and
 /// guest handle.
 pub(crate) fn restore<Ctx: WorkerCtx>(
@@ -351,7 +383,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
     instance: &Instance,
     saved: &StoreImage,
     recorded: Vec<RecordedCall>,
-    inputs: Vec<ReopenedInput>,
+    streams: http::ReopenedStreams,
     host_reps: &HashMap<(u32, u32), u32>,
 ) -> Result<(), String> {
     let guest = &saved.guest_tasks;
@@ -385,15 +417,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             .collect::<Result<Vec<_>, _>>()?;
         calls.push(reissue(store, call, recorded, &borrowed)?);
     }
-    let host_ends = http::restore(
-        store,
-        &image.host_ends,
-        guest,
-        &saved.bodies,
-        &saved.transmissions,
-        &saved.inputs,
-        inputs,
-    )?;
+    let host_ends = http::restore(store, &image.host_ends, saved, streams)?;
     instance
         .restore_suspended(&mut *store, &image, contexts, calls, host_ends)
         .map_err(|error| format!("{error:#}"))?;
@@ -426,22 +450,26 @@ fn retry_scopes(scopes: &[RetryScopeImage]) -> Vec<RetryPolicyScope> {
 }
 
 /// Gives the invocation that the loop just began the state that the restored image holds for it, and
-/// tells whether its export returned before the image. Does nothing for an invocation that began
-/// after the image.
+/// tells how its export returned before the image. Does nothing for an invocation that began after
+/// the image.
 pub(crate) fn continue_invocation<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> Result<bool, String> {
+) -> Result<InvocationReturn, String> {
     let entry = ctx.state.invocations.loop_entry_mut();
     let Some(saved) = entry
         .start_index
         .and_then(|start| ctx.image_invocations.remove(&start))
     else {
-        return Ok(false);
+        return Ok(InvocationReturn::Running);
     };
     entry
         .import_ordinals
         .restore(saved.start, &saved.import_ordinals);
     entry.retry_point = saved.retry_point;
+    entry.streaming_result_fuel = match saved.returned {
+        InvocationReturn::Streaming { consumed_fuel, .. } => Some(consumed_fuel),
+        InvocationReturn::Running | InvocationReturn::Recorded(_) => None,
+    };
     entry.scope_card_mint_ordinal = saved.scope_card_mint_ordinal;
     entry.tool_invocation_attempt_ordinals = saved
         .tool_attempt_ordinals
@@ -467,7 +495,7 @@ pub(crate) fn continue_invocation<Ctx: WorkerCtx>(
     context.retain_spans(|span| held.contains(span));
     context.get(&saved.current_span_id)?;
     entry.current_span_id = saved.current_span_id;
-    Ok(saved.terminal.is_some())
+    Ok(saved.returned)
 }
 
 /// Makes the recorded call `recorded` again as `call` of the image. `borrowed` are the
@@ -703,13 +731,15 @@ impl TryFrom<&GuestTasks> for SuspendedImage {
 }
 
 /// The invocations in flight at a capture.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct InFlight {
     /// Their state, in the order they started.
     invocations: Vec<InvocationImage>,
     starts: HashMap<InvocationKey, OplogIndex>,
     /// How many of them have not returned.
     running: usize,
+    /// The streams in the results of those that returned, by the `AgentInvocationStarted`.
+    outputs: Vec<(OplogIndex, InvocationId, Arc<OpenOutput>)>,
     /// The HTTP tasks in the Store.
     http_tasks: usize,
     /// The stream data that the guest has not read, which the image copies.
@@ -734,8 +764,21 @@ impl InFlight {
             if !entry.in_flight() {
                 continue;
             }
-            let image = invocation_image(entry)?;
-            in_flight.running += usize::from(!entry.result_recorded_at_return);
+            let returned = return_of(key, entry)?;
+            let image = invocation_image(entry, returned)?;
+            if let InvocationReturn::Streaming { invocation, .. } = returned {
+                let outputs = entry.streams().result_outputs().map_err(|reason| {
+                    Decline(format!("the invocation at {} {reason}", image.start))
+                })?;
+                in_flight.outputs.extend(
+                    outputs
+                        .into_iter()
+                        .map(|output| (image.start, invocation, output)),
+                );
+            }
+            in_flight.running += usize::from(
+                !entry.result_recorded_at_return && returned == InvocationReturn::Running,
+            );
             in_flight.starts.insert(*key, image.start);
             in_flight.invocations.push(image);
         }
@@ -763,18 +806,50 @@ impl InFlight {
     pub(crate) fn first_start(&self) -> Option<OplogIndex> {
         self.invocations.first().map(|invocation| invocation.start)
     }
+
+    /// Records the streams in the results of the invocations that returned. The guest does not
+    /// run meanwhile, so nothing is written to them.
+    pub(crate) async fn stream_outputs(&self) -> Result<Vec<StreamOutputImage>, Decline> {
+        let mut images = Vec::with_capacity(self.outputs.len());
+        for (start, invocation, output) in &self.outputs {
+            images.push(output.record(*invocation, *start).await?);
+        }
+        Ok(images)
+    }
 }
 
-fn invocation_image(entry: &InvocationExecutionState) -> Result<InvocationImage, Decline> {
+/// How the export of the invocation `key` returned. The entry of a recorded result is not known
+/// here.
+fn return_of(
+    key: &InvocationKey,
+    entry: &InvocationExecutionState,
+) -> Result<InvocationReturn, Decline> {
+    match (entry.streaming_result_fuel, key.invocation_id()) {
+        (Some(consumed_fuel), Some(invocation)) => Ok(InvocationReturn::Streaming {
+            invocation,
+            consumed_fuel,
+        }),
+        (Some(_), None) => Err(Decline(
+            "work without an invocation ID returned a stream".to_string(),
+        )),
+        (None, _) => Ok(InvocationReturn::Running),
+    }
+}
+
+fn invocation_image(
+    entry: &InvocationExecutionState,
+    returned: InvocationReturn,
+) -> Result<InvocationImage, Decline> {
+    let streaming = matches!(returned, InvocationReturn::Streaming { .. });
     let start = entry
         .start_index
         .filter(|index| *index != OplogIndex::NONE)
         .ok_or_else(|| Decline("an invocation in flight has no recorded start".to_string()))?;
     let decline = |reason: &str| Err(Decline(format!("the invocation at {start} {reason}")));
-    if entry.authority.final_outcome_reached() && !entry.result_recorded_at_return {
+    if entry.authority.final_outcome_reached() && !entry.result_recorded_at_return && !streaming {
         return decline("returned and its result is not recorded yet");
     }
-    if !entry.streams().is_empty() {
+    if !streaming && !entry.streams().is_empty() {
         return decline("has open streams");
     }
     let tool_attempt_ordinals = entry
@@ -792,8 +867,8 @@ fn invocation_image(entry: &InvocationExecutionState) -> Result<InvocationImage,
     spans.sort_unstable_by_key(|span| span.span_id().0);
     Ok(InvocationImage {
         start,
-        // Set from the entries of the oplog.
-        terminal: None,
+        // A recorded result is set from the entries of the oplog.
+        returned,
         import_ordinals: entry.import_ordinals.next_ordinals(),
         retry_point: entry.retry_point,
         scope_card_mint_ordinal: entry.scope_card_mint_ordinal,
@@ -823,10 +898,12 @@ fn retry_scope_images(scopes: &[RetryPolicyScope]) -> Vec<RetryScopeImage> {
 /// Adds the waitable sets and streams of the guest and the invocations in flight to the image of
 /// `pending`, and sets the open entries of its record. `entries` are the entries that replay sees
 /// from the start of the first invocation in flight to the end of the oplog; an idle agent has none.
+/// `outputs` are the streams that [`InFlight::stream_outputs`] recorded.
 pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     pending: &mut PendingImage,
     mut in_flight: InFlight,
+    outputs: Vec<StreamOutputImage>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<(), Decline> {
     let guest = &pending.guest_tasks;
@@ -864,8 +941,10 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
                 invocation.start
             )));
         }
-        invocation.terminal = find_result(entries, *invocation_id);
-        if task.returned != invocation.terminal.is_some() {
+        if let Some(terminal) = find_result(entries, *invocation_id) {
+            invocation.returned = InvocationReturn::Recorded(terminal);
+        }
+        if task.returned != (invocation.returned != InvocationReturn::Running) {
             return Err(Decline(format!(
                 "the invocation at {} returned and its result is not in the replayed entries",
                 invocation.start
@@ -903,6 +982,11 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         &guest.host_ends,
         &locals.host_ends,
         entries,
+        &in_flight
+            .outputs
+            .iter()
+            .map(|(_, _, output)| output.clone())
+            .collect::<Vec<_>>(),
         |key| in_flight.start(key),
         |start| in_flight.invocations.iter().any(|open| open.start == start),
     )?;
@@ -1041,7 +1125,7 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     let mut invocations = in_flight
         .invocations
         .iter()
-        .flat_map(|invocation| [Some(invocation.start), invocation.terminal])
+        .flat_map(|invocation| [Some(invocation.start), invocation.returned.terminal()])
         .flatten()
         .collect::<Vec<_>>();
     invocations.sort_unstable();
@@ -1077,6 +1161,7 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     store.bodies = http.bodies;
     store.transmissions = http.transmissions;
     store.inputs = http.inputs;
+    store.outputs = outputs;
     Ok(())
 }
 

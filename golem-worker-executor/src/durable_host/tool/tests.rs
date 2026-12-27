@@ -2205,7 +2205,7 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
         CommittedProducerStreamEventPayload, DurableStreamStore,
     };
     use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
-    use crate::durable_host::stream_transport::accounted_output_stream_pair;
+    use crate::durable_host::stream_transport::{OutputStart, accounted_output_stream_pair};
     use crate::worker::tasks::{NativeReconstructionTasks, WorkerTasks};
     use golem_common::model::durable_stream::{StreamError, StreamRegistrationInvocation};
 
@@ -2234,6 +2234,7 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
         let mut producers_body = InvocationProducers::default();
         let producer = producers.register(&mut producers_body);
         let (_consumer, stream) = accounted_output_stream_pair(
+            OutputStart::default(),
             1,
             Arc::new(|| false),
             None,
@@ -2318,7 +2319,7 @@ async fn schema_output_fence_interrupts_a_parked_body_after_mapping_publication(
     use crate::durable_host::durable_stream::DurableStreamStore;
     use crate::durable_host::durable_stream::tests::{TestOplog, identity, test_fence};
     use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
-    use crate::durable_host::stream_transport::accounted_output_stream_pair;
+    use crate::durable_host::stream_transport::{OutputStart, accounted_output_stream_pair};
     use crate::worker::tasks::{NativeReconstructionTasks, WorkerTasks};
     use golem_common::model::durable_stream::StreamRegistrationInvocation;
 
@@ -2346,6 +2347,7 @@ async fn schema_output_fence_interrupts_a_parked_body_after_mapping_publication(
     let mut producers_body = InvocationProducers::default();
     let producer = producers.register(&mut producers_body);
     let (_consumer, stream) = accounted_output_stream_pair(
+        OutputStart::default(),
         1,
         Arc::new(|| false),
         None,

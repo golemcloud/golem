@@ -33,23 +33,27 @@ use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, StreamAttachmentControlOperation,
-    StreamAttachmentControlRequest, StreamForkCutRecord, StreamSessionRecord,
+    StreamAttachmentControlRequest, StreamForkCutRecord, StreamItemsRecord, StreamSessionRecord,
 };
 use golem_common::model::oplog::{
-    AgentError, DurableStreamEventSummary, FinishedResult, OplogEntry, OplogIndex, OplogPayload,
-    PayloadId, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    AgentError, DurableStreamEventSummary, FinishedResult, OplogEntry, OplogErrorKind, OplogIndex,
+    OplogPayload, PayloadId, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
     PublicSnapshotState, RuntimeImageOpenEntries, SnapshotState,
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{
-    AgentEvent, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId,
+    AgentEvent, AgentId, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId,
 };
-use golem_common::schema::{FromSchema, TypedSchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_schema::model::CardId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
+use golem_test_framework::dsl::invocation_error::InvocationError;
+use golem_test_framework::dsl::invocation_session::{
+    InvocationSessionResultExt, SessionOutcome, SessionTerminal,
+};
 use golem_test_framework::dsl::{AgentResult, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
@@ -70,7 +74,7 @@ use golem_worker_executor_test_utils::{
     WorkerServiceOptions, assert_worker_error, fixed_invocation_limits, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -104,6 +108,8 @@ struct ImageStorage {
     unavailable: Mutex<Vec<PayloadId>>,
     /// The next upload of an image waits here.
     held_upload: Mutex<Option<UploadGate>>,
+    /// Uploads of images fail.
+    refuses_uploads: AtomicBool,
     /// Each read of this payload takes [`SLOW_READ`].
     slow: Mutex<Option<PayloadId>>,
     slow_reads: AtomicUsize,
@@ -111,6 +117,7 @@ struct ImageStorage {
 
 #[derive(Debug)]
 struct UploadGate {
+    agent: AgentId,
     entered: oneshot::Sender<()>,
     released: oneshot::Receiver<()>,
 }
@@ -123,12 +130,16 @@ fn is_one_of(path: &NormalizedBlobPath<'_>, payloads: &[PayloadId]) -> bool {
 }
 
 impl ImageStorage {
-    /// Holds the next upload of an image. The receiver completes when the upload waits, and the
-    /// sender lets it go on.
-    fn hold_next_upload(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    /// Holds the next upload of an image of `agent`. The receiver completes when the upload waits,
+    /// and the sender lets it go on.
+    fn hold_next_upload(&self, agent: AgentId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, upload_entered) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        *self.held_upload.lock().unwrap() = Some(UploadGate { entered, released });
+        *self.held_upload.lock().unwrap() = Some(UploadGate {
+            agent,
+            entered,
+            released,
+        });
         (upload_entered, release)
     }
 
@@ -178,8 +189,15 @@ impl BlobStorageDecorator for ImageStorage {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<()> {
-        if matches!(namespace, BlobStorageNamespace::OplogPayload { .. }) {
-            let gate = self.held_upload.lock().unwrap().take();
+        if let BlobStorageNamespace::OplogPayload { agent_id, .. } = &namespace {
+            if self.refuses_uploads.load(Ordering::SeqCst) {
+                anyhow::bail!("the storage refuses the image");
+            }
+            let gate = self
+                .held_upload
+                .lock()
+                .unwrap()
+                .take_if(|gate| gate.agent == *agent_id);
             if let Some(gate) = gate {
                 let _ = gate.entered.send(());
                 let _ = gate.released.await;
@@ -325,6 +343,22 @@ fn frequent_images(config: &mut GolemConfig) {
     };
 }
 
+/// An agent that waits for the item of a stream gets it at once, and not after a scheduled start.
+fn frequent_images_without_suspension(config: &mut GolemConfig) {
+    frequent_images(config);
+    config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+}
+
+/// As [`frequent_images_without_suspension`]. Each image has the whole heap, so it is in the blob
+/// storage, which can refuse it.
+fn frequent_full_images_without_suspension(config: &mut GolemConfig) {
+    frequent_images_without_suspension(config);
+    config.oplog.runtime_image_links_per_full = 0;
+}
+
+/// No item of a stream waits for a promise.
+const NO_GATES: Vec<(u32, PromiseId)> = Vec::new();
+
 /// The period of [`images_each_second`].
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -339,11 +373,29 @@ const INVOCATION_LIMIT: Duration = Duration::from_secs(3);
 /// Longer than [`INVOCATION_LIMIT`].
 const SLOW_READ: Duration = Duration::from_secs(5);
 
+/// Longer than [`INVOCATION_LIMIT`], and shorter than the timers in which an agent suspends. A
+/// suspended invocation has no limit.
+const SLOW_WRITE: Duration = Duration::from_secs(8);
+
 /// As [`frequent_images`], with a limit for each invocation. The payloads are in the blob storage.
 fn short_invocations(config: &mut GolemConfig) {
     frequent_images(config);
     config.limits.max_invocation_duration = Some(INVOCATION_LIMIT);
     config.oplog.max_payload_size = 1;
+}
+
+/// The agent can take images in flight, and none is due during a test.
+fn no_image_in_time(config: &mut GolemConfig) {
+    config.oplog.default_snapshotting = SnapshotPolicy::Periodic {
+        period: Duration::from_secs(3600),
+    };
+    config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+}
+
+/// The agent takes no images.
+fn without_images(config: &mut GolemConfig) {
+    config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+    config.oplog.runtime_images_in_flight = false;
 }
 
 /// As [`frequent_images`], but only between the invocations.
@@ -362,9 +414,25 @@ fn images_at_suspension(config: &mut GolemConfig) {
     config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
 }
 
-/// The first image is due while the agent waits for the timers, and the second one long after the
-/// first of them.
-fn one_image_before_the_timers(config: &mut GolemConfig) {
+/// As [`images_at_suspension`], for an agent that reads the stream of its caller. It looks for the
+/// next item each second, so it takes an item long before the next one is due. The caller stays
+/// loaded while it waits for the result.
+fn images_at_suspension_in_stream_reads(config: &mut GolemConfig) {
+    images_at_suspension(config);
+    config.suspend.rpc_poll_after = SECOND;
+    config.suspend.rpc_suspend_after = Duration::from_secs(3600);
+}
+
+/// As [`images_at_suspension`]. Each image has the whole heap, so it is in the blob storage and not in
+/// the oplog.
+fn full_images_at_suspension(config: &mut GolemConfig) {
+    images_at_suspension(config);
+    config.oplog.runtime_image_links_per_full = 0;
+}
+
+/// An image is due every four seconds, whatever the agent waits for then. A test finds the image that
+/// it means, and does not count on the wait that the first one falls into.
+fn an_image_every_four_seconds(config: &mut GolemConfig) {
     config.oplog.default_snapshotting = SnapshotPolicy::Periodic {
         period: Duration::from_secs(4),
     };
@@ -728,14 +796,64 @@ impl InFlightFixture {
         Ok(holds_stream(&oplog).expect("the awaited image"))
     }
 
-    /// Calls `send_items` of the walkers `source`, which calls `read_items` of the agent.
-    fn spawn_send_items(&self, items: u32, millis: u64) -> JoinHandle<anyhow::Result<AgentResult>> {
+    /// Waits until the latest image is one that `is_wanted` accepts by the oplog and its position,
+    /// and `is_followed` accepts the entries after it. Gives its index. An image that is due in
+    /// another wait is passed over, because a later one takes its place.
+    async fn latest_image_with(
+        &self,
+        description: &str,
+        is_wanted: impl Fn(&[PublicOplogEntryWithIndex], usize) -> bool + Sync,
+        is_followed: impl Fn(&[PublicOplogEntryWithIndex]) -> bool + Sync,
+    ) -> anyhow::Result<OplogIndex> {
+        let find = |oplog: &[PublicOplogEntryWithIndex]| {
+            oplog
+                .iter()
+                .rposition(|entry| open_entries(entry).is_some())
+                .filter(|latest| is_wanted(oplog, *latest) && is_followed(&oplog[latest + 1..]))
+                .map(|latest| oplog[latest].oplog_index)
+        };
+        let oplog = self
+            .executor
+            .wait_for_oplog(&self.worker_id, IMAGE_TIMEOUT, description, |oplog| {
+                find(oplog).is_some()
+            })
+            .await?;
+        Ok(find(&oplog).expect("the awaited image"))
+    }
+
+    /// Creates a promise that only `agent` can await.
+    async fn create_gate(&self, agent: &ParsedAgentKey) -> anyhow::Result<PromiseId> {
+        self.executor
+            .invoke_and_await_typed::<PromiseId>(
+                &self.component,
+                agent,
+                "create_gate",
+                data_value!(),
+            )
+            .await
+    }
+
+    async fn open_gate(&self, gate: &PromiseId) -> anyhow::Result<()> {
+        self.executor
+            .complete_promise(&self.worker_id.environment_id, gate, b"open".to_vec())
+            .await?;
+        Ok(())
+    }
+
+    /// Calls `send_items` of the walkers `source`, which calls `read_items` of the agent. An
+    /// item waits for the promises of the source that `gates` has with its index.
+    fn spawn_send_items(
+        &self,
+        items: u32,
+        millis: u64,
+        gates: Vec<(u32, PromiseId)>,
+    ) -> JoinHandle<anyhow::Result<AgentResult>> {
         self.executor.spawn_invoke_and_await_with_key(
             &self.component,
             &agent_key!("OverlappingWalkers", "source"),
             &IdempotencyKey::fresh(),
             "send_items",
-            data_value!("in-flight", items, millis),
+            data_value!("in-flight", items, millis, gates),
         )
     }
 
@@ -938,6 +1056,15 @@ fn session_records(
     })
 }
 
+/// Whether the image at `position` holds a timer of the guest as a wait.
+fn holds_timer(oplog: &[PublicOplogEntryWithIndex], position: usize) -> bool {
+    open_entries(&oplog[position]).is_some_and(|open| {
+        oplog[..position]
+            .iter()
+            .any(|entry| is_timer(entry) && open.calls.contains(&entry.oplog_index))
+    })
+}
+
 /// The entries of the items that the guest read.
 fn item_indexes(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
     session_records(oplog)
@@ -1054,6 +1181,38 @@ fn recoveries(events: &mut UnboundedReceiver<LogEvent>) -> Vec<(OplogIndex, Opti
         }
     }
     recoveries
+}
+
+/// The recoveries of the agent until the first invocation of `function` ends. The events come in
+/// order, so a start that diverges after the restore, and rejects the image, is among them if
+/// `function` was called after the results of the restored invocations.
+async fn recoveries_until_end_of(
+    events: &mut UnboundedReceiver<LogEvent>,
+    function: &str,
+) -> anyhow::Result<Vec<(OplogIndex, Option<String>)>> {
+    within(IMAGE_TIMEOUT, "the end of an invocation", async {
+        let mut recoveries = Vec::new();
+        while let Some(event) = events.recv().await {
+            match AgentEvent::try_from(event) {
+                Ok(AgentEvent::InvocationFinished {
+                    function: ended, ..
+                }) if ended == function => {
+                    return Ok(recoveries);
+                }
+                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                    recoveries.push((snapshot_index, None));
+                }
+                Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) => recoveries.push((snapshot_index, Some(error))),
+                _ => {}
+            }
+        }
+        anyhow::bail!("the events ended before the end of `{function}`: {recoveries:?}")
+    })
+    .await?
 }
 
 /// The checksum of the heap that the guest fills in `rounds` rounds, in the format of its result.
@@ -1458,11 +1617,14 @@ async fn a_timer_that_completed_after_the_image_is_delivered_from_the_oplog(
         last_unique_id,
         host_api_tests,
         "SerialSleeper",
-        one_image_before_the_timers,
+        an_image_every_four_seconds,
     )
     .await?;
     let run = fixture.spawn("run", data_value!(40u64, 5000u64, 1u32));
-    let image = fixture.image_in_flight(1).await?;
+    // The timer is longer than the time between two images, so one of them holds it.
+    fixture
+        .latest_image_with("an image that holds the first timer", holds_timer, |_| true)
+        .await?;
     let mut recorded = fixture
         .executor
         .gate_next_call_end(&fixture.worker_id.agent_id, true)
@@ -1483,7 +1645,7 @@ async fn a_timer_that_completed_after_the_image_is_delivered_from_the_oplog(
         "the timer itself ended, not a call that it made: {}",
         crashed.describe()
     );
-    assert_eq!(images_in_flight(&crashed), [image]);
+    let image = *images_in_flight(&crashed).last().expect("an image");
     assert!(
         crashed
             .iter()
@@ -1536,7 +1698,9 @@ async fn a_wait_after_a_slow_upload_is_in_an_image_before_it_suspends(
         images_at_suspension,
     )
     .await?;
-    let (uploading, release) = fixture.image_storage.hold_next_upload();
+    let (uploading, release) = fixture
+        .image_storage
+        .hold_next_upload(fixture.worker_id.agent_id);
     let run = fixture.spawn("run", data_value!(40u64, 3000u64, 2u32));
     within(IMAGE_TIMEOUT, "the upload of the first image", uploading).await??;
     // Both timers started before the capture, and the longer one takes this time.
@@ -2561,14 +2725,17 @@ async fn a_cancel_request_from_after_the_image_reaches_the_restored_invocation(
     Ok(())
 }
 
-/// Writes a copy of the image in flight whose record names other open entries, and crashes the
-/// agent. The start rejects the copy and continues from the image.
+/// Writes a copy of the image in flight whose record names other open entries while the agent is
+/// suspended in the wait for a promise, so that no later image follows the copy. The next start
+/// rejects the copy, continues from the image and keeps it.
 async fn assert_rejects_other_open_entries(
     fixture: InFlightFixture,
     change: fn(&mut RuntimeImageOpenEntries),
 ) -> anyhow::Result<()> {
-    let run = fixture.spawn("run", data_value!(40u64, 4000u64, 1u32));
+    let gate = fixture.create_gate(&fixture.agent_id).await?;
+    let waiting = fixture.spawn("wait_for_gate", data_value!(gate.clone(), 40u64));
     let image = fixture.image_in_flight(1).await?;
+    fixture.suspended(1).await?;
     let agent = &fixture.worker_id.agent_id;
     let mut copy = fixture.executor.stored_oplog(agent).await[image.as_u64() as usize - 1].clone();
     let OplogEntry::Snapshot {
@@ -2584,18 +2751,24 @@ async fn assert_rejects_other_open_entries(
         .add_and_commit_oplog_entry(agent, copy)
         .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
-    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    fixture.executor.resume(&fixture.worker_id, false).await?;
+    let mut used = recoveries_until_a_success(&mut events).await?;
+    fixture.open_gate(&gate).await?;
 
-    let result = run.await??.into_typed::<String>()?;
-    assert_run(&result, 40, 4000, 1);
-    fixture.assert_requested_once(&["before", "after-0"]);
-    let recoveries = recoveries(&mut events);
+    let result = waiting.await??.into_typed::<String>()?;
+    assert_eq!(result, format!("{} open [opened#1]", heap_checksum(40)));
+    fixture.assert_requested_once(&["opened"]);
+    assert_eq!(fixture.finished().await?, std::slice::from_ref(&result));
+    used.extend(recoveries_until_end_of(&mut events, "finished").await?);
     assert!(
         matches!(
-            &recoveries[..],
-            [(rejected, Some(_)), (restored, None)] if *rejected == copy && *restored == image
+            &used[..],
+            [(rejected, Some(_)), (restored, None), later @ ..]
+                if *rejected == copy
+                    && *restored == image
+                    && later.iter().all(|(_, error)| error.is_none())
         ),
-        "the start rejects the copy at {copy} and restores the image at {image}: {recoveries:?}"
+        "the start rejects the copy at {copy} and keeps the image at {image}: {used:?}"
     );
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
@@ -2615,8 +2788,8 @@ async fn a_record_without_the_open_calls_of_its_image_falls_back_to_the_image_be
         deps,
         last_unique_id,
         host_api_tests,
-        "SerialSleeper",
-        frequent_images,
+        "SerialWaiter",
+        images_at_suspension,
     )
     .await?;
     assert_rejects_other_open_entries(fixture, |open| open.calls.clear()).await
@@ -2636,8 +2809,8 @@ async fn a_record_with_an_open_entry_that_starts_nothing_falls_back_to_the_image
         deps,
         last_unique_id,
         host_api_tests,
-        "SerialSleeper",
-        frequent_images,
+        "SerialWaiter",
+        images_at_suspension,
     )
     .await?;
     assert_rejects_other_open_entries(fixture, |open| {
@@ -2660,8 +2833,8 @@ async fn a_record_with_an_open_entry_after_it_falls_back_to_the_image_before_it(
         deps,
         last_unique_id,
         host_api_tests,
-        "SerialSleeper",
-        frequent_images,
+        "SerialWaiter",
+        images_at_suspension,
     )
     .await?;
     assert_rejects_other_open_entries(fixture, |open| {
@@ -3033,17 +3206,59 @@ async fn an_automatic_update_replays_an_invocation_that_an_image_holds(
     fixture.assert_settled().await
 }
 
+/// How many requests of the guest have a response that it read to the end. A start does not send
+/// them again.
+fn ended_requests(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.function_name.ends_with("consume-body"))
+        })
+        .filter(|body| {
+            oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::End(end)
+                    if end.start_index == body.oplog_index)
+            })
+        })
+        .count()
+}
+
+/// Whether no call starts in `entries`, which follow an image. A start makes a request in progress
+/// again, so a test that counts the requests does not crash the agent in one.
+fn starts_no_call(entries: &[PublicOplogEntryWithIndex]) -> bool {
+    !entries
+        .iter()
+        .any(|entry| matches!(entry.entry, PublicOplogEntry::Start(_)))
+}
+
 /// Crashes the agent at an image in `read`, which reads the items 0 to 3 and sends a request for
-/// each. Checks that it continues from the image and has each item once.
+/// each. Opens the `gate` of the agent that sends the items after the start, so no request is in
+/// progress at the crash. Checks that the agent continues from the image and has each item once.
 async fn assert_items_continue_from_an_image(
     fixture: InFlightFixture,
     read: JoinHandle<anyhow::Result<AgentResult>>,
     items: usize,
-    at_end: bool,
+    gate: Option<PromiseId>,
 ) -> anyhow::Result<()> {
-    fixture.image_in_item_read(items, at_end).await?;
+    let at_end = gate.is_none();
+    let is_wanted = |oplog: &[PublicOplogEntryWithIndex], position: usize| {
+        is_image_in_item_read(oplog, position, items, at_end)
+            && ended_requests(&oplog[..position]) == consumed(&oplog[..position]).items
+    };
+    fixture
+        .latest_image_with(
+            "an image in the read of a durable stream",
+            is_wanted,
+            starts_no_call,
+        )
+        .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let restored = first_recovery(&mut events).await?;
+    if let Some(gate) = &gate {
+        fixture.open_gate(gate).await?;
+    }
 
     let result = read.await??.into_typed::<String>()?;
     assert_eq!(
@@ -3054,11 +3269,16 @@ async fn assert_items_continue_from_an_image(
         )
     );
     fixture.assert_requested_once(&["item-0", "item-1", "item-2", "item-3"]);
-    let restored = first_recovery(&mut events).await?;
     let oplog = fixture.oplog().await?;
     assert!(
-        is_image_in_item_read(&oplog, position_of(&oplog, restored), items, at_end),
+        is_wanted(&oplog, position_of(&oplog, restored)),
         "the start after the crash used the image at {restored}, taken in the read"
+    );
+    assert_eq!(fixture.finished().await?, std::slice::from_ref(&result));
+    let later = recoveries_until_end_of(&mut events, "finished").await?;
+    assert!(
+        later.iter().all(|(_, error)| error.is_none()),
+        "the agent kept the image at {restored}: {later:?}"
     );
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
@@ -3079,11 +3299,14 @@ async fn a_waiting_read_of_a_stream_input_continues_from_an_image_after_a_crash(
         last_unique_id,
         host_api_tests,
         "SerialWaiter",
-        frequent_images,
+        frequent_images_without_suspension,
     )
     .await?;
-    let read = fixture.spawn_send_items(4, 1000);
-    assert_items_continue_from_an_image(fixture, read, 2, false).await
+    let gate = fixture
+        .create_gate(&agent_key!("OverlappingWalkers", "source"))
+        .await?;
+    let read = fixture.spawn_send_items(4, 1000, vec![(1, gate.clone())]);
+    assert_items_continue_from_an_image(fixture, read, 1, Some(gate)).await
 }
 
 /// The guest read the end of its input, and still holds the future of its outcome.
@@ -3104,8 +3327,8 @@ async fn an_unread_stream_outcome_continues_from_an_image_after_a_crash(
         frequent_images,
     )
     .await?;
-    let read = fixture.spawn_send_items(4, 1000);
-    assert_items_continue_from_an_image(fixture, read, 4, true).await
+    let read = fixture.spawn_send_items(4, 1000, NO_GATES);
+    assert_items_continue_from_an_image(fixture, read, 4, None).await
 }
 
 /// The invocation waits for the next item of the stream that another agent returned.
@@ -3123,11 +3346,17 @@ async fn a_waiting_read_of_a_returned_stream_continues_from_an_image_after_a_cra
         last_unique_id,
         host_api_tests,
         "SerialWaiter",
-        frequent_images,
+        frequent_images_without_suspension,
     )
     .await?;
-    let read = fixture.spawn("read_items_of", data_value!("target", 4u32, 1000u64));
-    assert_items_continue_from_an_image(fixture, read, 2, false).await
+    let gate = fixture
+        .create_gate(&agent_key!("OverlappingWalkers", "target"))
+        .await?;
+    let read = fixture.spawn(
+        "read_items_of",
+        data_value!("target", 4u32, 1000u64, vec![(1u32, gate.clone())]),
+    );
+    assert_items_continue_from_an_image(fixture, read, 1, Some(gate)).await
 }
 
 /// The agent suspends while it waits for each item, after it wrote an image, and each start
@@ -3146,12 +3375,12 @@ async fn a_suspended_stream_read_continues_from_the_image_of_its_suspension(
         last_unique_id,
         host_api_tests,
         "SerialWaiter",
-        images_at_suspension,
+        images_at_suspension_in_stream_reads,
     )
     .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     let result = fixture
-        .spawn_send_items(2, 4000)
+        .spawn_send_items(2, 8000, NO_GATES)
         .await??
         .into_typed::<String>()?;
     assert_eq!(
@@ -3177,8 +3406,8 @@ async fn a_suspended_stream_read_continues_from_the_image_of_its_suspension(
     Ok(())
 }
 
-/// The invocation reads two more items after its only image. The start from that image gives it
-/// those items again from the oplog, with the requests between them, and then the last one.
+/// The invocation reads two more items after its latest image. The start from that image gives it
+/// those items again from the oplog, with their requests, and then the last one.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -3193,55 +3422,67 @@ async fn items_read_after_the_image_come_from_the_oplog(
         last_unique_id,
         host_api_tests,
         "SerialWaiter",
-        one_image_before_the_timers,
+        frequent_full_images_without_suspension,
     )
     .await?;
-    let read = fixture.spawn_send_items(8, 800);
-    let image = fixture.image_in_item_read(1, false).await?;
+    let source = agent_key!("OverlappingWalkers", "source");
+    let after_image = fixture.create_gate(&source).await?;
+    let after_crash = fixture.create_gate(&source).await?;
+    let gates = vec![(1, after_image.clone()), (3, after_crash.clone())];
+    let read = fixture.spawn_send_items(4, 100, gates);
+    let has_one_item = |oplog: &[PublicOplogEntryWithIndex], position: usize| {
+        is_image_in_item_read(oplog, position, 1, false)
+            && consumed(&oplog[..position]).items == 1
+            && ended_requests(&oplog[..position]) == 1
+    };
     fixture
-        .executor
-        .wait_for_oplog(
-            &fixture.worker_id,
-            IMAGE_TIMEOUT,
-            "two items after the image",
-            |oplog| {
-                let after = oplog
-                    .iter()
-                    .position(|entry| entry.oplog_index > image)
-                    .unwrap_or(oplog.len());
-                consumed(&oplog[after..]).items >= 2
-            },
+        .latest_image_with(
+            "an image after the first item",
+            has_one_item,
+            starts_no_call,
+        )
+        .await?;
+    fixture
+        .image_storage
+        .refuses_uploads
+        .store(true, Ordering::SeqCst);
+    fixture.open_gate(&after_image).await?;
+    let image = fixture
+        .latest_image_with(
+            "two items after the image, with their requests",
+            has_one_item,
+            |after| consumed(after).items == 2 && ended_requests(after) == 2,
         )
         .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert_eq!(first_recovery(&mut events).await?, image);
+    fixture.open_gate(&after_crash).await?;
 
     let result = read.await??.into_typed::<String>()?;
-    let items = (0..8)
-        .map(|item| format!("item-{item}"))
-        .collect::<Vec<_>>();
-    let answers = items
-        .iter()
-        .map(|item| format!("[{item}#1]"))
-        .collect::<Vec<_>>()
-        .join(";");
-    assert_eq!(result, format!("{} {answers}", heap_checksum(1)));
-    fixture.assert_requested_once(&items.iter().map(String::as_str).collect::<Vec<_>>());
-    assert_eq!(first_recovery(&mut events).await?, image);
+    assert_eq!(
+        result,
+        format!(
+            "{} [item-0#1];[item-1#1];[item-2#1];[item-3#1]",
+            heap_checksum(1)
+        )
+    );
+    fixture.assert_requested_once(&["item-0", "item-1", "item-2", "item-3"]);
+    assert_eq!(fixture.finished().await?, std::slice::from_ref(&result));
+    let later = recoveries_until_end_of(&mut events, "finished").await?;
+    assert!(later.is_empty(), "the agent kept the image: {later:?}");
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
 }
 
 /// Drops the entries of the suspended agent from `first` on, as a revert does, with the marker that a
 /// history with streams needs after it. Then writes a copy of the record of `image`, which is among
-/// the dropped entries. The copy is sound, but it does not fit the history.
-/// Then restarts the executor and gives the recoveries of the agent and the one result of
-/// `finished`, together with the index of the copy.
-async fn restart_with_image_of_dropped_entries(
-    fixture: InFlightFixture,
+/// the dropped entries. The copy is sound, but it does not fit the history. Gives its index.
+async fn add_image_of_dropped_entries(
+    fixture: &InFlightFixture,
     first: OplogIndex,
     image: OplogIndex,
-) -> anyhow::Result<(OplogIndex, Vec<(OplogIndex, Option<String>)>, String)> {
+) -> anyhow::Result<OplogIndex> {
     let agent = &fixture.worker_id.agent_id;
     let stored = fixture.executor.stored_oplog(agent).await;
     let end = OplogIndex::from_u64(stored.len() as u64);
@@ -3286,7 +3527,17 @@ async fn restart_with_image_of_dropped_entries(
         end.next().next().next(),
         "the agent added nothing in between"
     );
+    Ok(copy)
+}
 
+/// [`add_image_of_dropped_entries`], and then restarts the executor. Gives the index of the copy, the
+/// recoveries of the agent and the one result of `finished`.
+async fn restart_with_image_of_dropped_entries(
+    fixture: InFlightFixture,
+    first: OplogIndex,
+    image: OplogIndex,
+) -> anyhow::Result<(OplogIndex, Vec<(OplogIndex, Option<String>)>, String)> {
+    let copy = add_image_of_dropped_entries(&fixture, first, image).await?;
     let InFlightFixture {
         executor,
         settings,
@@ -3329,7 +3580,10 @@ async fn an_image_with_more_items_than_the_journal_falls_back_to_the_image_befor
         images_at_suspension,
     )
     .await?;
-    let read = fixture.spawn("read_items_of", data_value!("target", 3u32, 8000u64));
+    let read = fixture.spawn(
+        "read_items_of",
+        data_value!("target", 3u32, 8000u64, NO_GATES),
+    );
     let before = fixture.image_in_item_read(1, false).await?;
     let image = fixture.image_in_item_read(2, false).await?;
     fixture
@@ -3380,7 +3634,10 @@ async fn an_image_of_a_stream_without_a_session_falls_back_to_a_full_replay(
         images_at_suspension,
     )
     .await?;
-    let read = fixture.spawn("read_items_of", data_value!("target", 1u32, 8000u64));
+    let read = fixture.spawn(
+        "read_items_of",
+        data_value!("target", 1u32, 8000u64, NO_GATES),
+    );
     let image = fixture.image_in_item_read(1, true).await?;
     fixture
         .executor
@@ -3411,12 +3668,12 @@ async fn an_image_of_a_stream_without_a_session_falls_back_to_a_full_replay(
     Ok(())
 }
 
-/// The storage fails once, as `fail_once` arranges for the agent and the entry of the item that it
-/// read, while a start opens the stream of an image again. Checks that this start does not use the
-/// image for `reason`, that the record stays valid, and that the call is not made again.
+/// The storage fails, as `fail` arranges for the agent and the entry of the item that it read, while
+/// a start opens the stream of an image again, and answers after that. Checks that this start does
+/// not use the image for `reason`, that the record stays valid, and that the call is not made again.
 async fn assert_storage_failure_skips_the_image(
     fixture: InFlightFixture,
-    fail_once: impl FnOnce(&InFlightFixture, OplogIndex),
+    fail: impl FnOnce(&InFlightFixture, OplogIndex),
     reason: &str,
 ) -> anyhow::Result<()> {
     let agent = &fixture.worker_id.agent_id;
@@ -3427,15 +3684,21 @@ async fn assert_storage_failure_skips_the_image(
             agent_key!("OverlappingWalkers", "target"),
         )
         .await?;
-    let read = fixture.spawn("read_items_of", data_value!("target", 2u32, 8000u64));
+    let read = fixture.spawn(
+        "read_items_of",
+        data_value!("target", 2u32, 8000u64, NO_GATES),
+    );
     let image = fixture.image_in_item_read(1, false).await?;
     fixture
         .executor
-        .wait_for_status(&fixture.worker_id, AgentStatus::Suspended, IMAGE_TIMEOUT)
+        .wait_for_suspended_unload(&fixture.worker_id, IMAGE_TIMEOUT)
         .await?;
-    fail_once(&fixture, item_indexes(&fixture.oplog().await?)[0]);
+    let item = item_indexes(&fixture.oplog().await?)[0];
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fail(&fixture, item);
     fixture.executor.resume(&fixture.worker_id, false).await?;
+    let mut skipped = recoveries_until(&mut events, |error| error.is_some()).await?;
+    fixture.settings.index_faults.clear();
 
     let result = read.await??.into_typed::<String>()?;
     assert_eq!(
@@ -3443,13 +3706,13 @@ async fn assert_storage_failure_skips_the_image(
         format!("{} [item-0#1];[item-1#1]", heap_checksum(1))
     );
     fixture.assert_requested_once(&["item-0", "item-1"]);
-    let recoveries = recoveries(&mut events);
+    skipped.extend(recoveries(&mut events));
     assert!(
-        recoveries.iter().any(|(record, error)| *record == image
+        skipped.iter().any(|(record, error)| *record == image
             && error.as_ref().is_some_and(|error| error
                 .contains("a durable stream of the image does not open")
                 && error.contains(reason))),
-        "the start with the failure skips the image at {image}: {recoveries:?}"
+        "the start with the failure skips the image at {image}: {skipped:?}"
     );
     assert!(
         !fixture
@@ -3489,12 +3752,12 @@ async fn a_stream_journal_that_does_not_read_once_skips_the_image_and_does_not_r
         images_at_suspension,
     )
     .await?;
-    let fail_once = |fixture: &InFlightFixture, item| {
+    let fail = |fixture: &InFlightFixture, item| {
         fixture
             .executor
             .fail_next_oplog_read(&fixture.worker_id.agent_id, item)
     };
-    assert_storage_failure_skips_the_image(fixture, fail_once, "injected read failure").await
+    assert_storage_failure_skips_the_image(fixture, fail, "injected read failure").await
 }
 
 #[test]
@@ -3514,15 +3777,17 @@ async fn a_stream_index_that_is_not_written_once_skips_the_image_and_does_not_re
         images_at_suspension,
     )
     .await?;
-    let fail_once = |fixture: &InFlightFixture, _| {
+    // The producer of the stream also advances the index of its reader, so one failure could miss
+    // the start.
+    let fail = |fixture: &InFlightFixture, _| {
         fixture.settings.index_faults.fail_session_index_writes(
             &fixture.worker_id,
             "advance",
-            1,
+            usize::MAX,
             KeyValueStorageError::Transient("the index write timed out".into()),
         )
     };
-    assert_storage_failure_skips_the_image(fixture, fail_once, "the index write timed out").await
+    assert_storage_failure_skips_the_image(fixture, fail, "the index write timed out").await
 }
 
 /// The first request to prepare or activate the attachment of a stream of `source` that `consumer`
@@ -3583,7 +3848,7 @@ async fn a_start_from_an_image_waits_for_the_unavailable_source_of_a_stream(
             agent_key!("OverlappingWalkers", "source"),
         )
         .await?;
-    let read = fixture.spawn_send_items(3, 2000);
+    let read = fixture.spawn_send_items(3, 2000, NO_GATES);
     fixture.image_in_item_read(1, false).await?;
     read.abort();
 
@@ -3664,34 +3929,54 @@ async fn overlapping_stream_reads_continue_from_an_image_after_a_crash(
         last_unique_id,
         host_api_tests,
         "OverlappingWalkers",
-        frequent_images,
+        frequent_images_without_suspension,
     )
     .await?;
+    // Only the first item of each stream comes before the crash, so no request is in progress then.
+    let slow_gate = fixture
+        .create_gate(&agent_key!("OverlappingWalkers", "slow-target"))
+        .await?;
+    let quick_gate = fixture
+        .create_gate(&agent_key!("OverlappingWalkers", "quick-target"))
+        .await?;
     let slow = fixture.spawn(
         "read_items_of",
-        data_value!("slow", "slow-target", 3u32, 1500u64),
+        data_value!(
+            "slow",
+            "slow-target",
+            3u32,
+            1500u64,
+            vec![(1u32, slow_gate.clone())]
+        ),
     );
     let quick = fixture.spawn(
         "read_items_of",
-        data_value!("quick", "quick-target", 4u32, 1100u64),
+        data_value!(
+            "quick",
+            "quick-target",
+            4u32,
+            1100u64,
+            vec![(1u32, quick_gate.clone())]
+        ),
     );
     let waits = |oplog: &[PublicOplogEntryWithIndex], position: usize| {
         open_entries(&oplog[position])
             .is_some_and(|open| open.invocations.len() == 2 && open.calls.is_empty())
-            && items_by_reader(&oplog[..position]).len() == 2
-            && consumed(&oplog[..position]).terminals == 0
+            && items_by_reader(&oplog[..position]) == [1, 1]
+            && ended_requests(&oplog[..position]) == 2
     };
     fixture
-        .executor
-        .wait_for_oplog(
-            &fixture.worker_id,
-            IMAGE_TIMEOUT,
+        .latest_image_with(
             "an image in the reads of both streams",
-            |oplog| (0..oplog.len()).any(|position| waits(oplog, position)),
+            waits,
+            starts_no_call,
         )
         .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let restored = first_recovery(&mut events).await?;
+    fixture.open_gate(&slow_gate).await?;
+    fixture.open_gate(&quick_gate).await?;
 
     assert_eq!(
         slow.await??.into_typed::<String>()?,
@@ -3716,7 +4001,6 @@ async fn overlapping_stream_reads_continue_from_an_image_after_a_crash(
         "slow-item-1",
         "slow-item-2",
     ]);
-    let restored = first_recovery(&mut events).await?;
     let oplog = fixture.oplog().await?;
     assert!(
         waits(&oplog, position_of(&oplog, restored)),
@@ -3726,6 +4010,8 @@ async fn overlapping_stream_reads_continue_from_an_image_after_a_crash(
 
     let log = fixture.log().await?;
     assert_eq!(log.len(), 7);
+    let later = recoveries_until_end_of(&mut events, "log").await?;
+    assert!(later.is_empty(), "the agent kept the image: {later:?}");
     fixture.image_storage.damaged.store(true, Ordering::SeqCst);
     fixture.executor = fixture.executor.restart(Teardown::Release).await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
@@ -3773,19 +4059,9 @@ async fn the_outcome_of_a_dropped_stream_does_not_come_after_a_start_from_an_ima
             .is_some_and(|open| open.invocations.len() == 1 && !open.calls.is_empty())
             && drops(&oplog[..position]) == 1
     };
-    let oplog = fixture
-        .executor
-        .wait_for_oplog(
-            &fixture.worker_id,
-            IMAGE_TIMEOUT,
-            "an image after the drop of the stream",
-            |oplog| (0..oplog.len()).any(|position| waits(oplog, position)),
-        )
+    let image = fixture
+        .latest_image_with("an image after the drop of the stream", waits, |_| true)
         .await?;
-    let image = (0..oplog.len())
-        .find(|position| waits(&oplog, *position))
-        .map(|position| oplog[position].oplog_index)
-        .expect("the awaited image");
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.simulated_crash(&fixture.worker_id).await?;
 
@@ -3830,34 +4106,36 @@ async fn streams_inside_a_stream_continue_from_an_image_after_a_crash(
         last_unique_id,
         host_api_tests,
         "SerialWaiter",
-        frequent_images,
+        frequent_images_without_suspension,
     )
     .await?;
+    let source = agent_key!("OverlappingWalkers", "source");
+    let gate = fixture.create_gate(&source).await?;
     let read = fixture.executor.spawn_invoke_and_await_with_key(
         &fixture.component,
-        &agent_key!("OverlappingWalkers", "source"),
+        &source,
         &IdempotencyKey::fresh(),
         "send_groups",
-        data_value!("in-flight", 1500u64),
+        data_value!("in-flight", 1000u64, gate.clone()),
     );
-    // The first group, and one item of it and one of the others.
+    // The first group, and one item of it and one of the others. All else comes after the crash.
     let waits = |oplog: &[PublicOplogEntryWithIndex], position: usize| {
         open_entries(&oplog[position])
             .is_some_and(|open| open.invocations.len() == 1 && open.calls.is_empty())
             && items_by_reader(&oplog[..position]) == [1, 1, 1]
-            && consumed(&oplog[..position]).terminals == 0
+            && ended_requests(&oplog[..position]) == 2
     };
     fixture
-        .executor
-        .wait_for_oplog(
-            &fixture.worker_id,
-            IMAGE_TIMEOUT,
+        .latest_image_with(
             "an image in the reads of the first group and of the others",
-            |oplog| (0..oplog.len()).any(|position| waits(oplog, position)),
+            waits,
+            starts_no_call,
         )
         .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let restored = first_recovery(&mut events).await?;
+    fixture.open_gate(&gate).await?;
 
     let result = read.await??.into_typed::<String>()?;
     assert_eq!(
@@ -3869,12 +4147,23 @@ async fn streams_inside_a_stream_continue_from_an_image_after_a_crash(
             heap_checksum(1)
         )
     );
-    let restored = first_recovery(&mut events).await?;
     let oplog = fixture.oplog().await?;
     assert!(
         waits(&oplog, position_of(&oplog, restored)),
         "the start after the crash used the image at {restored}, before the second group"
     );
+    fixture.assert_requested_once(&[
+        "first-item-0",
+        "first-item-1",
+        "other-item-0",
+        "other-item-1",
+        "other-item-2",
+        "second-item-0",
+        "second-item-1",
+    ]);
+    assert_eq!(fixture.finished().await?, std::slice::from_ref(&result));
+    let later = recoveries_until_end_of(&mut events, "finished").await?;
+    assert!(later.is_empty(), "the agent kept the image: {later:?}");
     fixture.assert_full_replay_gives(&[result]).await?;
     Ok(())
 }
@@ -3915,13 +4204,7 @@ async fn cancelled_reads_continue_from_an_image_after_a_crash(
             && consumed(before).terminals == 0
     };
     fixture
-        .executor
-        .wait_for_oplog(
-            &fixture.worker_id,
-            IMAGE_TIMEOUT,
-            "an image in a read with a timer",
-            |oplog| (0..oplog.len()).any(|position| waits(oplog, position)),
-        )
+        .latest_image_with("an image in a read with a timer", waits, |_| true)
         .await?;
     let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
     fixture.executor.simulated_crash(&fixture.worker_id).await?;
@@ -4313,5 +4596,1779 @@ async fn a_lent_scope_card_stays_cut_off_after_a_start_from_an_image(
     assert_eq!(fixture.finished().await?, finished);
     assert!(first_recovery(&mut events).await? >= image);
     fixture.assert_full_replay_gives(&finished).await?;
+    Ok(())
+}
+
+/// What the history of the agent has of the streams that it returned.
+#[derive(Debug, PartialEq, Eq)]
+struct Produced {
+    items: usize,
+    terminals: usize,
+}
+
+fn produced(oplog: &[PublicOplogEntryWithIndex]) -> Produced {
+    let items = oplog.iter().filter_map(|entry| match &entry.entry {
+        PublicOplogEntry::StreamItems(items) => Some(
+            StreamItemsRecord::from_value(items.record.value())
+                .expect("the items of a stream")
+                .payload
+                .logical_item_count(),
+        ),
+        _ => None,
+    });
+    Produced {
+        items: items.sum(),
+        terminals: oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::StreamTerminal(_)))
+            .count(),
+    }
+}
+
+/// How many of the streams that the agent returned have an item.
+fn streams_with_items(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::StreamItems(items) => Some(
+                StreamItemsRecord::from_value(items.record.value())
+                    .expect("the items of a stream")
+                    .stream_id
+                    .0,
+            ),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// The start of the invocation whose return of a stream is the entry `returned`.
+fn start_of_writer(
+    oplog: &[PublicOplogEntryWithIndex],
+    returned: &PublicOplogEntry,
+) -> Option<OplogIndex> {
+    let PublicOplogEntry::AgentInvocationReturned(returned) = returned else {
+        return None;
+    };
+    oplog.first_index_of(|entry| {
+        matches!(entry, PublicOplogEntry::AgentInvocationStarted(started)
+            if started.invocation_id == returned.invocation_id)
+    })
+}
+
+/// Whether the entry at `position` is an image with `invocations` invocations and at least one host
+/// call in flight, and one of these invocations returned a stream before it.
+fn is_image_in_output(
+    oplog: &[PublicOplogEntryWithIndex],
+    position: usize,
+    invocations: usize,
+) -> bool {
+    open_entries(&oplog[position]).is_some_and(|open| {
+        open.invocations.len() == invocations
+            && !open.calls.is_empty()
+            && oplog[..position].iter().any(|entry| {
+                start_of_writer(oplog, &entry.entry)
+                    .is_some_and(|start| open.invocations.contains(&start))
+            })
+    })
+}
+
+impl InFlightFixture {
+    /// Waits for an image as [`is_image_in_output`] finds it, before which the history has streams
+    /// as `is_wanted` accepts them, and gives its index.
+    async fn image_in_output(
+        &self,
+        invocations: usize,
+        is_wanted: impl Fn(&Produced) -> bool + Sync,
+    ) -> anyhow::Result<OplogIndex> {
+        self.image_in_output_after(invocations, |before| is_wanted(&produced(before)))
+            .await
+    }
+
+    /// As [`Self::image_in_output`], for an image that `is_wanted` accepts by the entries before it.
+    async fn image_in_output_after(
+        &self,
+        invocations: usize,
+        is_wanted: impl Fn(&[PublicOplogEntryWithIndex]) -> bool + Sync,
+    ) -> anyhow::Result<OplogIndex> {
+        let find = |oplog: &[PublicOplogEntryWithIndex]| {
+            (0..oplog.len())
+                .find(|position| {
+                    is_image_in_output(oplog, *position, invocations)
+                        && is_wanted(&oplog[..*position])
+                })
+                .map(|position| oplog[position].oplog_index)
+        };
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                "an image in the writes of a stream",
+                |oplog| find(oplog).is_some(),
+            )
+            .await?;
+        Ok(find(&oplog).expect("the awaited image"))
+    }
+
+    /// Calls `method` of the waiter `reader`, which reads a stream of the agent.
+    fn spawn_reader(
+        &self,
+        reader: &str,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> JoinHandle<anyhow::Result<AgentResult>> {
+        self.executor.spawn_invoke_and_await_with_key(
+            &self.component,
+            &agent_key!("SerialWaiter", reader),
+            &IdempotencyKey::fresh(),
+            method,
+            params,
+        )
+    }
+
+    /// Waits until each invocation that returned a stream recorded its result.
+    async fn wait_for_ends_of_writers(&self) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_oplog(
+                &self.worker_id,
+                IMAGE_TIMEOUT,
+                "the end of the invocations that write streams",
+                |oplog| {
+                    oplog.iter().all(|entry| match &entry.entry {
+                        PublicOplogEntry::AgentInvocationReturned(returned) => {
+                            oplog.iter().any(|entry| {
+                                matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                                    if finished.invocation_id == returned.invocation_id)
+                            })
+                        }
+                        _ => true,
+                    })
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Damages every image of the walkers and restarts the executor. Checks that the full replay
+    /// accepts the entries that the starts from images wrote, gives the shared log `log`, and writes
+    /// nothing to a stream.
+    async fn assert_full_replay_logs(mut self, log: &[String]) -> anyhow::Result<()> {
+        self.wait_for_ends_of_writers().await?;
+        assert_eq!(self.log().await?, log);
+        self.assert_settled().await?;
+        let before = produced(&self.oplog().await?);
+        self.image_storage.damaged.store(true, Ordering::SeqCst);
+        self.executor = self.executor.restart(Teardown::Release).await?;
+        let mut events = self.executor.capture_output(&self.worker_id).await?;
+        assert_eq!(self.log().await?, log);
+        let recoveries = recoveries(&mut events);
+        let oplog = self.oplog().await?;
+        let first_writer = oplog
+            .iter()
+            .filter_map(|entry| start_of_writer(&oplog, &entry.entry))
+            .min()
+            .expect("an invocation returned a stream");
+        assert!(
+            recoveries.iter().any(|(_, error)| error.is_some())
+                && recoveries
+                    .iter()
+                    .all(|(image, error)| error.is_some() || *image < first_writer),
+            "the start tried the images, and skipped no invocation that writes a stream, the \
+             first at {first_writer}: {recoveries:?}"
+        );
+        assert_eq!(produced(&oplog), before);
+        Ok(())
+    }
+}
+
+/// The `count` answers with the `tag`, each to the first request for it, and the checksum of the heap
+/// of the task that wrote them.
+fn answers(tag: &str, count: u32) -> String {
+    (0..count)
+        .map(|index| format!("[{tag}-{index}#1]"))
+        .chain([heap_checksum(1)])
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Crashes the agent twice while the guest writes a stream of four answers: at an image after the
+/// first of them, and at an image that the restored agent took after the third.
+async fn assert_answers_continue_from_images(
+    fixture: InFlightFixture,
+    failure: Option<&str>,
+) -> anyhow::Result<()> {
+    let read = fixture.spawn_reader(
+        "reader",
+        "read_answers_of",
+        data_value!(
+            "in-flight",
+            "a",
+            4u32,
+            1500u64,
+            failure.map(str::to_string),
+            NO_GATES
+        ),
+    );
+    for items in [1, 3] {
+        let image = fixture
+            .image_in_output(1, |produced| {
+                produced.items >= items && produced.terminals == 0
+            })
+            .await?;
+        crash_and_restore_from(&fixture, image).await?;
+    }
+    let expected = match failure {
+        None => answers("a", 4),
+        Some(failure) => format!("{};failed: {failure}", answers("a", 4)),
+    };
+    assert_eq!(read.await??.into_typed::<String>()?, expected);
+    fixture.assert_requested_once(&["a-0", "a-1", "a-2", "a-3"]);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 5,
+            terminals: 1
+        }
+    );
+    fixture.assert_full_replay_logs(&["a 5".to_string()]).await
+}
+
+/// Crashes the agent and waits until a start restores the image at `image` or a later one. The
+/// events have also the recoveries of the earlier starts.
+async fn crash_and_restore_from(
+    fixture: &InFlightFixture,
+    image: OplogIndex,
+) -> anyhow::Result<()> {
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    while first_recovery(&mut events).await? < image {}
+    Ok(())
+}
+
+/// The reader gets each item once and in order, although the agent that writes them crashes.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_continues_from_images_after_crashes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_images,
+    )
+    .await?;
+    assert_answers_continue_from_images(fixture, None).await
+}
+
+/// As above, and the reader gets the error that the guest ends the stream with after the crashes.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_with_an_error_continues_from_images_after_crashes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_images,
+    )
+    .await?;
+    assert_answers_continue_from_images(fixture, Some("broken")).await
+}
+
+/// The host records the bytes in batches. The start after the crash continues in the middle of the
+/// stream.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_byte_stream_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader(
+        "reader",
+        "read_bytes_of",
+        data_value!("in-flight", 4u8, 1500u64),
+    );
+    let image = fixture
+        .image_in_output(1, |produced| produced.items >= 6 && produced.terminals == 0)
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    let sum = u64::from_str_radix(&heap_checksum(1), 16)?;
+    let expected = (0..12).chain(sum.to_le_bytes()).collect::<Vec<u8>>();
+    assert_eq!(read.await??.into_typed::<Vec<u8>>()?, expected);
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: expected.len(),
+            terminals: 1
+        }
+    );
+    fixture.assert_full_replay_logs(&[]).await
+}
+
+/// The guest writes two more items after its latest image. It writes them again after the
+/// start from that image, and the history and the reader keep one of each.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn items_written_after_the_image_are_not_recorded_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_full_images_without_suspension,
+    )
+    .await?;
+    let after_image = fixture.create_gate(&fixture.agent_id).await?;
+    let after_crash = fixture.create_gate(&fixture.agent_id).await?;
+    let gates = vec![(1u32, after_image.clone()), (3u32, after_crash.clone())];
+    let read = fixture.spawn_reader(
+        "reader",
+        "read_answers_of",
+        data_value!("in-flight", "a", 4u32, 100u64, None::<String>, gates),
+    );
+    let has_one_item = |oplog: &[PublicOplogEntryWithIndex], position: usize| {
+        is_image_in_output(oplog, position, 1) && produced(&oplog[..position]).items == 1
+    };
+    fixture
+        .latest_image_with("an image after the first item", has_one_item, |_| true)
+        .await?;
+    fixture
+        .image_storage
+        .refuses_uploads
+        .store(true, Ordering::SeqCst);
+    fixture.open_gate(&after_image).await?;
+    let image = fixture
+        .latest_image_with("two items after the image", has_one_item, |after| {
+            produced(after).items == 2
+        })
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert_eq!(first_recovery(&mut events).await?, image);
+    fixture.open_gate(&after_crash).await?;
+
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 4));
+    fixture.assert_requested_once(&["a-0", "a-1", "a-2", "a-3"]);
+    fixture.log().await?;
+    let later = recoveries_until_end_of(&mut events, "log").await?;
+    assert!(later.is_empty(), "the agent kept the image: {later:?}");
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 5,
+            terminals: 1
+        }
+    );
+    fixture.assert_full_replay_logs(&["a 5".to_string()]).await
+}
+
+/// The agent suspends in the timer before each item, after it wrote an image, and each start
+/// continues the stream from that image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_suspended_agent_continues_its_returned_stream_from_the_image_of_its_suspension(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        images_at_suspension,
+    )
+    .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let result = fixture
+        .spawn_reader(
+            "reader",
+            "read_answers_of",
+            data_value!("in-flight", "a", 2u32, 4000u64, None::<String>, NO_GATES),
+        )
+        .await??
+        .into_typed::<String>()?;
+    assert_eq!(result, answers("a", 2));
+    fixture.assert_requested_once(&["a-0", "a-1"]);
+    let recoveries = recoveries(&mut events);
+    let oplog = fixture.oplog().await?;
+    let mut written = recoveries
+        .iter()
+        .filter(|(_, error)| error.is_none())
+        .map(|(image, _)| position_of(&oplog, *image))
+        .filter(|position| is_image_in_output(&oplog, *position, 1))
+        .map(|position| produced(&oplog[..position]).items)
+        .collect::<Vec<_>>();
+    written.dedup();
+    assert_eq!(
+        written,
+        [0, 1],
+        "the timer before each item continued from its own image: {recoveries:?}"
+    );
+    fixture.assert_full_replay_logs(&["a 3".to_string()]).await
+}
+
+/// The reader dropped the stream before the image, and the guest learns it from its next write,
+/// after the crash.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_without_a_reader_stays_closed_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_images_without_suspension,
+    )
+    .await?;
+    let read = fixture.spawn_reader(
+        "reader",
+        "drop_answers_of",
+        data_value!("in-flight", "a", 4000u64),
+    );
+    let image = fixture
+        .image_in_output(1, |produced| produced.terminals == 1)
+        .await?;
+    assert_eq!(read.await??.into_typed::<String>()?, "[a-0#1]");
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    fixture.wait_for_ends_of_writers().await?;
+    assert!(first_recovery(&mut events).await? >= image);
+    fixture.assert_requested_once(&["a-0", "a-1"]);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 1,
+            terminals: 1
+        }
+    );
+    fixture.assert_full_replay_logs(&["a 1".to_string()]).await
+}
+
+/// Two invocations write their streams while a third one runs. Each continues with its own items.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn overlapping_returned_streams_continue_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "OverlappingWalkers",
+        frequent_images,
+    )
+    .await?;
+    let spawn_reader = |reader, tag: &str, millis: u64| {
+        fixture.spawn_reader(
+            reader,
+            "read_answers_of",
+            data_value!("in-flight", tag, 4u32, millis, None::<String>, NO_GATES),
+        )
+    };
+    // Its first request comes long after the crash, which would repeat a request in progress.
+    let walk = fixture.spawn("walk", data_value!("walk", 20u64, 12000u64, 2u32));
+    let first = spawn_reader("first", "a", 1700);
+    let second = spawn_reader("second", "b", 2300);
+    let image = fixture
+        .image_in_output_after(3, |before| {
+            streams_with_items(before) == 2 && produced(before).terminals == 0
+        })
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    assert_eq!(first.await??.into_typed::<String>()?, answers("a", 4));
+    assert_eq!(second.await??.into_typed::<String>()?, answers("b", 4));
+    assert_walk(walk.await??, "walk", 20, 2)?;
+    assert!(first_recovery(&mut events).await? >= image);
+    fixture.wait_for_ends_of_writers().await?;
+    let log = fixture.log().await?;
+    let mut sorted = log.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["[walk-0#1]", "[walk-1#1]", "a 5", "b 5"]);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 10,
+            terminals: 2
+        }
+    );
+    fixture.assert_full_replay_logs(&log).await
+}
+
+/// Waits until a start restores an image, and gives the recoveries until then.
+async fn recoveries_until_a_success(
+    events: &mut UnboundedReceiver<LogEvent>,
+) -> anyhow::Result<Vec<(OplogIndex, Option<String>)>> {
+    recoveries_until(events, |error| error.is_none()).await
+}
+
+/// Waits until `is_last` accepts the error of a start from an image, and gives the recoveries until
+/// then.
+async fn recoveries_until(
+    events: &mut UnboundedReceiver<LogEvent>,
+    is_last: impl Fn(Option<&str>) -> bool + Send,
+) -> anyhow::Result<Vec<(OplogIndex, Option<String>)>> {
+    within(IMAGE_TIMEOUT, "a start that tries an image", async {
+        let mut recoveries = Vec::new();
+        while let Some(event) = events.recv().await {
+            let (index, error) = match AgentEvent::try_from(event) {
+                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                    (snapshot_index, None)
+                }
+                Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) => (snapshot_index, Some(error)),
+                _ => continue,
+            };
+            let ends = is_last(error.as_deref());
+            recoveries.push((index, error));
+            if ends {
+                return Ok(recoveries);
+            }
+        }
+        anyhow::bail!("the events ended before the recovery: {recoveries:?}")
+    })
+    .await?
+}
+
+impl InFlightFixture {
+    /// Reads `count` answers of the serial waiter, which waits for a timer of `before` before it
+    /// returns their stream, and for a timer of `millis` before each.
+    fn spawn_reader_of_waiter(
+        &self,
+        count: u32,
+        before: u64,
+        millis: u64,
+    ) -> JoinHandle<anyhow::Result<AgentResult>> {
+        self.spawn_reader(
+            "reader",
+            "read_answers_of_waiter",
+            data_value!("in-flight", "a", count, before, millis),
+        )
+    }
+
+    /// Checks that a full replay of the waiter with the configuration `configure` gives `finished`,
+    /// and writes nothing to a stream.
+    async fn assert_streams_replay_with(
+        self,
+        configure: fn(&mut GolemConfig),
+        finished: &[String],
+    ) -> anyhow::Result<Self> {
+        self.wait_for_ends_of_writers().await?;
+        let before = produced(&self.oplog().await?);
+        let replayed = self.assert_full_replay_with(configure, finished).await?;
+        assert_eq!(produced(&replayed.oplog().await?), before);
+        Ok(replayed)
+    }
+}
+
+/// A serial agent gets images while the guest writes the stream that its method returned, also
+/// after a start from such an image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_of_a_serial_agent_continues_from_images_after_crashes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(4, 0, 1500);
+    for items in [1, 3] {
+        let image = fixture
+            .image_in_output(1, |produced| {
+                produced.items >= items && produced.terminals == 0
+            })
+            .await?;
+        crash_and_restore_from(&fixture, image).await?;
+    }
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 4));
+    fixture.assert_requested_once(&["a-0", "a-1", "a-2", "a-3"]);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 5,
+            terminals: 1
+        }
+    );
+    fixture
+        .assert_streams_replay_with(frequent_images, &["a 5".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The limit of an invocation holds until its guest wrote the stream that the method returned. A
+/// start from an image gives the invocation the whole limit again, as a full replay does.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_times_out_in_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        short_invocations,
+    )
+    .await?;
+    // The reader has the same limit, so the test looks only at the writer.
+    let _read = fixture.spawn_reader_of_waiter(1, 0, SLOW_WRITE.as_millis() as u64);
+    let image = fixture
+        .image_in_output(1, |produced| produced.items == 0)
+        .await?;
+    crash_and_restore_from(&fixture, image).await?;
+
+    let end_of_attempt = |oplog: &[PublicOplogEntryWithIndex]| {
+        oplog[position_of(oplog, image)..]
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Error(error) => Some(Err(error.error.clone())),
+                _ => is_result(entry).then_some(Ok(())),
+            })
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the end of the restored writer",
+            |oplog| end_of_attempt(oplog).is_some(),
+        )
+        .await?;
+    let error = end_of_attempt(&oplog)
+        .expect("the awaited end")
+        .expect_err("the writer waits longer than the limit");
+    assert!(
+        error.contains("maximum invocation duration"),
+        "the writer failed with {error}"
+    );
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Suspend(_))),
+        0,
+        "the writer waited in one start"
+    );
+    Ok(())
+}
+
+/// The guest works on after the end of its stream. The restored agent knows that the guest ended the
+/// stream, so it takes an image of it again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn work_after_a_returned_stream_continues_from_images_after_crashes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader(
+        "reader",
+        "read_item_then_work_of",
+        data_value!("in-flight", 3000u64, 4u32),
+    );
+    let mut restored = OplogIndex::NONE;
+    for _ in 0..2 {
+        let image = fixture
+            .image_in_output_after(1, |before| {
+                produced(before).terminals == 1
+                    && before
+                        .last()
+                        .is_some_and(|entry| entry.oplog_index >= restored)
+            })
+            .await?;
+        crash_and_restore_from(&fixture, image).await?;
+        restored = fixture
+            .oplog()
+            .await?
+            .last()
+            .expect("the image")
+            .oplog_index;
+    }
+    assert_eq!(read.await??.into_typed::<String>()?, "only");
+    fixture.wait_for_ends_of_writers().await?;
+    fixture.assert_requested_once(&["work-0", "work-1", "work-2", "work-3"]);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 1,
+            terminals: 1
+        }
+    );
+    fixture
+        .assert_streams_replay_with(frequent_images, &[background_result("work", 4)])
+        .await?;
+    Ok(())
+}
+
+/// The full replay of a writer cannot read the recorded item once, which fails the task that
+/// compares the items. Gives the failures in the history of the writer, without its ID.
+async fn failures_after_an_unreadable_item(
+    fixture: InFlightFixture,
+) -> anyhow::Result<Vec<(OplogErrorKind, String)>> {
+    let read = fixture.spawn_reader_of_waiter(4, 0, 1500);
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(&fixture.worker_id, IMAGE_TIMEOUT, "two items", |oplog| {
+            produced(oplog).items == 2
+        })
+        .await?;
+    let item = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::StreamItems(_)))
+        .expect("the first item");
+    fixture
+        .executor
+        .fail_next_oplog_read(&fixture.worker_id.agent_id, item);
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 4));
+    fixture.assert_requested_once(&["a-0", "a-1", "a-2", "a-3"]);
+    fixture.wait_for_ends_of_writers().await?;
+    let oplog = fixture.oplog().await?;
+    assert_eq!(
+        produced(&oplog),
+        Produced {
+            items: 5,
+            terminals: 1
+        }
+    );
+    let agent = fixture.worker_id.agent_id.to_string();
+    Ok(oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Error(error) => {
+                Some((error.kind, error.error.replace(&agent, "the agent")))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+/// A task that writes a returned stream fails while the guest of a serial agent writes. The agent
+/// handles it in the same way with images in flight and without.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_failed_output_of_a_serial_agent_has_the_same_effect_with_images_in_flight(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for configure in [no_image_in_time, without_images] {
+        let fixture = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            configure,
+        )
+        .await?;
+        failures.push(failures_after_an_unreadable_item(fixture).await?);
+    }
+    assert_eq!(failures[0], failures[1]);
+    assert!(
+        matches!(&failures[0][..], [(_, error)] if error.contains("injected read failure")),
+        "one start failed: {failures:?}"
+    );
+    Ok(())
+}
+
+/// The image is from before the method returned its stream. The restored export returns it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_serial_method_continues_from_an_image_before_it_returns_a_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(2, 5000, 500);
+    let image = fixture.image_in_timer().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let restored = first_recovery(&mut events).await?;
+
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 2));
+    let oplog = fixture.oplog().await?;
+    let returned = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationReturned(_)))
+        .expect("the method returned its stream");
+    assert!(
+        image <= restored && restored < returned,
+        "the start restored {restored}, from the image at {image} to the return at {returned}"
+    );
+    fixture.assert_requested_once(&["a-0", "a-1"]);
+    fixture
+        .assert_streams_replay_with(frequent_images, &["a 3".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The serial agent suspends in the timer before each item, after it wrote an image, and each start
+/// continues the stream from that image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_suspended_serial_agent_continues_its_returned_stream_from_its_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        images_at_suspension,
+    )
+    .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let read = fixture.spawn_reader_of_waiter(2, 0, 4000);
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 2));
+    fixture.assert_requested_once(&["a-0", "a-1"]);
+    let recoveries = recoveries(&mut events);
+    let oplog = fixture.oplog().await?;
+    let mut written = recoveries
+        .iter()
+        .filter(|(_, error)| error.is_none())
+        .map(|(image, _)| position_of(&oplog, *image))
+        .filter(|position| is_image_in_output(&oplog, *position, 1))
+        .map(|position| produced(&oplog[..position]).items)
+        .collect::<Vec<_>>();
+    written.dedup();
+    assert_eq!(
+        written,
+        [0, 1],
+        "the timer before each item continued from its own image: {recoveries:?}"
+    );
+    fixture
+        .assert_streams_replay_with(images_at_suspension, &["a 3".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The history of a serial agent that returned a stream while it took images in flight replays on an
+/// executor that takes them only between the invocations.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_with_images_in_flight_replays_without_the_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(3, 1000, 1000);
+    fixture
+        .image_in_output(1, |produced| produced.items >= 1 && produced.terminals == 0)
+        .await?;
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 3));
+    fixture
+        .assert_streams_replay_with(frequent_images_at_idle, &["a 4".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The history of a serial agent that returned a stream and took no images replays on an executor
+/// that takes them in flight.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_without_images_replays_with_images_in_flight(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        without_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(3, 500, 500);
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 3));
+    assert_eq!(fixture.oplog().await?.snapshot_indexes(), []);
+    let replayed = fixture
+        .assert_streams_replay_with(frequent_images, &["a 4".to_string()])
+        .await?;
+    replayed.assert_requested_once(&["a-0", "a-1", "a-2"]);
+    Ok(())
+}
+
+/// The executor restarts with images in flight in the middle of a stream that the agent began without
+/// them. Its replay reaches the tail in the middle of the stream, and the agent gets images there.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_that_began_without_images_gets_them_after_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        without_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(4, 0, 2000);
+    fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the first item",
+            |oplog| produced(oplog).items == 1,
+        )
+        .await?;
+    read.abort();
+    fixture.settings.configure = frequent_images;
+    fixture.executor = fixture
+        .executor
+        .restart_with(Teardown::Release, fixture.settings.overrides())
+        .await?;
+    let image = fixture
+        .image_in_output(1, |produced| produced.items >= 2 && produced.terminals == 0)
+        .await?;
+    crash_and_restore_from(&fixture, image).await?;
+    fixture.wait_for_ends_of_writers().await?;
+    fixture.assert_requested_once(&["a-0", "a-1", "a-2", "a-3"]);
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 5,
+            terminals: 1
+        }
+    );
+    fixture
+        .assert_streams_replay_with(frequent_images_at_idle, &["a 5".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The next invocation of a serial agent sees what the guest did after the last item of the stream.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_serial_agent_runs_the_next_invocation_after_the_end_of_a_returned_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(4, 0, 1500);
+    fixture
+        .image_in_output(1, |produced| produced.items >= 1 && produced.terminals == 0)
+        .await?;
+    let next = fixture.spawn("finished", data_value!());
+    let finished = next.await??.into_typed::<Vec<String>>()?;
+    assert_eq!(finished, ["a 5"]);
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 4));
+
+    assert_finished_waited_for_the_returned(&fixture.oplog().await?);
+    fixture
+        .assert_streams_replay_with(frequent_images, &finished)
+        .await?;
+    Ok(())
+}
+
+/// Checks that the only call of `finished` was queued after the first `AgentInvocationReturned`,
+/// and started only after the terminal of the invocation that returned there. Gives the index of
+/// this terminal.
+fn assert_finished_waited_for_the_returned(oplog: &[PublicOplogEntryWithIndex]) -> OplogIndex {
+    let is_of_finished = |entry: &PublicOplogEntry| match entry {
+        PublicOplogEntry::AgentInvocationStarted(started) => matches!(
+            &started.invocation,
+            PublicAgentInvocation::AgentMethodInvocation(method) if method.method_name == "finished"
+        ),
+        _ => false,
+    };
+    let queued = oplog
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::PendingAgentInvocation(_)))
+        .expect("the next invocation was queued");
+    let started = oplog
+        .first_index_of(is_of_finished)
+        .expect("the next invocation started");
+    let returned = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationReturned(_)))
+        .expect("the method returned");
+    let ended = oplog
+        .iter()
+        .find(|entry| entry.oplog_index > returned && is_result(entry))
+        .expect("the invocation has a terminal")
+        .oplog_index;
+    assert!(
+        returned < queued && queued < ended && ended < started,
+        "returned at {returned}, queued at {queued}, ended at {ended}, started at {started}"
+    );
+    ended
+}
+
+impl InFlightFixture {
+    /// Restarts the executor with every image intact. The agents then take images only between their
+    /// invocations.
+    async fn restart_without_images_in_flight(mut self) -> anyhow::Result<Self> {
+        self.settings.configure = frequent_images_at_idle;
+        self.executor = self
+            .executor
+            .restart_with(Teardown::Release, self.settings.overrides())
+            .await?;
+        Ok(self)
+    }
+
+    /// Calls `method` of the waiter, whose declared result holds a stream, and waits for the end of
+    /// the invocation.
+    async fn call_stream_method(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<SessionOutcome> {
+        let start = self
+            .executor
+            .invocation(&self.component, method)
+            .on_key(&self.agent_id)
+            .with_component_id()
+            .input(params)?
+            .with_request_key()
+            .allow_streams()
+            .fresh_attempt()
+            .build()?;
+        self.executor.open_session(start).await?.collect().await
+    }
+}
+
+/// Whether the entry is an image that holds an invocation.
+fn holds_invocation(entry: &PublicOplogEntryWithIndex) -> bool {
+    open_entries(entry).is_some_and(|open| !open.invocations.is_empty())
+}
+
+/// Checks that the image at `restored` holds an invocation, and that the agent took no such image and
+/// had no failure after it.
+fn assert_last_image_in_flight(oplog: &[PublicOplogEntryWithIndex], restored: OplogIndex) {
+    let position = position_of(oplog, restored);
+    assert!(
+        holds_invocation(&oplog[position]),
+        "the start restored an image in flight at {restored}"
+    );
+    assert!(
+        !oplog[position + 1..].iter().any(|entry| {
+            holds_invocation(entry) || matches!(entry.entry, PublicOplogEntry::Error(_))
+        }),
+        "no image in flight and no failure follow the restored image at {restored}"
+    );
+}
+
+/// The executor restarts without images in flight in the middle of a stream. The start still uses the
+/// image from there, for the writer and for its reader, and the next invocation of the writer waits
+/// for the end of the stream.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_returned_stream_continues_from_its_image_without_the_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let reader = agent_key!("SerialWaiter", "reader");
+    let reader_id = fixture
+        .executor
+        .start_agent(&fixture.component.id, reader.clone())
+        .await?;
+    let (read_key, next_key) = (IdempotencyKey::fresh(), IdempotencyKey::fresh());
+    let spawn_read = |fixture: &InFlightFixture| {
+        fixture.executor.spawn_invoke_and_await_with_key(
+            &fixture.component,
+            &reader,
+            &read_key,
+            "read_answers_of_waiter",
+            data_value!("in-flight", "a", 4u32, 0u64, 2000u64),
+        )
+    };
+    let spawn_next = |fixture: &InFlightFixture| {
+        fixture.executor.spawn_invoke_and_await_with_key(
+            &fixture.component,
+            &fixture.agent_id,
+            &next_key,
+            "finished",
+            data_value!(),
+        )
+    };
+    let read = spawn_read(&fixture);
+    let image = fixture
+        .image_in_output(1, |produced| produced.items >= 1 && produced.terminals == 0)
+        .await?;
+    let next = spawn_next(&fixture);
+    fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the next invocation in the queue",
+            |oplog| {
+                oplog.last_index_of(|entry| {
+                    matches!(entry, PublicOplogEntry::PendingAgentInvocation(_))
+                }) > Some(image)
+            },
+        )
+        .await?;
+    fixture
+        .executor
+        .wait_for_oplog(
+            &reader_id,
+            IMAGE_TIMEOUT,
+            "an image of the reader in its call",
+            |oplog| oplog.iter().any(holds_invocation),
+        )
+        .await?;
+    read.abort();
+    next.abort();
+    let fixture = fixture.restart_without_images_in_flight().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let mut reader_events = fixture.executor.capture_output(&reader_id).await?;
+    let (read, next) = (spawn_read(&fixture), spawn_next(&fixture));
+    let restored = first_recovery(&mut events).await?;
+    let restored_reader = first_recovery(&mut reader_events).await?;
+
+    assert_eq!(read.await??.into_typed::<String>()?, answers("a", 4));
+    assert_eq!(next.await??.into_typed::<Vec<String>>()?, ["a 5"]);
+    fixture.assert_requested_once(&["a-0", "a-1", "a-2", "a-3"]);
+    let oplog = fixture.oplog().await?;
+    let position = position_of(&oplog, restored);
+    assert!(
+        restored >= image
+            && is_image_in_output(&oplog, position, 1)
+            && produced(&oplog[..position]).terminals == 0,
+        "the start restored the image at {restored}, in the middle of the stream"
+    );
+    assert_last_image_in_flight(&oplog, restored);
+    let reader_oplog = fixture
+        .executor
+        .get_oplog(&reader_id, OplogIndex::INITIAL)
+        .await?;
+    assert_last_image_in_flight(&reader_oplog, restored_reader);
+    assert_eq!(
+        produced(&oplog),
+        Produced {
+            items: 5,
+            terminals: 1
+        }
+    );
+    assert_finished_waited_for_the_returned(&oplog);
+    assert_eq!(
+        oplog[position..]
+            .iter()
+            .filter(|entry| is_result(entry))
+            .count(),
+        2,
+        "the writer and the next invocation completed once"
+    );
+    fixture
+        .assert_streams_replay_with(frequent_images, &["a 5".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The executor restarts without images in flight before the method returns its stream. The start
+/// still uses the image from there.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_stream_method_continues_from_an_image_before_its_return_without_the_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader_of_waiter(2, 6000, 500);
+    let image = fixture.image_in_timer().await?;
+    read.abort();
+    let fixture = fixture.restart_without_images_in_flight().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let restored = first_recovery(&mut events).await?;
+    fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the end of the stream",
+            |oplog| produced(oplog).terminals == 1,
+        )
+        .await?;
+    fixture.wait_for_ends_of_writers().await?;
+    let oplog = fixture.oplog().await?;
+    let returned = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationReturned(_)))
+        .expect("the method returned its stream");
+    assert!(
+        image <= restored && restored < returned,
+        "the start restored {restored}, from the image at {image} to the return at {returned}"
+    );
+    assert_last_image_in_flight(&oplog, restored);
+    fixture.assert_requested_once(&["a-0", "a-1"]);
+    fixture
+        .assert_streams_replay_with(frequent_images, &["a 3".to_string()])
+        .await?;
+    Ok(())
+}
+
+/// The executor restarts without images in flight during the background work after a recorded result.
+/// The start still uses the image from there.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn background_work_continues_from_its_image_without_the_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    fixture
+        .spawn("return_then_work", data_value!(2000u64, 3u32))
+        .await??;
+    let image = fixture.image_after_return(1).await?;
+    let fixture = fixture.restart_without_images_in_flight().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let finished = [background_result("background", 3)];
+    assert_eq!(fixture.finished().await?, finished);
+    let restored = first_recovery(&mut events).await?;
+    assert!(restored >= image);
+    assert_last_image_in_flight(&fixture.oplog().await?, restored);
+    fixture.assert_requested_once(&["background-0", "background-1", "background-2"]);
+    fixture.assert_full_replay_gives(&finished).await?;
+    Ok(())
+}
+
+/// What a caller and the history see of a method that failed.
+#[derive(Debug, PartialEq)]
+struct FailedMethod {
+    /// The message that the caller gets.
+    message: String,
+    /// The error of each recorded failure.
+    failures: Vec<String>,
+    /// The entries whose order does not depend on the network or on other tasks: the timers and
+    /// requests that the guest starts one after another, by the name of their function, and the
+    /// entries of invocations and their sessions, by their kind.
+    entries: Vec<Result<String, std::mem::Discriminant<PublicOplogEntry>>>,
+}
+
+/// Calls a method that can give a stream and fails with background work. Checks that the work ends
+/// before the terminal.
+async fn fail_stream_method(fixture: InFlightFixture) -> anyhow::Result<FailedMethod> {
+    let outcome = fixture
+        .call_stream_method("cancel_stream_then_work", data_value!(500u64, 2u32))
+        .await?;
+    let SessionTerminal::Failed(InvocationError::Failed { failure, .. }) = outcome.terminal else {
+        anyhow::bail!("the method fails, and gave {:?}", outcome.terminal);
+    };
+    assert_eq!(
+        fixture.finished().await?,
+        [background_result("background", 2)]
+    );
+    fixture.assert_requested_once(&["background-0", "background-1"]);
+    let oplog = fixture.oplog().await?;
+    assert_eq!(oplog.snapshot_indexes(), []);
+    let failed = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFailed(_)))
+        .expect("the failure is recorded");
+    let last_call = oplog
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::End(_)))
+        .expect("the background work made calls");
+    assert!(
+        last_call < failed,
+        "the background work ended at {last_call}, before the terminal at {failed}"
+    );
+    Ok(FailedMethod {
+        message: failure.message,
+        failures: oplog
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationFailed(failed) => Some(failed.error.clone()),
+                _ => None,
+            })
+            .collect(),
+        entries: oplog
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start) => {
+                    let name = &start.function_name;
+                    (name.ends_with("wait-for") || name.ends_with("client::send"))
+                        .then(|| Ok(name.clone()))
+                }
+                PublicOplogEntry::End(_)
+                | PublicOplogEntry::CompletionDelivered(_)
+                | PublicOplogEntry::HostStreamFrame(_)
+                | PublicOplogEntry::GrowMemory(_) => None,
+                entry => Some(Err(std::mem::discriminant(entry))),
+            })
+            .collect(),
+    })
+}
+
+/// The caller and the history of a serial agent see the same of a failed method that can give a
+/// stream, with images in flight and without.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_failed_stream_method_of_a_serial_agent_is_the_same_with_images_in_flight(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let with_images = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        no_image_in_time,
+    )
+    .await?;
+    let with_images = fail_stream_method(with_images).await?;
+    let without = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        without_images,
+    )
+    .await?;
+    let without = fail_stream_method(without).await?;
+    assert_eq!(with_images, without);
+    assert_eq!(with_images.failures.len(), 1);
+    assert_eq!(
+        with_images
+            .entries
+            .iter()
+            .filter(|entry| entry.is_ok())
+            .count(),
+        4,
+        "the entries have the two timers and the two requests"
+    );
+    Ok(())
+}
+
+/// A method of a serial agent that can take images in flight gives no stream where it can give one.
+/// Its background work ends before its terminal, and the next invocation starts after it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn work_of_a_method_without_its_optional_stream_ends_before_its_terminal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        no_image_in_time,
+    )
+    .await?;
+    let (outcome, finished) = tokio::try_join!(
+        fixture.call_stream_method("no_stream_then_work", data_value!(1500u64, 2u32)),
+        async {
+            fixture
+                .executor
+                .wait_for_oplog(
+                    &fixture.worker_id,
+                    IMAGE_TIMEOUT,
+                    "the return of the method",
+                    |oplog| {
+                        oplog.count_of(|entry| {
+                            matches!(entry, PublicOplogEntry::AgentInvocationReturned(_))
+                        }) == 1
+                    },
+                )
+                .await?;
+            fixture.finished().await
+        }
+    )?;
+    assert!(outcome.terminal.is_success(), "{:?}", outcome.terminal);
+    assert_eq!(
+        outcome.result.expect("a result").method_result()?,
+        SchemaValue::Option { inner: None }
+    );
+    assert_eq!(finished, [background_result("background", 2)]);
+    fixture.assert_settled().await?;
+    let history = fixture.oplog().await?;
+    let ended = assert_finished_waited_for_the_returned(&history);
+    let last_call = history
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::End(_)))
+        .expect("the background work made calls");
+    assert!(
+        last_call < ended,
+        "the background work ended at {last_call}, before the terminal at {ended}"
+    );
+    assert_eq!(history.snapshot_indexes(), []);
+
+    // Without an image, the start replays the whole history.
+    fixture.executor = fixture.executor.restart(Teardown::Release).await?;
+    assert_eq!(fixture.finished().await?, finished);
+    let replayed = fixture.oplog().await?;
+    assert_eq!(
+        replayed[..history.len()],
+        history[..],
+        "the replay keeps the history"
+    );
+    assert_eq!(
+        replayed[history.len()..]
+            .iter()
+            .filter(|entry| is_result(entry))
+            .count(),
+        1,
+        "the replay records only the result of the last call"
+    );
+    fixture.assert_requested_once(&["background-0", "background-1"]);
+    Ok(())
+}
+
+/// The caller lends a scope card to a method that returns a stream. A serial agent has it while the
+/// guest writes the stream, with images in flight and without.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_serial_agent_keeps_a_lent_scope_card_while_it_writes_a_returned_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let read = fixture.spawn_reader(
+        "lender",
+        "lend_scope_card_to_stream",
+        data_value!("in-flight", 4000u64),
+    );
+    let image = fixture
+        .image_in_output(1, |produced| produced.items == 0)
+        .await?;
+    crash_and_restore_from(&fixture, image).await?;
+    assert_eq!(read.await??.into_typed::<String>()?, "1");
+
+    let replayed = fixture
+        .assert_streams_replay_with(
+            frequent_images_at_idle,
+            &[format!("{} 1", heap_checksum(1))],
+        )
+        .await?;
+    let read = replayed.spawn_reader(
+        "lender",
+        "lend_scope_card_to_stream",
+        data_value!("in-flight", 100u64),
+    );
+    assert_eq!(read.await??.into_typed::<String>()?, "1");
+    Ok(())
+}
+
+/// The reader drops the stream while the agent uploads an image in which the stream is open, so the
+/// cancel lies before the record of that image. The guest that continues from it learns the cancel
+/// from its next write.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_cancel_during_the_upload_of_an_image_reaches_the_restored_writer(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        full_images_at_suspension,
+    )
+    .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let create_gate = async |agent_id: &ParsedAgentKey| {
+        fixture
+            .executor
+            .invoke_and_await_typed::<PromiseId>(
+                &fixture.component,
+                agent_id,
+                "create_gate",
+                data_value!(),
+            )
+            .await
+    };
+    let gate = create_gate(&fixture.agent_id).await?;
+    let gate_of_reader = create_gate(&agent_key!("SerialWaiter", "reader")).await?;
+    let open = async |gate: &PromiseId| {
+        fixture
+            .executor
+            .complete_promise(&fixture.worker_id.environment_id, gate, vec![])
+            .await
+    };
+    let writer = fixture.worker_id.agent_id;
+    let (upload, release) = fixture.image_storage.hold_next_upload(writer);
+    let read = fixture.spawn_reader(
+        "reader",
+        "drop_answers_of_waiter",
+        data_value!("in-flight", "a", gate.clone(), gate_of_reader.clone()),
+    );
+    within(IMAGE_TIMEOUT, "the image after the first item", upload).await??;
+    assert_eq!(
+        produced(&fixture.oplog().await?),
+        Produced {
+            items: 1,
+            terminals: 0
+        },
+        "the stream is open in the image"
+    );
+    open(&gate_of_reader).await?;
+    fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the cancel of the reader",
+            |oplog| produced(oplog).terminals == 1,
+        )
+        .await?;
+    release.send(()).expect("the upload waits");
+    let image_after_cancel = |oplog: &[PublicOplogEntryWithIndex]| {
+        let cancelled = oplog
+            .first_index_of(|entry| matches!(entry, PublicOplogEntry::StreamTerminal(_)))
+            .expect("the cancel");
+        oplog
+            .snapshot_indexes()
+            .into_iter()
+            .find(|image| *image > cancelled)
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the record of the image whose upload was held",
+            |oplog| image_after_cancel(oplog).is_some(),
+        )
+        .await?;
+    let image = image_after_cancel(&oplog).expect("the image whose upload was held");
+    // The guest writes again only after the crash.
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    open(&gate).await?;
+
+    assert_eq!(read.await??.into_typed::<String>()?, "[a-0#1]");
+    fixture.wait_for_ends_of_writers().await?;
+    fixture.assert_requested_once(&["a-0", "a-1"]);
+    let oplog = fixture.oplog().await?;
+    let recoveries = recoveries(&mut events);
+    assert!(
+        recoveries.contains(&(image, None)),
+        "the guest continued from the image at {image}: {recoveries:?}"
+    );
+    assert_eq!(
+        produced(&oplog),
+        Produced {
+            items: 1,
+            terminals: 1
+        }
+    );
+    fixture
+        .assert_streams_replay_with(
+            full_images_at_suspension,
+            &[format!("{} a 1", heap_checksum(1))],
+        )
+        .await?;
+    Ok(())
+}
+
+/// An image says that the host took two items from the guest, but the history has only the first. The
+/// start rejects the image and continues from the one before it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_image_with_more_written_items_than_the_history_falls_back_to_the_image_before_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        images_at_suspension,
+    )
+    .await?;
+    let read = fixture.spawn_reader(
+        "reader",
+        "read_items_during_timer_of",
+        data_value!("in-flight", 6000u64),
+    );
+    let before = fixture
+        .image_in_output(1, |produced| produced.items == 1)
+        .await?;
+    let image = fixture
+        .image_in_output(1, |produced| produced.items == 2 && produced.terminals == 0)
+        .await?;
+    fixture
+        .executor
+        .wait_for_status(&fixture.worker_id, AgentStatus::Suspended, IMAGE_TIMEOUT)
+        .await?;
+    let second = fixture
+        .oplog()
+        .await?
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::StreamItems(_)))
+        .expect("the second item");
+    assert!(before < second && second < image);
+    read.abort();
+
+    let copy = add_image_of_dropped_entries(&fixture, second, image).await?;
+    fixture.executor = fixture
+        .executor
+        .restart_with(Teardown::Release, fixture.settings.overrides())
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let _next = fixture.spawn("finished", data_value!());
+    let recoveries = recoveries_until_a_success(&mut events).await?;
+    assert!(
+        matches!(
+            &recoveries[..],
+            [(rejected, Some(_)), (restored, None)] if *rejected == copy && *restored == before
+        ),
+        "the start rejects the copy at {copy} and restores the image at {before}: {recoveries:?}"
+    );
     Ok(())
 }

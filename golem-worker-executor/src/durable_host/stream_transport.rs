@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::durable_session::OpenOutput;
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::stream_bus::{
     LiveStreamEventPayload, LiveStreamPublishError, LiveStreamPublisher, LiveStreamReceiveError,
     PrimaryLiveStreamSubscriber, ReservedPrimaryLiveStreamSubscriber, live_output_stream_bus,
-    live_stream_bus,
+    live_stream_bus_from,
 };
 use crate::worker::suspension::{ExternalActivity, RuntimeSource};
 use crate::workerctx::WorkerCtx;
-use golem_common::base_model::durable_stream::{StreamError, StreamTerminal, StreamTerminalAuthor};
+use golem_common::base_model::durable_stream::{
+    StreamError, StreamOffset, StreamTerminal, StreamTerminalAuthor,
+};
 use golem_common::model::InterruptKind;
 use golem_schema::schema::wit::wire::{SchemaValueTree, StreamOutcome};
 use golem_schema::schema::wit::{decode_value_with, encode_value_with_streams};
@@ -262,13 +265,30 @@ impl SourceLifecycle {
     }
 }
 
+/// Where an output stream starts in this Store: after the items that the guest wrote before the
+/// runtime image it continues from, or at its first item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutputStart {
+    /// The producer sequence of the next item.
+    pub(crate) sequence: u64,
+    /// The offset of the item before it.
+    pub(crate) after: Option<StreamOffset>,
+}
+
 pub(crate) struct LiveStreamEndpoint {
     primary: Option<ReservedPrimaryLiveStreamSubscriber<SchemaValue>>,
     lifecycle: Arc<SourceLifecycle>,
     runtime_source: Option<RuntimeSource>,
+    start: OutputStart,
+    output: Option<Arc<OpenOutput>>,
 }
 
 impl LiveStreamEndpoint {
+    /// The state of the stream for a runtime image, if a guest writes the stream.
+    pub(super) fn output(&self) -> Option<&Arc<OpenOutput>> {
+        self.output.as_ref()
+    }
+
     pub(crate) fn into_recording(mut self) -> Self {
         if let Some(recording) = self.lifecycle.recording() {
             self.primary.as_mut().unwrap().keep_alive(recording);
@@ -288,6 +308,10 @@ impl LiveStreamEndpoint {
 
     pub(crate) fn lifecycle(&self) -> Arc<SourceLifecycle> {
         self.lifecycle.clone()
+    }
+
+    pub(crate) fn start(&self) -> OutputStart {
+        self.start
     }
 
     pub(crate) fn activate(mut self) -> PrimaryLiveStreamSubscriber<SchemaValue> {
@@ -315,10 +339,18 @@ pub(super) fn output_stream_pair(
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
     interrupt: FrontendInterrupt,
 ) -> Result<(LiveOutputConsumer, SchemaValueStream), String> {
-    accounted_output_stream_pair(capacity, runtime_teardown, None, interrupt, None)
+    accounted_output_stream_pair(
+        OutputStart::default(),
+        capacity,
+        runtime_teardown,
+        None,
+        interrupt,
+        None,
+    )
 }
 
 pub(super) fn accounted_output_stream_pair(
+    start: OutputStart,
     capacity: usize,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
     runtime_source: Option<RuntimeSource>,
@@ -328,7 +360,7 @@ pub(super) fn accounted_output_stream_pair(
     let cancellation = CancellationToken::new();
     let lifecycle = Arc::new(SourceLifecycle::new(cancellation.clone()));
     let retained_producer = producer_outcome.clone();
-    let (publisher, primary) = live_stream_bus(capacity, move || {
+    let (publisher, primary) = live_stream_bus_from(start.sequence, capacity, move || {
         cancellation.cancel();
         if let Some(producer) = &retained_producer {
             producer.close_items();
@@ -342,6 +374,10 @@ pub(super) fn accounted_output_stream_pair(
         primary: Some(primary),
         lifecycle: lifecycle.clone(),
         runtime_source: runtime_source.clone(),
+        start,
+        output: producer_outcome
+            .as_ref()
+            .map(|producer| producer.output().clone()),
     };
     Ok((
         LiveOutputConsumer {
@@ -354,7 +390,7 @@ pub(super) fn accounted_output_stream_pair(
             runtime_teardown,
             interrupt,
             runtime_source,
-            accepted_items: 0,
+            accepted_items: start.sequence,
             producer_outcome,
         },
         SchemaValueStream::from_host_endpoint(endpoint),
@@ -378,8 +414,14 @@ pub(super) fn accounted_byte_output_stream_pair(
     runtime_source: Option<RuntimeSource>,
     interrupt: FrontendInterrupt,
 ) -> Result<(LiveByteOutputConsumer, SchemaValueStream), String> {
-    let (consumer, stream) =
-        accounted_output_stream_pair(capacity, runtime_teardown, runtime_source, interrupt, None)?;
+    let (consumer, stream) = accounted_output_stream_pair(
+        OutputStart::default(),
+        capacity,
+        runtime_teardown,
+        runtime_source,
+        interrupt,
+        None,
+    )?;
     Ok((LiveByteOutputConsumer(consumer), stream))
 }
 
@@ -467,6 +509,8 @@ pub(super) fn accounted_relay_stream_pair(
             primary: Some(primary),
             lifecycle,
             runtime_source,
+            start: OutputStart::default(),
+            output: None,
         },
     ))
 }
@@ -476,6 +520,28 @@ pub(crate) fn test_output_stream_pair(
     capacity: usize,
 ) -> Result<(LiveStreamPublisher<SchemaValue>, LiveStreamEndpoint), String> {
     relay_stream_pair(capacity)
+}
+
+#[cfg(test)]
+pub(crate) fn test_output_stream_pair_from(
+    start: OutputStart,
+    capacity: usize,
+) -> Result<(LiveStreamPublisher<SchemaValue>, LiveStreamEndpoint), String> {
+    let cancellation = CancellationToken::new();
+    let lifecycle = Arc::new(SourceLifecycle::new(cancellation.clone()));
+    let (publisher, primary) =
+        live_stream_bus_from(start.sequence, capacity, move || cancellation.cancel())
+            .map_err(|error| format!("failed to create a stream bus: {error:?}"))?;
+    Ok((
+        publisher,
+        LiveStreamEndpoint {
+            primary: Some(primary),
+            lifecycle,
+            runtime_source: None,
+            start,
+            output: None,
+        },
+    ))
 }
 
 type PublicationFuture =
@@ -653,10 +719,31 @@ impl<Ctx: WorkerCtx> StreamConsumer<Ctx> for LiveOutputConsumer {
     type Item = SchemaValueTree;
 
     fn poll_consume(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        store: StoreContextMut<Ctx>,
+        source: Source<'_, Self::Item>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let consumer = self.get_mut();
+        let polled = consumer.consume(cx, store, source, finish);
+        if let Some(producer) = &consumer.producer_outcome {
+            producer.output().consumed(
+                consumer.accepted_items,
+                consumer.pending.is_some() || consumer.pending_quota_snapshot.is_some(),
+                consumer.terminal_requested,
+            );
+        }
+        polled
+    }
+}
+
+impl LiveOutputConsumer {
+    fn consume<Ctx: WorkerCtx>(
+        &mut self,
         cx: &mut Context<'_>,
         mut store: StoreContextMut<Ctx>,
-        mut source: Source<'_, Self::Item>,
+        mut source: Source<'_, SchemaValueTree>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         if self.pending.is_some() {
@@ -993,6 +1080,7 @@ mod tests {
         let mut producers_body = InvocationProducers::default();
         let producer = producers.register(&mut producers_body);
         let (consumer, stream) = accounted_output_stream_pair(
+            OutputStart::default(),
             1,
             Arc::new(|| false),
             None,

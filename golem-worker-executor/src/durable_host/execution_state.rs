@@ -553,6 +553,9 @@ pub struct InvocationExecutionState {
     /// Whether the invocation recorded its result at the export's return, so that a failure of
     /// its background work is no longer the outcome of the invocation.
     pub result_recorded_at_return: bool,
+    /// The fuel that the export consumed, once it returned a result with streams and the session of
+    /// the invocation has that result, until the producers of the streams settle.
+    pub streaming_result_fuel: Option<u64>,
     /// The open replay anchor of the invocation, when it replays, records its result at the
     /// export's return and drains its background work after it. The end of the drain closes it.
     pub open_replay_anchor: Option<OplogIndex>,
@@ -680,6 +683,7 @@ impl Default for InvocationExecutionState {
             trap_retry_scopes: Vec::new(),
             authority: InvocationAuthority::default(),
             result_recorded_at_return: false,
+            streaming_result_fuel: None,
             open_replay_anchor: None,
             replayed_terminal: None,
             import_ordinals: ImportOrdinals::default(),

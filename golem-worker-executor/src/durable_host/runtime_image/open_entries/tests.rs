@@ -34,7 +34,7 @@ fn invocation() -> OplogEntry {
     invocation_with_id(1)
 }
 
-fn invocation_with_id(id: u128) -> OplogEntry {
+pub(in crate::durable_host::runtime_image) fn invocation_with_id(id: u128) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
         ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),

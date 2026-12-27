@@ -81,6 +81,7 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
             bodies: vec![],
             transmissions: vec![],
             inputs: vec![],
+            outputs: vec![],
         }],
         host_state: HostState::default(),
     }
@@ -329,11 +330,34 @@ fn populated() -> RuntimeImage {
                     state: HostEndState::Readable { pending: None },
                     host: Some(HostPart::InputStream(0)),
                 },
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Stream(4),
+                    end: StreamEnd {
+                        handle: 15,
+                        set: None,
+                    },
+                    state: HostEndState::Writable { pending: None },
+                    host: Some(HostPart::OutputStream(0)),
+                },
+                HostEndRecord {
+                    instance: 1,
+                    ty: TransmitType::Future(3),
+                    end: StreamEnd {
+                        handle: 16,
+                        set: None,
+                    },
+                    state: HostEndState::Writable { pending: None },
+                    host: Some(HostPart::OutputOutcome(0)),
+                },
             ],
         },
         invocations: vec![InvocationImage {
             start: OplogIndex::from_u64(20),
-            terminal: Some(OplogIndex::from_u64(22)),
+            returned: InvocationReturn::Streaming {
+                invocation: InvocationId(uuid::Uuid::from_u128(5)),
+                consumed_fuel: 77,
+            },
             import_ordinals: vec![(OplogIndex::from_u64(20), 3)],
             retry_point: OplogIndex::from_u64(19),
             scope_card_mint_ordinal: 6,
@@ -368,6 +392,15 @@ fn populated() -> RuntimeImage {
             role: SessionStreamRole::Input,
             transport_stream_id: 3,
             consumed: 9,
+        }],
+        outputs: vec![StreamOutputImage {
+            invocation: OplogIndex::from_u64(20),
+            role: SessionStreamRole::Output,
+            transport_stream_id: 4,
+            accepted: 6,
+            last: Some(StreamOffset::new(OplogIndex::from_u64(25), 1)),
+            ended: false,
+            outcome_given: false,
         }],
     };
     RuntimeImage {

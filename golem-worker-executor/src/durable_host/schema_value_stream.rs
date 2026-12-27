@@ -22,7 +22,8 @@ use crate::durable_host::durable_session::{
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::stream_transport::{
-    LiveInputProducer, LiveStreamEndpoint, accounted_output_stream_pair, relay_stream_pair,
+    LiveInputProducer, LiveStreamEndpoint, OutputStart, accounted_output_stream_pair,
+    relay_stream_pair,
 };
 use crate::workerctx::WorkerCtx;
 use golem_common::model::OplogIndex;
@@ -632,7 +633,7 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
     ) -> anyhow::Result<Resource<SchemaValueStreamHandleRep>> {
         accessor
             .with(|mut access| -> wasmtime::Result<_> {
-                let reader = match reader.try_into::<ForwardedDurableInput>(&mut access) {
+                let mut reader = match reader.try_into::<ForwardedDurableInput>(&mut access) {
                     Ok(forwarded) => {
                         // The original durable handle already carries its exact terminal.
                         outcome.close(&mut access)?;
@@ -656,6 +657,7 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                     .map(|runtime| runtime.source());
                 let producer = access.get().register_schema_producer();
                 let (consumer, stream) = accounted_output_stream_pair(
+                    OutputStart::default(),
                     capacity,
                     runtime_teardown,
                     runtime_source,
@@ -666,6 +668,11 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                 if let Some(scope) = &access.get().tool_frontends {
                     consumer.retain_for_tool_return(scope);
                 }
+                let ends = &mut access.get().state.host_ends;
+                let items_id = ends.output_stream(producer.output());
+                let outcome_id = ends.output_outcome(producer.output());
+                outcome.set_host_end_id(&mut access, outcome_id)?;
+                reader.set_host_end_id(&mut access, items_id)?;
                 outcome.pipe(&mut access, producer.consumer())?;
                 reader.pipe(&mut access, consumer)?;
                 access

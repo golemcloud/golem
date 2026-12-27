@@ -2136,7 +2136,7 @@ async fn mapping_records_preserve_construction_and_insertion_rules() {
 #[test]
 #[test_r::timeout("30s")]
 async fn output_coordinator_collects_cancelled_children_after_suspension_commit() {
-    use crate::durable_host::stream_transport::accounted_output_stream_pair;
+    use crate::durable_host::stream_transport::{OutputStart, accounted_output_stream_pair};
     use crate::worker::suspension::OwnerSuspension;
     use crate::worker::suspension::tests::{blocked_timer, commit_now, eligible_now};
 
@@ -2180,6 +2180,7 @@ async fn output_coordinator_collects_cancelled_children_after_suspension_commit(
     )
     .with_runtime_source(Some(runtime.source()));
     let (consumer, stream) = accounted_output_stream_pair(
+        OutputStart::default(),
         2,
         Arc::new(|| true),
         Some(runtime.source()),

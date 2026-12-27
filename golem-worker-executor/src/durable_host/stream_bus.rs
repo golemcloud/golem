@@ -935,6 +935,21 @@ pub(crate) fn live_stream_bus<T>(
     ),
     LiveStreamBusCreateError,
 > {
+    live_stream_bus_from(0, capacity, on_primary_drop)
+}
+
+/// A bus whose first event has the offset `first_offset`.
+pub(crate) fn live_stream_bus_from<T>(
+    first_offset: u64,
+    capacity: usize,
+    on_primary_drop: impl Fn() + Send + Sync + 'static,
+) -> Result<
+    (
+        LiveStreamPublisher<T>,
+        ReservedPrimaryLiveStreamSubscriber<T>,
+    ),
+    LiveStreamBusCreateError,
+> {
     if capacity == 0 {
         return Err(LiveStreamBusCreateError::ZeroCapacity);
     }
@@ -946,7 +961,7 @@ pub(crate) fn live_stream_bus<T>(
         LiveStreamPublisher {
             sender: sender.clone(),
             state: Arc::new(Mutex::new(PublishState {
-                next_offset: 0,
+                next_offset: first_offset,
                 terminated: false,
             })),
             primary_activated: primary_activated.clone(),

@@ -34,7 +34,9 @@ use desert_rust::{
 use golem_common::base_model::diff::Hash;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::durable_stream::{SessionStreamRole, StreamRegistrationInvocation};
+use golem_common::model::durable_stream::{
+    SessionStreamRole, StreamOffset, StreamRegistrationInvocation,
+};
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::{DurableInvocationId, OplogIndex};
 use golem_common::model::retry_policy::NamedRetryPolicy;
@@ -46,7 +48,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 10;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -581,6 +583,31 @@ pub enum HostPart {
     InputStream(u32),
     /// Produces the outcome of that stream.
     InputOutcome(u32),
+    /// Takes the items that the guest writes to the result stream at this position in
+    /// [`StoreImage::outputs`].
+    OutputStream(u32),
+    /// Takes the outcome of that stream.
+    OutputOutcome(u32),
+}
+
+/// A stream in the result of an invocation, which the guest writes after the export returned.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StreamOutputImage {
+    /// The `AgentInvocationStarted` of the invocation that returned the stream.
+    pub invocation: OplogIndex,
+    pub role: SessionStreamRole,
+    pub transport_stream_id: u64,
+    /// How many items the host took from the guest. The history of the stream has all of them,
+    /// unless it has a terminal.
+    pub accepted: u64,
+    /// The offset of the last of them, if the stream has no terminal.
+    pub last: Option<StreamOffset>,
+    /// Whether the history of the stream has its terminal, and the guest has nothing left to write
+    /// that the history has.
+    pub ended: bool,
+    /// Whether the guest gave the outcome of the stream. Always `false` for a stream without a
+    /// terminal.
+    pub outcome_given: bool,
 }
 
 /// A durable stream that the guest reads, or whose outcome future it still holds.
@@ -674,14 +701,39 @@ pub struct StreamRead {
     pub count: u32,
 }
 
+/// Whether the export of an invocation in flight returned before the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum InvocationReturn {
+    /// It did not.
+    Running,
+    /// It did, and this entry records the result. Only the background work of the invocation goes
+    /// on.
+    Recorded(OplogIndex),
+    /// It did, and the guest still writes the streams in the result. The session of the invocation
+    /// `invocation` has the result, and its terminal comes when the guest work has ended.
+    /// `consumed_fuel` is what the export consumed.
+    Streaming {
+        invocation: InvocationId,
+        consumed_fuel: u64,
+    },
+}
+
+impl InvocationReturn {
+    /// The entry of the recorded result.
+    pub fn terminal(&self) -> Option<OplogIndex> {
+        match self {
+            Self::Recorded(terminal) => Some(*terminal),
+            Self::Running | Self::Streaming { .. } => None,
+        }
+    }
+}
+
 /// The host state of an invocation in flight that its `AgentInvocationStarted` does not give.
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct InvocationImage {
     /// The `AgentInvocationStarted` of the invocation.
     pub start: OplogIndex,
-    /// The entry of the result, if the export returned before the image and only the background
-    /// work of the invocation goes on.
-    pub terminal: Option<OplogIndex>,
+    pub returned: InvocationReturn,
     /// The next ordinal of a guest import call under each anchor of the invocation.
     pub import_ordinals: Vec<(OplogIndex, u64)>,
     pub retry_point: OplogIndex,
@@ -767,8 +819,11 @@ pub struct StoreImage {
     pub bodies: Vec<ResponseBodyImage>,
     /// The HTTP requests whose transmission future the guest holds.
     pub transmissions: Vec<TransmissionImage>,
-    /// The durable streams that the guest holds an end of.
+    /// The durable streams that the guest reads.
     pub inputs: Vec<StreamInputImage>,
+    /// The streams in the results of the invocations that returned
+    /// ([`InvocationReturn::Streaming`]).
+    pub outputs: Vec<StreamOutputImage>,
 }
 
 /// Twice the serialized length of `value`, which bounds the memory of its maps, lists and strings.
@@ -829,6 +884,7 @@ impl StoreImage {
             + twice_serialized(&self.bodies)?
             + twice_serialized(&self.transmissions)?
             + twice_serialized(&self.inputs)?
+            + twice_serialized(&self.outputs)?
             - self.unread_bytes();
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())

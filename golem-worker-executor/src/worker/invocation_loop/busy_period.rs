@@ -14,7 +14,9 @@
 
 //! The busy period of an agent: the invocations in flight at the same time, from the start of the
 //! first one until the last one settles. An agent that is not serial has one, and so has a serial
-//! agent that takes images while its invocations run; its busy period holds one invocation.
+//! agent that takes images while its invocations run; its busy period holds one invocation. An
+//! invocation that a start continues from such an image has a busy period of its own also when the
+//! agent takes no more of them.
 //!
 //! The exports of the invocations run as tasks of the Store. The loop runs the Store's event
 //! loop with a root that stops at the first thing that needs the loop: an export returned, a
@@ -117,7 +119,8 @@ impl<Ctx: WorkerCtx> BusyPeriod<Ctx> {
 
     /// Where the loop starts the next agent invocation of an agent with `policy`. An invocation
     /// of a serial agent that takes images while it runs (`images_in_flight`) is the only one of
-    /// its busy period: admission starts the next one after its end.
+    /// its busy period: admission starts the next one after its end. Without such images it starts
+    /// on the serial path, also after the end of an invocation that replay handed over.
     pub fn start_in(&self, policy: &AdmissionPolicy, images_in_flight: bool) -> StartIn {
         if policy.overlapping() || images_in_flight {
             StartIn::BusyPeriod {

@@ -6,6 +6,7 @@
 
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::durability::DurabilityHost;
+use crate::durable_host::durable_session::OpenOutput;
 use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
 use crate::durable_host::stream_transport::SourceLifecycle;
 use crate::worker::tasks::{
@@ -130,6 +131,7 @@ pub struct ProducerOutcome {
     settled: CancellationToken,
     publication: Mutex<Option<ProducerPublication>>,
     tasks: WorkerTasks,
+    output: Arc<OpenOutput>,
 }
 
 struct ProducerPublication {
@@ -195,6 +197,7 @@ impl ProducerOutcomeScope {
             settled: CancellationToken::new(),
             publication: Mutex::new(None),
             tasks: self.tasks.clone(),
+            output: Arc::default(),
         });
         self.registered
             .retain(|producer| producer.strong_count() != 0);
@@ -205,7 +208,7 @@ impl ProducerOutcomeScope {
 }
 
 /// The schema stream state of one invocation: the producers its code registered, and the owner
-/// of the tasks that materialize the schema outputs of its tool calls. The Store keeps that owner
+/// of the tasks that write the streams of its result to the oplog. The Store keeps that owner
 /// until its tasks ended and no invocation refers to it, or until teardown stops them.
 #[derive(Clone, Default)]
 pub struct InvocationStreams {
@@ -233,6 +236,31 @@ impl InvocationStreams {
 
     pub fn producers(&self) -> &InvocationProducers {
         &self.producers
+    }
+
+    /// The streams that the code of an agent's invocation writes. Fails when the task that writes
+    /// them to the oplog failed.
+    ///
+    /// The tasks of an invocation in the Store of an agent only write its own result: they start
+    /// when its method returned (`prepare_materialization`) or when a restored result continues
+    /// (`RestoredResult::start`). A tool runs in a Store of its own, so the tasks that write the
+    /// streams of a tool's result belong to the context of that Store.
+    pub(crate) fn result_outputs(&self) -> Result<Vec<Arc<OpenOutput>>, &'static str> {
+        if let Some(outputs) = self.outputs.upgrade()
+            && outputs
+                .monitor()
+                .wait_for_failure()
+                .now_or_never()
+                .is_some()
+        {
+            return Err("failed to write a stream of its result");
+        }
+        Ok(self
+            .producers
+            .producers
+            .iter()
+            .map(|producer| producer.output.clone())
+            .collect())
     }
 
     pub fn producers_mut(&mut self) -> &mut InvocationProducers {
@@ -275,6 +303,11 @@ impl InvocationProducers {
         }
     }
 
+    /// Adds the producers that a runtime image continues.
+    pub(crate) fn adopt(&mut self, restored: InvocationProducers) {
+        self.producers.extend(restored.producers);
+    }
+
     /// End the body without waiting for future local-reader demand.
     pub fn release(&mut self) {
         for producer in self.producers.drain(..) {
@@ -304,6 +337,11 @@ impl InvocationProducers {
 }
 
 impl ProducerOutcome {
+    /// The state of the stream for a runtime image.
+    pub(crate) fn output(&self) -> &Arc<OpenOutput> {
+        &self.output
+    }
+
     pub(crate) fn bind_publication(
         &self,
         publisher: LiveStreamPublisher<SchemaValue>,
@@ -479,6 +517,7 @@ impl<D: Send + 'static> FutureConsumer<D> for ProducerOutcomeConsumer {
                     .context("producer supplied a host-only stream outcome")));
                 }
             };
+            self.0.output.outcome_given();
             self.0.select(SelectedProducerOutcome {
                 authored_by: StreamTerminalAuthor::Guest,
                 origin: StreamTerminalOrigin::Source,
@@ -570,7 +609,7 @@ mod tests {
     async fn released_local_stream_retains_its_body_outcome_without_vetoing_suspension() {
         use crate::durable_host::stream_bus::LiveStreamEventPayload;
         use crate::durable_host::stream_transport::{
-            LiveStreamEndpoint, accounted_output_stream_pair,
+            LiveStreamEndpoint, OutputStart, accounted_output_stream_pair,
         };
         use crate::worker::suspension::OwnerSuspension;
         use crate::worker::suspension::tests::{blocked_timer, eligible_now};
@@ -587,6 +626,7 @@ mod tests {
             let producer = scope.register(&mut scope_body);
             let weak = Arc::downgrade(&producer);
             let (consumer, stream) = accounted_output_stream_pair(
+                OutputStart::default(),
                 1,
                 Arc::new(|| false),
                 Some(runtime.source()),
@@ -652,7 +692,7 @@ mod tests {
     async fn runtime_loss_revokes_released_local_publication_without_replacing_its_outcome() {
         use crate::durable_host::stream_bus::LiveStreamEventPayload;
         use crate::durable_host::stream_transport::{
-            LiveStreamEndpoint, accounted_output_stream_pair,
+            LiveStreamEndpoint, OutputStart, accounted_output_stream_pair,
         };
 
         let tasks = WorkerTasks::default();
@@ -660,6 +700,7 @@ mod tests {
         let mut scope_body = InvocationProducers::default();
         let producer = scope.register(&mut scope_body);
         let (consumer, stream) = accounted_output_stream_pair(
+            OutputStart::default(),
             1,
             Arc::new(|| false),
             None,
@@ -699,7 +740,7 @@ mod tests {
     #[timeout("30s")]
     async fn publication_scope_loss_and_cancelled_join_abort_without_selecting_fallback() {
         use crate::durable_host::stream_transport::{
-            LiveStreamEndpoint, accounted_output_stream_pair,
+            LiveStreamEndpoint, OutputStart, accounted_output_stream_pair,
         };
 
         for cancel_join in [false, true] {
@@ -708,6 +749,7 @@ mod tests {
             let mut scope_body = InvocationProducers::default();
             let producer = scope.register(&mut scope_body);
             let (consumer, stream) = accounted_output_stream_pair(
+                OutputStart::default(),
                 1,
                 Arc::new(|| false),
                 None,
@@ -745,13 +787,14 @@ mod tests {
     async fn closed_items_wait_for_outcome_and_reject_further_admission() {
         use crate::durable_host::stream_bus::LiveStreamEventPayload;
         use crate::durable_host::stream_transport::{
-            LiveStreamEndpoint, accounted_output_stream_pair,
+            LiveStreamEndpoint, OutputStart, accounted_output_stream_pair,
         };
 
         let mut scope = ProducerOutcomeScope::default();
         let mut scope_body = InvocationProducers::default();
         let producer = scope.register(&mut scope_body);
         let (_consumer, stream) = accounted_output_stream_pair(
+            OutputStart::default(),
             1,
             Arc::new(|| false),
             None,
@@ -783,7 +826,7 @@ mod tests {
     async fn accepted_items_and_explicit_outcomes_survive_lost_store_receipts_and_later_trap() {
         use crate::durable_host::stream_bus::LiveStreamEventPayload;
         use crate::durable_host::stream_transport::{
-            LiveStreamEndpoint, accounted_output_stream_pair,
+            LiveStreamEndpoint, OutputStart, accounted_output_stream_pair,
         };
         use golem_schema::schema::{SchemaGraph, SchemaType, TypedSchemaValue};
 
@@ -815,6 +858,7 @@ mod tests {
                 .await
                 .unwrap();
             let (consumer, stream) = accounted_output_stream_pair(
+                OutputStart::default(),
                 1,
                 Arc::new(|| false),
                 None,
