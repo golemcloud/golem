@@ -407,16 +407,12 @@ background work stay the method's, and the scope card stays installed until the 
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
 
-Work that resumes after its invocation settled has the agent's own authority, with no scope card,
-and keeps the strictness and the cancel request of its own invocation. It never takes them from the
-invocation the loop runs. Read them through `authority()`, `invocation_strictness()`,
-`operator_authorizes_current_invocation()`, `cancel_scope()` and `cancel_delivery()`, never through
-`invocation_state()`, which falls back to the loop's entry for such work. Scope-card transitions of
-the loop write the loop's entry, and a change to what every authority derives from the wallet goes
-over `Invocations::authorities_mut()`.
-
-An identity that host code builds, or an ownership that it checks, takes the invocation from
-`originating_invocation_id()`: the parent of a durable call's idempotency key, the parent of a
-streaming RPC or an entity call, the consumer of an attachment, and the invocation of a derived,
-installed or lent card. `get_current_idempotency_key()` falls back to the loop's invocation for work
-of a closed invocation. It is for the loop's own code and for the invocation that a retry error names.
+Work that resumes after its invocation settled still belongs to that invocation. It reads the record
+that `Invocations::close` keeps: the invocation's ID, caller, ancestry, strictness, call counts,
+ordinals and retry point. Its authority is the agent's own, with no scope card, and its streams are
+agent-level streams. It never reads the entry of the invocation the loop runs. Read this state
+through `invocation_state()`, `authority()`, `streams()` and `get_current_idempotency_key()`. Do not
+add a side table of what late work keeps: put per-invocation state in `InvocationExecutionState`.
+Host work that outlives its invocation must hold a `CapturedAttribution` or be `Attributed`, because
+that keeps the record alive. Scope-card transitions of the loop write the loop's entry, and a change
+to what every authority derives from the wallet goes over `Invocations::authorities_mut()`.

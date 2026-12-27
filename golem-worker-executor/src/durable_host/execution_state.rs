@@ -14,17 +14,17 @@
 
 //! Execution state that belongs to one invocation of a Store, keyed by its [`InvocationKey`].
 //!
-//! Host code reads the entry of the invocation it is attributed to (see [`super::attribution`]).
+//! Host code reads the state of the invocation it is attributed to (see [`super::attribution`]),
+//! also after that invocation settled: a task can outlive its invocation, and still belongs to it.
 //! Code that no invocation is attributed to, which is the invocation loop's own code, reads the
-//! entry of the invocation the loop runs or last ran. So does work of a closed invocation, such as
-//! a task parked past its invocation, except for the state that decides what the work may do: its
-//! authority ([`Invocations::authority`]) and what [`ClosedInvocation`] keeps.
+//! entry of the invocation the loop runs or last ran.
 //!
 //! An invocation's entry is open from its begin to its close, at its `AgentInvocationSettled`
-//! or at a terminal that settles it. Closing folds the entry into the
+//! or at a terminal that settles it. Closing keeps a record of the entry for the invocation's own
+//! work until the last of that work ends, and folds the entry into the
 //! [`InvocationKey::AgentLevel`] entry, which then holds the state of the invocation that closed
-//! last. The serial invocation loop closes its previous invocation when it begins the next, so at
-//! most one invocation entry is open next to the agent-level entry.
+//! last for the loop and for the next invocation. The record has no authority of its own: the scope
+//! cards of an invocation end with it ([`Invocations::authority`]).
 
 use super::attribution::InvocationKey;
 use super::cancel_delivery::CancelDelivery;
@@ -496,8 +496,7 @@ pub struct InvocationExecutionState {
     /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
     pub start_index: Option<OplogIndex>,
     /// The caller of the invocation's call, from the start of the call until the invocation
-    /// finishes. The executor reads it through `invocation_caller`, which keeps it for the
-    /// invocation's tasks that outlive the invocation.
+    /// finishes. The executor reads it through `invocation_caller`.
     pub caller: Option<Caller>,
     /// The tool that the running middleware layer wraps: the last layer of its call's plan.
     /// The layer's own calls carry its identity. It goes with the caller.
@@ -567,6 +566,21 @@ pub struct InvocationExecutionState {
     /// The delivery of the invocation's cancel request to its guest code. Closing the entry
     /// closes it.
     cancel_delivery: Option<Arc<CancelDelivery>>,
+    /// What the end of the export call took from the entry while the entry stays open.
+    ended_call: Option<Box<EndedCall>>,
+}
+
+/// The identity and the restriction of an export call that ended. The entry no longer has them,
+/// so that the loop's work after the call does not run as the call; the invocation's record gets
+/// them back at the close, for the tasks that the call left.
+#[derive(Clone)]
+struct EndedCall {
+    caller: Option<Caller>,
+    middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    ancestors: golem_common::base_model::InvocationAncestors,
+    invocation_id: Option<OwnedInvocationId>,
+    strictness: InvocationStrictness,
+    read_only_method_name: Option<String>,
 }
 
 impl InvocationExecutionState {
@@ -607,6 +621,43 @@ impl InvocationExecutionState {
     pub(crate) fn processor_config(&self) -> Option<&[TypedAgentConfigEntry]> {
         self.operator_authorized
             .then_some(self.processor_config.as_slice())
+    }
+
+    /// Ends the export call of the invocation: takes its caller, with the wrapped tool and the
+    /// ancestry, and keeps what the invocation's record needs at the close.
+    pub fn end_call(&mut self) {
+        self.ended_call = Some(Box::new(EndedCall {
+            caller: self.caller.clone(),
+            middleware_wrapped_tool: self.middleware_wrapped_tool.clone(),
+            ancestors: self.ancestors.clone(),
+            invocation_id: self.invocation_id.clone(),
+            strictness: self.strictness,
+            read_only_method_name: self.read_only_method_name.clone(),
+        }));
+        self.set_caller(None);
+    }
+
+    /// The record that the invocation's own work reads once the entry closed. The loop keeps the
+    /// replay state, and agent-level work owns the streams that settle later.
+    fn closed_record(&self) -> Self {
+        let mut record = Self {
+            authority: InvocationAuthority::default(),
+            open_replay_anchor: None,
+            replayed_terminal: None,
+            streams: InvocationStreams::default(),
+            ended_call: None,
+            ..self.clone()
+        };
+        record.authorize_by_operator(false);
+        if let Some(call) = self.ended_call.as_deref().cloned() {
+            record.caller = call.caller;
+            record.middleware_wrapped_tool = call.middleware_wrapped_tool;
+            record.ancestors = call.ancestors;
+            record.invocation_id = call.invocation_id;
+            record.strictness = call.strictness;
+            record.read_only_method_name = call.read_only_method_name;
+        }
+        record
     }
 
     pub fn streams(&self) -> &InvocationStreams {
@@ -678,29 +729,16 @@ impl Default for InvocationExecutionState {
             streams: InvocationStreams::default(),
             in_flight: false,
             cancel_delivery: None,
+            ended_call: None,
         }
     }
-}
-
-/// What an invocation keeps after its entry closed, while its tasks can still make guest calls.
-/// Such a task still belongs to the invocation, so what it may do does not depend on which
-/// invocation the loop runs when the task resumes.
-pub struct ClosedInvocation {
-    /// The `AgentInvocationStarted` index of the invocation, which numbers its guest calls.
-    anchor: OplogIndex,
-    import_ordinals: ImportOrdinals,
-    /// The ID that names the invocation's own cancel request.
-    pub invocation_id: Option<OwnedInvocationId>,
-    pub strictness: InvocationStrictness,
-    pub read_only_method_name: Option<String>,
-    scope_card_mint_ordinal: u64,
 }
 
 pub struct Invocations {
     loop_key: InvocationKey,
     entries: HashMap<InvocationKey, InvocationExecutionState>,
-    /// The closed invocations whose tasks can still make guest calls.
-    closed: HashMap<InvocationKey, ClosedInvocation>,
+    /// The records of the closed invocations whose work can still run.
+    closed: HashMap<InvocationKey, InvocationExecutionState>,
     /// The authority of the work of every closed invocation: the agent's own. The scope cards of
     /// an invocation end with it, so no scope card is ever installed here, and one authority
     /// serves all closed invocations.
@@ -748,7 +786,7 @@ impl Invocations {
         for existing in ended {
             self.close(existing);
         }
-        self.closed.remove(&key);
+        let closed = self.closed.remove(&key);
         self.loop_key = key;
         if key == InvocationKey::AgentLevel {
             return;
@@ -769,8 +807,18 @@ impl Invocations {
             ..agent_level.clone()
         };
         entry.in_flight = false;
+        entry.ended_call = None;
         if reopening {
             entry.tail_work.reopen();
+            // The invocation's own work counted on its record since the close.
+            if let Some(closed) = closed {
+                entry.import_ordinals = closed.import_ordinals.detached();
+                entry.http_call_count = closed.http_call_count;
+                entry.rpc_call_count = closed.rpc_call_count;
+                entry.scope_card_mint_ordinal = closed.scope_card_mint_ordinal;
+                entry.tool_invocation_attempt_ordinals = closed.tool_invocation_attempt_ordinals;
+                entry.retry_point = entry.retry_point.max(closed.retry_point);
+            }
         } else {
             entry.tail_work = TailWorkTracker::default();
             entry.authorize_by_operator(false);
@@ -786,9 +834,10 @@ impl Invocations {
     }
 
     /// Closes the entry of `key`, at the invocation's `AgentInvocationSettled` or at a terminal
-    /// that settles it. Its state becomes the agent-level entry: work that runs before the next
-    /// invocation begins reads it there. Work still attributed to the closed invocation has the
-    /// agent's own authority from now on ([`Self::authority`]) and keeps [`ClosedInvocation`].
+    /// that settles it. Its state becomes the agent-level entry: work of the loop and agent-level
+    /// work that runs before the next invocation begins reads it there. Work still attributed to
+    /// the closed invocation reads the invocation's record from now on, and has the agent's own
+    /// authority ([`Self::authority`]).
     /// Its tail-work counter closes, so such work counts on the invocation that drives it, or on
     /// agent-level work. The schema producers of agent-level work stay in the agent-level entry
     /// until a settlement settles them.
@@ -799,20 +848,8 @@ impl Invocations {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
             entry.in_flight = false;
-            if let Some(anchor) = entry.start_index.filter(|index| *index != OplogIndex::NONE) {
-                self.closed.insert(
-                    key,
-                    ClosedInvocation {
-                        anchor,
-                        import_ordinals: entry.import_ordinals.clone(),
-                        invocation_id: entry.invocation_id.clone(),
-                        strictness: entry.strictness,
-                        read_only_method_name: entry.read_only_method_name.clone(),
-                        scope_card_mint_ordinal: entry.scope_card_mint_ordinal,
-                    },
-                );
-            }
             entry.close_cancel_delivery();
+            self.closed.insert(key, entry.closed_record());
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -893,17 +930,10 @@ impl Invocations {
         key != InvocationKey::AgentLevel && self.entries.contains_key(&key)
     }
 
-    /// The invocation `attributed` counts as: `attributed` while its entry is open, otherwise
-    /// the invocation the loop runs or last ran. Agent-level work counts as agent-level work,
-    /// never as the invocation the loop focuses. Unattributed work counts as the invocation the
-    /// loop runs.
+    /// The invocation that work belongs to: the one it is attributed to, or for unattributed work,
+    /// which is the loop's own, the invocation the loop runs or last ran.
     pub fn key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
-        match attributed {
-            Some(InvocationKey::AgentLevel) => InvocationKey::AgentLevel,
-            attributed => attributed
-                .filter(|key| self.is_open(*key))
-                .unwrap_or(self.loop_key),
-        }
+        attributed.unwrap_or(self.loop_key)
     }
 
     /// Whether `attributed` is an invocation whose entry closed.
@@ -911,22 +941,22 @@ impl Invocations {
         attributed.is_some_and(|key| key != InvocationKey::AgentLevel && !self.is_open(key))
     }
 
-    /// What `attributed` keeps when it is an invocation whose entry closed while its tasks can
-    /// still make guest calls. [`Self::key`] counts the work of such a task as the invocation the
-    /// loop runs or last ran, which depends on scheduling.
-    pub fn closed(&self, attributed: Option<InvocationKey>) -> Option<&ClosedInvocation> {
-        let key = attributed.filter(|key| !self.is_open(*key))?;
-        self.closed.get(&key)
+    /// The record of `key` when it is a closed invocation whose work can still run.
+    pub fn closed(&self, key: InvocationKey) -> Option<&InvocationExecutionState> {
+        self.closed.get(&key).filter(|_| !self.is_open(key))
     }
 
-    /// The anchor and the import ordinals of `attributed` when it is a closed invocation
-    /// ([`Self::closed`]): its guest calls continue its own numbering.
+    /// The anchor and the import ordinals of `attributed` when it is a closed invocation: its guest
+    /// calls continue its own numbering.
     pub fn closed_numbering(
         &self,
         attributed: Option<InvocationKey>,
     ) -> Option<(OplogIndex, &ImportOrdinals)> {
-        self.closed(attributed)
-            .map(|closed| (closed.anchor, &closed.import_ordinals))
+        let closed = self.closed(attributed?)?;
+        let anchor = closed
+            .start_index
+            .filter(|index| *index != OplogIndex::NONE)?;
+        Some((anchor, &closed.import_ordinals))
     }
 
     /// The authority of `attributed`: that of its entry, or the agent's own for the work of an
@@ -969,63 +999,105 @@ impl Invocations {
         &mut self,
         attributed: Option<InvocationKey>,
     ) -> Option<u64> {
-        let closed = attributed
-            .filter(|key| !self.is_open(*key))
-            .filter(|key| self.closed.contains_key(key));
-        let next = match closed.and_then(|key| self.closed.get_mut(&key)) {
-            Some(closed) => &mut closed.scope_card_mint_ordinal,
-            None => &mut self.get_mut(attributed).scope_card_mint_ordinal,
-        };
+        let next = &mut self.get_mut(attributed).scope_card_mint_ordinal;
         let ordinal = *next;
         *next = ordinal.checked_add(1)?;
         Some(ordinal)
     }
 
     /// The invocation that owns what the guest calls of `attributed` open, such as custom
-    /// durable invocations and their scopes: `attributed` while it is a closed invocation whose
-    /// calls continue its own numbering ([`Self::closed_numbering`]), otherwise [`Self::key`].
+    /// durable invocations and their scopes: `attributed` while its state is kept. What an
+    /// invocation without any work left open belongs to the invocation the loop runs, which cleans
+    /// it up at its end.
     pub fn owner_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
         match attributed {
-            Some(key) if self.closed_numbering(Some(key)).is_some() => key,
-            attributed => self.key(attributed),
+            Some(key) if self.entries.contains_key(&key) || self.closed.contains_key(&key) => key,
+            _ => self.loop_key,
         }
     }
 
-    /// Forgets the closed invocations that `keep` does not keep: those whose tasks all exited, so
-    /// that no guest call of theirs can start anymore.
+    /// Forgets the records of the closed invocations that `keep` does not keep: those whose work
+    /// all ended, so that nothing can read them anymore.
     pub fn retain_closed(&mut self, keep: impl Fn(InvocationKey) -> bool) {
         self.closed.retain(|key, _| keep(*key));
     }
 
-    /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
-    /// open, otherwise the agent-level entry, which holds the state of the invocation that
-    /// closed last.
-    fn entry_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
-        let key = self.key(attributed);
-        if self.entries.contains_key(&key) {
-            key
+    /// The entry of the invocation the loop runs, or the agent-level entry once it closed.
+    fn loop_entry_key(&self) -> InvocationKey {
+        if self.entries.contains_key(&self.loop_key) {
+            self.loop_key
         } else {
             InvocationKey::AgentLevel
         }
     }
 
+    /// The state that work attributed to `attributed` reads: the open entry of its invocation, or
+    /// the record of its closed invocation. Unattributed work reads the loop's entry. Work whose
+    /// invocation is no longer known reads the agent-level entry, never the entry of the
+    /// invocation the loop runs.
     pub fn get(&self, attributed: Option<InvocationKey>) -> &InvocationExecutionState {
+        let key = attributed.unwrap_or_else(|| self.loop_entry_key());
         self.entries
-            .get(&self.entry_key(attributed))
+            .get(&key)
+            .or_else(|| self.closed.get(&key))
+            .or_else(|| self.entries.get(&InvocationKey::AgentLevel))
             .expect("the agent-level entry always exists")
     }
 
+    /// The state of [`Self::get`].
     pub fn get_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationExecutionState {
-        let key = self.entry_key(attributed);
+        let key = attributed.unwrap_or_else(|| self.loop_entry_key());
+        if !self.entries.contains_key(&key)
+            && let Some(closed) = self.closed.get_mut(&key)
+        {
+            return closed;
+        }
+        let key = if self.entries.contains_key(&key) {
+            key
+        } else {
+            InvocationKey::AgentLevel
+        };
         self.entries
             .get_mut(&key)
             .expect("the agent-level entry always exists")
     }
 
-    /// The entry of exactly the `attributed` invocation, for state that only the invocation's
-    /// own work may write: its open entry, or the agent-level entry while it holds the state of
-    /// the loop's closed invocation. Work of a replaced invocation gets none, so it never writes
-    /// the entry of the invocation the loop runs.
+    /// The streams that work attributed to `attributed` opens. Those of a closed invocation are
+    /// already settled, so its work opens agent-level streams.
+    pub fn streams(&self, attributed: Option<InvocationKey>) -> &InvocationStreams {
+        let attributed = if self.is_closed(attributed) {
+            Some(InvocationKey::AgentLevel)
+        } else {
+            attributed
+        };
+        self.get(attributed).streams()
+    }
+
+    /// The streams of [`Self::streams`].
+    pub fn streams_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationStreams {
+        let attributed = if self.is_closed(attributed) {
+            Some(InvocationKey::AgentLevel)
+        } else {
+            attributed
+        };
+        self.get_mut(attributed).streams_mut()
+    }
+
+    /// The fallback retry point of the work attributed to `attributed`. A trap names no
+    /// invocation to the loop, so once the loop's invocation closed, the loop also looks at the
+    /// retry point of the work which that invocation left.
+    pub fn retry_point(&self, attributed: Option<InvocationKey>) -> OplogIndex {
+        let own = self.get(attributed).retry_point;
+        match (attributed, self.closed.get(&self.loop_key)) {
+            (None, Some(closed)) => own.max(closed.retry_point),
+            _ => own,
+        }
+    }
+
+    /// The entry of exactly the `attributed` invocation, for state that the loop reads for the
+    /// invocation: its open entry, or the agent-level entry while it holds the state of the loop's
+    /// closed invocation. A replaced invocation has none, so its work never writes the entry of the
+    /// invocation the loop runs.
     pub fn own_mut(
         &mut self,
         attributed: Option<InvocationKey>,
@@ -1046,7 +1118,7 @@ impl Invocations {
     /// that agent-level work registered. A trap (`Err`) stops every invocation in flight, so it
     /// settles their producers too.
     pub fn settle_producers(&mut self, result: Result<(), String>) {
-        let loop_key = self.entry_key(None);
+        let loop_key = self.loop_entry_key();
         let trapped = result.is_err();
         for (key, entry) in &mut self.entries {
             if *key == InvocationKey::AgentLevel || *key == loop_key || (trapped && entry.in_flight)
@@ -1110,16 +1182,17 @@ mod tests {
         invocations.begin(second);
 
         // The second invocation inherits the anchor until its own start is recorded.
-        assert_eq!(invocations.key(Some(first)), second);
         assert_eq!(
             invocations.get(Some(second)).start_index,
             Some(OplogIndex::from_u64(5))
         );
 
+        // Work of the replaced invocation still belongs to it.
         invocations.get_mut(Some(second)).start_index = Some(OplogIndex::from_u64(9));
+        assert_eq!(invocations.key(Some(first)), first);
         assert_eq!(
             invocations.get(Some(first)).start_index,
-            Some(OplogIndex::from_u64(9))
+            Some(OplogIndex::from_u64(5))
         );
         assert_eq!(invocations.key(None), second);
 
@@ -1134,14 +1207,14 @@ mod tests {
             Some(OplogIndex::from_u64(5))
         );
 
-        // Work of the replaced invocation writes no invocation-owned state of the running one.
+        // The loop's entry never stands for the replaced invocation.
         assert!(invocations.own_mut(Some(first)).is_none());
         assert!(invocations.own_mut(None).is_none());
         assert!(invocations.own_mut(Some(second)).is_some());
 
         // Once the loop runs no invocation, the agent-level entry starts from the last one.
         invocations.begin(InvocationKey::AgentLevel);
-        assert_eq!(invocations.key(Some(second)), InvocationKey::AgentLevel);
+        assert_eq!(invocations.key(None), InvocationKey::AgentLevel);
         assert_eq!(
             invocations.get(None).start_index,
             Some(OplogIndex::from_u64(9))
@@ -1234,38 +1307,111 @@ mod tests {
     }
 
     #[test]
-    fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
+    fn work_of_a_closed_invocation_shares_no_state_with_the_loop_or_the_next_invocation() {
         let mut invocations = Invocations::default();
-        let first = invocation();
-        let second = invocation();
+        let alice = invocation();
+        let bob = invocation();
 
-        invocations.begin(first);
-        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
-        invocations.close(first);
-        assert!(!invocations.is_open(first));
-        assert_eq!(invocations.key(Some(first)), first);
+        invocations.begin(alice);
+        let entry = invocations.loop_entry_mut();
+        entry.retry_point = OplogIndex::from_u64(3);
+        entry.http_call_count = 2;
+        invocations.close(alice);
+
+        // Before the next invocation begins, the loop's own state stays apart from Alice's work.
+        invocations.get_mut(Some(alice)).http_call_count = 5;
+        invocations.get_mut(Some(alice)).retry_point = OplogIndex::from_u64(6);
+        assert_eq!(invocations.get(None).http_call_count, 2);
         assert_eq!(
-            invocations.get(Some(first)).retry_point,
-            OplogIndex::from_u64(3)
+            invocations.retry_point(None),
+            OplogIndex::from_u64(6),
+            "a trap of Alice's work names no invocation to the loop"
         );
 
-        // The closed invocation's own state is the agent-level entry, and reopening keeps it.
-        invocations.own_mut(Some(first)).unwrap().retry_point = OplogIndex::from_u64(4);
+        invocations.begin(bob);
+        invocations.loop_entry_mut().http_call_count = 1;
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(9);
+        assert_eq!(invocations.get(Some(alice)).http_call_count, 5);
         assert_eq!(
-            invocations.entries[&InvocationKey::AgentLevel].retry_point,
-            OplogIndex::from_u64(4)
+            [
+                invocations.retry_point(Some(alice)),
+                invocations.retry_point(Some(bob)),
+                invocations.retry_point(None),
+            ],
+            [6, 9, 9].map(OplogIndex::from_u64)
         );
-        invocations.begin(first);
-        assert!(invocations.is_open(first));
-        assert_eq!(
-            invocations.entries[&first].retry_point,
-            OplogIndex::from_u64(4)
-        );
+    }
 
-        invocations.begin(second);
-        assert!(!invocations.is_open(first));
-        assert_eq!(invocations.key(Some(first)), second);
-        assert!(invocations.own_mut(Some(first)).is_none());
+    #[test]
+    fn the_end_of_the_call_takes_its_identity_from_the_loop_but_not_from_its_tasks() {
+        // The call of an invocation without streams ends after the invocation closed; the call of
+        // one with streams ends before it.
+        for closes_before_the_end in [true, false] {
+            let mut invocations = Invocations::default();
+            let alice = invocation();
+            invocations.begin(alice);
+            let entry = invocations.loop_entry_mut();
+            entry.set_caller(Some(Caller::anonymous()));
+            entry.strictness = InvocationStrictness::ReadOnly;
+            entry.read_only_method_name = Some("total".to_string());
+
+            if closes_before_the_end {
+                invocations.close(alice);
+            }
+            let entry = invocations.own_mut(Some(alice)).unwrap();
+            entry.end_call();
+            entry.strictness = InvocationStrictness::Normal;
+            entry.read_only_method_name = None;
+            if !closes_before_the_end {
+                invocations.close(alice);
+            }
+
+            let late = invocations.get(Some(alice));
+            assert_eq!(late.caller, Some(Caller::anonymous()));
+            assert_eq!(late.strictness, InvocationStrictness::ReadOnly);
+            assert_eq!(late.read_only_method_name.as_deref(), Some("total"));
+            assert_eq!(invocations.get(None).caller, None);
+            assert_eq!(
+                invocations.get(None).strictness,
+                InvocationStrictness::Normal
+            );
+        }
+    }
+
+    #[test]
+    fn reopening_the_loops_invocation_keeps_what_its_work_counted_since_the_close() {
+        let mut invocations = Invocations::default();
+        let alice = invocation();
+        invocations.begin(alice);
+        invocations.close(alice);
+        let record = invocations.get_mut(Some(alice));
+        record.rpc_call_count = 3;
+        record.scope_card_mint_ordinal = 2;
+
+        invocations.begin(alice);
+        assert!(invocations.is_open(alice));
+        let entry = invocations.get(Some(alice));
+        assert_eq!(
+            (entry.rpc_call_count, entry.scope_card_mint_ordinal),
+            (3, 2)
+        );
+    }
+
+    #[test]
+    fn work_without_a_record_reads_agent_level_state_and_never_the_running_invocation() {
+        let mut invocations = Invocations::default();
+        let alice = invocation();
+        let bob = invocation();
+        invocations.begin(alice);
+        invocations.close(alice);
+        invocations.begin(bob);
+        invocations.loop_entry_mut().rpc_call_count = 7;
+        invocations.retain_closed(|_| false);
+
+        assert_eq!(invocations.key(Some(alice)), alice);
+        assert_eq!(invocations.get(Some(alice)).rpc_call_count, 0);
+        invocations.get_mut(Some(alice)).rpc_call_count = 1;
+        assert_eq!(invocations.get(Some(bob)).rpc_call_count, 7);
     }
 
     #[test]
@@ -1445,10 +1591,10 @@ mod tests {
 
         invocations.begin(writer);
         invocations.loop_entry_mut().scope_card_mint_ordinal = 7;
-        let closed = invocations.closed(Some(reader)).expect("the reader closed");
+        let closed = invocations.closed(reader).expect("the reader closed");
         assert_eq!(closed.strictness, InvocationStrictness::ReadOnly);
         assert_eq!(closed.read_only_method_name.as_deref(), Some("total"));
-        assert!(invocations.closed(Some(writer)).is_none());
+        assert!(invocations.closed(writer).is_none());
 
         let mut take = |key| invocations.take_scope_card_mint_ordinal(Some(key));
         assert_eq!(
@@ -1457,7 +1603,7 @@ mod tests {
         );
 
         invocations.retain_closed(|key| key != reader);
-        assert!(invocations.closed(Some(reader)).is_none());
+        assert!(invocations.closed(reader).is_none());
     }
 
     #[test]

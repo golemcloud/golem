@@ -162,23 +162,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.entity_tool_operation.clone()
     }
 
-    /// Installs the caller of the export call the invocation loop runs, and keeps it for the tasks
-    /// of the invocation that outlive it (see [`outgoing_caller::InvocationCallers`]). Removing it
-    /// also removes the tool that a running middleware layer wraps and the call-tree ancestry.
+    /// Installs the caller of the export call the invocation loop runs. Removing it also removes the
+    /// tool that a running middleware layer wraps and the call-tree ancestry.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
-        if let Some(caller) = &caller {
-            let state = &mut self.state;
-            let key = state.invocations.loop_key();
-            if state.invocations.is_open(key) {
-                // One snapshot of the invocations with a live task group serves every kept
-                // caller, so the check does not scan the task groups once per caller.
-                let running = state.attribution.task_group_keys();
-                let invocations = &state.invocations;
-                state.invocation_callers.keep(key, caller, |kept| {
-                    invocations.is_open(kept) || running.contains(&kept)
-                });
-            }
-        }
         self.state.loop_invocation_state_mut().set_caller(caller);
     }
 
@@ -188,13 +174,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.loop_invocation_state_mut().ancestors = ancestors;
     }
 
-    /// Removes the caller of the invocation `key` when the loop ends its call, together with the
-    /// tool that a middleware layer wraps. It changes only that invocation's own state: when the
-    /// invocation settled earlier and another invocation runs now, the newer invocation keeps
-    /// its caller.
-    pub(crate) fn clear_invocation_caller(&mut self, key: attribution::InvocationKey) {
+    /// Ends the export call of the invocation `key`: removes its caller, with the tool that a
+    /// middleware layer wraps and the ancestry, from the loop's work. The tasks that the call left
+    /// keep them once the invocation closed. It changes only that invocation's own entry: when the
+    /// invocation settled earlier and another invocation runs now, the newer invocation keeps its
+    /// caller.
+    pub(crate) fn end_invocation_call(&mut self, key: attribution::InvocationKey) {
         if let Some(state) = self.state.invocations.own_mut(Some(key)) {
-            state.set_caller(None);
+            state.end_call();
         }
     }
 
@@ -252,7 +239,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn invocation_caller(&self) -> anyhow::Result<Caller> {
         outgoing_caller::running_code_caller(
             &self.state.invocations,
-            &self.state.invocation_callers,
             self.state.attribution.resolve(),
             || self.self_principal(),
         )
@@ -421,19 +407,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// The writer anchor that a log line of this Store records next to
     /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
-    /// runs with an invocation ID, or of work of a closed invocation, which keeps that
-    /// invocation's numbering ([`Self::numbering_root`]) whichever entry the loop focuses. Other
-    /// code, such as a snapshot hook or agent-level work, records none, although its entry keeps
-    /// the start index of the invocation before it.
+    /// belongs to an invocation, also when that invocation closed. Other code, such as a snapshot
+    /// hook or agent-level work, records none, although its entry keeps the start index of the
+    /// invocation before it.
     pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
-        let closed_writer = self
-            .state
-            .invocations
-            .closed_numbering(self.attribution.resolve())
-            .is_some();
-        (closed_writer || self.current_invocation_id().is_some())
-            .then(|| self.primary_invocation_anchor())
-            .flatten()
+        self.current_invocation_id()
+            .and_then(|_| self.primary_invocation_anchor())
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {

@@ -124,7 +124,7 @@ impl<U: 'static, Ctx: WorkerCtx> AttachmentInputProducer<U, Ctx> {
                 .expect("durable attachment identity"),
             invocation: ctx
                 .state
-                .originating_invocation_id()
+                .get_current_idempotency_key()
                 .ok_or_else(|| anyhow::anyhow!("attachment consumer has no invocation"))?,
             controller: consumer.controller(),
             source: consumer.into_stream_producer(),
@@ -565,7 +565,7 @@ impl NativeAttachmentInput {
             .identity()
             .map(|attachment| {
                 ctx.state
-                    .originating_invocation_id()
+                    .get_current_idempotency_key()
                     .map(|invocation| (attachment, invocation))
                     .ok_or_else(|| anyhow::anyhow!("attachment consumer has no invocation"))
             })

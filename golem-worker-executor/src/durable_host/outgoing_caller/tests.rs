@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CallingCode, InvocationCallers, MissingCaller, outgoing_caller, running_code_caller};
+use super::{CallingCode, MissingCaller, outgoing_caller, running_code_caller};
 use crate::durable_host::InvocationKey;
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::execution_state::Invocations;
@@ -193,12 +193,10 @@ fn outgoing_callers_come_from_one_function() {
     );
 }
 
-/// The invocations of one Store, and the callers kept for their tasks, as the executor keeps
-/// them: each begun invocation is in flight and gets its caller at its start.
+/// The invocations of one Store, as the executor keeps them: each begun invocation is in flight and gets its caller at its start.
 #[derive(Default)]
 struct Store {
     invocations: Invocations,
-    callers: InvocationCallers,
 }
 
 impl Store {
@@ -208,16 +206,11 @@ impl Store {
         self.invocations.begin(key);
         self.invocations.set_in_flight(key, true);
         self.invocations.loop_entry_mut().caller = Some(caller.clone());
-        let invocations = &self.invocations;
-        self.callers
-            .keep(key, caller, |kept| invocations.is_open(kept));
         key
     }
 
     fn caller_of(&self, attributed: Option<InvocationKey>) -> Result<Caller, MissingCaller> {
-        running_code_caller(&self.invocations, &self.callers, attributed, || {
-            agent("tally")
-        })
+        running_code_caller(&self.invocations, attributed, || agent("tally"))
     }
 }
 
@@ -275,12 +268,7 @@ fn an_open_invocation_without_a_caller_is_missing_its_caller() {
     let key = InvocationKey::Invocation(InvocationId(Uuid::new_v4()));
     invocations.begin(key);
     assert_eq!(
-        running_code_caller(
-            &invocations,
-            &InvocationCallers::default(),
-            Some(key),
-            || { agent("tally") }
-        ),
+        running_code_caller(&invocations, Some(key), || agent("tally")),
         Err(MissingCaller(key))
     );
 }
@@ -319,7 +307,8 @@ fn a_missing_caller_is_a_permanent_executor_error_that_names_the_invocation() {
 fn the_caller_of_a_settled_invocation_is_forgotten_once_its_last_task_ended() {
     let mut store = Store::default();
     let a = store.begin(&alice());
-    store.invocations.close(a);
     store.begin(&bob());
+    store.invocations.close(a);
+    store.invocations.retain_closed(|_| false);
     assert_eq!(store.caller_of(Some(a)), Ok(Caller::entry(agent("tally"))));
 }

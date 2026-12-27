@@ -280,7 +280,7 @@ pub(crate) fn decide_scope_card_lend<Ctx: WorkerCtx>(
 ) -> Result<(), String> {
     let invocation_key = ctx
         .state
-        .originating_invocation_id()
+        .get_current_idempotency_key()
         .ok_or_else(|| "scope cards require an active invocation".to_string())?;
     let owner = current_scope_owner(
         ctx,

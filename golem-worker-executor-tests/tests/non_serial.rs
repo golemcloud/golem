@@ -25,8 +25,9 @@ use golem_api_grpc::proto::golem::worker::v1::CompletePromiseRequest;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, InputStreamItem, InvocationRequest, StreamDirection, StreamEnd,
     StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response,
-    invocation_session_result,
+    invocation_session_result, log_event,
 };
+use golem_common::base_model::AncestorInvocation;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
@@ -87,10 +88,12 @@ use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, WorkerLogEventStream, poll_until, within,
 };
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{CallRecord, Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{QuotaServiceConfig, SnapshotPolicy};
 use golem_worker_executor::services::quota::{GrpcQuotaService, QuotaService};
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaAllocation, QuotaSettlement};
+use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
 use golem_worker_executor::services::{HasPromiseService, UsesAllDeps};
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
@@ -11713,6 +11716,24 @@ fn started_and_settled(
     (started, settled)
 }
 
+/// The invocation that the live output names for the next stdout write of `line`.
+async fn live_line_source(
+    output: &mut impl WorkerLogEventStream,
+    line: &str,
+) -> anyhow::Result<Option<InvocationId>> {
+    within(GATE_TIMEOUT, format!("the live line {line:?}"), async {
+        while let Some(event) = output.message().await? {
+            if let Some(log_event::Event::Stdout(stdout)) = event.event
+                && stdout.message == line
+            {
+                return Ok(stdout.invocation_id.map(Into::into));
+            }
+        }
+        anyhow::bail!("the output ended before the line {line:?}")
+    })
+    .await?
+}
+
 /// Waits until the background work that `method` left, woken after `method` settled, recorded
 /// the entry that `woken` selects, and its `End` when the entry is a `Start`, with no further
 /// invocation. Returns the oplog and the index of the entry.
@@ -11918,7 +11939,7 @@ async fn a_request_body_write_of_woken_work_replays_under_its_invocation(
 /// A leaves background work that waits on in-guest state and settles; B writes a line, wakes the
 /// work and runs until the woken work wrote its line. The recorded line belongs to its writer A
 /// (Rule 8), as the guest calls of that work do, and not to B, which the loop runs at the write.
-/// The live stdout of that moment names B; the recorded log names A. B's own line names B.
+/// The live stdout of that moment names the same invocations as the recorded log.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -11936,6 +11957,7 @@ async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent_id).await?;
     let left: String = executor
         .invoke_and_await_typed(&component, &agent, "leave_worker", data_value!("print", ""))
         .await?;
@@ -11989,6 +12011,10 @@ async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
         "a line of wake_until_woken_line's own code names wake_until_woken_line"
     );
 
+    for (line, writer) in [("waking line\n", waking), ("woken line\n", leaving)] {
+        assert_eq!(live_line_source(&mut output, line).await?, Some(writer));
+    }
+
     drop(executor);
     Ok(())
 }
@@ -11996,8 +12022,8 @@ async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
 /// A leaves background work that waits on in-guest state and settles. With `hold_open`, B
 /// starts and waits on a promise. A short C wakes the work and ends; the work then waits on a
 /// timer and writes a line after C ended, while B still runs or while no invocation runs. The
-/// recorded line names its writer A (Rule 8) in both cases, not C, whose call ended, and not the
-/// absence of an invocation.
+/// recorded and the live line name their writer A (Rule 8) in both cases, not C, whose call ended,
+/// and not the absence of an invocation.
 async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
     deps: &WorkerExecutorTestDependencies,
     last_unique_id: &LastUniqueId,
@@ -12013,6 +12039,7 @@ async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent_id).await?;
     let release: PromiseId = executor
         .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
         .await?;
@@ -12086,6 +12113,11 @@ async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
             .complete_promise(&component.environment_id, &release, vec![1])
             .await?;
     }
+    assert_eq!(
+        live_line_source(&mut output, LATE_LINE).await?,
+        Some(leaving),
+        "the live line names the invocation that the recorded line names"
+    );
     drop(executor);
     Ok(())
 }
@@ -15404,8 +15436,223 @@ impl LateProbeCall {
             probed,
             vec![format!("{}.{expected}", self.probe_id.agent_id)]
         );
+        let call_tree = self
+            .executor
+            .stored_oplog(&self.probe_id.agent_id)
+            .await
+            .into_iter()
+            .find_map(|entry| match entry {
+                OplogEntry::AgentInvocationStarted {
+                    invocation_id,
+                    ancestors,
+                    ..
+                } if invocation_id == expected => Some(*ancestors),
+                _ => None,
+            })
+            .expect("the probe started the call");
+        assert_eq!(
+            call_tree
+                .on(&self.agent_id.agent_id)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![AncestorInvocation::Invocation(alice)],
+            "the call descends from Alice's invocation alone"
+        );
         Ok(())
     }
+}
+
+/// A fixed set of resource limits for every account.
+struct FixedLimits(Arc<AtomicResourceEntry>);
+
+#[async_trait]
+impl ResourceLimits for FixedLimits {
+    async fn initialize_account(
+        &self,
+        _account_id: AccountId,
+    ) -> Result<Arc<AtomicResourceEntry>, WorkerExecutorError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A peer that keeps the body of each `POST` it gets, and whether it carried a `traceparent`.
+struct TracedPosts {
+    server: LocalHttpServer,
+    received: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+}
+
+impl TracedPosts {
+    async fn start() -> anyhow::Result<Self> {
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = received.clone();
+        let server = LocalHttpServer::serve(axum::Router::new().route(
+            "/",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: String| async move {
+                    kept.lock()
+                        .unwrap()
+                        .push((body, headers.contains_key("traceparent")));
+                },
+            ),
+        ))
+        .await?;
+        Ok(Self { server, received })
+    }
+
+    fn url(&self) -> String {
+        self.server.url("/")
+    }
+
+    fn received(&self) -> Vec<(String, bool)> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+/// Alice's invocation leaves work that does `action` when woken, and settles. Bob's invocation
+/// wakes it, waits for it and then sends a request to `peer`. A real restart sends nothing again.
+async fn post_beside_woken_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    action: &str,
+    peer: &TracedPosts,
+    overrides: TestExecutorOverrides,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let left: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_worker",
+            data_value!(action, peer.url()),
+        )
+        .await?;
+    assert_eq!(left, "returned");
+    await_settled(&executor, &agent_id, "leave_worker").await?;
+    let woken: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "wake_then_post",
+            data_value!(peer.url()),
+        )
+        .await?;
+    assert_eq!(woken, 1);
+    let live = peer.received();
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(total, 1, "the woken work completed once");
+    assert_eq!(peer.received(), live, "replay sends no request again");
+    Ok(())
+}
+
+/// Each invocation may send one request. The request of Alice's woken work counts against
+/// Alice's invocation, so Bob's invocation, which waited for it, can still send its own.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_request_of_a_settled_invocations_task_does_not_use_the_wakers_call_limit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = TracedPosts::start().await?;
+    let one_http_call = AtomicResourceEntry::new_with_all_limits(
+        u64::MAX,
+        usize::MAX,
+        usize::MAX,
+        u64::MAX,
+        1,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        AtomicResourceEntry::UNLIMITED_CONCURRENT_AGENTS,
+        AtomicResourceEntry::UNLIMITED_OPLOG_WRITES_PER_SECOND,
+    );
+    let overrides = TestExecutorOverrides {
+        resource_limits: Some(Arc::new(FixedLimits(Arc::new(one_http_call)))),
+        ..Default::default()
+    };
+    post_beside_woken_work(
+        last_unique_id,
+        deps,
+        agent_sdk_rust,
+        "http",
+        &peer,
+        overrides,
+    )
+    .await?;
+    assert_eq!(
+        peer.received(),
+        vec![("woken".to_string(), true), ("waker".to_string(), true)]
+    );
+    Ok(())
+}
+
+/// Alice's woken work reads its invocation ID while Bob's invocation runs. The host answers with
+/// Alice's invocation. A real restart replays the same.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_reads_the_id_of_that_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = TracedPosts::start().await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let _: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_worker",
+            data_value!("identify", ""),
+        )
+        .await?;
+    await_settled(&executor, &agent_id, "leave_worker").await?;
+    let _: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "wake_then_post",
+            data_value!(peer.url()),
+        )
+        .await?;
+    let live = await_probe_reports(&executor, &component, &agent, 1).await?;
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let (_, alice) = started(&oplog, "leave_worker");
+    let observed = live[0].split(' ').next().unwrap();
+    assert_eq!(
+        observed,
+        format!("{}.{}", agent_id.agent_id.0, alice.0),
+        "{live:?}"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+    Ok(())
 }
 
 /// A task of Alice's settled invocation calls another agent while Bob's invocation, which woke it,

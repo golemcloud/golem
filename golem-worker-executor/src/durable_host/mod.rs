@@ -441,6 +441,14 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     _store_alive_guard: StoreAliveGuard,
 }
 
+/// The span of a guest resource, with the trace it was started in.
+#[derive(Clone)]
+struct ResourceSpan {
+    span: Arc<InvocationContextSpan>,
+    trace_id: golem_common::model::invocation_context::TraceId,
+    trace_states: Vec<String>,
+}
+
 pub(crate) struct PrimaryInvocationBody {
     registration: crate::worker::owner_lane::OwnerInvocationRegistration,
 }
@@ -741,7 +749,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         IdempotencyKeyPosition {
             parent: self
                 .state
-                .originating_invocation_id()
+                .get_current_idempotency_key()
                 .unwrap_or_else(|| Uuid::new_v4().into()),
             logical,
         }
@@ -1160,9 +1168,9 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
-    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
-    /// [`outgoing_caller::InvocationCallers`].
-    invocation_callers: outgoing_caller::InvocationCallers,
+    /// The spans that a guest resource owns: RPC clients and spans of the context API. Any
+    /// invocation can use the resource, also when another one created it.
+    resource_spans: HashMap<SpanId, ResourceSpan>,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1539,7 +1547,7 @@ impl PrivateDurableWorkerState {
     /// add a tier here: with overlapping sibling scopes there is no meaningful "innermost" scope, so
     /// grouping is driven by the explicitly-maintained `current_retry_point` instead.
     fn effective_retry_point(&self) -> OplogIndex {
-        self.invocation_state().retry_point
+        self.invocations.retry_point(self.attribution.resolve())
     }
 
     pub fn current_idempotency_key_oplog_index(&mut self, oplog_index: OplogIndex) -> OplogIndex {
@@ -1775,26 +1783,15 @@ impl PrivateDurableWorkerState {
         !self.is_live()
     }
 
-    /// The invocation that the running host code belongs to, for the identities that the code
-    /// builds and the ownership that it checks. The work of a closed invocation, also a host task
-    /// that outlives its last guest task, still belongs to that invocation, so the answer does not
-    /// depend on the invocation the loop runs. Unattributed work counts as the loop's invocation,
-    /// and agent-level work as none.
-    pub fn originating_invocation_id(&self) -> Option<golem_common::model::InvocationId> {
-        self.attribution
-            .resolve()
-            .unwrap_or(self.invocations.loop_key())
-            .invocation_id()
-    }
-
-    /// The idempotency key of the invocation whose entry the running host code reads. Work of a
-    /// closed invocation reads the loop's entry; an identity or an ownership check takes
-    /// [`Self::originating_invocation_id`].
+    /// The invocation that the running host code belongs to, for the state it uses, the identities
+    /// it builds and the ownership it checks. The work of a closed invocation still belongs to that
+    /// invocation, so the answer does not depend on the invocation the loop runs. Unattributed
+    /// work, which is the loop's own, counts as the loop's invocation, and agent-level work as none.
     pub fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {
         self.attributed_key().invocation_id()
     }
 
-    /// The invocation whose entry the running host code reads; see [`Invocations::key`].
+    /// The invocation that the running host code belongs to; see [`Invocations::key`].
     pub fn attributed_key(&self) -> attribution::InvocationKey {
         self.invocations.key(self.attribution.resolve())
     }
@@ -1851,15 +1848,15 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// has the agent's own authority, which no return cuts off. Forgets what the closed
-    /// invocations keep once their tasks all exited.
+    /// has the agent's own authority, which no return cuts off. Forgets the records of the closed
+    /// invocations once their work all ended.
     fn retain_open_export_returns(&mut self) {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
-        let running = self.attribution.task_group_keys();
-        self.invocations.retain_closed(|key| running.contains(&key));
+        let working = self.attribution.working_invocations();
+        self.invocations.retain_closed(|key| working.contains(&key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
@@ -1924,20 +1921,47 @@ impl PrivateDurableWorkerState {
         self.invocations.authority_mut(attributed)
     }
 
-    /// What the invocation the calling code is attributed to keeps, once its entry closed; see
-    /// [`execution_state::ClosedInvocation`].
-    pub fn closed_invocation(&self) -> Option<&execution_state::ClosedInvocation> {
-        self.invocations.closed(self.attribution.resolve())
-    }
-
     /// The delivery of the cancel request of the invocation the calling code is attributed to.
     /// Closing an invocation closes its delivery, so the work of a closed one has none.
     pub fn cancel_delivery(&self) -> Option<&Arc<cancel_delivery::CancelDelivery>> {
+        self.invocation_state().cancel_delivery()
+    }
+
+    /// The schema streams of the running host code; see [`execution_state::Invocations::streams`].
+    pub fn streams(&self) -> &stream_outcome::InvocationStreams {
+        self.invocations.streams(self.attribution.resolve())
+    }
+
+    pub fn streams_mut(&mut self) -> &mut stream_outcome::InvocationStreams {
         let attributed = self.attribution.resolve();
-        if self.invocations.is_closed(attributed) {
-            None
-        } else {
-            self.invocations.get(attributed).cancel_delivery()
+        self.invocations.streams_mut(attributed)
+    }
+
+    /// Keeps the span that a new guest resource owns, for its use by other invocations.
+    fn keep_resource_span(&mut self, span_id: &SpanId) {
+        let context = &self.invocation_state().invocation_context;
+        if let (Ok(span), Some((trace_id, trace_states))) =
+            (context.get(span_id), context.span_origin(span_id))
+        {
+            self.resource_spans.insert(
+                span_id.clone(),
+                ResourceSpan {
+                    span,
+                    trace_id,
+                    trace_states,
+                },
+            );
+        }
+    }
+
+    /// Makes the span of a guest resource known to the invocation that uses the resource.
+    fn use_resource_span(&mut self, span_id: &SpanId) {
+        let Some(kept) = self.resource_spans.get(span_id).cloned() else {
+            return;
+        };
+        let context = &mut self.invocation_state_mut().invocation_context;
+        if context.get(span_id).is_err() {
+            context.add_span_with_origin(kept.span, kept.trace_id, kept.trace_states);
         }
     }
 

@@ -27,7 +27,9 @@ use matrix_core_tool_guest_client::{
 use matrix_permission_issuer_tool_guest_client::MatrixPermissionIssuerClient;
 use matrix_resource_tool_guest_client::MatrixResourceClient;
 use secret_policy_probe_tool_guest_client::SecretPolicyProbeClient;
+use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::rc::Rc;
 use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunError};
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
@@ -567,14 +569,62 @@ pub trait ConcurrentStreamingCaller {
     async fn native_filesystem_roundtrip(&self, uri: String) -> String;
     async fn edit_native_file(&self) -> String;
     fn read_native_file(&self) -> String;
+
+    /// Echoes `early` through the streaming tool and leaves background work, which waits on
+    /// in-guest state until `wake_echo` wakes it, then waits `millis` milliseconds on a timer and
+    /// echoes `late`. Returns the first echo.
+    async fn echo_and_leave_echo(&self, millis: u64) -> String;
+
+    /// Wakes the work that `echo_and_leave_echo` left. With `wait`, returns only after it echoed.
+    async fn wake_echo(&self, wait: bool);
+
+    /// The echoes of the background work.
+    fn late_echoes(&self) -> Vec<String>;
 }
 
-struct ConcurrentStreamingCallerImpl;
+#[derive(Default)]
+struct ConcurrentStreamingCallerImpl {
+    sleeping: RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+    echoed: RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
+    late_echoes: Rc<RefCell<Vec<String>>>,
+}
 
 #[agent_implementation]
 impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     fn new(_name: String) -> Self {
-        Self
+        Self::default()
+    }
+
+    async fn echo_and_leave_echo(&self, millis: u64) -> String {
+        let early = echo_through_tool("early").await;
+        let (wake, woken) = futures::channel::oneshot::channel();
+        let (done, echoed) = futures::channel::oneshot::channel();
+        self.sleeping.replace(Some(wake));
+        self.echoed.replace(Some(echoed));
+        let late_echoes = self.late_echoes.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            if millis > 0 {
+                golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis * 1_000_000).await;
+            }
+            let late = echo_through_tool("late").await;
+            late_echoes.borrow_mut().push(late);
+            let _ = done.send(());
+        });
+        early
+    }
+
+    async fn wake_echo(&self, wait: bool) {
+        let wake = self.sleeping.take().expect("work is asleep");
+        let echoed = self.echoed.take().expect("work is asleep");
+        let _ = wake.send(());
+        if wait {
+            let _ = echoed.await;
+        }
+    }
+
+    fn late_echoes(&self) -> Vec<String> {
+        self.late_echoes.borrow().clone()
     }
 
     fn replay_probe(&self) -> String {
@@ -614,6 +664,22 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     fn read_native_file(&self) -> String {
         std::fs::read_to_string("/native-overlap.txt").unwrap()
     }
+}
+
+/// Sends `text` to the stdin of the streaming tool and returns what it wrote to stdout.
+async fn echo_through_tool(text: &str) -> String {
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (target, stdout) = tool_host::create_output().await;
+    let invocation = rpc.start_nested(
+        &["run".to_string()],
+        raw_input("echo"),
+        Some(raw_stdin(vec![text.as_bytes().to_vec()])),
+        Some(target),
+        None,
+    );
+    let echoed = read_all(stdout).await;
+    raw_result(&invocation).await.expect("the echo succeeds");
+    String::from_utf8(echoed).expect("the echo is text")
 }
 
 // Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After the

@@ -996,8 +996,8 @@ impl InvocationCall {
         // When the call's invocation settled earlier and a newer invocation began, the loop's
         // entry is the newer invocation's: the end of this call leaves that entry untouched.
         let owns_loop_entry = durable_ctx.focus_invocation(self.key);
-        // A call that settled earlier clears only its own caller, never a newer invocation's.
-        durable_ctx.clear_invocation_caller(self.key);
+        // A call that settled earlier ends only itself, never a newer invocation's call.
+        durable_ctx.end_invocation_call(self.key);
         let cleared_identity = if owns_loop_entry {
             durable_ctx.set_invocation_id(false)
         } else {

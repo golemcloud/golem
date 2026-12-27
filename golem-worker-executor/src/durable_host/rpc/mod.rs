@@ -77,13 +77,11 @@ impl RpcBindingCleanup {
                     })?;
             }
         }
-        if let Some(state) = ctx.state.invocations.own_mut(self.invocation) {
-            crate::durable_host::concurrent::finish_invocation_span_in_memory(
-                state,
-                &self.span_id,
-            )?;
-        }
-        Ok(())
+        ctx.state.resource_spans.remove(&self.span_id);
+        crate::durable_host::concurrent::finish_invocation_span_in_memory(
+            ctx.state.invocations.get_mut(self.invocation),
+            &self.span_id,
+        )
     }
 }
 

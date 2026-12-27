@@ -1376,15 +1376,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// The strictness of the invocation the calling code is attributed to, with the method that a
-    /// read-only one runs. The work of a closed invocation keeps that invocation's strictness.
+    /// read-only one runs.
     fn invocation_strictness_and_method(&self) -> (InvocationStrictness, Option<&String>) {
-        match self.state.closed_invocation() {
-            Some(closed) => (closed.strictness, closed.read_only_method_name.as_ref()),
-            None => {
-                let state = self.state.invocation_state();
-                (state.strictness, state.read_only_method_name.as_ref())
-            }
-        }
+        let state = self.state.invocation_state();
+        (state.strictness, state.read_only_method_name.as_ref())
     }
 
     /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
@@ -1408,11 +1403,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// attributed to. The operator authorizes a batch only while it runs, so never the work of a
     /// closed invocation.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {
-        !self
-            .state
-            .invocations
-            .is_closed(self.state.attribution.resolve())
-            && self.state.invocation_state().operator_authorized()
+        self.state.invocation_state().operator_authorized()
     }
 
     /// Whether a completed invocation with `result` can change the state of the agent. Every
@@ -2204,6 +2195,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
     fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
+        self.state.resource_spans.remove(span_id);
         if &self.state.invocation_state().current_span_id == span_id {
             // Walk up to the parent if it still exists in the invocation context;
             // otherwise fall back to the root.

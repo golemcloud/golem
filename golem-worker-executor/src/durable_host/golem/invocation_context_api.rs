@@ -43,8 +43,8 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
     async fn started_at(&mut self, self_: Resource<SpanEntry>) -> anyhow::Result<Datetime> {
         self.observe_function_call("golem::api::context::span", "started-at");
 
-        let entry = self.table().get(&self_)?;
-        let span_id = entry.span_id.clone();
+        let span_id = self.table().get(&self_)?.span_id.clone();
+        self.state.use_resource_span(&span_id);
 
         let span = self
             .state
@@ -67,6 +67,7 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
         let entry = self.table().get(&self_)?;
         let span_id = entry.span_id.clone();
         let creation_index = entry.creation_index;
+        self.state.use_resource_span(&span_id);
         set_guest_span_attributes(self, creation_index, &span_id, vec![(name, value.into())])
             .await?;
         Ok(())
@@ -84,6 +85,7 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
             .into_iter()
             .map(|attribute| (attribute.key, attribute.value.into()))
             .collect();
+        self.state.use_resource_span(&span_id);
         set_guest_span_attributes(self, creation_index, &span_id, attributes).await?;
         Ok(())
     }
@@ -140,6 +142,7 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
         if let Some(parent) = entry.span.parent() {
             let parent_entry = InvocationContextEntry {
                 trace_id: entry.trace_id.clone(),
+                trace_states: entry.trace_states.clone(),
                 span: parent.clone(),
             };
             let result = self.table().push(parent_entry)?;
@@ -158,14 +161,7 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
         self.observe_function_call("golem::api::context::invocation-context", "get-attribute");
 
         let entry = self.table().get(&self_)?;
-        let span_id = entry.span.span_id().clone();
-
-        let attribute = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get_attribute(&span_id, &key, inherited)
-            .map_err(|err| anyhow!(err))?;
+        let attribute = entry.span.get_attribute(&key, inherited);
         Ok(attribute.map(|value| value.into()))
     }
 
@@ -177,14 +173,7 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
         self.observe_function_call("golem::api::context::invocation-context", "get-attributes");
 
         let entry = self.table().get(&self_)?;
-        let span_id = entry.span.span_id().clone();
-
-        let attributes = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get_attributes(&span_id, inherited)
-            .map_err(|err| anyhow!(err))?;
+        let attributes = entry.span.get_attributes(inherited);
         let result = attributes
             .into_iter()
             .filter_map(|(key, values)| {
@@ -208,15 +197,7 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
         );
 
         let entry = self.table().get(&self_)?;
-        let span_id = entry.span.span_id().clone();
-
-        let chain = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get_attribute_chain(&span_id, &key)
-            .map_err(|err| anyhow!(err))?
-            .unwrap_or_default();
+        let chain = entry.span.get_attribute_chain(&key).unwrap_or_default();
         Ok(chain.into_iter().map(|value| value.into()).collect())
     }
 
@@ -230,14 +211,7 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
         );
 
         let entry = self.table().get(&self_)?;
-        let span_id = entry.span.span_id().clone();
-
-        let attributes = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get_attributes(&span_id, true)
-            .map_err(|err| anyhow!(err))?;
+        let attributes = entry.span.get_attributes(true);
         let result = attributes
             .into_iter()
             .map(|(key, values)| AttributeChain {
@@ -258,14 +232,11 @@ impl<Ctx: WorkerCtx> HostInvocationContext for DurableWorkerCtx<Ctx> {
         );
 
         let entry = self.table().get(&self_)?;
-        let span_id = entry.span.span_id().clone();
-
-        let stack = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get_stack(&span_id)
-            .map_err(|err| anyhow!(err))?;
+        let stack = crate::model::span_stack(
+            entry.span.clone(),
+            entry.trace_id.clone(),
+            entry.trace_states.clone(),
+        );
         let trace_context_headers = TraceContextHeaders::from_invocation_context(stack);
         Ok(trace_context_headers.to_raw_headers_map())
     }
@@ -328,19 +299,15 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn current_context(&mut self) -> anyhow::Result<Resource<InvocationContextEntry>> {
         self.observe_function_call("golem::api::context", "current-context");
 
-        let trace_id = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .trace_id
-            .to_string();
-        let span = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get(&self.state.invocation_state().current_span_id)
-            .map_err(|err| anyhow!(err))?;
-        let entry = InvocationContextEntry { trace_id, span };
+        let state = self.state.invocation_state();
+        let context = &state.invocation_context;
+        let entry = InvocationContextEntry {
+            trace_id: context.trace_id.clone(),
+            trace_states: context.trace_states.clone(),
+            span: context
+                .get(&state.current_span_id)
+                .map_err(|err| anyhow!(err))?,
+        };
         let result = self.table().push(entry)?;
         Ok(result)
     }
@@ -418,6 +385,7 @@ fn install_guest_span<Ctx: WorkerCtx>(
             started.trace_id.clone(),
             started.trace_states.clone(),
         );
+    ctx.state.keep_resource_span(span.span_id());
     Ok(span)
 }
 
@@ -530,7 +498,8 @@ async fn set_guest_span_attributes<Ctx: WorkerCtx>(
 }
 
 pub struct InvocationContextEntry {
-    trace_id: TraceId,
+    trace_id: golem_common::model::invocation_context::TraceId,
+    trace_states: Vec<String>,
     span: Arc<InvocationContextSpan>,
 }
 

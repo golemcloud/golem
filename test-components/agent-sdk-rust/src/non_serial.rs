@@ -395,8 +395,9 @@ pub trait SharedTally {
     /// `woken line` to stdout, `print-later` waits one second on a timer and then writes the
     /// line `late woken line` to stdout, and `read-cancel` keeps in the probe reports whether
     /// the host says that its invocation is asked to cancel, and whether the cancel future
-    /// completes within 200 milliseconds. Then it completes the channels of the methods that
-    /// wait for woken work, adds 1 and commits the oplog.
+    /// completes within 200 milliseconds. `identify` keeps in the probe reports what the host
+    /// attributes to it. Then it completes the channels of the methods that wait for woken work,
+    /// adds 1 and commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
 
     /// `leave_worker` as a read-only method.
@@ -411,6 +412,10 @@ pub trait SharedTally {
     /// returns how many it woke only after a woken `print` work of `leave_worker` wrote its line,
     /// so that line is written while this invocation runs.
     async fn wake_until_woken_line(&self) -> u64;
+
+    /// Wakes the waiters as `wake_waiters` does, waits until a woken work of `leave_worker` did
+    /// its action, and then sends a `POST` to `url`. Returns how many it woke.
+    async fn wake_then_post(&self, url: String) -> u64;
 
     /// Wakes the waiters as `wake_waiters` does, as a read-only method, and returns how many it
     /// woke only after a woken work of `leave_worker` did its action.
@@ -543,6 +548,19 @@ async fn lend_scope_card(scope: &golem_rust::permissions::ScopeCard) -> String {
         Err(golem_rust::GolemReflectError::Denied(_)) => "denied".to_string(),
         Err(error) => format!("{error:?}"),
     }
+}
+
+/// Sends a `POST` of `body` to `url` and reads the response.
+async fn post_and_read(url: String, body: &[u8]) {
+    let request = golem_rust::http::Request::post(url)
+        .body(body.to_vec())
+        .expect("the request is valid");
+    let response = golem_rust::http::send(request)
+        .await
+        .expect("the request succeeds");
+    golem_rust::http::response_bytes(response)
+        .await
+        .expect("the response body is read");
 }
 
 fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
@@ -2820,17 +2838,8 @@ impl SharedTally for SharedTallyImpl {
                     .await;
                     assert_eq!(result, "woken");
                 }
-                "http" => {
-                    let request = golem_rust::http::Request::post(url)
-                        .body(b"woken".to_vec())
-                        .expect("the request is valid");
-                    let response = golem_rust::http::send(request)
-                        .await
-                        .expect("the request succeeds");
-                    golem_rust::http::response_bytes(response)
-                        .await
-                        .expect("the response body is read");
-                }
+                "http" => post_and_read(url, b"woken").await,
+                "identify" => probe_reports.borrow_mut().push(observed_attribution()),
                 "print" => println!("woken line"),
                 "print-later" => {
                     golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000_000_000).await;
@@ -2874,6 +2883,12 @@ impl SharedTally for SharedTallyImpl {
     async fn wake_until_woken_line(&self) -> u64 {
         println!("waking line");
         self.wake_and_await_woken_work().await
+    }
+
+    async fn wake_then_post(&self, url: String) -> u64 {
+        let woken = self.wake_and_await_woken_work().await;
+        post_and_read(url, b"waker").await;
+        woken
     }
 
     async fn read_and_leave_worker(&self, action: String, url: String) -> String {

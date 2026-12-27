@@ -23,7 +23,7 @@ use super::support::{
 };
 use super::*;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::oplog::OplogPayload;
+use golem_common::model::oplog::{HostRequest, OplogPayload};
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
@@ -737,4 +737,140 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
     );
     executor.delete_worker(&open.worker_id).await?;
     Ok(())
+}
+
+/// How the late echo of [`check_late_echo`] runs: beside the invocation that woke it, or after
+/// every invocation settled.
+struct LateEcho {
+    waker_waits: bool,
+    delay_millis: u64,
+}
+
+/// Alice's invocation calls the streaming tool, leaves a task and settles. The woken task calls
+/// the tool again. The second call is its own call: it gets its own input and its own stream
+/// session. A real restart replays both calls.
+async fn check_late_echo(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    late: LateEcho,
+) -> anyhow::Result<()> {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment_bound_to(CONCURRENT_CALLER_AGENT_TYPE));
+    let agent = agent_key!("ConcurrentStreamingCaller", "late-echo");
+    let owner = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+    let early: String = fixture
+        .executor
+        .invoke_and_await_typed(
+            &fixture.caller,
+            &agent,
+            "echo_and_leave_echo",
+            data_value!(late.delay_millis),
+        )
+        .await?;
+    assert_eq!(early, "early");
+    within(SETTLE_TIMEOUT, "the late echo", async {
+        let _ = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent,
+                "wake_echo",
+                data_value!(late.waker_waits),
+            )
+            .await?;
+        poll_until(
+            SETTLE_TIMEOUT,
+            OPEN_CALL_POLL_INTERVAL,
+            "the task to keep its echo".to_string(),
+            || async {
+                let echoes: Vec<String> = fixture
+                    .executor
+                    .invoke_and_await_typed(&fixture.caller, &agent, "late_echoes", data_value!())
+                    .await?;
+                Ok(match echoes.as_slice() {
+                    [] => Err("no echo yet".to_string()),
+                    echoes => {
+                        assert_eq!(echoes, ["late"]);
+                        Ok(())
+                    }
+                })
+            },
+        )
+        .await
+    })
+    .await??;
+    let mut sessions = Vec::new();
+    for entry in fixture.executor.stored_oplog(&owner.agent_id).await {
+        if let OplogEntry::Start {
+            function_name,
+            request: Some(request),
+            ..
+        } = entry
+            && function_name.to_string() == ENTITY_INVOKE_FN
+            && let HostRequest::EntityInvocation(request) = fixture
+                .executor
+                .stored_payload(&owner.agent_id, request)
+                .await?
+        {
+            sessions.push(request.stream_session_idempotency_key);
+        }
+    }
+    assert_eq!(sessions.len(), 2, "the agent called the tool twice");
+    assert_ne!(
+        sessions[0], sessions[1],
+        "each call has a stream session of its own"
+    );
+
+    let executor = fixture.executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&fixture.caller, &agent, "late_echoes", data_value!())
+        .await?;
+    assert_eq!(replayed, ["late"]);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_tool_call_of_a_settled_invocations_task_beside_a_running_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let late = LateEcho {
+        waker_waits: true,
+        delay_millis: 0,
+    };
+    check_late_echo(last_unique_id, deps, provider, caller, late).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_tool_call_of_a_settled_invocations_task_while_no_invocation_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let late = LateEcho {
+        waker_waits: false,
+        delay_millis: 500,
+    };
+    check_late_echo(last_unique_id, deps, provider, caller, late).await
 }

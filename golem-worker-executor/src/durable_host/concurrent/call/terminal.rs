@@ -1014,6 +1014,7 @@ pub(crate) fn finish_span_in_memory<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     span_id: &SpanId,
 ) -> Result<(), WorkerExecutorError> {
+    ctx.state.resource_spans.remove(span_id);
     finish_invocation_span_in_memory(ctx.state.invocation_state_mut(), span_id)
 }
 

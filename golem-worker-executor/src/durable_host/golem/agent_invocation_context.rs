@@ -115,21 +115,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    /// Entity bodies keep the enclosing invocation ID but observe only their own request. The
-    /// work of a closed invocation observes that invocation's request, never the request of the
-    /// invocation the loop runs.
+    /// Entity bodies keep the enclosing invocation ID but observe only their own request.
     pub fn cancel_scope(&self) -> Option<golem_common::model::InvocationCancelScope> {
-        let invocation_id = match (
-            self.entity_invocation_scope(),
-            self.state.closed_invocation(),
-        ) {
-            (None, Some(closed)) => closed.invocation_id.clone(),
-            _ => self.current_invocation_id(),
-        };
-        invocation_id.map(|id| golem_common::model::InvocationCancelScope {
-            invocation_id: id.id(),
-            entity_parent_start_index: self.entity_parent_start_index(),
-        })
+        self.current_invocation_id()
+            .map(|id| golem_common::model::InvocationCancelScope {
+                invocation_id: id.id(),
+                entity_parent_start_index: self.entity_parent_start_index(),
+            })
     }
 }
 

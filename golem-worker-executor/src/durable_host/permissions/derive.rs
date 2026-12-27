@@ -378,7 +378,7 @@ impl DerivationCall {
                 .attribution
                 .resolve()
                 .and_then(|key| key.invocation_id()),
-            invocation_key: ctx.state.originating_invocation_id(),
+            invocation_key: ctx.state.get_current_idempotency_key(),
             key_position: ctx.idempotency_key_position(logical),
             context: caller_monomorphization_context(ctx),
         }

@@ -797,6 +797,25 @@ pub struct InvocationContext {
     pub trace_states: Vec<String>,
 }
 
+/// The stack of `span` and its parents.
+pub fn span_stack(
+    span: Arc<InvocationContextSpan>,
+    trace_id: TraceId,
+    trace_states: Vec<String>,
+) -> InvocationContextStack {
+    let mut spans = NEVec::new(span.clone());
+    let mut current = span;
+    while let Some(parent) = current.parent() {
+        spans.push(parent.clone());
+        current = parent;
+    }
+    InvocationContextStack {
+        trace_id,
+        spans,
+        trace_states,
+    }
+}
+
 impl InvocationContext {
     pub fn new(trace_id: Option<TraceId>) -> Self {
         let trace_id = trace_id.unwrap_or(TraceId::generate());
@@ -1030,22 +1049,11 @@ impl InvocationContext {
     }
 
     pub fn get_stack(&self, current_span_id: &SpanId) -> Result<InvocationContextStack, String> {
-        let mut result = Vec::new();
-        let mut current = self.span(current_span_id)?.clone();
-        loop {
-            result.push(current.clone());
-            match current.parent() {
-                Some(parent) => {
-                    current = parent;
-                }
-                None => break,
-            }
-        }
-        Ok(InvocationContextStack {
-            trace_id: self.trace_id.clone(),
-            spans: NEVec::try_from_vec(result).unwrap(), // result is always non-empty
-            trace_states: self.trace_states.clone(),
-        })
+        Ok(span_stack(
+            self.span(current_span_id)?.clone(),
+            self.trace_id.clone(),
+            self.trace_states.clone(),
+        ))
     }
 
     /// Clones every element of the stack belonging to the given current span id, and sets
