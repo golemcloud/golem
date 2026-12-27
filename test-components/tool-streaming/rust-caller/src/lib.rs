@@ -17,9 +17,10 @@ use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::GuestPermissionCardHandle;
 use golem_rust::schema::wit::wire::{RpcError, ToolError as WireToolError};
 use golem_rust::{
-    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, SchemaGraph,
-    SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition, agent_implementation,
-    decode_typed_schema_value_owned, encode_schema_value, read_only,
+    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, PromiseId,
+    SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition,
+    agent_implementation, await_promise, create_promise, decode_typed_schema_value_owned,
+    encode_schema_value, read_only,
 };
 use matrix_core_tool_guest_client::{
     MatrixCoreArtifactInspectError, MatrixCoreClient, MatrixDimensions, MatrixRequest,
@@ -570,10 +571,12 @@ pub trait ConcurrentStreamingCaller {
     async fn edit_native_file(&self) -> String;
     fn read_native_file(&self) -> String;
 
+    async fn create_release(&self) -> PromiseId;
+
     /// Echoes `early` through the streaming tool and leaves background work, which waits on
-    /// in-guest state until `wake_echo` wakes it, then waits `millis` milliseconds on a timer and
-    /// echoes `late`. Returns the first echo.
-    async fn echo_and_leave_echo(&self, millis: u64) -> String;
+    /// in-guest state until `wake_echo` wakes it, then waits for `release` and echoes `late`.
+    /// Returns the first echo.
+    async fn echo_and_leave_echo(&self, release: Option<PromiseId>) -> String;
 
     /// Wakes the work that `echo_and_leave_echo` left. With `wait`, returns only after it echoed.
     async fn wake_echo(&self, wait: bool);
@@ -595,7 +598,11 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
         Self::default()
     }
 
-    async fn echo_and_leave_echo(&self, millis: u64) -> String {
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
+    }
+
+    async fn echo_and_leave_echo(&self, release: Option<PromiseId>) -> String {
         let early = echo_through_tool("early").await;
         let (wake, woken) = futures::channel::oneshot::channel();
         let (done, echoed) = futures::channel::oneshot::channel();
@@ -604,8 +611,8 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
         let late_echoes = self.late_echoes.clone();
         spawn_local(async move {
             let _ = woken.await;
-            if millis > 0 {
-                golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis * 1_000_000).await;
+            if let Some(release) = release {
+                await_promise(&release).await;
             }
             let late = echo_through_tool("late").await;
             late_echoes.borrow_mut().push(late);

@@ -2062,6 +2062,18 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
 /// The environment variable that `ScopeCardAgent::lend_env_scope` lends the
 /// read of through a scope card.
 const LENT_ENV: &str = "LENT_ENV";
+/// Visible only to an agent whose own wallet grants its read.
+const OWN_ENV: &str = "OWN_ENV";
+const SCOPE_USER_CHECKED: &str = "scope user checked";
+
+/// Reads the environment through the host on every call; the std
+/// environment is read once and cached by the guest.
+fn host_environment(name: &str) -> Option<String> {
+    golem_rust::wasip3::cli::environment::get_environment()
+        .into_iter()
+        .find(|(candidate, _)| candidate == name)
+        .map(|(_, value)| value)
+}
 
 /// The grant of the read of [`LENT_ENV`] on `parent`.
 async fn lent_env_grant(parent: &PolymorphicPermissionCard) -> PatternGrant {
@@ -2087,18 +2099,12 @@ async fn derive_env_scope_card(parent: &PolymorphicPermissionCard, env_owner: &s
         .expect("scope-card derivation failed")
 }
 
-/// Reads the environment through the host on every call; the std
-/// environment is read once and cached by the guest.
 async fn lent_scope_observation(root_card_id: &CardId) -> (Option<CardId>, Option<String>) {
     let listed = match raw::children_of(root_card_id).await.first() {
         Some(card) => Some(raw::id(card).await),
         None => None,
     };
-    let value = golem_rust::wasip3::cli::environment::get_environment()
-        .into_iter()
-        .find(|(name, _)| name == LENT_ENV)
-        .map(|(_, value)| value);
-    (listed, value)
+    (listed, host_environment(LENT_ENV))
 }
 
 /// A scope-card callee whose provisioning decides whether it may inspect
@@ -2202,8 +2208,10 @@ pub trait SharedScopeAgent {
     /// `wake_scope_user` completes, so this invocation settles. Once woken, the task tries to
     /// use the scope card lent to the invocation that woke it: it looks for the card, which an
     /// agent with the initial card `root_card_id` lent, in its wallet, reads [`LENT_ENV`], and
-    /// uses the kept handle towards the `ScopeCardAgent` `witness` and as a derivation parent.
-    async fn leave_scope_user(&self, witness: String);
+    /// uses the kept handle towards the `ScopeCardAgent` `witness` and as a derivation parent. It
+    /// also reads [`OWN_ENV`]. It makes the same checks again after each of `releases`, and prints
+    /// [`SCOPE_USER_CHECKED`] after each round.
+    async fn leave_scope_user(&self, witness: String, releases: Vec<PromiseId>);
 
     /// Keeps the handle of the scope card lent to this invocation in the agent value, wakes the
     /// task of `leave_scope_user` and waits until it ran. Returns the named checks of this
@@ -2215,8 +2223,8 @@ pub trait SharedScopeAgent {
         root_card_id: CardId,
     ) -> (Vec<(String, bool)>, Vec<(String, bool)>);
 
-    /// The checks of the task of `leave_scope_user`.
-    fn scope_user_checks(&self) -> Vec<(String, bool)>;
+    /// The checks of the task of `leave_scope_user`, by round.
+    fn scope_user_checks(&self) -> Vec<Vec<(String, bool)>>;
 
     /// Spawns a task and returns at once. The task waits on a local channel that only
     /// `wake_card_deriver` completes, so this invocation settles. Once woken, the task derives a
@@ -2252,7 +2260,7 @@ pub struct SharedScopeAgentImpl {
     after_return_checks: Rc<RefCell<HandleChecks>>,
     /// Wakes the task of `leave_scope_user` with the initial card of the lender.
     wake_scope_user: RefCell<Option<futures::channel::oneshot::Sender<CardId>>>,
-    scope_user_checks: Rc<RefCell<HandleChecks>>,
+    scope_user_checks: Rc<RefCell<Vec<HandleChecks>>>,
     scope_user_done: ReturnGate,
     /// Wakes the task of `leave_card_deriver` or of `leave_scope_lender`.
     wake_card_work: RefCell<Option<futures::channel::oneshot::Sender<()>>>,
@@ -2409,7 +2417,7 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
         )
     }
 
-    async fn leave_scope_user(&self, witness: String) {
+    async fn leave_scope_user(&self, witness: String, releases: Vec<PromiseId>) {
         let (wake, woken) = futures::channel::oneshot::channel::<CardId>();
         *self.wake_scope_user.borrow_mut() = Some(wake);
         let held = self.held.clone();
@@ -2419,24 +2427,36 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
             let Ok(root_card_id) = woken.await else {
                 return;
             };
-            let (listed, value) = lent_scope_observation(&root_card_id).await;
-            let mut checks = vec![
-                (
-                    "the wallet lists no lent card".to_string(),
-                    listed.is_none(),
-                ),
-                (
-                    "the lent grant does not authorize".to_string(),
-                    value.is_none(),
-                ),
-            ];
             let held = held
                 .borrow()
                 .clone()
                 .expect("no lent scope-card handle is held");
-            checks.extend(handle_refused(&witness, &held).await);
-            *kept_checks.borrow_mut() = checks;
+            let round = async || {
+                let (listed, value) = lent_scope_observation(&root_card_id).await;
+                let mut checks = vec![
+                    (
+                        "the wallet lists no lent card".to_string(),
+                        listed.is_none(),
+                    ),
+                    (
+                        "the lent grant does not authorize".to_string(),
+                        value.is_none(),
+                    ),
+                ];
+                checks.extend(handle_refused(&witness, &held).await);
+                checks.push((
+                    "the agent's own grant authorizes".to_string(),
+                    host_environment(OWN_ENV).is_some(),
+                ));
+                kept_checks.borrow_mut().push(checks);
+                println!("{SCOPE_USER_CHECKED}");
+            };
+            round().await;
             done.open();
+            for release in releases {
+                await_promise(&release).await;
+                round().await;
+            }
         });
     }
 
@@ -2472,10 +2492,11 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
                 lend_to_witness(&witness, &lent).await.is_ok(),
             ),
         ];
-        (own_checks, self.scope_user_checks.borrow().clone())
+        let task_checks = self.scope_user_checks.borrow().last().cloned();
+        (own_checks, task_checks.expect("the task ran"))
     }
 
-    fn scope_user_checks(&self) -> HandleChecks {
+    fn scope_user_checks(&self) -> Vec<HandleChecks> {
         self.scope_user_checks.borrow().clone()
     }
 

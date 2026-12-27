@@ -1786,10 +1786,13 @@ async fn await_method_settled(
 /// and settles. Bob's invocation gets a lent scope card, wakes the task and keeps running. The task
 /// still belongs to Alice's invocation (1.2 Rules 8 and 18), whose cards ended with it (5.3 Rule
 /// 28), so it has the agent's own authority: it neither sees nor uses Bob's card, also not through
-/// Bob's handle in the shared agent value. Bob uses the card before and after. A real restart
-/// replays what the task saw.
+/// Bob's handle in the shared agent value. Bob uses the card before and after.
+///
+/// The same task decides afresh after Bob's invocation settled, and again after a real restart. A
+/// card installed in the agent's own wallet after Alice's invocation settled authorizes it. A last
+/// restart replays every decision.
 #[test]
-#[timeout("3m")]
+#[timeout("5m")]
 #[tracing::instrument]
 async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation_that_wakes_it(
     last_unique_id: &LastUniqueId,
@@ -1802,12 +1805,13 @@ async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation
         authority,
         executor,
     } = ScopeCardTest::start(deps, last_unique_id).await?;
-    let lent_env = vec![("LENT_ENV".to_string(), "lent".to_string())];
+    let lent_env = ("LENT_ENV".to_string(), "lent".to_string());
+    let own_env = ("OWN_ENV".to_string(), "own".to_string());
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("SharedScopeAgent")
-        .with_env("SharedScopeAgent", lent_env.clone())
-        .with_env("ScopeCardAgent", lent_env)
+        .with_env("SharedScopeAgent", vec![lent_env.clone(), own_env])
+        .with_env("ScopeCardAgent", vec![lent_env])
         .grant("ScopeCardAgent", scope_card_initial_permissions())
         .grant(
             "ScopeCardAgent",
@@ -1828,13 +1832,25 @@ async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation
     start_card_agent(&executor, &authority, &component, &caller).await?;
     executor.start_agent(&component.id, witness).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+    let create_release = async || {
+        executor
+            .invoke_and_await_typed::<PromiseId>(
+                &component,
+                &target,
+                "create_release",
+                data_value!(),
+            )
+            .await
+    };
+    let after_bob = create_release().await?;
+    let after_restart = create_release().await?;
 
     executor
         .invoke_and_await_agent(
             &component,
             &target,
             "leave_scope_user",
-            data_value!(witness_name),
+            data_value!(witness_name, vec![after_bob.clone(), after_restart.clone()]),
         )
         .await?;
     await_method_settled(&executor, &target_worker, "leave_scope_user").await?;
@@ -1853,12 +1869,16 @@ async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation
             .map(|check| (check.to_string(), true))
             .collect::<Vec<_>>()
     };
-    let isolated = named(&[
-        "the wallet lists no lent card",
-        "the lent grant does not authorize",
-        "lending the held card is denied",
-        "deriving from the held card is not permitted",
-    ]);
+    let isolated = |own_grant: bool| {
+        let mut checks = named(&[
+            "the wallet lists no lent card",
+            "the lent grant does not authorize",
+            "lending the held card is denied",
+            "deriving from the held card is not permitted",
+        ]);
+        checks.push(("the agent's own grant authorizes".to_string(), own_grant));
+        checks
+    };
     assert_eq!(
         waker_checks,
         named(&[
@@ -1868,20 +1888,106 @@ async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation
         ]),
         "Bob's own invocation uses its card"
     );
-    assert_eq!(task_checks, isolated, "Alice's task used Bob's card");
+    assert_eq!(task_checks, isolated(false), "Alice's task used Bob's card");
+
+    await_method_settled(&executor, &target_worker, "wake_scope_user").await?;
+    let own_card = own_env_card();
+    authority.add_card(own_card.clone());
+    executor
+        .queue_card_install(&target_worker.agent_id, own_card)
+        .await?;
+    executor
+        .complete_promise(&context.default_environment_id, &after_bob, vec![1])
+        .await?;
+    await_scope_user_rounds(&executor, &target_worker, 2).await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let replayed_checks = executor
-        .invoke_and_await_typed::<Vec<(String, bool)>>(
-            &component,
-            &target,
-            "scope_user_checks",
-            data_value!(),
-        )
+    let rounds = vec![isolated(false), isolated(true), isolated(true)];
+    let replayed_checks = scope_user_checks(&executor, &component, &target).await?;
+    assert_eq!(
+        replayed_checks,
+        rounds[..2],
+        "beside Bob's invocation, and after it settled"
+    );
+    await_method_settled(&executor, &target_worker, "scope_user_checks").await?;
+    executor
+        .complete_promise(&context.default_environment_id, &after_restart, vec![1])
         .await?;
-    assert_eq!(replayed_checks, isolated, "the replay decides the same");
+    await_scope_user_rounds(&executor, &target_worker, 3).await?;
+    let live_checks = scope_user_checks(&executor, &component, &target).await?;
+    assert_eq!(
+        live_checks, rounds,
+        "the task decides afresh after a restart"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed_checks = scope_user_checks(&executor, &component, &target).await?;
+    assert_eq!(replayed_checks, rounds, "the replay decides the same");
     executor.check_oplog_is_queryable(&target_worker).await?;
     Ok(())
+}
+
+/// A card that lets the agents of the test environment read `OWN_ENV`.
+fn own_env_card() -> StoredCard {
+    StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields(
+                "env",
+                &format!("{TEST_ENVIRONMENT_OWNER}/*/*"),
+                "*",
+                "read",
+                "OWN_ENV",
+            )
+            .expect("valid env grant"),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    })
+}
+
+/// Waits until the task of `leave_scope_user` made `rounds` rounds of checks. It reads the oplog, so
+/// no other invocation runs on the agent meanwhile.
+async fn await_scope_user_rounds(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    rounds: usize,
+) -> anyhow::Result<()> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        format!("round {rounds} of the task's checks"),
+        async || {
+            // No invocation commits the entries of the idle agent's work.
+            executor.commit_oplog(&worker.agent_id).await?;
+            let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            let made = oplog.count_of(|entry| {
+                matches!(entry, PublicOplogEntry::Log(log) if log.message == "scope user checked\n")
+            });
+            Ok(if made == rounds {
+                Ok(())
+            } else {
+                Err(format!("{made} rounds"))
+            })
+        },
+    )
+    .await
+}
+
+async fn scope_user_checks(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    target: &ParsedAgentKey,
+) -> anyhow::Result<Vec<Vec<(String, bool)>>> {
+    executor
+        .invoke_and_await_typed(component, target, "scope_user_checks", data_value!())
+        .await
 }
 
 /// A task of Alice's settled invocation derives a card and installs another in a second agent,
