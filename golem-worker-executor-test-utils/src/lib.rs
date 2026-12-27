@@ -11715,6 +11715,7 @@ impl RpcDecorator for WakeRecording {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -11726,7 +11727,14 @@ impl RpcDecorator for WakeRecording {
             std::future::pending::<()>().await;
         }
         inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contract,
+            )
             .await
     }
 }
@@ -11892,6 +11900,7 @@ impl Rpc for HeldCancelRpc {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -11904,7 +11913,14 @@ impl Rpc for HeldCancelRpc {
             let _ = released.wait_for(|released| *released).await;
         }
         self.inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contract,
+            )
             .await
     }
 

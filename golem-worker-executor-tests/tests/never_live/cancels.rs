@@ -61,12 +61,20 @@ impl RpcDecorator for CountingCancels {
         ancestors: &InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         if operation == InvocationHandleOperation::Cancel {
             self.0.send_modify(|count| *count += 1);
         }
         inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contract,
+            )
             .await
     }
 }

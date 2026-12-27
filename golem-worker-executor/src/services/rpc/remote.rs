@@ -305,6 +305,7 @@ impl Rpc for RemoteInvocationRpc {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         let environment_id = invocation_handle_environment(&caller.immediate)?;
         let owner = invocation_handle_owner(
@@ -323,6 +324,7 @@ impl Rpc for RemoteInvocationRpc {
                     auth_ctx: Some(auth.clone().into()),
                     operation: operation as i32,
                     ancestors: Some(ancestors.into()),
+                    known_contract_digest: known_contract.map(Vec::from),
                 },
             )
             .await

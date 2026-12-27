@@ -116,9 +116,17 @@ pub trait RpcDecorator: Send + Sync + 'static {
         ancestors: &InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contract,
+            )
             .await
     }
 
@@ -415,6 +423,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         ancestors: &InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         self.decorator
             .invocation_handle(
@@ -424,6 +433,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
                 ancestors,
                 operation,
                 auth,
+                known_contract,
             )
             .await
     }

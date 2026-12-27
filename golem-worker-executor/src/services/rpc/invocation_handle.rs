@@ -20,10 +20,16 @@ use crate::model::LookupResult;
 use crate::services::rpc_waiters::RpcWaiter;
 use crate::worker::CancelInvocationOutcome;
 use crate::worker::invocations::{InvocationState, ObservedInvocationResult};
+use crate::worker::tool_result_contracts::EncodedContract;
+use golem_api_grpc::proto::golem::worker::InvocationSessionResult;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    InvocationLifecycleState, invocation_handle_success,
+    HandleToolSuccess, HandleToolValue, InvocationLifecycleState, invocation_handle_success,
 };
 use golem_common::model::card::AgentInvocationIdPattern;
+use golem_common::model::oplog::ToolResultContract;
+use golem_common::model::oplog::types::{
+    SerializableToolInvocationResult, SerializableToolRpcError,
+};
 use golem_common::model::{AgentInvocationOutput, InvocationId};
 
 /// What an authorized caller reaches: the invocation's owner, or no owner.
@@ -42,6 +48,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         let key = invocation_id.id();
         let resolved_target = ResolvedTarget::existing(target.clone());
@@ -61,7 +68,16 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             .await?
         {
             HandleAccess::Owner(worker) => {
-                let result = answer(&worker, target, key, caller, ancestors, operation).await;
+                let result = answer(
+                    &worker,
+                    target,
+                    key,
+                    caller,
+                    ancestors,
+                    operation,
+                    known_contract,
+                )
+                .await;
                 answer_after_deletion(&worker, result).await
             }
             HandleAccess::NotFound => Ok(not_found()),
@@ -189,6 +205,7 @@ async fn answer<Ctx: WorkerCtx>(
     caller: &Caller,
     ancestors: &golem_common::base_model::InvocationAncestors,
     operation: InvocationHandleOperation,
+    known_contract: Option<[u8; 32]>,
 ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
     let result = match worker.get_invocation(&key).await? {
         None => not_found_result(),
@@ -197,7 +214,7 @@ async fn answer<Ctx: WorkerCtx>(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
             InvocationHandleOperation::Await => {
-                awaited(worker, target, key, entry.state, ancestors).await?
+                awaited(worker, target, key, entry.state, ancestors, known_contract).await?
             }
             InvocationHandleOperation::Cancel => cancelled(worker, key, caller).await?,
             InvocationHandleOperation::RegisterWaiter => {
@@ -217,12 +234,15 @@ async fn answer<Ctx: WorkerCtx>(
 /// call tree before the check, so when the invocation starts to wait for that call tree after the
 /// check, the invocation loop refuses this await. The invocation stays pending for its other
 /// awaiters.
+///
+/// The answer holds the contract of a tool result unless its digest is `known_contract`.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
     key: InvocationId,
     state: InvocationState,
     ancestors: &golem_common::base_model::InvocationAncestors,
+    known_contract: Option<[u8; 32]>,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
     let mut awaiting = worker.await_invocation(key, ancestors);
     let reentrant_call = || {
@@ -235,7 +255,7 @@ async fn awaited<Ctx: WorkerCtx>(
     {
         return Ok(reentrant_call());
     }
-    let base = golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+    let base = InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
         idempotency_key: Some(key.into()),
         agent_fingerprint: Some(worker.get_initial_worker_metadata().fingerprint.0.into()),
@@ -254,34 +274,101 @@ async fn awaited<Ctx: WorkerCtx>(
                 .get_initial_worker_metadata()
                 .component_id
                 .and(output.component_revision);
-            invocation_handle_success::Result::Output(invocation_output(base, output)?)
+            invocation_output(base, output)?
+                .into_handle_result(known_contract)
+                .await?
         }
         Ok(ObservedInvocationResult::Session {
             value,
             component_revision,
             target,
-        }) => invocation_handle_success::Result::Output(session_output(
-            base,
-            value,
-            component_revision,
-            target,
-        )?),
+        }) => {
+            session_output(base, value, component_revision, target)?
+                .into_handle_result(known_contract)
+                .await?
+        }
+    })
+}
+
+/// The outcome of an awaited invocation, before the contract of a tool success is encoded.
+#[derive(Debug)]
+struct AwaitedTerminal {
+    /// The execution metadata and the stream mappings, without the result.
+    invocation: InvocationSessionResult,
+    outcome: AwaitedOutcome,
+}
+
+#[derive(Debug)]
+enum AwaitedOutcome {
+    Method(golem_schema::proto::golem::schema::SchemaValue),
+    Tool(Result<SerializableToolInvocationResult, SerializableToolRpcError>),
+}
+
+impl AwaitedTerminal {
+    async fn into_handle_result(
+        self,
+        known_contract: Option<[u8; 32]>,
+    ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
+        let output = |result| {
+            invocation_handle_success::Result::Output(InvocationSessionResult {
+                result: Some(result),
+                ..self.invocation.clone()
+            })
+        };
+        Ok(match self.outcome {
+            AwaitedOutcome::Method(value) => {
+                output(invocation_session_result::Result::MethodResult(value))
+            }
+            AwaitedOutcome::Tool(Err(error)) => {
+                output(invocation_session_result::Result::ToolResult(
+                    golem_common::model::oplog::PublicExternalToolResult::Failure(error)
+                        .try_into()
+                        .map_err(WorkerExecutorError::runtime)?,
+                ))
+            }
+            AwaitedOutcome::Tool(Ok(success)) => {
+                invocation_handle_success::Result::ToolSuccess(HandleToolSuccess {
+                    value: match success.result {
+                        Some(typed) => Some(tool_value(*typed, known_contract).await?),
+                        None => None,
+                    },
+                    invocation: Some(self.invocation),
+                })
+            }
+        })
+    }
+}
+
+/// The value of a tool result, with its contract unless the awaiting code holds it.
+async fn tool_value(
+    typed: golem_common::schema::TypedSchemaValue,
+    known_contract: Option<[u8; 32]>,
+) -> Result<HandleToolValue, WorkerExecutorError> {
+    let (schema, value) = typed.into_parts();
+    let contract = EncodedContract::encode(Arc::new(ToolResultContract {
+        result: Some(schema),
+    }))
+    .await
+    .map_err(WorkerExecutorError::runtime)?;
+    let digest = contract.digest();
+    Ok(HandleToolValue {
+        value: Some(value.try_into().map_err(WorkerExecutorError::runtime)?),
+        contract_digest: digest.to_vec(),
+        contract: (known_contract != Some(digest)).then(|| contract.into_bytes()),
     })
 }
 
 fn session_output(
-    base: golem_api_grpc::proto::golem::worker::InvocationSessionResult,
+    base: InvocationSessionResult,
     value: crate::durable_host::durable_session::SessionValue,
     component_revision: Option<golem_common::model::component::ComponentRevision>,
     target: golem_common::model::durable_stream::PersistedInvocationTarget,
-) -> Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult, WorkerExecutorError> {
+) -> Result<AwaitedTerminal, WorkerExecutorError> {
     use golem_common::model::durable_stream::PersistedInvocationTarget;
     use golem_common::schema::FromSchema;
     let new_stream_mappings = value.proto_mappings();
-    let result = match target {
-        PersistedInvocationTarget::AgentMethod { .. } => {
-            invocation_session_result::Result::MethodResult(value.value)
-        }
+    let outcome = match target {
+        PersistedInvocationTarget::AgentMethod { .. } => AwaitedOutcome::Method(value.value),
         PersistedInvocationTarget::ExternalTool { .. } => {
             let value = golem_common::schema::streaming::decode_recursive_stream_value(
                 value.value,
@@ -294,40 +381,37 @@ fn session_output(
             .map_err(WorkerExecutorError::runtime)?;
             let output = golem_common::model::tool::ToolInvocationOutput::from_value(&value)
                 .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-            tool_output(output.outcome)?
+            AwaitedOutcome::Tool(output.outcome)
         }
     };
-    Ok(
-        golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+    Ok(AwaitedTerminal {
+        invocation: InvocationSessionResult {
             new_stream_mappings,
-            result: Some(result),
             component_revision: component_revision.map(|revision| revision.get()),
             ..base
         },
-    )
+        outcome,
+    })
 }
 
 /// The recorded structured output, including the invocation's execution metadata.
 fn invocation_output(
-    base: golem_api_grpc::proto::golem::worker::InvocationSessionResult,
+    base: InvocationSessionResult,
     output: AgentInvocationOutput,
-) -> Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult, WorkerExecutorError> {
-    let result = match output.result {
+) -> Result<AwaitedTerminal, WorkerExecutorError> {
+    let outcome = match output.result {
         AgentInvocationResult::AgentMethod { output: value } => {
-            invocation_session_result::Result::MethodResult(
-                value.try_into().map_err(WorkerExecutorError::runtime)?,
-            )
+            AwaitedOutcome::Method(value.try_into().map_err(WorkerExecutorError::runtime)?)
         }
-        AgentInvocationResult::ExternalTool { result } => tool_output(result)?,
+        AgentInvocationResult::ExternalTool { result } => AwaitedOutcome::Tool(result),
         _ => {
             return Err(WorkerExecutorError::invalid_request(
                 "invocation handle does not name an agent method or tool invocation",
             ));
         }
     };
-    Ok(
-        golem_api_grpc::proto::golem::worker::InvocationSessionResult {
-            result: Some(result),
+    Ok(AwaitedTerminal {
+        invocation: InvocationSessionResult {
             component_revision: output.component_revision.map(|revision| revision.get()),
             fuel_consumed: output.consumed_fuel,
             status: output.invocation_status.map(|status| {
@@ -339,23 +423,8 @@ fn invocation_output(
                 .map(|failure| WorkerExecutorError::from(failure).into()),
             ..base
         },
-    )
-}
-
-fn tool_output(
-    result: Result<
-        golem_common::model::oplog::types::SerializableToolInvocationResult,
-        golem_common::model::oplog::types::SerializableToolRpcError,
-    >,
-) -> Result<invocation_session_result::Result, WorkerExecutorError> {
-    use golem_common::model::oplog::PublicExternalToolResult;
-    let result = match result {
-        Ok(value) => PublicExternalToolResult::Success(value),
-        Err(error) => PublicExternalToolResult::Failure(error),
-    };
-    Ok(invocation_session_result::Result::ToolResult(
-        result.try_into().map_err(WorkerExecutorError::runtime)?,
-    ))
+        outcome,
+    })
 }
 
 /// Withdraws an invocation that has not started, and records the cancel request of one that has
@@ -443,11 +512,10 @@ async fn answer_after_deletion<Ctx: WorkerCtx>(
 
 #[cfg(test)]
 mod tests {
-    use super::{invocation_output, session_output};
+    use super::{AwaitedOutcome, AwaitedTerminal, invocation_output, session_output};
     use crate::durable_host::durable_session::SessionValue;
-    use golem_api_grpc::proto::golem::worker::{
-        InvocationSessionResult, invocation_session_result,
-    };
+    use golem_api_grpc::proto::golem::worker::InvocationSessionResult;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success;
     use golem_common::model::agent::InvocationStatus;
     use golem_common::model::component::ComponentRevision;
     use golem_common::model::durable_stream::{
@@ -455,7 +523,7 @@ mod tests {
         StreamInvocationId, StreamSessionMappingRecord,
     };
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::oplog::PublicExternalToolResult;
+    use golem_common::model::oplog::ToolResultContract;
     use golem_common::model::oplog::types::{
         SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
         SerializableToolRpcError,
@@ -492,22 +560,67 @@ mod tests {
         ]
     }
 
-    fn assert_outcome(
-        output: &InvocationSessionResult,
+    fn tool_invocation(
+        terminal: AwaitedTerminal,
         expected: Result<SerializableToolInvocationResult, SerializableToolRpcError>,
-    ) {
-        let Some(invocation_session_result::Result::ToolResult(result)) = output.result.clone()
+    ) -> InvocationSessionResult {
+        let AwaitedOutcome::Tool(outcome) = terminal.outcome else {
+            panic!("a tool invocation has a tool outcome: {terminal:?}");
+        };
+        assert_eq!(outcome, expected);
+        terminal.invocation
+    }
+
+    #[test]
+    async fn a_tool_success_holds_its_contract_unless_the_awaiting_code_knows_it() {
+        let schema = SchemaGraph::anonymous(SchemaType::string());
+        let (bytes, digest) = ToolResultContract {
+            result: Some(schema.clone()),
+        }
+        .encode()
+        .unwrap();
+        for (known, sent) in [
+            (None, Some(bytes.clone())),
+            (Some([7; 32]), Some(bytes)),
+            (Some(digest), None),
+        ] {
+            let terminal = AwaitedTerminal {
+                invocation: base(),
+                outcome: AwaitedOutcome::Tool(Ok(SerializableToolInvocationResult {
+                    result: Some(Box::new(TypedSchemaValue::new(
+                        schema.clone(),
+                        SchemaValue::String("payload".into()),
+                    ))),
+                })),
+            };
+            let invocation_handle_success::Result::ToolSuccess(success) =
+                terminal.into_handle_result(known).await.unwrap()
+            else {
+                panic!("a tool success is not an output");
+            };
+            assert_eq!(success.invocation, Some(base()));
+            let value = success.value.unwrap();
+            assert_eq!(value.contract_digest, digest);
+            assert_eq!(value.contract, sent);
+            assert_eq!(
+                SchemaValue::try_from(value.value.unwrap()).unwrap(),
+                SchemaValue::String("payload".into())
+            );
+        }
+    }
+
+    #[test]
+    async fn a_command_without_a_result_has_no_contract() {
+        let terminal = AwaitedTerminal {
+            invocation: base(),
+            outcome: AwaitedOutcome::Tool(Ok(SerializableToolInvocationResult { result: None })),
+        };
+        let invocation_handle_success::Result::ToolSuccess(success) =
+            terminal.into_handle_result(None).await.unwrap()
         else {
-            panic!("tool invocation was not projected as ToolResult: {output:?}");
+            panic!("a tool success is not an output");
         };
-        let expected = match expected {
-            Ok(value) => PublicExternalToolResult::Success(value),
-            Err(error) => PublicExternalToolResult::Failure(error),
-        };
-        assert_eq!(
-            PublicExternalToolResult::try_from(result).unwrap(),
-            expected
-        );
+        assert_eq!(success.value, None);
     }
 
     fn base() -> InvocationSessionResult {
@@ -539,7 +652,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_outcome(&output, outcome);
+            let output = tool_invocation(output, outcome);
             assert_eq!(output.agent_id, base().agent_id);
             assert_eq!(output.idempotency_key, base().idempotency_key);
             assert_eq!(output.agent_fingerprint, base().agent_fingerprint);
@@ -604,7 +717,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                assert_outcome(&output, outcome.clone());
+                let output = tool_invocation(output, outcome.clone());
                 assert_eq!(output.new_stream_mappings, mappings);
                 assert_eq!(output.new_stream_mappings.is_empty(), !streamed);
                 assert_eq!(output.component_revision, Some(7));

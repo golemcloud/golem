@@ -374,9 +374,17 @@ impl Rpc for HoldReportAnswerRpc {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         self.inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contract,
+            )
             .await
     }
 

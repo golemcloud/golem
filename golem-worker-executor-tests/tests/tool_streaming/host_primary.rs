@@ -1622,9 +1622,7 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         let golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Success(handle) = handle else {
             anyhow::bail!("native scratch handle failed: {handle:?}");
         };
-        let Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success::Result::Output(output)) = handle.result else {
-            anyhow::bail!("native scratch handle returned no output");
-        };
+        let output = crate::invocation_reads::awaited_result(handle.result)?;
         assert_eq!(output.result, result.result);
         assert_eq!(output.component_revision, None);
         let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {

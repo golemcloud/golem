@@ -78,10 +78,59 @@ impl ToolResultContracts {
     }
 }
 
-struct EncodedContract {
+/// A contract with its serialized form, which an entry stores and an awaited result carries.
+#[derive(Debug)]
+pub struct EncodedContract {
     contract: Arc<ToolResultContract>,
     bytes: Vec<u8>,
     digest: [u8; 32],
+}
+
+impl EncodedContract {
+    /// Encodes `contract` on a fresh stack: a schema is recursive, and the caller can run inside a
+    /// Wasmtime fiber.
+    pub async fn encode(contract: Arc<ToolResultContract>) -> Result<Self, String> {
+        join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
+            let (bytes, digest) = contract.encode()?;
+            Ok(Self {
+                contract,
+                bytes,
+                digest,
+            })
+        }))
+        .await
+        .map_err(|error| format!("tool result contract encoding task failed: {error}"))?
+    }
+
+    /// The contract that another executor sent as `bytes`, which must have the digest `digest`.
+    pub async fn received(bytes: Vec<u8>, digest: [u8; 32]) -> Result<Self, String> {
+        join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
+            if ToolResultContract::digest_of(&bytes) != digest {
+                return Err("a received tool result contract does not match its digest".into());
+            }
+            let contract = golem_common::serialization::decode(&bytes)
+                .map_err(|error| format!("undecodable tool result contract: {error}"))?;
+            Ok(Self {
+                contract: Arc::new(contract),
+                bytes,
+                digest,
+            })
+        }))
+        .await
+        .map_err(|error| format!("tool result contract decoding task failed: {error}"))?
+    }
+
+    pub fn contract(&self) -> &ToolResultContract {
+        &self.contract
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// The contract of a tool result that an entry is about to record, with the index of the worker
@@ -90,7 +139,7 @@ struct EncodedContract {
 pub struct ToolContractUse {
     contracts: Arc<ToolResultContracts>,
     contract: Arc<ToolResultContract>,
-    encoded: Arc<OnceCell<EncodedContract>>,
+    encoded: Arc<OnceCell<Arc<EncodedContract>>>,
 }
 
 impl ToolContractUse {
@@ -102,33 +151,31 @@ impl ToolContractUse {
         }
     }
 
+    /// The use of a contract that is already encoded. Its entry stores these exact bytes.
+    pub fn of_encoded(contracts: Arc<ToolResultContracts>, contract: Arc<EncodedContract>) -> Self {
+        Self {
+            contracts,
+            contract: contract.contract.clone(),
+            encoded: Arc::new(OnceCell::new_with(Some(contract))),
+        }
+    }
+
     /// The entry that the next entry of `oplog`, the worker's own oplog, names. Only live
     /// execution records, so replay encodes no contract.
     pub async fn record(&self, oplog: &Arc<dyn Oplog>) -> Result<OplogIndex, OplogError> {
         let contract = self
             .encoded
-            .get_or_try_init(|| encode(self.contract.clone()))
+            .get_or_try_init(|| async {
+                EncodedContract::encode(self.contract.clone())
+                    .await
+                    .map(Arc::new)
+                    .map_err(|error| {
+                        OplogError::Payload(format!(
+                            "failed to encode tool result contract: {error}"
+                        ))
+                    })
+            })
             .await?;
         self.contracts.find_or_append(oplog, contract).await
     }
-}
-
-/// Encodes `contract` on a fresh stack: a schema is recursive, and the caller can run inside a
-/// Wasmtime fiber.
-async fn encode(contract: Arc<ToolResultContract>) -> Result<EncodedContract, OplogError> {
-    join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
-        let (bytes, digest) = contract.encode()?;
-        Ok::<_, String>(EncodedContract {
-            contract,
-            bytes,
-            digest,
-        })
-    }))
-    .await
-    .map_err(|error| {
-        OplogError::Payload(format!(
-            "tool result contract encoding task failed: {error}"
-        ))
-    })?
-    .map_err(|error| OplogError::Payload(format!("failed to encode tool result contract: {error}")))
 }

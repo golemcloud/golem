@@ -141,6 +141,51 @@ async fn a_pending_standalone_tool_wakes_its_suspended_handle_waiter(
     Ok(())
 }
 
+/// One await answers with the value and its contract. Only an await that names the digest of that
+/// contract gets the value alone.
+async fn assert_contract_sent_unless_known(
+    rpc: &dyn golem_worker_executor::services::rpc::Rpc,
+    handle: &OwnedInvocationId,
+    observer: &Caller,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        HandleToolValue, InvocationHandleOperation, invocation_handle_success,
+    };
+    use golem_common::model::oplog::ToolResultContract;
+
+    let awaited = async |known_contract| -> anyhow::Result<HandleToolValue> {
+        let answer = rpc
+            .invocation_handle(
+                handle,
+                observer,
+                &Default::default(),
+                InvocationHandleOperation::Await,
+                &golem_service_base::model::auth::AuthCtx::System,
+                known_contract,
+            )
+            .await?;
+        match answer.result {
+            Some(invocation_handle_success::Result::ToolSuccess(success)) => success
+                .value
+                .ok_or_else(|| anyhow::anyhow!("no tool value")),
+            other => anyhow::bail!("expected a tool success: {other:?}"),
+        }
+    };
+    let first = awaited(None).await?;
+    let contract = first.contract.clone().expect("an unknown contract is sent");
+    let digest = ToolResultContract::digest_of(&contract);
+    assert_eq!(first.contract_digest, digest);
+    assert_eq!(awaited(Some([0; 32])).await?, first);
+    assert_eq!(
+        awaited(Some(digest)).await?,
+        HandleToolValue {
+            contract: None,
+            ..first
+        }
+    );
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -151,9 +196,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        InvocationHandleOperation as Operation, invocation_handle_success,
-    };
+    use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation as Operation;
     use golem_service_base::model::auth::AuthCtx;
     use golem_worker_executor::services::rpc::Rpc;
     use golem_worker_executor::services::{HasShardService, UsesAllDeps};
@@ -294,14 +337,13 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                         &Default::default(),
                         Operation::Await,
                         &AuthCtx::System,
+                        None,
                     )
                     .await?;
-                let Some(invocation_handle_success::Result::Output(output)) = observed.result
-                else {
-                    anyhow::bail!("expected a tool handle result: {observed:?}");
-                };
+                let output = crate::invocation_reads::awaited_result(observed.result)?;
                 assert_eq!(output.result, result.result);
             }
+            assert_contract_sent_unless_known(rpc, &expected, &observer).await?;
             management.store(false, Ordering::SeqCst);
             let denied = rpc
                 .invocation_handle(
@@ -310,6 +352,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                     &Default::default(),
                     Operation::Status,
                     &unprivileged_auth,
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -329,6 +372,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                         &Default::default(),
                         Operation::Status,
                         &unprivileged_auth,
+                        None,
                     )
                     .await
                     .unwrap_err();
@@ -490,6 +534,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
                     caller: Some(Caller::entry(handle_caller.clone()).into()),
                     auth_ctx: Some(golem_service_base::model::auth::AuthCtx::System.into()),
                     operation: operation as i32,
+                    known_contract_digest: None,
                 },
             )
             .await?
@@ -506,8 +551,11 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             (Operation::Status, Some(invocation_handle_success::Result::Status(status))) => {
                 assert_eq!(status, InvocationLifecycleState::Completed as i32);
             }
-            (Operation::Await, Some(invocation_handle_success::Result::Output(output))) => {
-                assert_eq!(output.result, first.result);
+            (Operation::Await, answer) => {
+                assert_eq!(
+                    crate::invocation_reads::awaited_result(answer)?.result,
+                    first.result
+                );
             }
             (Operation::Cancel, Some(invocation_handle_success::Result::Cancelled(withdrawn))) => {
                 assert!(!withdrawn);

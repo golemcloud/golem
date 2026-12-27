@@ -454,6 +454,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         if !matches!(auth, AuthCtx::System | AuthCtx::Agent(_)) {
             return Err(WorkerExecutorError::invalid_request(
@@ -475,11 +476,26 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         let target = OwnedAgentId::new(environment_id, &owner);
         let result = if self.shard_service().check_worker(&target.agent_id).is_err() {
             self.remote_rpc
-                .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+                .invocation_handle(
+                    invocation_id,
+                    caller,
+                    ancestors,
+                    operation,
+                    auth,
+                    known_contract,
+                )
                 .await
         } else {
-            self.local_invocation_handle(&target, invocation_id, caller, ancestors, operation, auth)
-                .await
+            self.local_invocation_handle(
+                &target,
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contract,
+            )
+            .await
         };
         result.map_err(|error| super::tool_handle_error(invocation_id, error))
     }

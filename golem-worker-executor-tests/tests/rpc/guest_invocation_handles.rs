@@ -408,15 +408,19 @@ impl RpcDecorator for ToolHandleTerminal {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contract: Option<[u8; 32]>,
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
     > {
+        use golem_api_grpc::proto::golem::worker::InvocationSessionResult;
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
-            InvocationHandleOperation, invocation_handle_success,
+            HandleToolSuccess, HandleToolValue, InvocationHandleOperation,
+            invocation_handle_success,
         };
+        use golem_common::model::oplog::ToolResultContract;
         let mut result = inner
-            .invocation_handle(id, caller, ancestors, operation, auth)
+            .invocation_handle(id, caller, ancestors, operation, auth, known_contract)
             .await?;
         if operation == InvocationHandleOperation::Await
             && self.target.lock().unwrap().as_ref() == Some(id)
@@ -426,9 +430,34 @@ impl RpcDecorator for ToolHandleTerminal {
             let Some(invocation_handle_success::Result::Output(output)) = &mut result.result else {
                 panic!("the real handle must authorize and return its result: {result:?}");
             };
-            output.result = Some(invocation_session_result::Result::ToolResult(
-                self.terminal.clone().try_into().unwrap(),
-            ));
+            use golem_common::model::oplog::PublicExternalToolResult;
+            match self.terminal.clone() {
+                PublicExternalToolResult::Success(success) => {
+                    let (schema, value) = success.result.unwrap().into_parts();
+                    let (contract, digest) = ToolResultContract {
+                        result: Some(schema),
+                    }
+                    .encode()
+                    .unwrap();
+                    let answer = HandleToolSuccess {
+                        invocation: Some(InvocationSessionResult {
+                            result: None,
+                            ..output.clone()
+                        }),
+                        value: Some(HandleToolValue {
+                            value: Some(value.try_into().unwrap()),
+                            contract_digest: digest.to_vec(),
+                            contract: Some(contract),
+                        }),
+                    };
+                    result.result = Some(invocation_handle_success::Result::ToolSuccess(answer));
+                }
+                failure => {
+                    output.result = Some(invocation_session_result::Result::ToolResult(
+                        failure.try_into().unwrap(),
+                    ));
+                }
+            }
         }
         Ok(result)
     }
