@@ -3160,6 +3160,145 @@ async fn an_invocation_read_finds_the_stream_of_an_ok_result_and_none_for_an_err
 
 #[test]
 #[timeout("120s")]
+async fn a_public_session_read_finds_the_stream_of_an_ok_result_and_none_for_an_err_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "public-read-result"),
+        )
+        .await?;
+
+    let streamed = start_guarded_json_session(&executor, &component, &agent, false).await?;
+    wait_invocation_finished(&executor, &agent, streamed.invocation()).await?;
+    // The `ok` case returns the stream before it produces the items, so the stream closes
+    // after the invocation finished. It is the only stream of the agent.
+    executor
+        .wait_for_oplog(
+            &agent,
+            SETTLE_TIMEOUT,
+            "the stream of the `ok` result to close",
+            |oplog| {
+                oplog
+                    .iter()
+                    .any(|entry| matches!(entry.entry, PublicOplogEntry::StreamTerminal(_)))
+            },
+        )
+        .await?;
+    let refused = start_guarded_json_session(&executor, &component, &agent, true).await?;
+    wait_invocation_finished(&executor, &agent, refused.invocation()).await?;
+
+    let ok = read_success(&executor, streamed.result_read(&agent)).await?;
+    assert_eq!(
+        string_items(&ok)?,
+        json_items(),
+        "the `$result` slot of an `ok` result is the stream in its `ok` case"
+    );
+    assert!(ok.closed, "the stream of the `ok` result is closed");
+    let err = read_slot(&executor, refused.result_read(&agent)).await?;
+    assert!(
+        matches!(err, read_stream_slot_response::Result::NotFound(_)),
+        "an `err` result has no stream, so its `$result` slot names nothing: {err:?}"
+    );
+    Ok(())
+}
+
+/// A public session of `guarded_json` and its creation.
+struct PublicSession {
+    id: String,
+    created: CreateStreamSessionSuccess,
+}
+
+impl PublicSession {
+    fn invocation(&self) -> InvocationId {
+        self.created
+            .invocation_key
+            .expect("a created session has an invocation")
+            .into()
+    }
+
+    /// A read of the session's `$result` slot from the start, without waiting.
+    fn result_read(&self, agent: &OwnedAgentId) -> ReadStreamSlotRequest {
+        ReadStreamSlotRequest {
+            route_scope: ROUTE_SCOPE.into(),
+            agent_id: Some(agent.agent_id.into()),
+            environment_id: Some(agent.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session: self.id.clone(),
+            slot: "$result".into(),
+            expected_method: "guarded_json".into(),
+            max_items: JSON_ITEMS + 1,
+            max_bytes: MAX_READ_BYTES,
+            admission: StreamSlotReadAdmission::TouchingOriginGet as i32,
+            invocation_key: self.created.invocation_key,
+            ..Default::default()
+        }
+    }
+}
+
+/// Creates a public session of `guarded_json` on `agent`, which streams `JSON_ITEMS` items in
+/// its `ok` case, or refuses with its `err` case when `refuse` is set.
+async fn start_guarded_json_session(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &OwnedAgentId,
+    refuse: bool,
+) -> anyhow::Result<PublicSession> {
+    let id = Uuid::new_v4().to_string();
+    let mut start = executor
+        .invocation(component, "guarded_json")
+        .on_agent(agent)
+        .idempotency_key(&IdempotencyKey::new(id.clone()))
+        .input(data_value!(JSON_ITEMS, refuse))?
+        .build()?;
+    start.auth_ctx = Some(AuthCtx::System.into());
+    let created = create_session(
+        executor,
+        CreateStreamSessionRequest {
+            route_scope: ROUTE_SCOPE.into(),
+            public_session_id: id.clone(),
+            expiry_policy: Some(StreamSessionExpiryPolicy {
+                kind: Some(ExpiryKind::TtlSeconds(LONG_TTL_SECONDS)),
+            }),
+            invocation: Some(start),
+        },
+    )
+    .await?;
+    Ok(PublicSession { id, created })
+}
+
+async fn wait_invocation_finished(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    key: InvocationId,
+) -> anyhow::Result<()> {
+    executor
+        .wait_for_oplog(
+            agent,
+            SETTLE_TIMEOUT,
+            "the invocation of the session to finish",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+                        if params.invocation_id == key)
+                })
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn an_invocation_read_admits_only_the_system(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
