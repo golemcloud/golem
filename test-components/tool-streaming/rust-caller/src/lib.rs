@@ -829,6 +829,71 @@ fn owned_invocation_id(id: &golem_rust::schema::wit::wire::InvocationId) -> Stri
     )
 }
 
+/// The invocation that `await_built_tool_value` awaits and the result that it expects, as
+/// `built-await:<invocation>,<result>;`. The result `any` awaits without a decoder. A test
+/// replaces this text in the built component, and gets a revision that runs differently on the
+/// same recorded history.
+static BUILT_AWAIT: [u8; 48] = *b"built-await:first,string;.......................";
+
+/// A decoder that expects the result that `expected` names.
+fn result_decoder(
+    expected: &str,
+) -> golem_rust::golem_agentic::golem::agent::host::ToolResultDecoder {
+    let documented_string = || {
+        let mut schema = SchemaType::string();
+        schema.metadata_mut().doc = Some("A text that this client documents".to_string());
+        schema
+    };
+    let schema = match expected {
+        "no-result" => None,
+        "string" => Some(SchemaType::string()),
+        "documented-string" => Some(documented_string()),
+        "unit" => Some(SchemaType::tuple(vec![])),
+        "u64" => Some(SchemaType::u64()),
+        "secret" => Some(SchemaType::secret(Default::default())),
+        other => panic!("unknown expected result {other}"),
+    };
+    let schema = schema.map(|schema| {
+        golem_rust::schema::wit::encode_graph(&SchemaGraph::anonymous(schema)).unwrap()
+    });
+    golem_rust::golem_agentic::golem::agent::host::ToolResultDecoder::new(schema.as_ref())
+}
+
+async fn await_any_value(id: &str) -> String {
+    use golem_rust::schema::wit::wire::InvocationOutput;
+    match invocation_handle(id).await_().await.expect("a result") {
+        InvocationOutput::Tool(Some(result)) => {
+            let value = decode_typed_schema_value_owned(result).unwrap();
+            format!("value: {}", String::from_value(value.value()).unwrap())
+        }
+        InvocationOutput::Agent(Some(value)) => {
+            let value = golem_rust::decode_schema_value(value).unwrap();
+            format!("agent value: {}", String::from_value(&value).unwrap())
+        }
+        output => panic!("unexpected output {output:?}"),
+    }
+}
+
+async fn await_tool_value(
+    id: &str,
+    decoder: &golem_rust::golem_agentic::golem::agent::host::ToolResultDecoder,
+) -> String {
+    match invocation_handle(id).await_tool(decoder).await {
+        Ok(None) => "no result".to_string(),
+        Ok(Some(value)) => match golem_rust::decode_schema_value(value).unwrap() {
+            SchemaValue::String(value) => format!("value: {value}"),
+            SchemaValue::Secret(_) => "a secret".to_string(),
+            other => panic!("unexpected tool value {other:?}"),
+        },
+        Err(RpcError::ProtocolError(_)) => "protocol error".to_string(),
+        Err(RpcError::Denied(_)) => "denied".to_string(),
+        Err(RpcError::RemoteToolError(WireToolError::CustomError(error))) => {
+            format!("tool error: {}", error.name)
+        }
+        Err(error) => panic!("unexpected await failure: {error:?}"),
+    }
+}
+
 fn invocation_handle(id: &str) -> golem_rust::golem_agentic::golem::agent::host::Invocation {
     use golem_rust::golem_agentic::golem::agent::host;
     use golem_rust::schema::wit::wire;
@@ -875,6 +940,12 @@ pub trait ToolStreamingCaller {
     async fn trigger_outcome(&self, id: String) -> String;
     async fn await_trigger(&self, id: String) -> String;
     async fn await_input_failure(&self, id: String) -> u64;
+    /// Awaits the tool invocation `id` `times` times with one result decoder, which expects the
+    /// result that `expected` names. Returns the outcome of each await.
+    async fn await_tool_values(&self, id: String, expected: String, times: u32) -> Vec<String>;
+    /// Awaits one of two tool invocations or an agent invocation. [`BUILT_AWAIT`] chooses the
+    /// invocation and the expected result.
+    async fn await_built_value(&self, first: String, second: String, agent: String) -> String;
     async fn nested_trigger_probe(&self) -> String;
     #[read_only]
     fn read_owner_file(&self, path: String) -> String;
@@ -1998,6 +2069,34 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             direct,
         );
         direct
+    }
+
+    async fn await_tool_values(&self, id: String, expected: String, times: u32) -> Vec<String> {
+        let decoder = result_decoder(&expected);
+        let mut outcomes = Vec::new();
+        for _ in 0..times {
+            outcomes.push(await_tool_value(&id, &decoder).await);
+        }
+        outcomes
+    }
+
+    async fn await_built_value(&self, first: String, second: String, agent: String) -> String {
+        // The volatile read keeps the compiler from folding the text into the code.
+        let built = unsafe { std::ptr::read_volatile(&BUILT_AWAIT) };
+        let built = std::str::from_utf8(&built).unwrap();
+        let choice = built.strip_prefix("built-await:").unwrap();
+        let (choice, _) = choice.split_once(';').unwrap();
+        let (invocation, expected) = choice.split_once(',').unwrap();
+        let id = match invocation {
+            "first" => first,
+            "second" => second,
+            "agent" => agent,
+            other => panic!("unknown invocation {other}"),
+        };
+        match expected {
+            "any" => await_any_value(&id).await,
+            expected => await_tool_value(&id, &result_decoder(expected)).await,
+        }
     }
 
     async fn await_input_failure(&self, id: String) -> u64 {

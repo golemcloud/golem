@@ -150,7 +150,7 @@ use golem_worker_executor::native_tool::{
     NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    HostInvocation, HostWasmRpc, Invocation, WasmRpc,
+    HostInvocation, HostToolResultDecoder, HostWasmRpc, Invocation, ToolResultDecoder, WasmRpc,
 };
 use golem_worker_executor::resource_runtime::{ResourceStore, Uri};
 use golem_worker_executor::services::HasWorker;
@@ -6019,6 +6019,19 @@ impl HostInvocation for TestWorkerCtx {
 
     async fn drop(&mut self, rep: Resource<Invocation>) -> anyhow::Result<()> {
         HostInvocation::drop(&mut self.durable_ctx, rep).await
+    }
+}
+
+impl HostToolResultDecoder for TestWorkerCtx {
+    async fn new(
+        &mut self,
+        schema: Option<golem_schema::schema::wit::wire::SchemaGraph>,
+    ) -> anyhow::Result<Resource<ToolResultDecoder>> {
+        HostToolResultDecoder::new(&mut self.durable_ctx, schema).await
+    }
+
+    async fn drop(&mut self, rep: Resource<ToolResultDecoder>) -> anyhow::Result<()> {
+        HostToolResultDecoder::drop(&mut self.durable_ctx, rep).await
     }
 }
 

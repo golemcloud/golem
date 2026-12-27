@@ -154,6 +154,15 @@ interface host {
       schedule: async func(scheduled-time: datetime, method-name: string, input: schema-value-tree) -> result<invocation, rpc-error>;
     }
 
+    /// The result that a tool client expects of one command. Its schema crosses the component
+    /// boundary once, and `invocation.await-tool` checks the schema of each result against it.
+    /// Dropping the decoder releases only local resources.
+    resource tool-result-decoder {
+      /// `none` expects a command that declares no result, which differs from a command that
+      /// declares an empty result.
+      constructor(schema: option<schema-graph>);
+    }
+
     /// The handle of an accepted agent or tool invocation, addressed by its ID.
     ///
     /// The ID only locates the invocation: every operation is authorized on the target,
@@ -176,6 +185,11 @@ interface host {
       /// Fails with `cancelled` when the invocation was withdrawn before it started, or ended
       /// early because a cancel request reached it.
       %await: async func() -> result<invocation-output, rpc-error>;
+      /// Awaits the result of a tool invocation like `await`, and returns its value without its
+      /// schema. Fails with `protocol-error` when the tool declares another result than `decoder`
+      /// expects, or when the invocation is not a tool invocation. An error of the tool or of the
+      /// call is returned whatever `decoder` expects.
+      await-tool: async func(decoder: borrow<tool-result-decoder>) -> result<option<schema-value-tree>, rpc-error>;
       /// Withdraws the invocation if it has not started yet, and returns `true`. When it has
       /// started, records a cancel request, which the invocation's code observes through
       /// `invocation-context`, and returns `true`, also when a request was already recorded;

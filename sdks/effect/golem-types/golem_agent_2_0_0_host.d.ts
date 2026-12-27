@@ -103,6 +103,13 @@ declare module 'golem:agent/host@2.0.0' {
      */
     schedule(scheduledTime: Datetime, methodName: string, input: SchemaValueTree): Promise<Invocation>;
   }
+  export class ToolResultDecoder {
+    /**
+     * `none` expects a command that declares no result, which differs from a command that
+     * declares an empty result.
+     */
+    constructor(schema: SchemaGraph | undefined);
+  }
   export class Invocation {
     /**
      * Rebuilds the handle of the invocation with the given ID. Makes no remote call.
@@ -127,6 +134,14 @@ declare module 'golem:agent/host@2.0.0' {
      * @throws RpcError
      */
     await_(): Promise<InvocationOutput>;
+    /**
+     * Awaits the result of a tool invocation like `await`, and returns its value without its
+     * schema. Fails with `protocol-error` when the tool declares another result than `decoder`
+     * expects, or when the invocation is not a tool invocation. An error of the tool or of the
+     * call is returned whatever `decoder` expects.
+     * @throws RpcError
+     */
+    awaitTool(decoder: ToolResultDecoder): Promise<SchemaValueTree | undefined>;
     /**
      * Withdraws the invocation if it has not started yet, and returns `true`. When it has
      * started, records a cancel request, which the invocation's code observes through

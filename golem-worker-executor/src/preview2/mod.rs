@@ -154,6 +154,7 @@ wasmtime::component::bindgen!({
         "golem:core/types@2.0.0": golem_schema::schema::wit::wire,
         "golem:agent/host.wasm-rpc": super::durable_host::rpc::WasmRpcEntry,
         "golem:agent/host.invocation": super::durable_host::rpc::InvocationEntry,
+        "golem:agent/host.tool-result-decoder": super::durable_host::rpc::ToolResultDecoderEntry,
         "golem:agent/durable-streams.durable-stream-reader": super::durable_host::external_durable_stream::DurableStreamReaderEntry,
         "golem:agent/durable-streams.durable-stream-writer": super::durable_host::external_durable_stream::DurableStreamWriterEntry,
         "golem:tool/common": golem_schema::schema::tool::wit::wire,

@@ -13,12 +13,13 @@
 // limitations under the License.
 
 //! The `golem:agent/host.invocation` resource: a handle that locates an accepted invocation by
-//! its ID. Rebuilding, reading and dropping a handle are local. `status`, `await` and `cancel`
-//! are durable remote calls that the target authorizes; their recorded results replay without
-//! contacting the target. An operational failure, such as an unreachable target or an
-//! unestablished owner, is retried in the call under the agent's retry policy: the operations
-//! locate the invocation by its ID and never admit work, so asking again is safe. Once the
-//! retries are exhausted, the failure traps and leaves the call's `Start` incomplete for repair.
+//! its ID. Rebuilding, reading and dropping a handle are local. `status`, `await`, `await-tool`
+//! and `cancel` are durable remote calls that the target authorizes; their recorded results replay
+//! without contacting the target. `await` and `await-tool` record the same call. An operational
+//! failure, such as an unreachable target or an unestablished owner, is retried in the call under
+//! the agent's retry policy: the operations locate the invocation by its ID and never admit work,
+//! so asking again is safe. Once the retries are exhausted, the failure traps and leaves the
+//! call's `Start` incomplete for repair.
 
 use super::values::{deliver_rpc_result, schema_value_to_wire_output};
 use super::{
@@ -28,6 +29,7 @@ use super::{
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::Cancellable;
+use crate::durable_host::concurrent::CompletionDelivery;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::RecordedToolContract;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
@@ -36,6 +38,7 @@ use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::HostInvocation;
 use crate::preview2::golem::agent::host::HostInvocationWithStore;
+use crate::preview2::golem::agent::host::HostToolResultDecoder;
 use crate::preview2::golem::agent::host::InvocationStatus;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::HasWorker;
@@ -67,13 +70,83 @@ use golem_common::model::oplog::{
     HostResponseGolemRpcInvocationAwait, HostResponseGolemRpcInvocationCancel,
     HostResponseGolemRpcInvocationStatus,
 };
-use golem_common::schema::TypedSchemaValue;
 use golem_common::schema::schema_value::SchemaValue;
+use golem_common::schema::validation::is_equivalent_cross_graph;
+use golem_common::schema::{SchemaGraph, TypedSchemaValue};
 use golem_schema::schema::wit::wire as core_wire;
+use golem_schema::schema::wit::{decode_graph, encode_value_with_streams};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasmtime::component::{Accessor, HasSelf, Resource};
+
+/// Host-side resource table entry backing the `golem:agent/host.tool-result-decoder` resource.
+#[derive(Clone)]
+pub struct ToolResultDecoderEntry {
+    /// `None` expects a command that declares no result.
+    expected: Arc<Option<SchemaGraph>>,
+    /// The last contract that this decoder accepted. The target leaves it out of its next answer.
+    known_contract: Arc<Mutex<Option<Arc<EncodedContract>>>>,
+}
+
+impl ToolResultDecoderEntry {
+    fn known_contract(&self) -> Option<Arc<EncodedContract>> {
+        self.known_contract.lock().unwrap().clone()
+    }
+
+    fn remember_contract(&self, contract: Arc<EncodedContract>) {
+        *self.known_contract.lock().unwrap() = Some(contract);
+    }
+
+    /// Whether the guest can read the value of `output` without its schema. The error says why
+    /// not. A value names no fields, so its schema must be the expected one.
+    fn accepts(&self, output: &SerializableInvocationOutput) -> Result<(), &'static str> {
+        let result = match output {
+            SerializableInvocationOutput::Agent(_) => {
+                return Err("the awaited invocation is not a tool invocation");
+            }
+            SerializableInvocationOutput::Tool(output) => output.result.as_deref(),
+        };
+        let accepted = match (self.expected.as_ref(), result) {
+            (None, None) => true,
+            (Some(expected), Some(result)) => is_equivalent_cross_graph(
+                expected,
+                &expected.root,
+                result.graph(),
+                &result.graph().root,
+            ),
+            _ => false,
+        };
+        accepted
+            .then_some(())
+            .ok_or("the tool declares another result than the client expects")
+    }
+}
+
+impl<Ctx: WorkerCtx> HostToolResultDecoder for DurableWorkerCtx<Ctx> {
+    async fn new(
+        &mut self,
+        schema: Option<core_wire::SchemaGraph>,
+    ) -> anyhow::Result<Resource<ToolResultDecoderEntry>> {
+        self.observe_function_call("golem::rpc::tool-result-decoder", "new");
+        let expected = schema
+            .map(|schema| decode_graph(&schema))
+            .transpose()
+            .map_err(|error| {
+                anyhow::anyhow!("the expected tool result is not a valid schema graph: {error}")
+            })?;
+        Ok(self.table().push(ToolResultDecoderEntry {
+            expected: Arc::new(expected),
+            known_contract: Arc::default(),
+        })?)
+    }
+
+    async fn drop(&mut self, rep: Resource<ToolResultDecoderEntry>) -> anyhow::Result<()> {
+        self.observe_function_call("golem::rpc::tool-result-decoder", "drop");
+        self.table().delete(rep)?;
+        Ok(())
+    }
+}
 
 impl<Ctx: WorkerCtx> HostInvocation for DurableWorkerCtx<Ctx> {
     async fn get(
@@ -134,75 +207,23 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
         accessor: &Accessor<U, Self>,
         self_: Resource<InvocationEntry>,
     ) -> anyhow::Result<Result<core_wire::InvocationOutput, RpcError>> {
-        let id = handle_target(accessor, &self_)?;
-        let handle = start_handle_call::<_, _, GolemRpcInvocationAwait>(
-            accessor,
-            &id,
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-        let call_start = handle.is_persisted().then(|| handle.start_index());
-        let (result, delivery) = match replay_call_deferred(accessor, handle).await? {
-            CallResolution::Recorded((response, delivery)) => {
-                match replayed_output(accessor, response.result, delivery.tool_contract()).await {
-                    Ok(result) => (result, delivery),
-                    Err(error) => {
-                        delivery.suppress();
-                        return Err(error.into());
-                    }
-                }
-            }
-            CallResolution::Live(mut handle) => {
-                // `await` never admits work, so repairing an incomplete call asks the target
-                // again without triggering the invocation a second time.
-                let observed = observe_outcome(
-                    accessor,
-                    &mut handle,
-                    &id,
-                    InvocationHandleOperation::Await,
-                    await_outcome,
-                )
-                .await?;
-                let (result, contract) = match observed {
-                    Ok(observed) => {
-                        let (output, contract) = typed_output(observed)
-                            .await
-                            .map_err(|error| handle.trap(error))?;
-                        (Ok(output), contract)
-                    }
-                    Err(error) => (Err(error), None),
-                };
-                let result = admit_output_secret_holds(accessor, result)
-                    .await
-                    .map_err(|error| handle.trap(error))?;
-                let result = result.map_err(SerializableRpcError::from);
-                let recorded = match result.clone() {
-                    Ok(output) => {
-                        if let Some(contract) = contract {
-                            let contracts = accessor.with(|mut access| {
-                                let worker = access.get().public_state.worker();
-                                worker.tool_result_contracts().clone()
-                            });
-                            handle.set_tool_contract(ToolContractUse::of_encoded(
-                                contracts, contract,
-                            ));
-                        }
-                        Ok(RecordedInvocationOutput::from_output(output).0)
-                    }
-                    Err(error) => Err(error),
-                };
-                let (_, delivery) = handle
-                    .complete_access_deferred(
-                        accessor,
-                        accessor.getter(),
-                        HostResponseGolemRpcInvocationAwait { result: recorded },
-                    )
-                    .await?;
-                (result, delivery)
-            }
-        };
-        deliver_rpc_result(accessor, delivery, None, |ctx| {
-            output_to_wire(result, ctx, call_start)
+        let awaited = await_output(accessor, self_, None).await?;
+        deliver_rpc_result(accessor, awaited.delivery, None, |ctx| {
+            output_to_wire(awaited.result, ctx, awaited.call_start)
+        })
+        .await
+    }
+
+    async fn await_tool(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<InvocationEntry>,
+        decoder: Resource<ToolResultDecoderEntry>,
+    ) -> anyhow::Result<Result<Option<core_wire::SchemaValueTree>, RpcError>> {
+        let decoder =
+            accessor.with(|mut access| anyhow::Ok(access.get().table().get(&decoder)?.clone()))?;
+        let awaited = await_output(accessor, self_, Some(&decoder)).await?;
+        deliver_rpc_result(accessor, awaited.delivery, None, |ctx| {
+            tool_value_to_wire(awaited.result, ctx, awaited.call_start)
         })
         .await
     }
@@ -222,6 +243,125 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
         .await?;
         Ok(accessor.with(|mut access| rpc_result_to_wire(response.result, access.get())))
     }
+}
+
+/// An awaited result with what its delivery to the guest needs.
+struct AwaitedResult {
+    result: Result<SerializableInvocationOutput, SerializableRpcError>,
+    delivery: CompletionDelivery,
+    call_start: Option<OplogIndex>,
+}
+
+/// Awaits the invocation in one durable call, whether or not the guest names the tool result that
+/// it expects. A result that `decoder` refuses is a recorded `protocol-error` in a live call. In
+/// replay, a recorded success that `decoder` refuses is a divergence: the guest that recorded it
+/// expected another result.
+async fn await_output<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    self_: Resource<InvocationEntry>,
+    decoder: Option<&ToolResultDecoderEntry>,
+) -> anyhow::Result<AwaitedResult> {
+    let id = handle_target(accessor, &self_)?;
+    let handle = start_handle_call::<_, _, GolemRpcInvocationAwait>(
+        accessor,
+        &id,
+        DurableFunctionType::ReadRemote,
+    )
+    .await?;
+    let start_index = handle.start_index();
+    let call_start = handle.is_persisted().then_some(start_index);
+    let (result, delivery) = match replay_call_deferred(accessor, handle).await? {
+        CallResolution::Recorded((response, delivery)) => {
+            match replayed_output(accessor, response.result, delivery.tool_contract()).await {
+                Ok(result) => {
+                    if let (Some(decoder), Ok(output)) = (decoder, &result)
+                        && let Err(refusal) = decoder.accepts(output)
+                    {
+                        delivery.suppress();
+                        return Err(WorkerExecutorError::unexpected_oplog_entry(
+                            start_index,
+                            "an awaited result of another kind or declared type",
+                            format!("an await whose result decoder refuses it: {refusal}"),
+                        )
+                        .into());
+                    }
+                    (result, delivery)
+                }
+                Err(error) => {
+                    delivery.suppress();
+                    return Err(error.into());
+                }
+            }
+        }
+        CallResolution::Live(mut handle) => {
+            // `await` never admits work, so repairing an incomplete call asks the target
+            // again without triggering the invocation a second time.
+            let known_contract = decoder.and_then(ToolResultDecoderEntry::known_contract);
+            let observed = observe_outcome(
+                accessor,
+                &mut handle,
+                &id,
+                InvocationHandleOperation::Await,
+                known_contract.as_ref().map(|contract| contract.digest()),
+                await_outcome,
+            )
+            .await?;
+            let (result, contract) = match observed {
+                Ok(observed) => {
+                    let (output, contract) = typed_output(observed, known_contract)
+                        .await
+                        .map_err(|error| handle.trap(error))?;
+                    match decoder.map(|decoder| (decoder, decoder.accepts(&output))) {
+                        // The refused value is dropped here, before its secrets are admitted.
+                        Some((_, Err(refusal))) => (
+                            Err(InternalRpcError::ProtocolError {
+                                details: refusal.to_string(),
+                            }),
+                            None,
+                        ),
+                        Some((decoder, Ok(()))) => {
+                            if let Some(contract) = &contract {
+                                decoder.remember_contract(contract.clone());
+                            }
+                            (Ok(output), contract)
+                        }
+                        None => (Ok(output), contract),
+                    }
+                }
+                Err(error) => (Err(error), None),
+            };
+            let result = admit_output_secret_holds(accessor, result)
+                .await
+                .map_err(|error| handle.trap(error))?;
+            let result = result.map_err(SerializableRpcError::from);
+            let recorded = match result.clone() {
+                Ok(output) => {
+                    if let Some(contract) = contract {
+                        let contracts = accessor.with(|mut access| {
+                            let worker = access.get().public_state.worker();
+                            worker.tool_result_contracts().clone()
+                        });
+                        handle.set_tool_contract(ToolContractUse::of_encoded(contracts, contract));
+                    }
+                    Ok(RecordedInvocationOutput::from_output(output).0)
+                }
+                Err(error) => Err(error),
+            };
+            let (_, delivery) = handle
+                .complete_access_deferred(
+                    accessor,
+                    accessor.getter(),
+                    HostResponseGolemRpcInvocationAwait { result: recorded },
+                )
+                .await?;
+            (result, delivery)
+        }
+    };
+    Ok(AwaitedResult {
+        result,
+        delivery,
+        call_start,
+    })
 }
 
 /// The target's answer to a handle operation, before it is split into a recorded result or a
@@ -248,7 +388,8 @@ where
     match replay_call(accessor, handle).await? {
         CallResolution::Recorded(response) => Ok(response),
         CallResolution::Live(mut handle) => {
-            let result = observe_outcome(accessor, &mut handle, &id, operation, split).await?;
+            let result =
+                observe_outcome(accessor, &mut handle, &id, operation, None, split).await?;
             Ok(handle
                 .complete_access(
                     accessor,
@@ -261,7 +402,7 @@ where
 }
 
 /// Starts the durable call of a handle operation under the calling agent's authority, or claims
-/// its recorded `Start`.
+/// its recorded `Start`, which must name the same invocation.
 async fn start_handle_call<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     id: &OwnedInvocationId,
@@ -272,17 +413,32 @@ where
     Ctx: WorkerCtx,
     Pair: HostPayloadPair<Req = HostRequestGolemRpcInvocationHandle>,
 {
-    Ok(
-        DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority(
-            accessor,
-            accessor.getter(),
-            function_type,
-            HostRequestGolemRpcInvocationHandle {
-                invocation_id: id.clone(),
-            },
-        )
-        .await?,
+    let mut handle = DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority(
+        accessor,
+        accessor.getter(),
+        function_type,
+        HostRequestGolemRpcInvocationHandle {
+            invocation_id: id.clone(),
+        },
     )
+    .await?;
+    if !handle.is_live() {
+        let recorded = handle
+            .recorded_request_access(accessor, accessor.getter())
+            .await
+            .map_err(|error| handle.trap(error))?;
+        if recorded.invocation_id != *id {
+            return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                handle.start_index(),
+                format!(
+                    "a handle operation on invocation {}",
+                    recorded.invocation_id
+                ),
+                format!("a handle operation on invocation {id}"),
+            )));
+        }
+    }
+    Ok(handle)
 }
 
 /// Asks the target about the invocation and returns the result to record. An operational failure
@@ -293,6 +449,7 @@ async fn observe_outcome<U, Ctx, Pair, T>(
     handle: &mut DurableCallSession<Pair, Cancellable>,
     id: &OwnedInvocationId,
     operation: InvocationHandleOperation,
+    known_contract: Option<[u8; 32]>,
     split: fn(Observed) -> Result<Result<T, InternalRpcError>, WorkerExecutorError>,
 ) -> anyhow::Result<Result<T, InternalRpcError>>
 where
@@ -311,6 +468,7 @@ where
             operation,
             handle.agent_auth_ctx().clone(),
             caller.clone(),
+            known_contract,
         )
         .await
         .map_err(|interrupt| handle.trap(interrupt))?;
@@ -379,6 +537,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
     operation: InvocationHandleOperation,
     auth: AuthCtx,
     caller: Caller,
+    known_contract: Option<[u8; 32]>,
 ) -> Result<Observed, golem_common::model::InterruptKind> {
     let (rpc, ancestors) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
@@ -390,7 +549,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
             .then(|| Box::new((id.clone(), auth.clone(), caller.clone()))),
     );
     suspendable(accessor, awaited, async move {
-        rpc.invocation_handle(id, &caller, &ancestors, operation, &auth, None)
+        rpc.invocation_handle(id, &caller, &ancestors, operation, &auth, known_contract)
             .await
     })
     .await
@@ -536,9 +695,11 @@ fn decoded_value(
     })
 }
 
-/// The typed form of an observed output, and the contract of a tool value.
+/// The typed form of an observed output, and the contract of a tool value. The target leaves out
+/// the contract only when it is `known_contract`.
 async fn typed_output(
     observed: ObservedOutput,
+    known_contract: Option<Arc<EncodedContract>>,
 ) -> Result<(SerializableInvocationOutput, Option<Arc<EncodedContract>>), WorkerExecutorError> {
     let sent = match observed {
         ObservedOutput::Agent(value) => {
@@ -564,10 +725,16 @@ async fn typed_output(
         .contract_digest
         .try_into()
         .map_err(|_| malformed("an invalid contract digest"))?;
-    let contract = sent.contract.ok_or_else(|| malformed("no contract"))?;
-    let contract = EncodedContract::received(contract, digest)
-        .await
-        .map_err(WorkerExecutorError::runtime)?;
+    let contract = match sent.contract {
+        Some(contract) => Arc::new(
+            EncodedContract::received(contract, digest)
+                .await
+                .map_err(WorkerExecutorError::runtime)?,
+        ),
+        None => known_contract
+            .filter(|contract| contract.digest() == digest)
+            .ok_or_else(|| malformed("no contract"))?,
+    };
     let schema = contract
         .contract()
         .result
@@ -577,7 +744,7 @@ async fn typed_output(
         SerializableInvocationOutput::Tool(SerializableToolInvocationResult {
             result: Some(Box::new(TypedSchemaValue::new(schema, value))),
         }),
-        Some(Arc::new(contract)),
+        Some(contract),
     ))
 }
 
@@ -656,6 +823,33 @@ fn output_to_wire<Ctx: WorkerCtx>(
             )
             .map(core_wire::InvocationOutput::Tool))
         }
+        Err(error) => Ok(Err(
+            InternalRpcError::from(error).into_wit_for_reply(ctx, call_start)
+        )),
+    }
+}
+
+/// The value of an awaited tool result. The decoder accepted its schema.
+fn tool_value_to_wire<Ctx: WorkerCtx>(
+    result: Result<SerializableInvocationOutput, SerializableRpcError>,
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    call_start: Option<OplogIndex>,
+) -> anyhow::Result<Result<Option<core_wire::SchemaValueTree>, RpcError>> {
+    match result {
+        Ok(SerializableInvocationOutput::Tool(result)) => Ok(result
+            .result
+            .map(|result| {
+                encode_value_with_streams(
+                    result.value(),
+                    &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
+                )
+            })
+            .transpose()
+            .map_err(|error| RpcError::ProtocolError(error.to_string()))),
+        Ok(SerializableInvocationOutput::Agent(_)) => Err(WorkerExecutorError::runtime(
+            "an agent result passed the check of a tool result decoder",
+        )
+        .into()),
         Err(error) => Ok(Err(
             InternalRpcError::from(error).into_wit_for_reply(ctx, call_start)
         )),

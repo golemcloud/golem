@@ -504,6 +504,17 @@ Ordinary tool clients use native async `tool-rpc.invoke-and-await` for nested wo
 
 Agent, tool and middleware host operations use `golem:core/types.rpc-error`. The `invocation-output` variant carries only successful agent or tool values; `invocation.await` returns terminal failures in its outer result. Declared tool failures retain their typed name and payload in `remote-tool-error`. The await boundary authorizes secret holds in either a successful value or a declared error before recording the result. Delivery encodes resource handles in the receiving context, also during replay. The internal tool execution/oplog error remains tool-only; its boundary conversion preserves every case, with unit cancellation projected as `cancelled("tool invocation was cancelled")`.
 
+`invocation.await-tool` awaits a tool invocation for a client that knows the declared result. It
+records the same call as `invocation.await`. The guest builds one `tool-result-decoder` per
+command, so the schema crosses the component boundary once, and each await returns only the value.
+The host checks the contract of the result against the decoder with `is_equivalent_cross_graph`. A
+result that the decoder refuses, also the output of an agent invocation, becomes a recorded
+`protocol-error` before its secrets are admitted. An error of the tool or of the call passes the
+decoder unchanged. In replay, a recorded success that the decoder refuses is a divergence, and an
+equivalent decoder with other documentation accepts it. The decoder remembers the last contract
+that it accepted and sends its digest with the next await; the target leaves the contract out of
+the answer only when the digest matches. Tests: `tests/tool_streaming/trigger/result_decoder.rs`.
+
 The root entity request records the complete resolved universal → monomorphic → leaf plan once.
 Each descendant request stores only the root `Start` and plan position; replay loads and validates
 the root payload rather than re-reading a changed deployment. Every occurrence records the

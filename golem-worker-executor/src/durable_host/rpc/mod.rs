@@ -136,6 +136,8 @@ pub struct InvocationEntry {
     pub(crate) id: OwnedInvocationId,
 }
 
+pub use invocation::ToolResultDecoderEntry;
+
 /// The agent type that a client of an ephemeral agent type invokes. Each invocation runs on a
 /// new one-shot instance, whose ID derives from the invocation's owner key.
 #[derive(Clone, Debug)]

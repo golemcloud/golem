@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{ObservedOutput, await_outcome, cancel_outcome, status_outcome, typed_output};
+use super::{
+    ObservedOutput, ToolResultDecoderEntry, await_outcome, cancel_outcome, status_outcome,
+    typed_output,
+};
 use crate::services::rpc::RpcError;
 use golem_api_grpc::proto::golem::worker::{
     DurableStreamMapping, InvocationSessionResult, invocation_session_result,
@@ -186,7 +189,7 @@ async fn await_restores_tool_result_schemas_from_the_sent_contract() {
     let observed = await_outcome(Ok(tool_success(Some(sent.clone()))))
         .unwrap()
         .unwrap();
-    let (output, contract) = typed_output(observed).await.unwrap();
+    let (output, contract) = typed_output(observed, None).await.unwrap();
     assert_eq!(
         output,
         SerializableInvocationOutput::Tool(SerializableToolInvocationResult {
@@ -196,7 +199,7 @@ async fn await_restores_tool_result_schemas_from_the_sent_contract() {
     assert_eq!(contract.unwrap().digest().to_vec(), sent.contract_digest);
 
     let observed = await_outcome(Ok(tool_success(None))).unwrap().unwrap();
-    let (output, contract) = typed_output(observed).await.unwrap();
+    let (output, contract) = typed_output(observed, None).await.unwrap();
     assert_eq!(
         output,
         SerializableInvocationOutput::Tool(SerializableToolInvocationResult { result: None })
@@ -231,8 +234,114 @@ async fn await_refuses_a_tool_value_without_its_own_contract() {
         let observed = await_outcome(Ok(tool_success(Some(refused.clone()))))
             .unwrap()
             .unwrap();
-        assert!(typed_output(observed).await.is_err(), "{refused:?}");
+        assert!(typed_output(observed, None).await.is_err(), "{refused:?}");
     }
+}
+
+#[test]
+async fn await_takes_a_left_out_contract_only_from_the_one_it_named() {
+    let value = "payload".to_string().into_typed_schema_value().unwrap();
+    let sent = sent_tool_value(&value);
+    let observe = |sent: HandleToolValue| {
+        await_outcome(Ok(tool_success(Some(sent))))
+            .unwrap()
+            .unwrap()
+    };
+    let (expected, contract) = typed_output(observe(sent.clone()), None).await.unwrap();
+    let left_out = HandleToolValue {
+        contract: None,
+        ..sent
+    };
+    let (output, _) = typed_output(observe(left_out.clone()), contract.clone())
+        .await
+        .unwrap();
+    assert_eq!(output, expected);
+
+    let other_value = 73_u32.into_typed_schema_value().unwrap();
+    let other = sent_tool_value(&other_value);
+    let (output, replaced) = typed_output(observe(other.clone()), contract.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        output,
+        SerializableInvocationOutput::Tool(SerializableToolInvocationResult {
+            result: Some(Box::new(other_value)),
+        }),
+        "a sent contract replaces the named one"
+    );
+    assert_eq!(replaced.unwrap().digest().to_vec(), other.contract_digest);
+
+    let other = HandleToolValue {
+        contract: None,
+        value: left_out.value,
+        ..other
+    };
+    assert!(typed_output(observe(other), contract).await.is_err());
+}
+
+#[test]
+fn a_result_decoder_accepts_only_the_schema_that_its_client_expects() {
+    use golem_common::schema::{MetadataEnvelope, NamedFieldType, SchemaGraph, SchemaType};
+
+    let route = |fields: [&str; 2], doc: Option<&str>| {
+        SchemaGraph::anonymous(SchemaType::record(
+            fields
+                .into_iter()
+                .map(|name| NamedFieldType {
+                    name: name.to_string(),
+                    body: SchemaType::string(),
+                    metadata: MetadataEnvelope {
+                        doc: doc.map(str::to_string),
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+        ))
+    };
+    let decoder = |expected| ToolResultDecoderEntry {
+        expected: std::sync::Arc::new(expected),
+        known_contract: Default::default(),
+    };
+    let result = |schema, value| {
+        SerializableInvocationOutput::Tool(SerializableToolInvocationResult {
+            result: Some(Box::new(TypedSchemaValue::new(schema, value))),
+        })
+    };
+    let cities = || SchemaValue::Record {
+        fields: vec![
+            SchemaValue::String("Oslo".into()),
+            SchemaValue::String("Bergen".into()),
+        ],
+    };
+    let unit = || SchemaValue::Tuple {
+        elements: Vec::new(),
+    };
+    let unit_schema = || SchemaGraph::anonymous(SchemaType::tuple(vec![]));
+    let no_result =
+        SerializableInvocationOutput::Tool(SerializableToolInvocationResult { result: None });
+
+    let expects_route = decoder(Some(route(["source", "destination"], None)));
+    let accepted = result(route(["source", "destination"], Some("A city")), cities());
+    assert_eq!(expects_route.accepts(&accepted), Ok(()));
+    for refused in [
+        result(route(["destination", "source"], None), cities()),
+        SerializableInvocationOutput::Agent(cities()),
+        no_result.clone(),
+    ] {
+        assert!(expects_route.accepts(&refused).is_err(), "{refused:?}");
+    }
+
+    let expects_unit = decoder(Some(unit_schema()));
+    assert_eq!(expects_unit.accepts(&result(unit_schema(), unit())), Ok(()));
+    assert!(expects_unit.accepts(&no_result).is_err());
+
+    let expects_no_result = decoder(None);
+    assert_eq!(expects_no_result.accepts(&no_result), Ok(()));
+    assert!(
+        expects_no_result
+            .accepts(&result(unit_schema(), unit()))
+            .is_err()
+    );
 }
 
 #[test]
