@@ -957,7 +957,9 @@ async fn get_workers(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
         .store()
         .await?;
 
-    let workers_count = 150;
+    // Each precise listing below reads the oplog of every agent, and the test makes one listing per
+    // checked agent, so its run time grows with the square of this count.
+    let workers_count = 50;
     let repository = AgentTypeName("Repository".to_string());
     let mut agent_ids = HashSet::new();
     let mut agent_map: Vec<(AgentId, ParsedAgentKey)> = Vec::new();
@@ -3252,7 +3254,27 @@ async fn agent_update_constructor_signature(
         .await?;
 
     let agent2_id = agent_key!("CounterAgent", 123u64);
-    let agent2 = user.start_agent(&component.id, agent2_id.clone()).await?;
+    // Until the deployment event arrives, the worker service checks the key against v1.
+    let agent2 = poll_until(
+        SETTLE_TIMEOUT,
+        INVALIDATION_PROPAGATION_WAIT,
+        "the worker service to accept the v2 CounterAgent key",
+        || async {
+            match user
+                .try_start_agent(&component.id, agent2_id.clone())
+                .await?
+            {
+                Ok(agent) => Ok(Ok(agent)),
+                Err(golem_client::Error::Item(AgentError::Error400(body)))
+                    if body.code == error_code::TYPE_CHECKER_ERROR =>
+                {
+                    Ok(Err(body.errors.join("; ")))
+                }
+                Err(err) => Err(err.into()),
+            }
+        },
+    )
+    .await?;
     let result2a = user
         .invoke_and_await_agent(&component, &agent2_id, "increment", data_value!())
         .await?;

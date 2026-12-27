@@ -23,6 +23,7 @@ use super::support::{
 };
 use super::*;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::oplog::OplogPayload;
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
@@ -141,6 +142,7 @@ async fn cancel_body_with_open_call(
         agent_type,
         mode,
         open_function,
+        TestExecutorOverrides::default(),
     )
     .await?;
     open.fixture
@@ -165,6 +167,7 @@ async fn cancel_body_with_open_call(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_body_with_open_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -173,6 +176,7 @@ async fn open_body_with_open_call(
     agent_type: &str,
     mode: &str,
     open_function: &str,
+    overrides: TestExecutorOverrides,
 ) -> anyhow::Result<OpenBody> {
     let websocket_peer = start_held_websocket_peer().await;
     let http_peer = start_held_http_peer().await;
@@ -181,7 +185,7 @@ async fn open_body_with_open_call(
         last_unique_id,
         provider,
         caller,
-        TestExecutorOverrides::default().with_agent_sockets(),
+        overrides.with_agent_sockets(),
     )
     .await?;
     fixture.deploy(fixture.provider_deployment_bound_to(agent_type));
@@ -475,6 +479,7 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
         CALLER_AGENT_TYPE,
         "open-nested-invoke-wait",
         ENTITY_INVOKE_FN,
+        TestExecutorOverrides::default(),
     )
     .await?;
     let executor = open.fixture.executor.clone();
@@ -622,6 +627,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         CALLER_AGENT_TYPE,
         "open-transmit-wait",
         BODY_TRANSMISSION_FN,
+        TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 1),
     )
     .await?;
     let executor = &open.fixture.executor;
@@ -636,6 +642,15 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         .collect::<Vec<_>>();
     let [observer] = observers.as_slice() else {
         anyhow::bail!("expected one pending tool-result observer: {observers:?}");
+    };
+    // Replay already has the Start. Only the external request needs storage during validation.
+    let stored = executor.stored_oplog(&open.worker_id.agent_id).await;
+    let OplogEntry::Start {
+        request: Some(OplogPayload::External { payload_id, .. }),
+        ..
+    } = &stored[observer.previous().as_u64() as usize]
+    else {
+        anyhow::bail!("expected an external observer request at {observer}");
     };
     within(
         SETTLE_TIMEOUT,
@@ -664,7 +679,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         }
     }).await??;
     let (validating, release_validation) =
-        executor.gate_next_oplog_read(&open.worker_id.agent_id, *observer);
+        executor.gate_next_oplog_payload_read(&open.worker_id.agent_id, payload_id.clone());
     claimed.release();
     within(
         RESTART_CALL_TIMEOUT,

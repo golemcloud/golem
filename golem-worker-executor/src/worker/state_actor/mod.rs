@@ -2729,7 +2729,8 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         commit_level: CommitLevel,
         committed: Option<CommitReceipt>,
     ) -> Result<bool, OplogRefusal> {
-        self.commit_and_update_state_with_wallet(commit_level, committed, None)
+        // Keep the status fold and rebuild future out of each job in the actor's poll frame.
+        Box::pin(self.commit_and_update_state_with_wallet(commit_level, committed, None))
             .await
             .map(|outcome| outcome.changed)
     }

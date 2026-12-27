@@ -674,11 +674,11 @@ async fn stopped_settlement_proof_loses_authority(
     });
     returned.entered().await;
     let worker = executor.active_agent(&id).await.unwrap().primary();
-    // Fold the prefix committed by the append gate before isolating the ownership proof's read.
+    // Fold the prefix committed by the append gate before checking the invocation's calls.
     worker
         .commit_oplog_and_update_state(CommitLevel::Always)
         .await?;
-    let (reading, release_read) = executor.gate_next_oplog_read(&id.agent_id, OplogIndex::INITIAL);
+    let mut check = executor.gate_next_call_check(&id.agent_id);
     let mut receipt = worker
         .set_interrupting(InterruptKind::Restart)
         .await?
@@ -686,7 +686,7 @@ async fn stopped_settlement_proof_loses_authority(
     worker.join_accepted_stops_for_test().await?;
     worker.get_last_known_status().await;
     returned.release();
-    tokio::time::timeout(Duration::from_secs(30), reading).await??;
+    within(GATE_TIMEOUT, "the open-call check", check.entered()).await?;
     let prefix = executor.stored_oplog(&id.agent_id).await;
     if fence {
         take_agent_oplog_over_at_epoch(deps, &context, &id, 1).await?;
@@ -697,7 +697,7 @@ async fn stopped_settlement_proof_loses_authority(
             .expect("shard loss supersedes the pending nonterminal restart");
         worker.join_accepted_stops_for_test().await?;
     }
-    release_read.send(()).unwrap();
+    check.release();
     tokio::time::timeout(Duration::from_secs(30), receipt.recv()).await??;
     worker.wait_for_stopped_cleanup_for_test().await?;
     let failure = invocation
@@ -723,7 +723,7 @@ async fn stopped_settlement_proof_loses_authority(
         !entries.iter().any(|entry| matches!(entry,
             OplogEntry::AgentInvocationSettled { invocation_id, .. } if *invocation_id == failed
         )),
-        "the retired generation must not settle after its proof read"
+        "the retired generation must not settle after its open-call check"
     );
     assert!(!entries.iter().any(|entry| matches!(
         entry,
