@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::services::oplog::OplogReadError;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry, expired, idx};
 use test_r::test;
 
@@ -123,20 +124,31 @@ async fn a_read_below_the_start_is_expired_and_the_create_entry_stays_readable()
     let handle = oplog.open().await;
 
     assert_eq!(
-        handle.read_exact(idx(3), 2).await.unwrap_err().error,
+        handle
+            .read_exact(TEST_READ, idx(3), 2)
+            .await
+            .unwrap_err()
+            .error,
         expired(4)
     );
     assert_eq!(
-        handle.read_source(idx(2), 5).await.unwrap_err().error,
+        handle
+            .read_source(TEST_READ, idx(2), 5)
+            .await
+            .unwrap_err()
+            .error,
         expired(4)
     );
-    let refused = handle.try_read_source(idx(3), 2).await.unwrap_err();
+    let refused = handle
+        .try_read_source(TEST_READ, idx(3), 2)
+        .await
+        .unwrap_err();
     assert!(refused.contains(&expired(4).to_string()), "{refused}");
     assert_eq!(oplog.read(1, 4).await.unwrap_err(), expired(4));
     assert_eq!(oplog.read(3, 1).await.unwrap_err(), expired(4));
     assert_eq!(
         handle
-            .read_exact(idx(4), 7)
+            .read_exact(TEST_READ, idx(4), 7)
             .await
             .unwrap()
             .into_iter()
@@ -147,14 +159,14 @@ async fn a_read_below_the_start_is_expired_and_the_create_entry_stays_readable()
     );
     assert_eq!(
         handle
-            .try_read_source(idx(4), 1)
+            .try_read_source(TEST_READ, idx(4), 1)
             .await
             .unwrap()
             .get(&idx(4)),
         Some(&dated_entry(4))
     );
     assert_eq!(
-        handle.read(idx(1)).await.unwrap(),
+        handle.read(TEST_READ, idx(1)).await.unwrap(),
         dated_entry(1),
         "the entry at index 1 is kept below the start"
     );
@@ -175,9 +187,13 @@ async fn the_identity_read_through_the_service_gives_the_create_entry_at_a_start
     drop(handle);
     oplog.advance(4).await;
     let read_source = |start: u64, n: u64| {
-        oplog
-            .service
-            .read_source(&oplog.owned_agent_id, AgentMode::Durable, idx(start), n)
+        oplog.service.read_source(
+            TEST_READ,
+            &oplog.owned_agent_id,
+            AgentMode::Durable,
+            idx(start),
+            n,
+        )
     };
 
     let identity = read_source(1, 1).await.unwrap();
@@ -217,7 +233,7 @@ async fn only_a_gap_that_ends_below_the_start_is_expired() {
     let gap = oplog
         .open()
         .await
-        .read_exact(idx(4), 3)
+        .read_exact(TEST_READ, idx(4), 3)
         .await
         .unwrap_err()
         .error;
@@ -226,7 +242,13 @@ async fn only_a_gap_that_ends_below_the_start_is_expired() {
     oplog.advance(6).await;
     assert_eq!(oplog.read(1, 1).await.unwrap_err(), expired(6));
     assert_eq!(
-        oplog.open().await.read(idx(1)).await.unwrap_err().error,
+        oplog
+            .open()
+            .await
+            .read(TEST_READ, idx(1))
+            .await
+            .unwrap_err()
+            .error,
         expired(6)
     );
 }
@@ -580,14 +602,14 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
     );
     assert_eq!(
         service
-            .read_source(&owner, durable, idx(5), 2)
+            .read_source(TEST_READ, &owner, durable, idx(5), 2)
             .await
             .unwrap(),
         BTreeMap::from([(idx(5), dated_entry(5)), (idx(6), dated_entry(6))])
     );
     assert_eq!(
         service
-            .read_source(&owner, durable, idx(2), 3)
+            .read_source(TEST_READ, &owner, durable, idx(2), 3)
             .await
             .unwrap_err()
             .error,

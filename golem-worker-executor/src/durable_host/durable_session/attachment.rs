@@ -343,17 +343,10 @@ impl StreamSession {
             .map_err(|error| error.to_string())?
                 != attachment.attachment_id
             || (initial_attachment
-                && !matches!(
-                    self.oplog
-                        .read(
-                            status.initial_pending_invocation_oplog_index.ok_or_else(|| {
-                                "durable initial attachment has no pending invocation".to_string()
-                            })?
-                        )
-                        .await?,
-                    OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. }
-                        if idempotency_key == self.session_key.idempotency_key
-                ))
+                && (status.session_key != Some(self.session_key.idempotency_key)
+                    || status.initial_pending_invocation_oplog_index.is_none()
+                    || status.validated_initial_pending_invocation
+                        != status.initial_pending_invocation_oplog_index))
         {
             return Err(SessionError::from(
                 "durable topology attachment does not exactly match its local session authority"

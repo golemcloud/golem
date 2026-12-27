@@ -172,7 +172,7 @@ async fn rejected_request_does_not_advance_the_establishment_tail() {
     );
     assert!(Arc::ptr_eq(&accepted.establishment, &tail.lock().unwrap()));
     assert!(matches!(&*guard, WorkerInterruptState::Pending(pending) if pending.kind == kind));
-    let mut predecessor = Box::pin(accepted.establishment.wait_for_predecessor());
+    let mut predecessor = std::pin::pin!(accepted.establishment.wait_for_predecessor());
     assert!(futures::poll!(predecessor.as_mut()).is_ready());
     assert!(accepted.establishment.predecessor.lock().unwrap().is_none());
 }

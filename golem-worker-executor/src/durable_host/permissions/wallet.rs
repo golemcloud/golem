@@ -491,7 +491,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_wallet::HostWithStore<U>
                                     transfer = Some(CardTransferData::from_request(
                                         &owned_agent_id.agent_id,
                                         start_index,
-                                        load_card_transfer_request(&oplog, start_index).await?,
+                                        load_card_transfer_request(
+                                            &oplog,
+                                            start_index,
+                                            handle.recorded_request_ref()?,
+                                        )
+                                        .await?,
                                     )?);
                                 }
                             }

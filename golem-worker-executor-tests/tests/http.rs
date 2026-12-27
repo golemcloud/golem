@@ -2764,6 +2764,45 @@ async fn outgoing_http_response_future_cancel_aborts_request_and_replays(
     _tracing: &Tracing,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    check_cancelled_get(
+        last_unique_id,
+        deps,
+        http_tests,
+        "get_and_cancel_before_response",
+        "cancelled-before-response",
+    )
+    .await
+}
+
+/// A guest that drops a send can still read the transmission future of its request. The read
+/// gets the error of a dropped send, on the live path and in replay.
+#[test]
+#[tracing::instrument]
+async fn outgoing_http_cancelled_send_resolves_a_pending_transmission_read(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    check_cancelled_get(
+        last_unique_id,
+        deps,
+        http_tests,
+        "get_and_cancel_with_pending_transmission",
+        "Err(ErrorCode::InternalError(Some(\"Future indicating transmission result dropped without being resolved.\")))",
+    )
+    .await
+}
+
+/// Invokes `method`, which drops a pending GET, on a live agent and again after a restart, and
+/// checks its result, the aborted connection and the recorded cancellation each time.
+async fn check_cancelled_get(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    method: &str,
+    expected: &str,
+) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -2815,11 +2854,11 @@ async fn outgoing_http_response_future_cancel_aborts_request_and_replays(
         .invoke_and_await_typed::<String>(
             &client.component,
             &client.agent_id,
-            "get_and_cancel_before_response",
+            method,
             data_value!(),
         )
         .await?;
-    assert_eq!(result, "cancelled-before-response");
+    assert_eq!(result, expected);
     assert!(
         recv_close_event(&mut closed_rx).await?,
         "dropping the pending response future must close the in-flight request connection"
@@ -2847,11 +2886,11 @@ async fn outgoing_http_response_future_cancel_aborts_request_and_replays(
         .invoke_and_await_typed::<String>(
             &client.component,
             &client.agent_id,
-            "get_and_cancel_before_response",
+            method,
             data_value!(),
         )
         .await?;
-    assert_eq!(result2, "cancelled-before-response");
+    assert_eq!(result2, expected);
     // Only the fresh invocation may open a connection after reconstruction.
     let post_restart_accepted = accepted.load(Ordering::SeqCst) - 1;
     assert_eq!(

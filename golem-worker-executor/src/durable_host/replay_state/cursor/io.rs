@@ -1,6 +1,83 @@
 use super::*;
 
+/// Only a suspended read can take the guard. It restores the guard before returning
+/// control to the transaction, including on a read error.
+pub struct TransactionState<'a, T>(Option<MutexGuard<'a, T>>);
+
+impl<T> std::ops::Deref for TransactionState<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("active cursor transaction")
+    }
+}
+
+impl<T> std::ops::DerefMut for TransactionState<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_deref_mut().expect("active cursor transaction")
+    }
+}
+
+struct ReadFence<'a> {
+    cursor: &'a ReplayCursor,
+    complete: bool,
+}
+
+impl<'a> ReadFence<'a> {
+    fn new(cursor: &'a ReplayCursor) -> Self {
+        cursor.buffered_reads.fetch_add(1, Ordering::AcqRel);
+        Self {
+            cursor,
+            complete: false,
+        }
+    }
+
+    fn finish<T>(
+        mut self,
+        result: Result<T, WorkerExecutorError>,
+    ) -> Result<T, WorkerExecutorError> {
+        if let Err(error) = &result {
+            self.cursor
+                .delivery_failure
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| error.clone());
+        }
+        self.complete = true;
+        result
+    }
+}
+
+impl Drop for ReadFence<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.cursor
+                .delivery_failure
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| {
+                    WorkerExecutorError::recovery_required("cancelled replay history load")
+                });
+        }
+        self.cursor.buffered_reads.fetch_sub(1, Ordering::AcqRel);
+        self.cursor.progress.notify_waiters();
+    }
+}
+
 impl ReplayCursor {
+    async fn ready_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        loop {
+            let ready = self.progress.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            let gate = self.advance_gate.clone().lock_owned().await;
+            if self.buffered_reads.load(Ordering::Acquire) == 0 {
+                return gate;
+            }
+            drop(gate);
+            ready.await;
+        }
+    }
+
     /// Replaces the seen-log multiset and updates the `has_seen_logs` fast-path flag.
     pub(in crate::durable_host::replay_state) fn set_log_hashes(
         &self,
@@ -24,17 +101,27 @@ impl ReplayCursor {
 
     pub(in crate::durable_host::replay_state) async fn tx_with_gate(
         &self,
-        advance_gate: tokio::sync::OwnedMutexGuard<()>,
+        mut advance_gate: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<CursorTx<'_>, WorkerExecutorError> {
+        let st = loop {
+            let st = self.state.lock().await;
+            if self.buffered_reads.load(Ordering::Acquire) == 0 {
+                break st;
+            }
+            drop(st);
+            drop(advance_gate);
+            advance_gate = self.ready_gate().await;
+        };
         if let Some(failure) = self.delivery_failure.lock().unwrap().clone() {
             return Err(failure);
         }
         Ok(CursorTx {
             cursor: self,
-            st: self.state.lock().await,
+            st: TransactionState(Some(st)),
             advance_gate: Some(advance_gate),
             blocked_on_completion_delivery: false,
             resolved_retained_claim: None,
+            prefetch: None,
             retaining_for: None,
             notify_progress: false,
         })
@@ -46,6 +133,7 @@ impl ReplayCursor {
     /// is about to take.
     pub(in crate::durable_host::replay_state) fn finish_tx(&self, tx: CursorTx<'_>) {
         let notify = tx.notify_progress;
+        self.history.retire_through(self.last_replayed_index());
         drop(tx);
         if notify {
             self.progress.notify_waiters();
@@ -72,14 +160,6 @@ impl ReplayCursor {
         !self.at_replay_tail()
     }
 
-    pub(in crate::durable_host::replay_state) async fn read_oplog(
-        &self,
-        idx: OplogIndex,
-        n: u64,
-    ) -> Result<Vec<(OplogIndex, OplogEntry)>, UnreadableOplog> {
-        Ok(self.oplog.read_exact(idx, n).await?.into_iter().collect())
-    }
-
     pub(in crate::durable_host::replay_state) fn hash_log_entry(
         level: LogLevel,
         context: &str,
@@ -90,74 +170,6 @@ impl ReplayCursor {
         hasher.write(context.as_bytes());
         hasher.write(message.as_bytes());
         hasher.finish128()
-    }
-
-    /// Forward-scans the oplog from `start` up to, but not including, `end`, skipping entries
-    /// inside deleted regions and running `end_check`/`for_all_intermediate` (and `update_state`)
-    /// over the rest. This is the shared core for replay scans that need to inspect entries without
-    /// advancing the cursor.
-    ///
-    /// It only reads the oplog (via [`Self::read_oplog`]); it never touches [`Self::state`], so it is
-    /// safe to call both from inside a held [`CursorTx`] (passing a borrow of the transaction's skip
-    /// state) and from outside it (passing a snapshot taken under a brief lock). This split is what
-    /// removes the old self-deadlock hazard of a scan that needed the cursor lock while the cursor
-    /// lock was already held.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::durable_host::replay_state) async fn scan_oplog(
-        &self,
-        mut start: OplogIndex,
-        end: OplogIndex,
-        skipped_regions: &DeletedRegions,
-        mut current_next_skip_region: Option<OplogRegion>,
-        begin_idx: OplogIndex,
-        end_check: impl Fn(&OplogEntry, OplogIndex, OplogIndex) -> bool,
-        for_all_intermediate: impl Fn(&OplogEntry, OplogIndex, OplogIndex) -> bool,
-    ) -> Result<OplogEntryLookupResult, UnreadableOplog> {
-        const CHUNK_SIZE: u64 = 1024;
-
-        let mut violation = false;
-
-        while start < end {
-            let available = end.as_u64() - start.as_u64();
-            let entries = self.read_oplog(start, CHUNK_SIZE.min(available)).await?;
-            for (idx, entry) in &entries {
-                if current_next_skip_region
-                    .as_ref()
-                    .map(|r| r.contains(*idx))
-                    .unwrap_or(false)
-                {
-                    // If we are in the current skip region, ignore the entry; when this is the last
-                    // entry of the region, look up the next region so later deleted regions are
-                    // skipped too.
-                    if current_next_skip_region
-                        .as_ref()
-                        .map(|r| &r.end == idx)
-                        .unwrap_or(false)
-                    {
-                        current_next_skip_region =
-                            skipped_regions.find_next_deleted_region(idx.next());
-                    }
-                    continue;
-                }
-
-                if end_check(entry, begin_idx, *idx) {
-                    return Ok(OplogEntryLookupResult::Found {
-                        index: *idx,
-                        entry: Box::new(entry.clone()),
-                        violates_for_all: violation,
-                    });
-                }
-
-                if !for_all_intermediate(entry, begin_idx, *idx) {
-                    violation = true;
-                }
-            }
-            start = entries.last().unwrap().0.next();
-        }
-
-        Ok(OplogEntryLookupResult::NotFound {
-            violates_for_all: violation,
-        })
     }
 }
 
@@ -175,41 +187,60 @@ impl CursorTx<'_> {
     /// the executor process.
     pub(in crate::durable_host::replay_state) async fn raw_read_next_oplog_entry(
         &mut self,
-    ) -> Result<(OplogIndex, OplogEntry), WorkerExecutorError> {
+    ) -> Result<(OplogIndex, OplogEntry, tokio::sync::OwnedSemaphorePermit), WorkerExecutorError>
+    {
         let read_idx = self.cursor.last_replayed_index().next();
 
-        while self
-            .st
-            .replay_buffer
-            .front()
-            .is_some_and(|(idx, _)| *idx < read_idx)
+        let (oplog_entry, bytes) = if let Some(((index, entry), bytes)) =
+            self.st.replay_buffer.head.take().map(|head| *head)
+            && index == read_idx
         {
-            self.st.replay_buffer.pop_front();
-        }
-        if self
-            .st
-            .replay_buffer
-            .front()
-            .is_some_and(|(idx, _)| *idx > read_idx)
-        {
-            self.st.replay_buffer.clear();
-        }
-        if self.st.replay_buffer.is_empty() {
-            let remaining = u64::from(self.cursor.replay_target())
-                .saturating_sub(u64::from(read_idx))
-                .saturating_add(1);
-            self.st.replay_buffer = self
-                .cursor
-                .read_oplog(read_idx, remaining.min(CHUNK_SIZE))
-                .await?
-                .into_iter()
-                .collect();
-        }
-
-        let oplog_entry = if let Some((idx, oplog_entry)) = self.st.replay_buffer.pop_front()
-            && idx == read_idx
-        {
-            oplog_entry
+            (entry, bytes)
+        } else if read_idx <= self.cursor.replay_target() {
+            let cursor = self.cursor;
+            let head = cursor.head()?;
+            if head.spilled() {
+                let target = cursor.replay_target();
+                let fence = ReadFence::new(cursor);
+                self.st.suspended_retention = self.retaining_for.map(|(start, _)| start);
+                drop(self.st.0.take());
+                drop(
+                    self.advance_gate
+                        .take()
+                        .expect("positional read requires the gate"),
+                );
+                let loaded = head.load().await;
+                // A retained claim may have begun prefetch while our head was loading.
+                // Wait outside both locks until its exact terminal has an owner.
+                loop {
+                    let ready = cursor.progress.notified();
+                    tokio::pin!(ready);
+                    ready.as_mut().enable();
+                    let gate = cursor.advance_gate.clone().lock_owned().await;
+                    let state = cursor.state.lock().await;
+                    if cursor.buffered_reads.load(Ordering::Acquire) == 1 {
+                        self.advance_gate = Some(gate);
+                        self.st.0 = Some(state);
+                        self.st.suspended_retention = None;
+                        break;
+                    }
+                    drop(state);
+                    drop(gate);
+                    ready.await;
+                }
+                let failure = cursor.delivery_failure.lock().unwrap().clone();
+                if let Some(error) = failure {
+                    return fence.finish(Err(error));
+                }
+                if cursor.replay_target() != target || !head.current(cursor, read_idx) {
+                    return fence.finish(Err(WorkerExecutorError::recovery_required(
+                        "replay head changed during load",
+                    )));
+                }
+                fence.finish(loaded)?
+            } else {
+                head.load().await?
+            }
         } else {
             // Use `unexpected_oplog_entry` so the typing survives the wasmtime
             // round-trip and `TrapType::from_error` classifies it as a
@@ -229,7 +260,7 @@ impl CursorTx<'_> {
             ));
         };
 
-        Ok((read_idx, oplog_entry))
+        Ok((read_idx, oplog_entry, bytes))
     }
 }
 
@@ -266,8 +297,7 @@ impl ReplayState {
         gated: impl AsyncFnOnce(&mut CursorTx<'_>) -> Result<R, WorkerExecutorError>,
     ) -> Result<R, WorkerExecutorError> {
         let mut on_retained = Some(on_retained);
-        let gate = self.cursor.advance_gate.clone().lock_owned();
-        tokio::pin!(gate);
+        let mut gate = Box::pin(self.cursor.ready_gate());
         let gate = loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
@@ -306,9 +336,11 @@ impl ReplayState {
             }
             let mut notify_progress = false;
             let mut resolved_retained_claim = None;
+            let mut prefetch = None;
             let mut retained = RetainedClaims {
                 cursor: &self.cursor,
                 st: &mut st,
+                prefetch: &mut prefetch,
                 resolved_retained_claim: &mut resolved_retained_claim,
                 notify_progress: &mut notify_progress,
             };
@@ -316,11 +348,16 @@ impl ReplayState {
             let result = result.map(|result| {
                 result.map(|(handle, entry)| on_retained.take().unwrap()(handle, entry))
             });
+            let pending = prefetch.map(|load| (ReadFence::new(&self.cursor), load));
             drop(st);
             if notify_progress {
                 self.cursor.progress.notify_waiters();
             }
             if let Some(result) = result? {
+                drop(gate);
+                if let Some((fence, prefetch)) = pending {
+                    fence.finish(prefetch.resolve(&self.cursor).await)?;
+                }
                 return Ok(result);
             }
             #[cfg(test)]
@@ -362,7 +399,14 @@ impl ReplayState {
             return Err(error);
         }
         let result = gated(&mut tx).await;
+        let pending = tx
+            .prefetch
+            .take()
+            .map(|load| (ReadFence::new(&self.cursor), load));
         self.cursor.finish_tx(tx);
+        if let Some((fence, prefetch)) = pending {
+            fence.finish(prefetch.resolve(&self.cursor).await)?;
+        }
         result
     }
 

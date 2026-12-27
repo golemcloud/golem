@@ -34,8 +34,8 @@ use crate::worker::status::{
     calculate_last_known_status_for_existing_worker,
     calculate_last_known_status_with_checkpoint_reader, calculate_latest_worker_status,
     calculate_plugin_status, calculate_status_with_reader, calculate_total_linear_memory_size,
-    fold_committed_status, fold_invocation_result_entries, hydrate_initial_pending_evidence,
-    try_fold_status_from, try_fold_status_from_reader,
+    fold_committed_status, fold_invocation_result_entries, try_fold_status_from,
+    try_fold_status_from_reader,
 };
 use crate::worker::status::{RegionFold, fold_regions_from};
 use async_trait::async_trait;
@@ -176,7 +176,77 @@ async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
 }
 
 #[test]
-async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
+fn a_start_or_cancellation_consumes_pending_attachment_evidence_at_every_split() {
+    let key = InvocationId::new();
+    let case = TestCase::builder(0)
+        .agent_invocation_started("a", vec![], key)
+        .build();
+    let session = StreamInvocationId {
+        callee_environment_id: case.owned_agent_id.environment_id,
+        callee: case.owned_agent_id.agent_id(),
+        callee_fingerprint: AgentFingerprint::new(),
+        idempotency_key: key,
+    };
+    let prepared = crate::services::worker_fork::lineage::tests::prepared(&session);
+    let stream = |record| OplogEntry::StreamSession {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index: None,
+        record: OplogPayload::Inline(Box::new(record)),
+        summary: None,
+    };
+    let idx = OplogIndex::from_u64;
+    for consumed in [
+        case.entries[1].oplog_entry.clone(),
+        OplogEntry::cancel_pending_invocation(key, None, None),
+    ] {
+        for prepare_first in [false, true] {
+            let mut entries = BTreeMap::from([
+                (idx(3), pending_invocation_entry(&key)),
+                (idx(4), consumed.clone()),
+                (
+                    idx(5),
+                    stream(StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+                        format_version: 1,
+                        session_key: key,
+                        acceptance: prepared.acceptance(),
+                        attachment_id: prepared.attempt.attachment_id,
+                        attempt_id: prepared.attempt.attempt_id,
+                        epoch: 1,
+                        pending_invocation_oplog_index: idx(3),
+                    })),
+                ),
+            ]);
+            if prepare_first {
+                entries.insert(
+                    idx(2),
+                    stream(StreamSessionRecord::Prepared(prepared.clone())),
+                );
+            }
+            for split in [3, 4, 5] {
+                let (prefix, suffix) = entries
+                    .clone()
+                    .into_iter()
+                    .partition(|(at, _)| *at <= idx(split));
+                let fold = |status, entries| {
+                    update_status_with_new_entries(
+                        AgentMode::Durable,
+                        status,
+                        entries,
+                        &RetryConfig::default(),
+                    )
+                    .unwrap()
+                };
+                let status = fold(fold(AgentStatusRecord::default(), prefix), suffix);
+                let state = status.durable_stream_sessions.get(&key).unwrap();
+                assert!(state.lifecycle_error.is_some());
+                assert!(state.initial_request.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_initial_pending_evidence_rejects_attachment() {
     let test_case = TestCase::builder(0).build();
     let key = InvocationId(Uuid::new_v4());
     let session_key = StreamInvocationId {
@@ -188,6 +258,7 @@ async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
     let attempt = AttemptId::fresh();
     for pending in [
         OplogIndex::NONE,
+        OplogIndex::from_u64(12),
         OplogIndex::from_u64(13),
         OplogIndex::from_u64(14),
     ] {
@@ -226,18 +297,18 @@ async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
                 summary: None,
             },
         )]);
-        test_case.read_starts.lock().unwrap().clear();
-        let reader = StatusOplogReader::new(
-            &test_case,
-            &test_case.owned_agent_id,
-            AgentMode::Durable,
-            None,
-            OplogIndex::from_u64(13),
+        let mut entries = entries;
+        entries.insert(
+            OplogIndex::from_u64(12),
+            pending_invocation_entry(&InvocationId(Uuid::new_v4())),
         );
-        hydrate_initial_pending_evidence(&reader, &mut baseline, &entries)
-            .await
-            .unwrap();
-        assert!(test_case.read_starts.lock().unwrap().is_empty());
+        baseline.durable_stream_sessions = super::calculate_durable_stream_sessions(
+            baseline.durable_stream_sessions,
+            &baseline.history,
+            &baseline.deleted_regions,
+            &entries,
+        )
+        .unwrap();
         assert!(
             baseline
                 .durable_stream_sessions
@@ -339,7 +410,13 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
         ),
         OplogEntry::promise_created(
             4,
-            OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::empty())),
+            OplogPayload::SerializedInline {
+                bytes: golem_common::serialization::serialize(
+                    &golem_common::schema::SchemaGraph::empty(),
+                )
+                .unwrap(),
+                cached: None,
+            },
             creator,
             Some(card),
         ),
@@ -2412,13 +2489,13 @@ async fn the_status_reader_reads_nothing_past_its_horizon() {
         None,
         OplogIndex::from_u64(1),
     );
-    assert!(
-        reader
-            .read_exact(OplogIndex::from_u64(2), 1)
+    let regions =
+        super::reconstruction::read_region_entries(&reader, OplogIndex::from_u64(2), 1, false)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+    assert!(regions.is_empty());
+    assert!(test_case.read_starts.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2455,7 +2532,14 @@ async fn last_error_gives_the_error_and_the_stderr_of_the_failed_invocation() {
             },
         )
         .build();
-    let status = test_case.entries.last().unwrap().expected_status.clone();
+    let status = calculate_last_known_status_for_existing_worker(
+        &test_case,
+        &test_case.owned_agent_id,
+        AgentMode::Durable,
+        None,
+    )
+    .await
+    .unwrap();
 
     let last_error = crate::durable_host::last_error(
         &test_case,
@@ -4514,6 +4598,28 @@ async fn single_manual_update() {
     assert_eq!(
         successful.pending_update.as_ref().unwrap().admission_index,
         OplogIndex::from_u64(6)
+    );
+
+    let reader = StatusOplogReader::new(
+        &test_case,
+        &test_case.owned_agent_id,
+        AgentMode::Durable,
+        None,
+        test_case.entries.last().unwrap().expected_status.oplog_idx,
+    );
+    let rebuilt = super::reconstruction::fold_status_with_precomputed_regions(
+        &test_case,
+        &reader,
+        AgentStatusRecord::default(),
+        1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let promoted = rebuilt.authoritative_snapshot.as_ref().unwrap().index;
+    assert_eq!(
+        rebuilt.history.snapshot_payload(promoted).unwrap().1,
+        "application/octet-stream"
     );
 
     run_test_case(test_case).await;
@@ -6784,6 +6890,35 @@ async fn committed_acceptance_retains_attachment_authority_before_and_after_prep
                 assert_eq!(status.lifecycle_error, None);
             }
         }
+        let reader = StatusOplogReader::new(
+            &test_case,
+            &test_case.owned_agent_id,
+            AgentMode::Ephemeral,
+            Some(fixture.oplog.as_ref()),
+            baseline.oplog_idx,
+        );
+        let rebuilt = super::reconstruction::fold_status_with_precomputed_regions(
+            &test_case,
+            &reader,
+            AgentStatusRecord::default(),
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let session = rebuilt
+            .durable_stream_sessions
+            .get(&key.idempotency_key)
+            .unwrap();
+        assert_eq!(
+            session.validated_initial_pending_invocation,
+            Some(OplogIndex::from_u64(2))
+        );
+        assert_eq!(
+            session.initial_request.as_ref().unwrap().invocation_id,
+            key.idempotency_key
+        );
+        assert_eq!(session.attachment_epoch, Some(7));
         fixture.archive.release(3);
         fixture.oplog.retire();
         fixture.oplog.closed().await.unwrap();
@@ -7345,6 +7480,37 @@ impl TestCaseBuilder {
             self.previous_status_record.state_oplog_idx = self.previous_status_record.oplog_idx;
         }
         self.previous_status_record = update(self.previous_status_record);
+        // Supply the same history a real checkpoint carries. The fixture specifies the
+        // other fields independently, and compares every split with the cold reconstruction.
+        let index = self.previous_status_record.oplog_idx;
+        if matches!(entry, OplogEntry::Revert { .. }) {
+            self.previous_status_record.history = Default::default();
+            let prefix: BTreeMap<_, _> = self
+                .entries
+                .iter()
+                .map(|e| (e.expected_status.oplog_idx, e.oplog_entry.clone()))
+                .collect();
+            for (&at, item) in &prefix {
+                if !self
+                    .previous_status_record
+                    .deleted_regions
+                    .is_in_deleted_region(at)
+                {
+                    super::record_stderr(&mut self.previous_status_record.history.stderr, at, item);
+                }
+            }
+            super::fold_history(&mut self.previous_status_record, &prefix, None);
+        }
+        super::record_stderr(
+            &mut self.previous_status_record.history.stderr,
+            index,
+            &entry,
+        );
+        super::fold_history(
+            &mut self.previous_status_record,
+            &[(index, entry.clone())].into(),
+            None,
+        );
         self.entries.push(TestEntry {
             oplog_entry: entry,
             expected_status: self.previous_status_record.clone(),
@@ -7715,6 +7881,7 @@ impl TestCaseBuilder {
                 status.invocation_results.insert(
                     idempotency_key,
                     InvocationResultPosition {
+                        stderr: Default::default(),
                         terminal: status.oplog_idx,
                         request: request.as_ref().map(|pending| pending.oplog_index),
                         end: InvocationEnd::Withdrawn,
@@ -8320,6 +8487,7 @@ impl OplogService for TestCase {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         idx: OplogIndex,
@@ -11143,6 +11311,7 @@ fn regions_without_updates(deleted: DeletedRegions) -> super::FoldedRegions<'sta
         deleted,
         skipped: DeletedRegions::new(),
         steps: &NO_STEPS,
+        promoted: None,
     }
 }
 
@@ -12243,6 +12412,9 @@ mod invocation_payloads {
         );
 
         assert_eq!(full.pending_invocations, incremental.pending_invocations);
+        assert_eq!(full.history, incremental.history);
+        assert_eq!(incremental.history.requests.len(), 2);
+        assert_eq!(incremental.history.pending_contexts.len(), 2);
         assert_eq!(full.pending_invocations.len(), 2);
         assert_eq!(full.pending_invocations[0].not_before, Some(deadline));
         assert_eq!(full.pending_invocations[1].not_before, None);
@@ -12845,6 +13017,7 @@ fn expect_ended(
     status.invocation_results.insert(
         key,
         InvocationResultPosition {
+            stderr: Default::default(),
             terminal: status.oplog_idx,
             request: request.as_ref().map(|request| request.index),
             end,
@@ -12908,6 +13081,7 @@ fn a_finished_invocation_keeps_its_acceptance_operation_and_change_time() {
         vec![(
             key,
             InvocationResultPosition {
+                stderr: Default::default(),
                 terminal: OplogIndex::from_u64(3),
                 request: Some(OplogIndex::from_u64(2)),
                 end: InvocationEnd::Completed,
@@ -14328,6 +14502,7 @@ mod status_baseline {
                             skipped: skipped.clone(),
                             unreplayed: skipped.clone(),
                             steps: &BTreeMap::new(),
+                            promoted: None,
                         },
                         VecDeque::new(),
                     )
@@ -14354,7 +14529,7 @@ mod status_baseline {
 
     proptest! {
         /// An accepted status and suffix give the same result as a full fold. A refusal needs
-        /// a deletion of the split index or a change to which entries the prefix skips.
+        /// a deletion of the split index, changed prefix visibility, or a newly needed snapshot.
         #[test]
         fn a_fold_from_a_status_baseline_equals_a_fold_of_the_whole_oplog(
             create in any::<u8>(),
@@ -14375,14 +14550,16 @@ mod status_baseline {
                     whole_skipped.is_in_deleted_region(index)
                         != baseline_skipped.is_in_deleted_region(index)
                 });
-                let refusable =
-                    whole.deleted_regions.is_in_deleted_region(*at) || uncovers_a_prefix;
+                let needs_evicted_snapshot = whole.history.snapshots.keys().any(|index| {
+                    index <= at && !baseline.history.snapshots.contains_key(index)
+                });
+                let refusable = whole.deleted_regions.is_in_deleted_region(*at)
+                    || uncovers_a_prefix || needs_evicted_snapshot;
                 match fold(baseline, after) {
                     Some(status) => prop_assert_eq!(&status, &whole, "baseline at {}", at),
                     None => prop_assert!(
                         refusable,
-                        "the baseline at {} is refused, but no later revert deletes its index \
-                         and no later region uncovers a prefix that it does not cover",
+                        "the baseline at {} still covers the visible prefix and all selected snapshots",
                         at
                     ),
                 }

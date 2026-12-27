@@ -281,6 +281,17 @@ impl KeyValueStorage for RetryingKeyValueStorage {
         .await
     }
 
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        self.retry("finish_stream_index", Idempotent, || {
+            self.inner.finish_stream_index(stage, publication)
+        })
+        .await
+    }
+
     async fn set_if_not_exists(
         &self,
         svc_name: &'static str,

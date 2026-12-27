@@ -18,7 +18,9 @@ use crate::durable_host::durable_stream::tests::{TestIdentity, identity, registr
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
 use crate::services::golem_config::GolemConfig;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::oplog::retention::test_oplog::{at, dated_entry, expired, retained_handle};
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{
     CompressedOplogArchiveService, MultiLayerOplog, MultiLayerOplogService, OplogService,
@@ -541,7 +543,7 @@ async fn persisted_metadata_restores_entity_attribution() {
     assert_eq!(
         fixture
             .oplog
-            .read(overlay_index)
+            .read(TEST_READ, overlay_index)
             .await
             .unwrap()
             .entity_parent_start_index(),
@@ -610,13 +612,13 @@ async fn persisted_metadata_restores_entity_attribution() {
     for position in 2..=tip.as_u64() {
         let entry = fixture
             .oplog
-            .read(OplogIndex::from_u64(position))
+            .read(TEST_READ, OplogIndex::from_u64(position))
             .await
             .unwrap();
         assert_eq!(entry.entity_parent_start_index(), entity_parent_start_index);
     }
     assert!(matches!(
-        fixture.oplog.read(tip).await.unwrap(),
+        fixture.oplog.read(TEST_READ, tip).await.unwrap(),
         OplogEntry::StreamSession { .. }
     ));
 }
@@ -642,7 +644,7 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
     assert_eq!(
         fixture
             .oplog
-            .read(result_index)
+            .read(TEST_READ, result_index)
             .await
             .unwrap()
             .entity_parent_start_index(),
@@ -664,7 +666,7 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
         .unwrap();
     let finished_index = fixture.oplog.current_oplog_index().await;
     assert_eq!(finished_index, result_index.next());
-    let entry = fixture.oplog.read(finished_index).await.unwrap();
+    let entry = fixture.oplog.read(TEST_READ, finished_index).await.unwrap();
     assert_eq!(entry.entity_parent_start_index(), attribution);
     let OplogEntry::StreamSession { record, .. } = entry else {
         panic!("expected session completion")
@@ -707,9 +709,178 @@ async fn mapping_free_return_is_idempotent_after_cold_load() {
     fixture.persist().await;
     drop(producer);
     let cold = fixture.producer().await;
+    let reads = fixture.indexed.reads();
+    let downloads = fixture.blobs.reads();
     let replay = register(cold).await.unwrap();
+    assert_eq!(
+        fixture.indexed.reads(),
+        reads + 1,
+        "only the metadata horizon lookup"
+    );
+    assert_eq!(fixture.blobs.reads(), downloads);
     assert_eq!(replay.oplog_index, first.oplog_index);
     assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+}
+
+#[test]
+#[timeout("60s")]
+async fn remote_result_replay_downloads_the_payload_without_retaining_a_decoded_copy() {
+    let fixture = Fixture::new().await;
+    let register = async |producer: &DurableStreamStore, byte| {
+        producer
+            .register_result_streams(
+                None,
+                fixture.identity.invocation.clone(),
+                vec![byte; 256],
+                vec![],
+                None,
+            )
+            .await
+    };
+    let live = fixture.producer().await;
+    let first = register(&live, 17).await.unwrap();
+    fixture.blobs.reset();
+    assert_eq!(register(&live, 17).await.unwrap(), first);
+    assert_eq!(fixture.blobs.reads(), 1);
+    fixture.persist().await;
+    drop(live);
+    let cold = fixture.producer().await;
+    let reads = fixture.indexed.reads();
+    let downloads = fixture.blobs.reads();
+    assert_eq!(register(&cold, 17).await.unwrap(), first);
+    assert_eq!(
+        fixture.indexed.reads(),
+        reads + 1,
+        "only the metadata horizon lookup"
+    );
+    assert_eq!(fixture.blobs.reads(), downloads + 1);
+    assert_eq!(
+        register(&cold, 29).await.unwrap_err(),
+        StreamStoreError::RegistrationDivergence
+    );
+    assert_eq!(fixture.indexed.reads(), reads + 1);
+    assert_eq!(fixture.blobs.reads(), downloads + 2);
+    assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+}
+
+#[test]
+#[timeout("60s")]
+async fn cached_result_replay_checks_retention_before_downloading() {
+    let mut fixture = Fixture::new().await;
+    let session = fixture.identity.invocation.clone();
+    let register = async |producer: Arc<DurableStreamStore>| {
+        producer
+            .register_result_streams(None, session.clone(), vec![17; 256], vec![], None)
+            .await
+    };
+    let result = register(fixture.producer().await).await.unwrap();
+    let start = result.oplog_index.next().as_u64();
+    fixture.oplog.add(dated_entry(start)).await.unwrap();
+    fixture.persist().await;
+    let agent = fixture.identity.agent_id;
+    fixture.oplog = retained_handle(fixture.oplog.clone(), agent, at(start));
+
+    let replay = register(fixture.producer().await).await;
+
+    assert_eq!(
+        replay,
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &agent,
+            expired(start),
+        )))
+    );
+    assert_eq!(fixture.blobs.reads(), 0);
+    assert_eq!(
+        fixture.oplog.current_oplog_index().await,
+        result.oplog_index.next()
+    );
+}
+
+#[test]
+#[timeout("60s")]
+async fn deletion_refuses_an_incomplete_physical_dependency_history() {
+    let fixture = Fixture::new().await;
+    let agent = fixture.identity.agent_id;
+    let owner = OwnedAgentId::new(fixture.identity.environment_id, &agent);
+    let fingerprint = fixture.identity.fingerprint;
+    fixture.oplog.add(dated_entry(2)).await.unwrap();
+    fixture.oplog.add(dated_entry(3)).await.unwrap();
+    fixture.persist().await;
+    let oplog = retained_handle(fixture.oplog.clone(), agent, at(3));
+
+    let deletion = DurableStreamStore::load_for_deletion(
+        oplog.clone(),
+        owner,
+        fingerprint,
+        DEFAULT_LIVE_JOIN_BUFFER_SIZE,
+        DurableStreamStore::always_commit(oplog),
+    )
+    .await;
+
+    assert_eq!(
+        deletion.err(),
+        Some(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &agent,
+            expired(3),
+        )))
+    );
+    assert_eq!(fixture.indexed.reads(), 0);
+}
+
+#[test]
+#[timeout("60s")]
+async fn incomplete_result_evidence_cannot_authorize_a_second_append() {
+    use crate::storage::keyvalue::{KeyValueStorageLabelledApi, KeyValueStorageNamespace};
+
+    let storage = Arc::new(InMemoryKeyValueStorage::new());
+    let fixture = Fixture::with_storage(false, storage.clone()).await;
+    let identity = &fixture.identity;
+    let register = async |producer: Arc<DurableStreamStore>| {
+        producer
+            .register_result_streams(None, identity.invocation.clone(), vec![7], vec![], None)
+            .await
+    };
+    let first = register(fixture.producer().await).await.unwrap();
+    fixture.persist().await;
+    let namespace = KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
+        owned_agent_id: OwnedAgentId::new(identity.environment_id, &identity.agent_id),
+        fingerprint: identity.fingerprint,
+    };
+    let key = ProducerMetadataKey::Result(identity.invocation.clone());
+    let field = key.field().unwrap();
+    let rows = storage.with_entity("worker", "test", "metadata");
+    let bytes = rows
+        .get_raw(namespace.clone(), &field)
+        .await
+        .unwrap()
+        .unwrap();
+    let ProducerMetadataRow::Result(index, evidence) =
+        ProducerMetadataRow::decode_for_key(&key, &bytes).unwrap()
+    else {
+        panic!("expected persisted result evidence")
+    };
+    for replacement in [
+        None,
+        Some(ProducerMetadataRow::Retired),
+        Some(ProducerMetadataRow::Result(index.next(), evidence)),
+    ] {
+        if let Some(row) = replacement {
+            rows.set_raw(namespace.clone(), &field, &serialize(&row).unwrap())
+                .await
+                .unwrap();
+        } else {
+            storage
+                .with("worker", "test")
+                .del(namespace.clone(), &field)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            register(fixture.producer().await).await,
+            Err(StreamStoreError::RecoveryRequired | StreamStoreError::CorruptHistory(_))
+        ));
+        assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+    }
 }
 
 #[test]
@@ -2052,7 +2223,13 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
     source.invocation.callee = source.agent_id;
     let oplog = Arc::new(TestOplog::default());
     oplog
-        .add(fixture.oplog.read(OplogIndex::INITIAL).await.unwrap())
+        .add(
+            fixture
+                .oplog
+                .read(TEST_READ, OplogIndex::INITIAL)
+                .await
+                .unwrap(),
+        )
         .await
         .unwrap();
     let producer = DurableStreamStore::load(
@@ -2165,6 +2342,7 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
     let copied = Arc::new(TestOplog::default());
     for (_, entry) in oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             retained.producer_oplog_index().as_u64(),
         )
@@ -2188,6 +2366,7 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
     let oplog = copied;
     for (_, entry) in oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL.next(),
             oplog.current_oplog_index().await.as_u64() - 1,
         )

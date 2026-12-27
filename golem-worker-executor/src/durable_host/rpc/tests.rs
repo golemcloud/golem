@@ -15,6 +15,7 @@
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::durable_stream::SessionError;
 use crate::services::oplog::CommitLevel;
+use crate::services::oplog::TEST_READ;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcDemand;
 use crate::worker::target::ResolvedTarget;
@@ -1244,7 +1245,7 @@ async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyho
         assert_eq!(oplog.length().await?, u64::from(persisted));
         if persisted {
             assert!(matches!(
-                oplog.read(OplogIndex::INITIAL).await?,
+                oplog.read(TEST_READ, OplogIndex::INITIAL).await?,
                 OplogEntry::CompletionDiscarded { .. }
             ));
         }

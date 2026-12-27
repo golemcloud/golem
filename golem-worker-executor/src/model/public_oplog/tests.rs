@@ -15,6 +15,7 @@
 use super::reading::{GuestSearchBatch, guest_search_batch, search_public_oplog};
 use super::*;
 use crate::services::golem_config::ScanBudget;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{CommitLevel, Oplog, OplogOps, PrimaryOplogService};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
@@ -2281,13 +2282,19 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     // Enrichment takes the entries that the guest passes in place of the oplog at their indexes,
     // and reads only the owners outside them.
     let log_entry = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, log_index, 1)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, log_index, 1)
         .await
         .unwrap()
         .remove(&log_index)
         .unwrap();
     let tool_entry = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, tool_start, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            tool_start,
+            1,
+        )
         .await
         .unwrap()
         .remove(&tool_start)
@@ -2454,7 +2461,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
     let mut entries = Vec::new();
     for index in [middleware_start, log_index] {
         let entry = oplog_service
-            .read_exact(&owned_agent_id, AgentMode::Durable, index, 1)
+            .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, index, 1)
             .await
             .unwrap()
             .remove(&index)
@@ -3149,6 +3156,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         .unwrap();
     let raw_entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::INITIAL,
@@ -6146,6 +6154,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
 
     let raw = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             start_index,
