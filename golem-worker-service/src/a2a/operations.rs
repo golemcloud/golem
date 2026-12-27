@@ -51,13 +51,14 @@ use golem_common::SafeDisplay;
 use golem_common::model::agent::{AgentTypeName, RegisteredAgentType};
 use golem_common::model::authority::{
     AgentTarget, AuthorizationRequest, CatalogOperation, Decision, Denial, DesignatedKind,
-    EntityIdText, EntityTarget, Grantors, Operation, Owner, Resource, Target,
+    EntityIdText, EntityTarget, Grantors, InvocationOwner, InvocationTarget, Operation, Owner,
+    Resource, Target,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{
-    AgentId, IdempotencyKey, IdempotencyScope, InvocationId, InvocationRequestKey, OwnedAgentId,
-    OwnedInvocationId,
+    AgentId, IdempotencyKey, IdempotencyScope, InvocationId, InvocationRequestKey,
+    MAX_DURABLE_STREAM_ITEM_SIZE, OwnedAgentId, OwnedInvocationId,
 };
 use golem_common::schema::agent::FieldSource;
 use golem_common::schema::external::ExternalSchemaValue;
@@ -80,8 +81,13 @@ use tracing::error;
 
 /// The most items that one read of a task's stream asks for.
 pub const STREAM_PAGE_ITEMS: u32 = 256;
-/// The most bytes that one read of a task's stream asks for.
-pub const STREAM_PAGE_BYTES: u64 = 1024 * 1024;
+/// The most bytes that one read of a task's stream asks for: the largest stream item, because
+/// the executor refuses a read whose first item does not fit.
+pub const STREAM_PAGE_BYTES: u64 = MAX_DURABLE_STREAM_ITEM_SIZE as u64;
+/// The page size of the executor listings that count `totalSize`, the executor's largest. Every
+/// executor page reads the agent's whole invocation history, so the count asks for as few
+/// pages as it can.
+const COUNT_PAGE_SIZE: u32 = 1000;
 /// The page size of `ListTasks` when the request gives none.
 pub const DEFAULT_PAGE_SIZE: u32 = 50;
 /// The largest page size of `ListTasks`.
@@ -200,6 +206,14 @@ impl A2aExport {
         Target::Task(EntityTarget {
             id: EntityIdText(task.to_string()),
             owner: Owner::Agent(self.agent_target(agent_id)),
+        })
+    }
+
+    /// The invocation target of a listed task, which a `ListInvocations` decision filters.
+    fn invocation_target(&self, task: &OwnedInvocationId, agent_id: AgentId) -> Target {
+        Target::Invocation(InvocationTarget {
+            invocation_id: task.id(),
+            owner: InvocationOwner::Agent(self.agent_target(agent_id)),
         })
     }
 
@@ -431,18 +445,30 @@ impl A2aOperations {
                     keyed: false,
                 },
                 Some(key.clone()),
+                Some(derived),
                 caller.clone(),
                 Surface::A2a,
             )
             .await
             .map_err(|error| service_failure(error, unknown_context))?;
-        Ok(created.agent_id)
+        if created.agent_id != derived {
+            error!(created = %created.agent_id, %derived, "An A2A create made another agent than the one it decided on");
+            return Err(A2aFailure::internal(
+                "the created agent is not the decided agent",
+            ));
+        }
+        Ok(derived)
     }
 
     /// Starts the handler with `parts` as its one standard multimodal parameter through the
     /// invocation-session path, so that its stream output is readable by the invocation. Ends
     /// the session when the invocation is accepted with `return_immediately`, else when it
     /// finishes; losing the session never cancels the invocation.
+    ///
+    /// The request stream stays open until this call returns, so the session lives as long as
+    /// the call needs it. A caller with a scope repeats its attempt when it repeats
+    /// the same message, so the executor answers the retained start of a retry; another message
+    /// with the same `messageId` is another attempt, which the executor refuses.
     #[allow(clippy::too_many_arguments)]
     async fn start_task(
         &self,
@@ -460,6 +486,13 @@ impl A2aOperations {
             fields: vec![standard_multimodal_value(&parts)],
         })
         .map_err(A2aFailure::internal)?;
+        // The executor ends a session whose request stream ends, so the stream stays open while
+        // `_open` lives, and ends when this call returns or is dropped.
+        let (_open, requests) = tokio::sync::mpsc::channel::<InvocationRequest>(1);
+        let attempt_id = match &scope {
+            Some(scope) => repeated_attempt(agent_id, scope, key, &input),
+            None => uuid::Uuid::new_v4(),
+        };
         let start = InvocationStart {
             target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
                 target: Some(
@@ -470,11 +503,12 @@ impl A2aOperations {
             input: Some(input),
             idempotency_key: Some(key.clone().into()),
             request_key: Some(InvocationRequestKey::external(scope, Some(key)).into()),
+            auth_ctx: Some(AuthCtx::System.into()),
             caller: Some(caller.clone().into()),
             environment_id: Some(served.component.environment_id.into()),
             component_id: Some(served.component.id.into()),
             mode: AgentInvocationMode::Await as i32,
-            attempt_id: Some(uuid::Uuid::new_v4().into()),
+            attempt_id: Some(attempt_id.into()),
             allow_streams: true,
             ..Default::default()
         };
@@ -482,7 +516,7 @@ impl A2aOperations {
             .worker_service
             .invoke_agent_session(
                 start,
-                Box::pin(futures::stream::empty::<InvocationRequest>()),
+                Box::pin(tokio_stream::wrappers::ReceiverStream::new(requests)),
                 false,
                 AuthCtx::System,
                 Surface::A2a,
@@ -490,6 +524,7 @@ impl A2aOperations {
             .await
             .map_err(|error| service_failure(error, unknown_context))?;
         let mut task = None;
+        let mut finished = false;
         while let Some(response) = responses.next().await {
             let response = response.map_err(|status| {
                 error!(%status, "The session of an A2A task start failed");
@@ -511,11 +546,22 @@ impl A2aOperations {
                 Some(invocation_response::Response::Rejected(rejected)) => {
                     return Err(rejection(rejected));
                 }
-                Some(invocation_response::Response::Finished(_)) => break,
+                Some(invocation_response::Response::Finished(_)) => {
+                    finished = true;
+                    break;
+                }
                 _ => {}
             }
         }
-        task.ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))
+        let task = task
+            .ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))?;
+        if !return_immediately && !finished {
+            error!(%task, "The session of a blocking A2A task ended before the task finished");
+            return Err(A2aFailure::internal(
+                "the task's session ended before the task finished",
+            ));
+        }
+        Ok(task)
     }
 
     /// `GetTask`.
@@ -662,7 +708,7 @@ impl A2aOperations {
         let mut cursor = None;
         loop {
             let page = self
-                .list_page(served, agent_id, query(MAX_PAGE_SIZE, cursor))
+                .list_page(served, agent_id, query(COUNT_PAGE_SIZE, cursor))
                 .await?;
             for summary in self.visible(served, &listing, agent_id, page.0).await {
                 if !by_result {
@@ -734,7 +780,7 @@ impl A2aOperations {
         let targets = summaries
             .iter()
             .filter_map(|summary| summary.invocation_id.parse::<OwnedInvocationId>().ok())
-            .map(|task| served.task_target(&task, agent_id))
+            .map(|task| served.invocation_target(&task, agent_id))
             .collect::<Vec<_>>();
         let visible = self.authority.visible(listing, targets).await;
         summaries
@@ -743,7 +789,7 @@ impl A2aOperations {
                 summary
                     .invocation_id
                     .parse::<OwnedInvocationId>()
-                    .is_ok_and(|task| visible.contains(&served.task_target(&task, agent_id)))
+                    .is_ok_and(|task| visible.contains(&served.invocation_target(&task, agent_id)))
             })
             .collect()
     }
@@ -903,9 +949,21 @@ impl A2aOperations {
             status: TaskStatus {
                 state: view.state,
                 message: status_message,
-                timestamp: chrono::DateTime::from_timestamp_nanos(
-                    invocation.summary.changed_at.0.as_nanosecond() as i64,
+                timestamp: chrono::DateTime::from_timestamp(
+                    invocation
+                        .summary
+                        .changed_at
+                        .0
+                        .as_nanosecond()
+                        .div_euclid(1_000_000_000) as i64,
+                    invocation
+                        .summary
+                        .changed_at
+                        .0
+                        .as_nanosecond()
+                        .rem_euclid(1_000_000_000) as u32,
                 )
+                .ok_or_else(|| A2aFailure::internal("a task's status time is out of range"))?
                 .into(),
             },
             artifacts: Some(
@@ -977,6 +1035,10 @@ impl A2aOperations {
                 }
                 return Ok(());
             };
+            // A queued invocation has not opened its stream, so it has no element schema yet.
+            if read.queued {
+                return Ok(());
+            }
             let graph = read
                 .element_schema
                 .clone()
@@ -1008,7 +1070,8 @@ impl A2aOperations {
                     }
                 }
             }
-            if read.up_to_date || read.closed {
+            // A closed stream can still have committed items past this page.
+            if read.up_to_date {
                 return Ok(());
             }
             if read.items.is_empty() {
@@ -1128,8 +1191,13 @@ fn invocation_states(state: &TaskState) -> Vec<InvocationState> {
     }
 }
 
+/// The listing bound of a `statusTimestampAfter`. No invocation changed before the Unix epoch,
+/// so an earlier bound is the epoch, and a bound past the last representable time is that time.
 fn timestamp(time: chrono::DateTime<chrono::Utc>) -> jiff::Timestamp {
-    jiff::Timestamp::from_nanosecond(i128::from(time.timestamp_nanos_opt().unwrap_or(i64::MAX)))
+    if time < chrono::DateTime::UNIX_EPOCH {
+        return jiff::Timestamp::UNIX_EPOCH;
+    }
+    jiff::Timestamp::new(time.timestamp(), time.timestamp_subsec_nanos() as i32)
         .unwrap_or(jiff::Timestamp::MAX)
 }
 
@@ -1148,6 +1216,27 @@ fn decode_page_token(token: &str) -> Result<String, A2aFailure> {
         .ok_or_else(|| A2AError::invalid_params("invalid pageToken").into())
 }
 
+/// The attempt of a task start by a caller with `scope`: the same for the same message to the
+/// same agent, and another one for any other message.
+fn repeated_attempt(
+    agent_id: AgentId,
+    scope: &IdempotencyScope,
+    key: &IdempotencyKey,
+    input: &ProtoSchemaValue,
+) -> uuid::Uuid {
+    let mut identity = Vec::new();
+    for part in [
+        agent_id.to_string().into_bytes(),
+        scope.encoded(),
+        key.value.clone().into_bytes(),
+        input.encode_to_vec(),
+    ] {
+        identity.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        identity.extend_from_slice(&part);
+    }
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, &identity)
+}
+
 /// The A2A failure of a rejected invocation start.
 fn rejection(rejected: golem_api_grpc::proto::golem::worker::InvocationRejected) -> A2aFailure {
     match rejected.reason() {
@@ -1156,6 +1245,12 @@ fn rejection(rejected: golem_api_grpc::proto::golem::worker::InvocationRejected)
         }
         golem_api_grpc::proto::golem::worker::InvocationRejectionReason::Validation => {
             A2AError::invalid_params(rejected.error).into()
+        }
+        // A scoped caller repeats its attempt only with the same message, so another attempt
+        // or request under its key is another message with the same `messageId`.
+        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::IdempotencyConflict
+        | golem_api_grpc::proto::golem::worker::InvocationRejectionReason::AttemptConflict => {
+            A2AError::invalid_params("the messageId was already used for another message").into()
         }
         reason => {
             error!(

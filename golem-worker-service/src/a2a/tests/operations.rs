@@ -34,9 +34,12 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     StreamSlotReadAdmission, stream_slot_item,
 };
 use golem_common::base_model::agent::A2aDetails;
-use golem_common::model::agent::{AgentMode, AgentOrigin, AgentTypeName, Snapshotting};
+use golem_common::model::agent::{
+    AgentMetadataDto, AgentMode, AgentOrigin, AgentTypeName, Snapshotting,
+};
 use golem_common::model::authority::{
-    AuthorizationRequest, CatalogOperation, Decision, Denial, Grantors, Resource, Scope, Target,
+    AuthorizationRequest, CatalogOperation, Decision, Denial, Grantors, InvocationOwner,
+    InvocationTarget, Resource, Scope, Target,
 };
 use golem_common::model::caller::{Caller, Claims, Pair, Principal, UserPrincipal};
 use golem_common::model::component::ComponentId;
@@ -60,7 +63,7 @@ use golem_schema::Empty;
 use golem_schema::proto::golem::schema::{
     SchemaGraph as ProtoSchemaGraph, SchemaValue as ProtoSchemaValue,
 };
-use golem_service_base::model::auth::Authorizer;
+use golem_service_base::model::auth::{AuthCtx, Authorizer};
 use prost::Message as _;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -93,8 +96,12 @@ impl Authorizer for TestAuthorizer {
         targets
             .into_iter()
             .filter(|target| match target {
-                Target::Task(task) => !hidden.contains(&task.id.0),
-                _ => true,
+                Target::Invocation(InvocationTarget {
+                    invocation_id,
+                    owner: InvocationOwner::Agent(agent),
+                }) => !hidden
+                    .contains(&OwnedInvocationId::new(agent.agent_id, *invocation_id).to_string()),
+                other => panic!("a listing filters invocation targets, not {other:?}"),
             })
             .collect()
     }
@@ -532,6 +539,11 @@ async fn a_first_message_creates_its_context_by_message_id_and_invokes_the_handl
     let start = &sessions[0];
     assert_eq!(start.method_name.as_deref(), Some(HANDLER));
     assert_eq!(
+        start.auth_ctx,
+        Some(AuthCtx::System.into()),
+        "the invocation carries the system authority, as every routed invocation does"
+    );
+    assert_eq!(
         start
             .target
             .as_ref()
@@ -732,6 +744,21 @@ async fn a_blocking_message_answers_the_ended_task_and_return_immediately_the_ru
     assert_eq!(immediate.status.state, TaskState::Working);
     assert_eq!(immediate.id, task_of(context, 2));
     assert_eq!(fixture.cancels(), 0, "returning at once cancels nothing");
+    let mut tail = fixture
+        .harness
+        .native_sessions
+        .lock()
+        .unwrap()
+        .tails
+        .pop_front()
+        .expect("the request stream of the running task's session");
+    assert!(
+        matches!(
+            futures::StreamExt::next(&mut tail).now_or_never(),
+            Some(None)
+        ),
+        "returning at once ends the request stream, so the executor detaches the session"
+    );
 }
 
 #[test]
@@ -824,13 +851,15 @@ async fn a_finished_multimodal_stream_task_is_one_artifact_of_every_chunk() {
             vec![multimodal(&["a"]), multimodal(&["b", "c"])],
             1,
             false,
-        ),
+        )
+        .map(closed),
         page(
             standard_multimodal_schema_type(),
             vec![multimodal(&["d"])],
             2,
             true,
-        ),
+        )
+        .map(closed),
     ]);
 
     let task = fixture.get(&task(context, 1), None).await.unwrap();
@@ -842,8 +871,145 @@ async fn a_finished_multimodal_stream_task_is_one_artifact_of_every_chunk() {
             OUTPUT_ARTIFACT_ID.to_string(),
             vec!["a".into(), "b".into(), "c".into(), "d".into()]
         )],
-        "the chunks append to one artifact, in order"
+        "the chunks append to one artifact, in order, also past a page of a closed stream"
     );
+}
+
+fn closed(mut read: ReadStreamSlotSuccess) -> ReadStreamSlotSuccess {
+    read.closed = true;
+    read
+}
+
+#[test]
+async fn a_queued_stream_task_is_submitted_without_artifacts() {
+    let fixture = fixture(chunks(), false).await;
+    let context = fixture.agent(1);
+    fixture.known(invocation(1, State::Pending, 100));
+    // A queued invocation has not opened its stream, so its read has no element schema.
+    fixture.reads([Some(ReadStreamSlotSuccess {
+        queued: true,
+        up_to_date: true,
+        ..Default::default()
+    })]);
+
+    let task = fixture.get(&task(context, 1), None).await.unwrap();
+
+    assert_eq!(task.status.state, TaskState::Submitted);
+    assert!(artifacts(&task).is_empty(), "no artifact");
+}
+
+#[test]
+async fn a_scoped_caller_repeats_its_attempt_only_for_the_same_message() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    for low in 1..=5 {
+        fixture.starts(
+            with_result(invocation(low, State::Completed, 100), multimodal(&["ok"])),
+            true,
+        );
+    }
+    let send = |caller: Caller, text: &'static str| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .send(
+                    &caller,
+                    message("m-1", Some(context), vec![Part::text(text)]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    send(signed_in(), "hi").await;
+    send(signed_in(), "hi").await;
+    send(signed_in(), "changed").await;
+    send(Caller::anonymous(), "hi").await;
+    send(Caller::anonymous(), "hi").await;
+
+    let attempts = fixture
+        .sessions()
+        .iter()
+        .map(|start| start.attempt_id.expect("an attempt"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attempts[0], attempts[1],
+        "a retry of the same message is the same attempt"
+    );
+    assert_ne!(
+        attempts[0], attempts[2],
+        "another message with the same messageId is another attempt"
+    );
+    assert_ne!(
+        attempts[3], attempts[4],
+        "a caller without a scope has no retry, so every send is its own attempt"
+    );
+    assert_ne!(attempts[0], attempts[3]);
+}
+
+#[test]
+async fn an_anonymous_first_message_runs_on_the_agent_that_it_decided_and_created() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    // The create makes the agent at the ID that it was given, which nobody knows before.
+    let existing = fixture.agent(99);
+    let template = fixture.harness.metadata.lock().unwrap()[&existing].clone();
+    let creates = fixture.harness.creates.clone();
+    let metadata = fixture.harness.metadata.clone();
+    fixture.harness.creates.responses.lock().unwrap().push_back(
+        async move {
+            let agent_id = creates
+                .calls
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .target
+                .agent_id;
+            metadata.lock().unwrap().insert(
+                agent_id,
+                AgentMetadataDto {
+                    agent_id,
+                    ..template
+                },
+            );
+            Ok(AgentFingerprint::new())
+        }
+        .boxed(),
+    );
+    fixture.starts(
+        with_result(invocation(1, State::Completed, 100), multimodal(&["ok"])),
+        true,
+    );
+
+    let task = fixture
+        .send(
+            &Caller::anonymous(),
+            message("m-1", None, vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await;
+
+    let decided = fixture
+        .authorizer
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.operation.name() == CatalogOperation::CreateAgent)
+        .map(|request| request.operation.parts()[0].target.clone())
+        .collect::<Vec<_>>();
+    let created = fixture.harness.creates.calls.lock().unwrap()[0]
+        .target
+        .agent_id;
+    assert!(
+        matches!(&decided[..], [Target::Agent(agent)] if agent.agent_id == created),
+        "the one create decision names the created agent {created}: {decided:?}"
+    );
+    let task = task.unwrap();
+    assert_eq!(task.context_id, created.to_string());
 }
 
 #[test]
@@ -1038,6 +1204,15 @@ async fn list_tasks_refills_a_page_that_the_filter_shortened_and_counts_only_vis
         vec![2, 1],
         "a refill asks only for the tasks still missing, so the cursor stays on an entry"
     );
+    assert_eq!(
+        lists
+            .iter()
+            .filter(|list| list.cursor.is_none() && list.page_size > 2)
+            .map(|list| list.page_size)
+            .collect::<Vec<_>>(),
+        vec![1000, 1000],
+        "each count reads the largest executor pages: {lists:?}"
+    );
 }
 
 #[test]
@@ -1126,6 +1301,59 @@ async fn list_tasks_filters_by_task_state_and_status_time() {
     assert!(
         only_rejected.tasks[0].artifacts.is_none(),
         "artifacts are listed only on request"
+    );
+}
+
+#[test]
+async fn a_status_time_before_the_epoch_lists_everything_and_a_far_one_keeps_its_time() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    fixture.known(invocation(1, State::Running, 10));
+    let far = "3000-01-01T00:00:00.5Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+
+    let mut listed = Vec::new();
+    for after in [
+        "0001-01-01T00:00:00Z".parse().unwrap(),
+        "1969-12-31T23:59:59Z".parse().unwrap(),
+        far,
+    ] {
+        let page = fixture
+            .list(ListTasksRequest {
+                status_timestamp_after: Some(after),
+                ..list(context)
+            })
+            .await
+            .unwrap();
+        listed.push(page.tasks.len());
+    }
+
+    let since = fixture
+        .harness
+        .invocations
+        .lock()
+        .unwrap()
+        .lists
+        .iter()
+        .map(|list| list.since.map(|since| (since.seconds, since.nanos)))
+        .collect::<Vec<_>>();
+    assert_eq!(listed, vec![1, 1, 0]);
+    assert_eq!(
+        since.first(),
+        Some(&Some((0, 0))),
+        "a time before the epoch is the epoch"
+    );
+    assert!(
+        since
+            .iter()
+            .all(|since| *since == Some((0, 0)) || *since == Some((far.timestamp(), 500_000_000))),
+        "both times before the epoch list from the epoch: {since:?}"
+    );
+    assert_eq!(
+        since.last(),
+        Some(&Some((far.timestamp(), 500_000_000))),
+        "a time past the nanosecond range keeps its seconds and nanoseconds"
     );
 }
 

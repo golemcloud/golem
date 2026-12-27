@@ -1281,32 +1281,42 @@ impl WorkerClient for RecordingWorkerClient {
                         ..finished.clone()
                     },
                 );
-                drop(tail);
-                let invocations = self.invocations.clone();
-                let completion = futures::stream::once(async move {
-                    let mut table = invocations.lock().unwrap();
-                    if let Ok(invocation) = table.find(&finished.id) {
-                        *invocation = finished;
-                    }
-                    Ok(InvocationResponse {
-                        response: Some(invocation_response::Response::Finished(
-                            InvocationSessionCompletion {
-                                outcome: Some(invocation_session_completion::Outcome::Success(
-                                    golem_schema::proto::golem::common::Empty {},
-                                )),
-                            },
-                        )),
-                    })
-                });
                 let accepted = futures::stream::once(async move { Ok(accepted) });
-                if finish {
-                    Box::pin(futures::StreamExt::chain(accepted, completion))
-                } else {
-                    Box::pin(futures::StreamExt::chain(
+                if !finish {
+                    log.tails.push_back(tail);
+                    return Ok(Box::pin(futures::StreamExt::chain(
                         accepted,
                         futures::stream::pending(),
-                    ))
+                    )));
                 }
+                let invocations = self.invocations.clone();
+                // As the executor does, a session whose request stream ended before the
+                // invocation finished ends without `Finished`, and the invocation runs on.
+                let completion = futures::StreamExt::filter_map(
+                    futures::stream::once(async move {
+                        let mut tail = tail;
+                        if let Some(None) =
+                            futures::FutureExt::now_or_never(futures::StreamExt::next(&mut tail))
+                        {
+                            return None;
+                        }
+                        let mut table = invocations.lock().unwrap();
+                        if let Ok(invocation) = table.find(&finished.id) {
+                            *invocation = finished;
+                        }
+                        Some(Ok(InvocationResponse {
+                            response: Some(invocation_response::Response::Finished(
+                                InvocationSessionCompletion {
+                                    outcome: Some(invocation_session_completion::Outcome::Success(
+                                        golem_schema::proto::golem::common::Empty {},
+                                    )),
+                                },
+                            )),
+                        }))
+                    }),
+                    futures::future::ready,
+                );
+                Box::pin(futures::StreamExt::chain(accepted, completion))
             }
             NativeSessions::HoldUntilReleased => {
                 log.tails.push_back(tail);

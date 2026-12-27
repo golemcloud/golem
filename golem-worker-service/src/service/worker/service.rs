@@ -5091,7 +5091,10 @@ impl WorkerService {
     /// Creates an unkeyed agent for an authenticated mount using the shared REST create policy.
     /// `caller` is the caller of the route's verified session, and it is the scope of the
     /// idempotency key: the retry of a signed-in caller reaches the agent that its first attempt
-    /// made. An anonymous caller has no scope, so its key is ignored.
+    /// made. An anonymous caller has no scope, so its key is ignored. A caller that decided on
+    /// the agent before it creates it gives that `agent_id`, which must be the ID that the key
+    /// derives when the caller has a scope.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_mounted_agent(
         &self,
         component_id: ComponentId,
@@ -5099,6 +5102,7 @@ impl WorkerService {
         agent_type: &AgentTypeName,
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
+        agent_id: Option<AgentId>,
         caller: Caller,
         surface: Surface,
     ) -> WorkerResult<AgentReference> {
@@ -5121,6 +5125,7 @@ impl WorkerService {
             &component,
             request,
             idempotency_key,
+            agent_id,
             scope,
             AuthCtx::System,
             caller,
@@ -5153,6 +5158,7 @@ impl WorkerService {
             &component,
             request,
             idempotency_key,
+            None,
             scope,
             auth,
             caller,
@@ -5161,12 +5167,14 @@ impl WorkerService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_resolved_agent(
         &self,
         registered: &RegisteredAgentType,
         component: &Component,
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
+        agent_id: Option<AgentId>,
         scope: Option<IdempotencyScope>,
         auth: AuthCtx,
         caller: Caller,
@@ -5179,16 +5187,35 @@ impl WorkerService {
                 registered.agent_type.type_name
             )));
         }
+        if request.keyed && agent_id.is_some() {
+            return Err(WorkerServiceError::Internal(
+                "A keyed create derives its agent from its parameters, so it takes no agent ID"
+                    .to_string(),
+            ));
+        }
         let constructor = Self::rest_constructor(registered, request.parameters)?;
         let request_key = InvocationRequestKey::external(scope, idempotency_key.as_ref());
         let target = if request.keyed {
             RoutedTarget::keyed(environment_id, registered.type_id, component, &constructor)?
         } else {
-            let agent_id = match &request_key {
-                InvocationRequestKey::External { scope, key } => {
-                    AgentId::idempotent_create(environment_id, registered.type_id, scope, key)
+            let derived =
+                match &request_key {
+                    InvocationRequestKey::External { scope, key } => Some(
+                        AgentId::idempotent_create(environment_id, registered.type_id, scope, key),
+                    ),
+                    _ => None,
+                };
+            let agent_id = match (agent_id, derived) {
+                (Some(given), derived)
+                    if given.type_id() != Some(registered.type_id)
+                        || derived.is_some_and(|derived| derived != given) =>
+                {
+                    return Err(WorkerServiceError::Internal(format!(
+                        "The agent {given} of the create is not an agent that its type and idempotency key allow"
+                    )));
                 }
-                _ => AgentId::random(registered.type_id),
+                (Some(given), _) => given,
+                (None, derived) => derived.unwrap_or_else(|| AgentId::random(registered.type_id)),
             };
             RoutedTarget::unkeyed(agent_id, component, &constructor)?
         };
