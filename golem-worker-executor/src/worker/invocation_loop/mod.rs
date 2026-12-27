@@ -129,8 +129,8 @@ mod unload;
 
 use admission::{Admission, Occupancy};
 pub(crate) use admission::{
-    AdmissionPolicy, AppendCheck, AppendRequest, AwaitedInvocations, Awaiting, MarkedInvocation,
-    MarkedInvocations, ResidentWork, pending_bound_full,
+    AdmissionPolicy, AgentWorkWindow, AppendCheck, AppendRequest, AwaitedInvocations, Awaiting,
+    MarkedInvocation, ResidentWork, pending_bound_full,
 };
 use busy_period::BusyPeriod;
 use commands::apply_delayed_retry_commands_after_unload;

@@ -274,6 +274,7 @@ impl ReplayState {
             open_calls,
             wallet,
             quota_credit: Default::default(),
+            resident_work: Default::default(),
             bootstrap,
             never_live,
             initializer_running: AtomicBool::new(false),
@@ -1241,6 +1242,9 @@ impl ReplayState {
             }
             if new_target > cursor.last_replayed_index() {
                 cursor.transition_phase.resume_replay();
+                if let Some(resident_work) = cursor.resident_work.get() {
+                    resident_work.begin_replay();
+                }
                 cursor
                     .pending_replay_events
                     .lock()

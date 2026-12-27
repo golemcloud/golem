@@ -120,11 +120,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     .filter(|pending| pending.caller_waits)
                     .flat_map(|pending| pending.ancestors_here.iter().copied())
                     .collect::<BTreeSet<_>>();
-                let reoccupied = self
-                    .parent
-                    .resident_work()
-                    .pending_host_calls
-                    .next_mark(&awaited_from);
+                let reoccupied = self.parent.resident_work().next_host_call(&awaited_from);
                 let mut store = self.store.lock().await;
                 let mut in_flight = self
                     .busy

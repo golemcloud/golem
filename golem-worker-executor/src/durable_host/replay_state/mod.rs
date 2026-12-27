@@ -294,6 +294,21 @@ impl ReplayState {
     }
 }
 
+impl ReplayState {
+    /// Hides the host calls in progress in `resident_work` until this cursor publishes live, so
+    /// that a call which replay repeats never looks like live work of the owner. A cursor of a
+    /// never-live owner never shows them.
+    pub fn show_host_calls_when_live(&self, resident_work: crate::worker::ResidentWork) {
+        if self.is_live_published() {
+            resident_work.publish_live();
+        } else {
+            resident_work.begin_replay();
+        }
+        let attached = self.cursor.resident_work.set(resident_work);
+        debug_assert!(attached.is_ok(), "a cursor replays one owner");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplayToLiveRole {
     PrimaryAgent,
@@ -821,6 +836,9 @@ struct ReplayCursor {
     open_calls: Arc<owners::OpenCalls>,
     wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
     quota_credit: std::sync::Mutex<crate::durable_host::quota::types::QuotaReplayState>,
+    /// The resident work of the owner that this cursor replays; see
+    /// [`ReplayState::show_host_calls_when_live`].
+    resident_work: std::sync::OnceLock<crate::worker::ResidentWork>,
     /// `Some` for a cursor over the bootstrap block of a core initializer: it records no replay
     /// events, and its live switch publishes only its own phase.
     bootstrap: Option<BootstrapTail>,

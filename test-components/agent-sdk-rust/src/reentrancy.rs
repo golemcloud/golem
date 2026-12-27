@@ -138,8 +138,8 @@ pub trait SharedHop {
     fn route_when_woken(&self, path: Vec<Hop>) -> String;
 
     /// Leaves background work that waits on in-guest state until `wake_and_wait`, and routes a
-    /// call of `amount` 1 along `path`. Once woken, the work waits for `release`.
-    async fn wait_when_woken(&self, release: PromiseId, path: Vec<Hop>) -> String;
+    /// call of `amount` 1 along each of `paths`. Once woken, the work waits for `release`.
+    async fn wait_when_woken(&self, release: PromiseId, paths: Vec<Vec<Hop>>) -> Vec<String>;
 
     /// Waits for `before`, wakes the background work, and waits on in-guest state until it ended.
     async fn wake_and_wait(&self, before: Option<PromiseId>) -> String;
@@ -517,11 +517,15 @@ impl SharedHop for SharedHopImpl {
         "returned".to_string()
     }
 
-    async fn wait_when_woken(&self, release: PromiseId, path: Vec<Hop>) -> String {
+    async fn wait_when_woken(&self, release: PromiseId, paths: Vec<Vec<Hop>>) -> Vec<String> {
         self.0.park(async move {
             await_promise(&release).await;
         });
-        route_along(path).await
+        let mut outcomes = Vec::new();
+        for path in paths {
+            outcomes.push(route_along(path).await);
+        }
+        outcomes
     }
 
     async fn wake_and_wait(&self, before: Option<PromiseId>) -> String {

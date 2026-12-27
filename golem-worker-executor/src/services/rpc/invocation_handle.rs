@@ -19,7 +19,7 @@ use super::*;
 use crate::model::LookupResult;
 use crate::services::rpc_waiters::RpcWaiter;
 use crate::worker::CancelInvocationOutcome;
-use crate::worker::invocations::{InvocationState, ObservedInvocationResult};
+use crate::worker::invocations::ObservedInvocationResult;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationLifecycleState, invocation_handle_success,
 };
@@ -196,9 +196,7 @@ async fn answer<Ctx: WorkerCtx>(
             InvocationHandleOperation::Status => invocation_handle_success::Result::Status(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
-            InvocationHandleOperation::Await => {
-                awaited(worker, target, key, entry.state, ancestors).await?
-            }
+            InvocationHandleOperation::Await => awaited(worker, target, key, ancestors).await?,
             InvocationHandleOperation::Cancel => cancelled(worker, key, caller).await?,
             InvocationHandleOperation::RegisterWaiter => {
                 registered_waiter(worker, key, caller).await?
@@ -211,46 +209,21 @@ async fn answer<Ctx: WorkerCtx>(
     })
 }
 
-/// Waits for the invocation's result. An invocation that has not started is refused with
-/// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
-/// would never end; a started one is awaited whatever the call tree. The await is marked with its
-/// call tree before the check, so when the invocation starts to wait for that call tree after the
-/// check, the invocation loop refuses this await. The check runs again when background work of a
-/// settled invocation of that call tree starts a host call. The invocation stays pending for its
-/// other awaiters.
+/// Waits for the invocation's result, or for the refusal of a wait that would never end; see
+/// [`Worker::observe_invocation_result`].
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
     key: InvocationId,
-    state: InvocationState,
     ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
-    let mut awaiting = worker.await_invocation(key, ancestors);
-    let reentrant_call = || {
-        invocation_handle_success::Result::InvocationFailure(
-            WorkerExecutorError::reentrant_call(&target.agent_id).into(),
-        )
-    };
-    if matches!(state, InvocationState::Pending | InvocationState::Scheduled)
-        && worker.await_reenters(&key, ancestors).await?
-    {
-        return Ok(reentrant_call());
-    }
     let base = golem_api_grpc::proto::golem::worker::InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
         idempotency_key: Some(key.into()),
         agent_fingerprint: Some(worker.get_initial_worker_metadata().fingerprint.0.into()),
         ..Default::default()
     };
-    let observed = tokio::select! {
-        biased;
-        observed = worker.observe_invocation_result(&key) => observed?,
-        () = awaiting.refused() => return Ok(reentrant_call()),
-        reentered = worker.await_reentered(&key, ancestors) => {
-            reentered?;
-            return Ok(reentrant_call());
-        }
-    };
+    let observed = worker.observe_invocation_result(&key, ancestors).await?;
     Ok(match observed {
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),
         Ok(ObservedInvocationResult::NotFound) => not_found_result(),

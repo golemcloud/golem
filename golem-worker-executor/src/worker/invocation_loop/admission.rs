@@ -35,9 +35,12 @@ use golem_common::model::{
     AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, RunningInvocations,
     Timestamp,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::sync::Notify;
 
 /// What the agent runs when the loop selects its next work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +230,7 @@ impl AdmissionPolicy {
     ///   `await()` on it while it would wait is refused by [`Self::await_reenters`].
     /// - On a serial agent, any other request whose call tree lists the agent is a reentrant
     ///   call: every invocation of a serial agent waits for the one before it.
-    /// - A request whose call tree lists an invocation that `resident.held` marks as waiting in
+    /// - A request whose call tree lists an invocation that waits in
     ///   an import is a reentrant call: that invocation does not progress until the import
     ///   returns, and the import waits for the request.
     /// - On an agent that is not serial, a listed invocation that runs, settles or has live
@@ -241,13 +244,13 @@ impl AdmissionPolicy {
         &self,
         status: &AgentStatusRecord,
         request: AppendRequest<'_>,
-        resident: ResidentWork<'_>,
+        resident: &ResidentWork,
         pending_bound: NonZeroUsize,
         now: Timestamp,
     ) -> AppendCheck {
         if !request.ancestors_here.is_empty() && !request.caller_waits {
             return if resident.occupied_by(request.ancestors_here, &status.running)
-                || resident.held.marks_any(request.ancestors_here)
+                || resident.holds_any(request.ancestors_here)
                 || !pending_bound_full(status, pending_bound, now)
             {
                 AppendCheck::Append
@@ -258,7 +261,7 @@ impl AdmissionPolicy {
         if !self.overlapping() && !request.ancestors_here.is_empty() {
             return AppendCheck::ReentrantCall;
         }
-        if resident.held.marks_any(request.ancestors_here) {
+        if resident.holds_any(request.ancestors_here) {
             return AppendCheck::ReentrantCall;
         }
         if resident.occupied_by(request.ancestors_here, &status.running) {
@@ -268,7 +271,7 @@ impl AdmissionPolicy {
                 &status.pending_invocations,
                 request.operation,
                 !status.pending_updates.is_empty(),
-                resident.agent_work_runs,
+                resident.agent_work_runs(),
                 occupancy,
                 now,
             ) {
@@ -296,10 +299,10 @@ impl AdmissionPolicy {
         status: &AgentStatusRecord,
         key: &InvocationId,
         ancestors_here: &BTreeSet<AncestorInvocation>,
-        resident: ResidentWork<'_>,
+        resident: &ResidentWork,
         now: Timestamp,
     ) -> bool {
-        if resident.held.marks_any(ancestors_here)
+        if resident.holds_any(ancestors_here)
             && status
                 .pending_invocations
                 .iter()
@@ -325,7 +328,7 @@ impl AdmissionPolicy {
             &status.pending_invocations[..position],
             operation,
             !status.pending_updates.is_empty(),
-            resident.agent_work_runs,
+            resident.agent_work_runs(),
             Occupancy::new(&status.running, status.running.settling().next().is_some()),
             now,
         )
@@ -364,46 +367,140 @@ impl AdmissionPolicy {
     }
 }
 
-/// Invocations of an agent that its running Store marks for as long as they wait in the host. The
-/// set is resident: it describes the running Store, and a reconstructed Store starts with none.
+/// What the running Store of an agent does that the folded status of the agent does not show. The
+/// owner creates it once, and every clone is a view of the same work. It outlives a Store: a
+/// reconstructed Store starts with no work, and shows its host calls once it publishes live.
+#[derive(Debug, Clone, Default)]
+pub struct ResidentWork {
+    agent_work_runs: Arc<AtomicBool>,
+    held: Arc<MarkedInvocations>,
+    pending_host_calls: Arc<MarkedInvocations>,
+}
+
+impl ResidentWork {
+    /// Marks the agent's own work as running until the returned guard drops: a snapshot load or
+    /// save with its hooks.
+    pub fn begin_agent_work(&self) -> AgentWorkWindow {
+        self.agent_work_runs.store(true, Ordering::Release);
+        AgentWorkWindow(self.agent_work_runs.clone())
+    }
+
+    /// Marks `invocation` as waiting in an import, such as `upsert` waiting for the constructor
+    /// of the agent it creates, until the returned guard drops. The invocation does not progress
+    /// until the import returns, so a call that descends from it and must start before the import
+    /// returns never starts.
+    pub fn hold(&self, invocation: InvocationId) -> MarkedInvocation {
+        self.held.mark(invocation)
+    }
+
+    /// Marks `invocation` as having a host call, a timer or a host transfer in progress until the
+    /// returned guard drops. For a settled invocation, that is its live background work. Work
+    /// that waits only on in-guest state has no mark. While the owner replays, the mark is hidden
+    /// ([`Self::begin_replay`]). The caller must hold no lock that a wake of
+    /// [`Self::next_host_call`] takes.
+    pub fn begin_host_call(&self, invocation: InvocationId) -> MarkedInvocation {
+        self.pending_host_calls.mark(invocation)
+    }
+
+    /// Hides the host calls in progress, until [`Self::publish_live`]: replay repeats calls that
+    /// already ended, and the agent does not wait for them.
+    pub fn begin_replay(&self) {
+        self.pending_host_calls.hide();
+    }
+
+    /// Shows the host calls in progress. One that replay left incomplete goes on live, and wakes
+    /// the waits of [`Self::next_host_call`] as a new one does.
+    pub fn publish_live(&self) {
+        self.pending_host_calls.show();
+    }
+
+    fn agent_work_runs(&self) -> bool {
+        self.agent_work_runs.load(Ordering::Acquire)
+    }
+
+    /// Whether one of `ancestors_here` waits in an import; see [`Self::hold`].
+    pub fn holds_any(&self, ancestors_here: &BTreeSet<AncestorInvocation>) -> bool {
+        self.held.marks_any_after(ancestors_here, 0)
+    }
+
+    /// Whether one of `ancestors_here` occupies the agent: a listed invocation is in `running`
+    /// (it runs or settles) or settled and has live background work, or listed agent work runs.
+    pub fn occupied_by(
+        &self,
+        ancestors_here: &BTreeSet<AncestorInvocation>,
+        running: &RunningInvocations,
+    ) -> bool {
+        ancestors_here.iter().any(|ancestor| match ancestor {
+            AncestorInvocation::Invocation(id) => running.get(id).is_some(),
+            AncestorInvocation::AgentWork => self.agent_work_runs(),
+        }) || self.pending_host_calls.marks_any_after(ancestors_here, 0)
+    }
+
+    /// Completes when one of `ancestors_here`, without a host call in progress, starts one after
+    /// this call. It never completes when `ancestors_here` lists no invocation.
+    pub fn next_host_call<'a>(
+        &'a self,
+        ancestors_here: &'a BTreeSet<AncestorInvocation>,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        self.pending_host_calls.next_mark(ancestors_here)
+    }
+}
+
+/// The agent's own work while it runs; see [`ResidentWork::begin_agent_work`].
+pub struct AgentWorkWindow(Arc<AtomicBool>);
+
+impl Drop for AgentWorkWindow {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct MarkedInvocations {
-    marks: std::sync::Mutex<Marks>,
-    /// Notified when an invocation without a mark gets one.
-    newly_marked: tokio::sync::Notify,
+struct MarkedInvocations {
+    marks: Mutex<Marks>,
+    /// Notified when an invocation without a mark gets one, and when hidden marks show.
+    newly_marked: Notify,
 }
 
 #[derive(Debug, Default)]
 struct Marks {
-    /// The number of times that an invocation without a mark got one.
+    /// Grows each time an invocation without a mark gets one, and each time hidden marks show.
     sequence: u64,
-    by_invocation: std::collections::HashMap<InvocationId, Mark>,
+    by_invocation: HashMap<InvocationId, Mark>,
+    hidden: bool,
 }
 
 #[derive(Debug)]
 struct Mark {
     count: usize,
-    /// The [`Marks::sequence`] at which the invocation got its first current mark.
+    /// The [`Marks::sequence`] at which the invocation got its first current mark, or at which
+    /// that mark showed.
     since: u64,
 }
 
 impl MarkedInvocations {
-    /// Marks `invocation` until the returned guard drops. It wakes the waits of
-    /// [`Self::next_mark`], so the caller must hold no lock that such a wake takes.
-    pub fn mark(self: &std::sync::Arc<Self>, invocation: InvocationId) -> MarkedInvocation {
+    /// The marks stay consistent when a holder of the lock panics: every change under it
+    /// completes without a call that can fail. So a poisoned lock is used as it is, and a guard
+    /// that drops during an unwind does not panic again.
+    fn marks(&self) -> MutexGuard<'_, Marks> {
+        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks `invocation` until the returned guard drops.
+    fn mark(self: &Arc<Self>, invocation: InvocationId) -> MarkedInvocation {
         let newly_marked = {
-            let mut marks = self.marks.lock().unwrap();
+            let mut marks = self.marks();
             let since = marks.sequence + 1;
             let mark = marks
                 .by_invocation
                 .entry(invocation)
                 .or_insert(Mark { count: 0, since });
             mark.count += 1;
-            let newly_marked = mark.count == 1;
-            if newly_marked {
+            let first = mark.count == 1;
+            if first {
                 marks.sequence = since;
             }
-            newly_marked
+            first && !marks.hidden
         };
         if newly_marked {
             self.newly_marked.notify_waiters();
@@ -414,18 +511,39 @@ impl MarkedInvocations {
         }
     }
 
-    /// Whether one of `ancestors_here` is a marked invocation.
-    pub fn marks_any(&self, ancestors_here: &BTreeSet<AncestorInvocation>) -> bool {
-        self.marks_any_after(ancestors_here, 0)
+    fn hide(&self) {
+        self.marks().hidden = true;
+    }
+
+    fn show(&self) {
+        {
+            let mut marks = self.marks();
+            if !std::mem::take(&mut marks.hidden) {
+                return;
+            }
+            marks.sequence += 1;
+            let since = marks.sequence;
+            for mark in marks.by_invocation.values_mut() {
+                mark.since = since;
+            }
+        }
+        self.newly_marked.notify_waiters();
     }
 
     /// Completes when one of `ancestors_here` is marked and got that mark after this call.
-    pub fn next_mark<'a>(
+    fn next_mark<'a>(
         &'a self,
         ancestors_here: &'a BTreeSet<AncestorInvocation>,
     ) -> impl Future<Output = ()> + Send + 'a {
-        let after = self.marks.lock().unwrap().sequence;
+        let after = self.marks().sequence;
         async move {
+            if !ancestors_here
+                .iter()
+                .any(|ancestor| matches!(ancestor, AncestorInvocation::Invocation(_)))
+            {
+                // Nothing here can get a mark, so the wait takes no part in the notifications.
+                return std::future::pending().await;
+            }
             loop {
                 let mut newly_marked = std::pin::pin!(self.newly_marked.notified());
                 newly_marked.as_mut().enable();
@@ -437,63 +555,35 @@ impl MarkedInvocations {
         }
     }
 
+    /// Whether one of `ancestors_here` has a mark that shows and is newer than `after`.
     fn marks_any_after(&self, ancestors_here: &BTreeSet<AncestorInvocation>, after: u64) -> bool {
-        let marks = self.marks.lock().unwrap();
-        ancestors_here.iter().any(|ancestor| match ancestor {
-            AncestorInvocation::Invocation(id) => marks
-                .by_invocation
-                .get(id)
-                .is_some_and(|mark| mark.since > after),
-            AncestorInvocation::AgentWork => false,
-        })
+        let marks = self.marks();
+        !marks.hidden
+            && ancestors_here.iter().any(|ancestor| match ancestor {
+                AncestorInvocation::Invocation(id) => marks
+                    .by_invocation
+                    .get(id)
+                    .is_some_and(|mark| mark.since > after),
+                AncestorInvocation::AgentWork => false,
+            })
     }
 }
 
-/// A mark of an invocation; see [`MarkedInvocations::mark`].
+/// The mark of an invocation; see [`ResidentWork::hold`] and [`ResidentWork::begin_host_call`].
 pub struct MarkedInvocation {
-    marked: std::sync::Arc<MarkedInvocations>,
+    marked: Arc<MarkedInvocations>,
     invocation: InvocationId,
 }
 
 impl Drop for MarkedInvocation {
     fn drop(&mut self) {
-        let mut marks = self.marked.marks.lock().unwrap();
+        let mut marks = self.marked.marks();
         if let Some(mark) = marks.by_invocation.get_mut(&self.invocation) {
             mark.count -= 1;
             if mark.count == 0 {
                 marks.by_invocation.remove(&self.invocation);
             }
         }
-    }
-}
-
-/// What the running Store of an agent does that the folded status of the agent does not show.
-#[derive(Debug, Clone, Copy)]
-pub struct ResidentWork<'a> {
-    /// Whether a snapshot load or save of the agent, with its hooks, runs.
-    pub agent_work_runs: bool,
-    /// The invocations that wait in an import, such as `upsert` waiting for the constructor of
-    /// the agent it creates. Such an invocation does not progress until the import returns, so a
-    /// call that descends from it and must start before the import returns never starts.
-    pub held: &'a MarkedInvocations,
-    /// The invocations with a host call, a timer or a host transfer in progress. For a settled
-    /// invocation, that is its live background work. Work that waits only on in-guest state is
-    /// not in the set.
-    pub pending_host_calls: &'a MarkedInvocations,
-}
-
-impl ResidentWork<'_> {
-    /// Whether one of `ancestors_here` occupies the agent: a listed invocation is in `running`
-    /// (it runs or settles) or settled and has live background work, or listed agent work runs.
-    pub fn occupied_by(
-        &self,
-        ancestors_here: &BTreeSet<AncestorInvocation>,
-        running: &RunningInvocations,
-    ) -> bool {
-        ancestors_here.iter().any(|ancestor| match ancestor {
-            AncestorInvocation::Invocation(id) => running.get(id).is_some(),
-            AncestorInvocation::AgentWork => self.agent_work_runs,
-        }) || self.pending_host_calls.marks_any(ancestors_here)
     }
 }
 
@@ -649,29 +739,80 @@ mod tests {
     fn a_wait_for_the_next_mark_completes_only_at_a_new_current_mark_of_a_listed_invocation() {
         use futures::FutureExt;
 
-        let marked = std::sync::Arc::new(MarkedInvocations::default());
+        let resident = ResidentWork::default();
         let (listed, other) = (
             InvocationId(Uuid::from_u128(1)),
             InvocationId(Uuid::from_u128(2)),
         );
         let ancestors = BTreeSet::from([AncestorInvocation::Invocation(listed)]);
-        let earlier = marked.mark(listed);
-        let mut next = std::pin::pin!(marked.next_mark(&ancestors));
+        let earlier = resident.begin_host_call(listed);
+        let mut next = std::pin::pin!(resident.next_host_call(&ancestors));
         assert!(next.as_mut().now_or_never().is_none());
-        let _same = marked.mark(listed);
-        let _other = marked.mark(other);
+        let _same = resident.begin_host_call(listed);
+        let _other = resident.begin_host_call(other);
         assert!(next.as_mut().now_or_never().is_none());
         drop(_same);
         drop(earlier);
-        drop(marked.mark(listed));
+        drop(resident.begin_host_call(listed));
         assert!(next.as_mut().now_or_never().is_none());
-        let _new = marked.mark(listed);
+        let _new = resident.begin_host_call(listed);
         assert!(next.as_mut().now_or_never().is_some());
         // A mark set between the creation of the wait and its first poll completes it.
         drop(_new);
-        let next = marked.next_mark(&ancestors);
-        let _new = marked.mark(listed);
+        let next = resident.next_host_call(&ancestors);
+        let _new = resident.begin_host_call(listed);
         assert!(next.now_or_never().is_some());
+    }
+
+    /// Replay repeats a host call that already ended, and one that goes on after it. Only the
+    /// second one is still in progress when the agent goes live.
+    #[test]
+    fn a_host_call_of_a_replay_counts_only_when_it_goes_on_live() {
+        use futures::FutureExt;
+
+        let resident = ResidentWork::default();
+        let listed = InvocationId(Uuid::from_u128(1));
+        let ancestors = BTreeSet::from([AncestorInvocation::Invocation(listed)]);
+        let running = RunningInvocations::default();
+        let mut next = std::pin::pin!(resident.next_host_call(&ancestors));
+
+        resident.begin_replay();
+        let completed = resident.begin_host_call(listed);
+        assert!(!resident.occupied_by(&ancestors, &running));
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(completed);
+        resident.publish_live();
+        assert!(!resident.occupied_by(&ancestors, &running));
+        assert!(next.as_mut().now_or_never().is_none());
+
+        resident.begin_replay();
+        let incomplete = resident.begin_host_call(listed);
+        assert!(next.as_mut().now_or_never().is_none());
+        resident.publish_live();
+        assert!(resident.occupied_by(&ancestors, &running));
+        assert!(next.as_mut().now_or_never().is_some());
+        // Publishing again does not report the same call as a new one.
+        let again = resident.next_host_call(&ancestors);
+        resident.publish_live();
+        assert!(again.now_or_never().is_none());
+        drop(incomplete);
+        assert!(!resident.occupied_by(&ancestors, &running));
+    }
+
+    #[test]
+    fn a_wait_for_the_next_host_call_without_a_listed_invocation_stays_pending() {
+        use futures::FutureExt;
+
+        let resident = ResidentWork::default();
+        for ancestors in [
+            BTreeSet::new(),
+            BTreeSet::from([AncestorInvocation::AgentWork]),
+        ] {
+            let mut next = std::pin::pin!(resident.next_host_call(&ancestors));
+            let _work = resident.begin_agent_work();
+            let _call = resident.begin_host_call(InvocationId(Uuid::from_u128(1)));
+            assert!(next.as_mut().now_or_never().is_none());
+        }
     }
 
     fn pending(index: u64, not_before: Option<u64>) -> PendingInvocationRef {
@@ -987,6 +1128,8 @@ mod tests {
             agent_work_runs: bool,
             caller_waits: bool,
         ) -> AppendCheck {
+            let resident = ResidentWork::default();
+            let _agent_work = agent_work_runs.then(|| resident.begin_agent_work());
             policy.check_append(
                 status,
                 AppendRequest {
@@ -994,11 +1137,7 @@ mod tests {
                     operation: &method(),
                     caller_waits,
                 },
-                ResidentWork {
-                    agent_work_runs,
-                    held: &MarkedInvocations::default(),
-                    pending_host_calls: &MarkedInvocations::default(),
-                },
+                &resident,
                 bound(),
                 Timestamp::from(NOW),
             )
@@ -1007,7 +1146,7 @@ mod tests {
         #[test]
         fn a_call_from_an_invocation_held_in_a_synchronous_import_is_reentrant() {
             let idle = status(vec![]);
-            let held = std::sync::Arc::new(MarkedInvocations::default());
+            let resident = ResidentWork::default();
             let check_held = |ancestors: &[AncestorInvocation]| {
                 overlapping(2).check_append(
                     &idle,
@@ -1016,23 +1155,19 @@ mod tests {
                         operation: &method(),
                         caller_waits: true,
                     },
-                    ResidentWork {
-                        agent_work_runs: false,
-                        held: &held,
-                        pending_host_calls: &MarkedInvocations::default(),
-                    },
+                    &resident,
                     bound(),
                     Timestamp::from(NOW),
                 )
             };
             // With room on an agent that is not serial, a call back from invocation 1 starts.
             assert_eq!(check_held(&[invocation(1)]), AppendCheck::Append);
-            let hold = held.mark(InvocationId(Uuid::from_u128(1)));
+            let hold = resident.hold(InvocationId(Uuid::from_u128(1)));
             // While invocation 1 waits in a synchronous import, the call back never starts.
             assert_eq!(check_held(&[invocation(1)]), AppendCheck::ReentrantCall);
             // A call tree that lists another invocation is not refused.
             assert_eq!(check_held(&[invocation(2)]), AppendCheck::Append);
-            let second = held.mark(InvocationId(Uuid::from_u128(1)));
+            let second = resident.hold(InvocationId(Uuid::from_u128(1)));
             drop(hold);
             assert_eq!(check_held(&[invocation(1)]), AppendCheck::ReentrantCall);
             drop(second);
@@ -1249,14 +1384,8 @@ mod tests {
         /// while it is marked with a host call in progress.
         #[test]
         fn a_settled_ancestor_occupies_the_agent_only_while_its_background_work_is_live() {
-            let pending_host_calls = std::sync::Arc::new(MarkedInvocations::default());
-            let held = MarkedInvocations::default();
+            let resident = ResidentWork::default();
             let late = listing(&[invocation(9)]);
-            let resident = || ResidentWork {
-                agent_work_runs: false,
-                held: &held,
-                pending_host_calls: &pending_host_calls,
-            };
             let append = |running_bound, status: &AgentStatusRecord| {
                 overlapping(running_bound).check_append(
                     status,
@@ -1265,7 +1394,7 @@ mod tests {
                         operation: &method(),
                         caller_waits: true,
                     },
-                    resident(),
+                    &resident,
                     bound(),
                     Timestamp::from(NOW),
                 )
@@ -1275,7 +1404,7 @@ mod tests {
                     &status(vec![method_call(6)]),
                     &InvocationId(Uuid::from_u128(6)),
                     &late,
-                    resident(),
+                    &resident,
                     Timestamp::from(NOW),
                 )
             };
@@ -1286,7 +1415,7 @@ mod tests {
             assert_eq!(append(1, &full_queue), AppendCheck::PendingBoundFull);
             assert!(!reenters(overlapping(1)));
 
-            let live = pending_host_calls.mark(InvocationId(Uuid::from_u128(9)));
+            let live = resident.begin_host_call(InvocationId(Uuid::from_u128(9)));
             assert_eq!(append(1, &empty), AppendCheck::ReentrantCall);
             assert_eq!(append(1, &full_queue), AppendCheck::ReentrantCall);
             assert_eq!(append(2, &empty), AppendCheck::Append, "it has room");
@@ -1308,11 +1437,7 @@ mod tests {
                 status,
                 &InvocationId(Uuid::from_u128(awaited as u128)),
                 &listing(ancestors),
-                ResidentWork {
-                    agent_work_runs: false,
-                    held: &MarkedInvocations::default(),
-                    pending_host_calls: &MarkedInvocations::default(),
-                },
+                &ResidentWork::default(),
                 Timestamp::from(NOW),
             )
         }

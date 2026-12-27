@@ -3265,18 +3265,21 @@ decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`)
 tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
 on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
 it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in an
-import (`held_invocations`, held by `upsert` while the created agent's constructor runs); an agent
+import (`ResidentWork::hold`, by `upsert` while the created agent's constructor runs); an agent
 that is not serial refuses one only while a listed invocation occupies it and the request would
 wait. An invocation occupies the agent while it runs or settles, and after its settlement while its
-background work has a host call, a timer or a host transfer in progress (`pending_host_calls`);
+background work has a host call, a timer or a host transfer in progress (`ResidentWork::begin_host_call`);
 listed agent work occupies it while it runs (`AgentWorkWindow`). Other immediate method
 and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
 invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
 the folded status, the only inputs are in `ResidentWork`: the `AgentWorkWindow`, the held
 invocations and the invocations with pending host calls. They describe the running Store, and a
-reconstructed Store starts with none; its replay marks the host calls that it makes again.
+reconstructed Store starts with none. The host calls that replay makes again are hidden until the
+primary cursor publishes live, which shows the ones that go on live and wakes the waits as a new
+call does. A replayed invocation thus decides as one that was live all along.
 When background work starts a host call after a call from its tree is already pending, the loop
-selects again and ends that call, and an `await()` checks again.
+selects again and ends that call, and an `await()` checks again. An `await()` that follows its
+target into the generation after an interrupt or a revert marks itself and checks again there.
 The selection-time guard ends only a pending entry that a caller waits for (`Worker::waited_for`:
 the entry's `caller_waits`, or a resident mark of an `await()` on its handle, taken before the
 await's own check), so a pending trigger nobody awaits waits for its turn.
@@ -3799,7 +3802,7 @@ child; a reconstructed successful handle retains that fingerprint for existing-o
 
 Async `wasm-rpc.upsert` retains its type-lookup prelude and connection in an attributed, non-cancellable Store task. It captures identity, environment and the owner's pinned metadata before yielding, then synchronizes authority at connection admission after the prelude. A grant revoked during preparation cannot create a target. Successful preludes settle host-internally without a guest observation marker; typed preparation errors deliver through the prelude at the original accessor. Durable targets retain the original Start-derived key, initialization wait, actual demand and recorded environment/fingerprint. Completed replay performs no creation; incomplete repair keeps its original Start. Ephemeral targets remain logical proxies. Dropping the guest future abandons observation, not the admitted work. Binding resources use the same accessor-owned transfer and cleanup as self binding.
 
-Async `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and retains a non-cancellable local binding call in an attributed Store task. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner. The original accessor constructs the resource after delivery admission. A tail-registered terminal-consumed hook transfers ownership on both normal delivery and cancellation of an already-lowered result; the cancelling guest must dispose that result. Abandonment before transfer queues resident cleanup against the captured invocation and span, with a span check before deleting a reused table rep. Completion observation still records delivery or discard independently of resource ownership.
+Async `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and retains a non-cancellable local binding call in an attributed Store task. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner. The original accessor constructs the resource after delivery admission. A tail-registered terminal-consumed hook transfers ownership on both normal delivery and cancellation of an already-lowered result; the cancelling guest must dispose that result. Abandonment before transfer queues resident cleanup of the span, with a span check before deleting a reused table rep. Completion observation still records delivery or discard independently of resource ownership.
 
 Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself; a schedule sends an empty tree), so replay and repair resend the recorded tree. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
 

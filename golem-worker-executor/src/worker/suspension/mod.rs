@@ -1215,7 +1215,7 @@ pub(crate) struct RuntimeStore {
     store_id: u64,
     guest_imports: Arc<GuestImportNumbering>,
     attribution: InvocationAttribution,
-    pending_host_calls: Arc<super::invocation_loop::MarkedInvocations>,
+    resident_work: super::ResidentWork,
     guest_blocked: tokio::sync::Notify,
     /// What the root that waits in [`Self::idle_or`] waits for.
     idle_waiter: Mutex<Option<Arc<IdleWait>>>,
@@ -1259,12 +1259,12 @@ impl RuntimeStore {
 
     /// A Store whose guest import calls are numbered by `guest_imports`, and whose guest imports
     /// `attribution` tracks for the authority cut-off. It marks the invocation of each host call
-    /// in progress in `pending_host_calls`.
+    /// in progress in `resident_work`.
     pub(crate) fn with_guest_imports(
         owner: Arc<OwnerSuspension>,
         guest_imports: Arc<GuestImportNumbering>,
         attribution: InvocationAttribution,
-        pending_host_calls: Arc<super::invocation_loop::MarkedInvocations>,
+        resident_work: super::ResidentWork,
     ) -> Arc<Self> {
         let store_id = {
             let mut state = owner.state.lock().unwrap();
@@ -1279,7 +1279,7 @@ impl RuntimeStore {
             store_id,
             guest_imports,
             attribution,
-            pending_host_calls,
+            resident_work,
             guest_blocked: tokio::sync::Notify::new(),
             idle_waiter: Mutex::new(None),
             idle_reached: tokio::sync::Notify::new(),
@@ -1673,7 +1673,7 @@ impl RuntimeStore {
             .resolve()
             .filter(|_| marks)?
             .invocation_id()?;
-        Some(self.pending_host_calls.mark(invocation))
+        Some(self.resident_work.begin_host_call(invocation))
     }
 
     fn update_store(&self, update: impl FnOnce(&mut StoreState)) {

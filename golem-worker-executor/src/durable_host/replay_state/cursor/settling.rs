@@ -29,6 +29,9 @@ impl ReplayCursor {
         self.history.retire_calls(self.last_replayed_index());
         self.transition_phase.publish_live();
         self.quota_credit.lock().unwrap().publish_live();
+        if let Some(resident_work) = self.resident_work.get() {
+            resident_work.publish_live();
+        }
         self.progress.notify_waiters();
     }
 

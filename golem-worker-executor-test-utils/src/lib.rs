@@ -138,7 +138,7 @@ use golem_test_framework::components::redis::spawned::SpawnedRedis;
 use golem_test_framework::components::redis_monitor::RedisMonitor;
 use golem_test_framework::components::redis_monitor::spawned::SpawnedRedisMonitor;
 pub use golem_test_framework::dsl::PrecompiledComponent;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, default_test_agent_initial_permissions};
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, default_test_agent_initial_permissions, within};
 use golem_worker_executor::durable_host::{
     DurableResourceLimiter, DurableWorkerCtx, DurableWorkerCtxView, PublicDurableWorkerState,
     SnapshotBoundaryBlocker,
@@ -10564,6 +10564,7 @@ struct FakeOwnership {
 
 impl ShardService for FakeOwnership {
     fn check_worker(&self, agent_id: &AgentId) -> Result<(), WorkerExecutorError> {
+        ObservedAwaits::ownership_checked();
         let remote_once = {
             let mut target = self.state.remote_once.lock().unwrap();
             if target.as_ref() == Some(agent_id) {
@@ -10821,6 +10822,85 @@ pub fn fake_ownership() -> (TestExecutorOverrides, OwnershipControls) {
             release,
         },
     )
+}
+
+/// Counts the `await()` calls on invocation handles that passed their first check and wait for
+/// the invocation.
+///
+/// The await of a local handle checks the ownership of the target agent twice before it waits:
+/// once to route the operation, and once when the wait for the result begins, which is after the
+/// check that refuses a reentrant await. Both run inside the RPC operation, so a task-local of that
+/// operation tells them from every other ownership check.
+#[derive(Clone, Default)]
+pub struct ObservedAwaits {
+    waiting: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+tokio::task_local! {
+    static OBSERVED_AWAIT: (std::cell::Cell<usize>, ObservedAwaits);
+}
+
+impl ObservedAwaits {
+    /// Overrides that observe the awaits of an executor configured with `configure`.
+    pub fn overrides(
+        &self,
+        configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
+    ) -> TestExecutorOverrides {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(configure)),
+            wrap_rpc: Some(Arc::new(self.clone()).wrap_rpc()),
+            ..fake_ownership().0
+        }
+    }
+
+    /// Waits until `count` awaits wait for their invocation.
+    pub async fn wait_for(&self, count: usize) -> anyhow::Result<()> {
+        within(
+            SETTLE_TIMEOUT,
+            "the await to pass its first check",
+            self.waiting
+                .subscribe()
+                .wait_for(|waiting| *waiting >= count),
+        )
+        .await??;
+        Ok(())
+    }
+
+    fn ownership_checked() {
+        let _ = OBSERVED_AWAIT.try_with(|(checks, awaits)| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                awaits.waiting.send_modify(|waiting| *waiting += 1);
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl RpcDecorator for ObservedAwaits {
+    async fn invocation_handle(
+        &self,
+        inner: &dyn Rpc,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        let handled = inner.invocation_handle(invocation_id, caller, ancestors, operation, auth);
+        if operation
+            == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await
+        {
+            OBSERVED_AWAIT
+                .scope((std::cell::Cell::new(0), self.clone()), handled)
+                .await
+        } else {
+            handled.await
+        }
+    }
 }
 
 pub struct FailingKeyValueService {

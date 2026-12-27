@@ -46,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use tracing::{debug, error, warn};
 use wasmtime::component::{
@@ -329,7 +329,7 @@ impl InvocationAttribution {
     /// one, that has not exited yet, and those that a store task, a host stream or a host future
     /// still belongs to.
     pub fn working_invocations(&self) -> HashSet<InvocationKey> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.host_work_state();
         state.host_work.retain(|_, work| work.strong_count() > 0);
         state
             .groups
@@ -339,8 +339,14 @@ impl InvocationAttribution {
             .collect()
     }
 
+    /// The state, for the marks of host work: each is one map entry, so a panic of another holder
+    /// of the lock leaves them usable.
+    fn host_work_state(&self) -> MutexGuard<'_, GroupState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn host_work(&self, key: InvocationKey) -> HostWork {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.host_work_state();
         let known = state.host_work.get(&key).and_then(Weak::upgrade);
         let alive = known.unwrap_or_else(|| {
             let alive = Arc::new(());
