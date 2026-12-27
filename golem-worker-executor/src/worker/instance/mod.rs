@@ -569,6 +569,9 @@ pub struct OwnerExecution {
     replay_scratch: crate::services::agent_filesystem::ReplayScratch,
     owner_id: OwnedAgentId,
     suspension: Mutex<Arc<super::suspension::OwnerSuspension>>,
+    /// The invocations with a host call in progress in a Store of this owner. It outlives a
+    /// Store generation, so a wait on it sees the marks of the next one.
+    pending_host_calls: Arc<super::invocation_loop::MarkedInvocations>,
     oplog: Arc<dyn Oplog>,
     generation: tokio::sync::RwLock<Option<OwnerReplayGeneration>>,
     card_interest_index: Arc<crate::services::card_interest::CardInterestIndex>,
@@ -642,6 +645,7 @@ impl OwnerExecution {
             replay_scratch,
             owner_id,
             suspension: Mutex::new(super::suspension::OwnerSuspension::new()),
+            pending_host_calls: Arc::default(),
             oplog,
             generation: tokio::sync::RwLock::new(None),
             card_interest_index,
@@ -663,6 +667,12 @@ impl OwnerExecution {
 
     pub(crate) fn suspension(&self) -> Arc<super::suspension::OwnerSuspension> {
         self.suspension.lock().unwrap().clone()
+    }
+
+    pub(in crate::worker) fn pending_host_calls(
+        &self,
+    ) -> &Arc<super::invocation_loop::MarkedInvocations> {
+        &self.pending_host_calls
     }
 
     pub fn oplog(&self) -> Arc<dyn Oplog> {
@@ -1279,6 +1289,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
             self.owner_execution.suspension(),
             guest_imports.clone(),
             attribution.clone(),
+            self.owner_execution.pending_host_calls.clone(),
         );
         store.data_mut().durable_ctx_mut().runtime_suspension = Some(runtime.clone());
         store

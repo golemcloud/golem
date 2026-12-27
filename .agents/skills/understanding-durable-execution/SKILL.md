@@ -3261,12 +3261,18 @@ decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`)
 tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
 on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
 it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in an
-import (`HeldInvocations`, held by `upsert` while the created agent's constructor runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
-(or listed agent work runs, `AgentWorkWindow`) and the request would wait. Other immediate method
+import (`held_invocations`, held by `upsert` while the created agent's constructor runs); an agent
+that is not serial refuses one only while a listed invocation occupies it and the request would
+wait. An invocation occupies the agent while it runs or settles, and after its settlement while its
+background work has a host call, a timer or a host transfer in progress (`pending_host_calls`);
+listed agent work occupies it while it runs (`AgentWorkWindow`). Other immediate method
 and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
 invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
-the folded status, the only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both
-describe the running Store, and a reconstructed Store starts with neither a window nor a hold.
+the folded status, the only inputs are in `ResidentWork`: the `AgentWorkWindow`, the held
+invocations and the invocations with pending host calls. They describe the running Store, and a
+reconstructed Store starts with none; its replay marks the host calls that it makes again.
+When background work starts a host call after a call from its tree is already pending, the loop
+selects again and ends that call, and an `await()` checks again.
 The selection-time guard ends only a pending entry that a caller waits for (`Worker::waited_for`:
 the entry's `caller_waits`, or a resident mark of an `await()` on its handle, taken before the
 await's own check), so a pending trigger nobody awaits waits for its turn.

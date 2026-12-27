@@ -67,11 +67,15 @@ rewinding a cursor.
   every agent and waits for its turn; it counts against the pending bound only when no listed
   invocation occupies the agent or is held. Any other such request is a `reentrant-call` on a
   serial agent. A request that lists an invocation held in an import
-  (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs) is also
+  (`held_invocations`, held by the creating `upsert` while the target's constructor runs) is also
   a `reentrant-call`.
-  On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or
-  settles here, or listed agent work runs (`agent_work_window`), and `would_wait` holds it behind
-  the due entries ahead; otherwise it is appended and never counts against the pending bound.
+  On an agent that is not serial it is a `reentrant-call` only when its call tree occupies the
+  agent (`ResidentWork::occupied_by`) and `would_wait` holds it behind the due entries ahead;
+  otherwise it is appended and never counts against the pending bound. A listed invocation
+  occupies the agent while it runs or settles here, and after its settlement while its background
+  work has a host call, a timer or a host transfer in progress (`pending_host_calls`, which the
+  Store's runtime observer marks). Work that waits only on in-guest state does not occupy it.
+  Listed agent work occupies it while it runs (`agent_work_window`).
   Every other request gets `PendingBoundFull` when the due pending invocations reach
   `limits.max_pending_invocations_per_agent`; a schedule is never refused and accepted work is
   never removed. `Worker::await_reenters` applies the same rule to `await()` on a pending handle.
@@ -81,10 +85,12 @@ rewinding a cursor.
   rejection `Error` pair, only when its own caller waits for it (the persisted `caller_waits` of
   the entry). An `await()` on its handle is a cycle only through the awaiter's call tree: the
   await is marked with that call tree before its own check (`AwaitedInvocations`), and the guard
-  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters. The
-  call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the marked awaits with
-  their call trees are the only inputs; do not add another resident input or decide admission
-  elsewhere.
+  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters.
+  Background work can start a host call after a call from its tree is already pending: the busy
+  period then stops for a new selection (`MarkedInvocations::next_mark`), and an `await()` checks
+  again (`Worker::await_reentered`). The call tree, `caller_waits`, `ResidentWork` and the marked
+  awaits with their call trees are the only inputs; do not add another resident input or decide
+  admission elsewhere.
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows

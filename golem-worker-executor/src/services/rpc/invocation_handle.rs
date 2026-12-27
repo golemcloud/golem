@@ -215,8 +215,9 @@ async fn answer<Ctx: WorkerCtx>(
 /// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
 /// would never end; a started one is awaited whatever the call tree. The await is marked with its
 /// call tree before the check, so when the invocation starts to wait for that call tree after the
-/// check, the invocation loop refuses this await. The invocation stays pending for its other
-/// awaiters.
+/// check, the invocation loop refuses this await. The check runs again when background work of a
+/// settled invocation of that call tree starts a host call. The invocation stays pending for its
+/// other awaiters.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
@@ -245,6 +246,10 @@ async fn awaited<Ctx: WorkerCtx>(
         biased;
         observed = worker.observe_invocation_result(&key) => observed?,
         () = awaiting.refused() => return Ok(reentrant_call()),
+        reentered = worker.await_reentered(&key, ancestors) => {
+            reentered?;
+            return Ok(reentrant_call());
+        }
     };
     Ok(match observed {
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),

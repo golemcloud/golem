@@ -15031,7 +15031,7 @@ async fn await_probe_calls(
 
 /// Waits until the first invocation of `method` on `agent_id` settled: its result is recorded
 /// and its background work drained.
-async fn await_settled(
+pub(crate) async fn await_settled(
     executor: &impl TestDsl,
     agent_id: &OwnedAgentId,
     method: &str,

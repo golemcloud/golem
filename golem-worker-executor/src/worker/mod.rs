@@ -773,7 +773,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     agent_work_window: Arc<AtomicBool>,
     /// The invocations of the running Store that wait in an import that waits for another
     /// agent, such as `upsert` waiting for the constructor of the agent it creates.
-    held_invocations: Arc<invocation_loop::HeldInvocations>,
+    held_invocations: Arc<invocation_loop::MarkedInvocations>,
     /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
     /// with the call tree of each awaiter.
     awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,
@@ -1044,15 +1044,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// Marks the agent's own work as running until the returned guard drops: a snapshot load or
-    /// save with its hooks. Admission reads it with [`Self::agent_work_runs`].
+    /// save with its hooks. Admission reads it with [`Self::resident_work`].
     pub(crate) fn begin_agent_work(&self) -> AgentWorkWindow {
         self.agent_work_window.store(true, Ordering::Release);
         AgentWorkWindow(self.agent_work_window.clone())
     }
 
-    /// Whether a snapshot load or save of the agent, with its hooks, runs now.
-    pub(crate) fn agent_work_runs(&self) -> bool {
-        self.agent_work_window.load(Ordering::Acquire)
+    /// What the running Store does now that the folded status does not show, for admission.
+    pub(in crate::worker) fn resident_work(&self) -> invocation_loop::ResidentWork<'_> {
+        invocation_loop::ResidentWork {
+            agent_work_runs: self.agent_work_window.load(Ordering::Acquire),
+            held: &self.held_invocations,
+            pending_host_calls: self.owner_execution.pending_host_calls(),
+        }
     }
 
     /// Marks `invocation` as waiting in an import until the returned guard drops. Admission
@@ -1061,8 +1065,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn hold_invocation(
         &self,
         invocation: InvocationId,
-    ) -> invocation_loop::HeldInvocation {
-        self.held_invocations.hold(invocation)
+    ) -> invocation_loop::MarkedInvocation {
+        self.held_invocations.mark(invocation)
     }
 
     /// Marks an `await()` on the handle of the pending invocation `invocation`, from the call

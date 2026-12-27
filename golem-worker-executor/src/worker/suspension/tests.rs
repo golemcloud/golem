@@ -731,6 +731,7 @@ fn guest_imports_reserve_in_the_order_they_start() {
         OwnerSuspension::new(),
         guest_imports.clone(),
         Default::default(),
+        Default::default(),
     );
     let root = OplogIndex::from_u64(5);
     let ordinals = ImportOrdinals::default();

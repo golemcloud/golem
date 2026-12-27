@@ -2069,6 +2069,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             caller_waits,
             agent_work_runs: self.agent_work_window.clone(),
             held: self.held_invocations.clone(),
+            pending_host_calls: self.owner_execution.pending_host_calls().clone(),
             pending_bound: limits.max_pending_invocations_per_agent,
             pending_bound_retry_after: limits.pending_bound_retry_after,
         })
@@ -2086,10 +2087,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .on(&self.owned_agent_id.agent_id)
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
-        let agent_work_runs = self.agent_work_runs();
+        let resident = self.resident_work();
         let status = self.state_actor.try_status().await?;
-        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs)
-            && !self.held_invocations.holds_any(&ancestors_here)
+        if !resident.occupied_by(&ancestors_here, &status.running)
+            && !resident.held.marks_any(&ancestors_here)
         {
             return Ok(false);
         }
@@ -2102,10 +2103,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             &status,
             key,
             &ancestors_here,
-            agent_work_runs,
-            &self.held_invocations,
+            resident,
             Timestamp::now_utc(),
         ))
+    }
+
+    /// Completes when [`Self::await_reenters`] holds. It is checked now, and again each time a
+    /// listed invocation without a host call in progress starts one: background work of a settled
+    /// invocation that begins to wait can close the cycle after the await began.
+    pub(crate) async fn await_reentered(
+        &self,
+        key: &InvocationId,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+    ) -> Result<(), WorkerExecutorError> {
+        let ancestors_here = ancestors
+            .on(&self.owned_agent_id.agent_id)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        loop {
+            let next_mark = self
+                .owner_execution
+                .pending_host_calls()
+                .next_mark(&ancestors_here);
+            if self.await_reenters(key, ancestors).await? {
+                return Ok(());
+            }
+            next_mark.await;
+        }
     }
 
     /// Whether the invocations of the agent overlap at `component_revision`.

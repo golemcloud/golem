@@ -2987,7 +2987,9 @@ pub(in crate::worker) struct AppendAdmission {
     /// Whether a snapshot load or save of the agent runs, read when the job runs.
     pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
     /// The invocations of the agent that wait in an import, read when the job runs.
-    pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
+    pub held: Arc<crate::worker::invocation_loop::MarkedInvocations>,
+    /// The invocations of the agent with a host call in progress, read when the job runs.
+    pub pending_host_calls: Arc<crate::worker::invocation_loop::MarkedInvocations>,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,
 }
@@ -2998,7 +3000,9 @@ impl AppendAdmission {
         status: &AgentStatusRecord,
         agent_id: &golem_common::model::AgentId,
     ) -> Result<(), WorkerExecutorError> {
-        use crate::worker::invocation_loop::{AppendCheck, AppendRequest, pending_bound_full};
+        use crate::worker::invocation_loop::{
+            AppendCheck, AppendRequest, ResidentWork, pending_bound_full,
+        };
         let now = golem_common::model::Timestamp::now_utc();
         let check = match &self.policy {
             Some((policy, _)) => policy.check_append(
@@ -3008,8 +3012,11 @@ impl AppendAdmission {
                     operation: &self.operation,
                     caller_waits: self.caller_waits,
                 },
-                self.agent_work_runs.load(Ordering::Acquire),
-                &self.held,
+                ResidentWork {
+                    agent_work_runs: self.agent_work_runs.load(Ordering::Acquire),
+                    held: &self.held,
+                    pending_host_calls: &self.pending_host_calls,
+                },
                 self.pending_bound,
                 now,
             ),

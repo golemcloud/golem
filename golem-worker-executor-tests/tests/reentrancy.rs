@@ -19,6 +19,7 @@
 use crate::Tracing;
 use crate::fork::{RemoteStreamingRpc, start_with_remote_streaming_rpc};
 use crate::invocation_reads::handle_operation;
+use crate::non_serial::await_settled;
 use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess, invocation_handle_response,
@@ -78,6 +79,13 @@ impl Hop {
     fn before(self, release: &PromiseId) -> Self {
         Self {
             before: Some(release.clone()),
+            ..self
+        }
+    }
+
+    fn awaited(self) -> Self {
+        Self {
+            awaited: true,
             ..self
         }
     }
@@ -1121,6 +1129,363 @@ async fn a_cycle_from_background_work_of_a_serial_agent_is_refused(
     assert_eq!(started(&executor, &a, "route").await?, 1);
 
     drop(executor);
+    Ok(())
+}
+
+/// The executor for the tests of background work of a settled invocation: `bound` running
+/// invocations, and no suspension while an invocation waits for a promise, so it keeps its slot.
+fn resident_running_bound(bound: usize) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.limits.max_running_invocations_per_agent = NonZeroUsize::new(bound).unwrap();
+            config.suspend.wait_suspend_grace = Duration::from_secs(300);
+        })),
+        ..Default::default()
+    }
+}
+
+/// An invocation of non-serial A leaves background work and settles. A second invocation of A
+/// wakes that work and waits on in-guest state for it, and the work routes a call along the path
+/// that `path` builds from A and serial B. Returns the outcomes on A in order, after every call that
+/// A accepted ran: the outcome that the background work read, and one for each such call.
+async fn late_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_sdk_rust: &PrecompiledComponent,
+    bound: usize,
+    path: impl Fn(&HopAgent, &HopAgent) -> Vec<Hop>,
+) -> anyhow::Result<Vec<String>> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, resident_running_bound(bound)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b", false).await?;
+
+    let _: String = invoke(
+        &executor,
+        &component,
+        &a,
+        "route_when_woken",
+        data_value!(path(&a, &b)),
+    )
+    .await?;
+    await_settled(&executor, &a.id, "route_when_woken").await?;
+    let _: String = within(
+        SETTLE_TIMEOUT,
+        "the invocation that wakes the late call",
+        invoke(
+            &executor,
+            &component,
+            &a,
+            "wake_and_wait",
+            data_value!(Option::<PromiseId>::None),
+        ),
+    )
+    .await??;
+
+    let accepted = pending(&executor, &a, "route").await?;
+    let outcomes = eventually(
+        "A runs every accepted call",
+        || outcomes(&executor, &component, &a),
+        |outcomes| outcomes.len() == accepted + 1,
+    )
+    .await?;
+    drop(executor);
+    Ok(outcomes)
+}
+
+/// Background work of a settled invocation calls its own agent. The invocation that woke it
+/// fills the agent and waits for it, so an awaited self-call would never start: it is refused
+/// and never accepted. An `await()` on a triggered self-call is refused too, and the trigger
+/// runs later.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_late_self_call_is_refused_on_a_full_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let awaited = late_call(last_unique_id, deps, agent_sdk_rust, 1, |a, _| {
+        vec![Hop::to(a).awaited()]
+    })
+    .await?;
+    let triggered = late_call(last_unique_id, deps, agent_sdk_rust, 1, |a, _| {
+        vec![Hop::to(a)]
+    })
+    .await?;
+
+    assert_eq!(
+        awaited,
+        vec!["err:reentrant-call"],
+        "A never accepts the awaited call"
+    );
+    assert_eq!(
+        triggered,
+        vec!["err:reentrant-call", "ok:1"],
+        "A runs the triggered call after the refused await"
+    );
+    Ok(())
+}
+
+/// The A→B→A form of `a_late_self_call_is_refused_on_a_full_agent`: the background work waits for
+/// B, and B's call back into A would wait for the invocation that waits for that work.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_late_cycle_through_another_agent_is_refused_on_a_full_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let awaited = late_call(last_unique_id, deps, agent_sdk_rust, 1, |a, b| {
+        vec![Hop::to(b).awaited(), Hop::to(a).awaited()]
+    })
+    .await?;
+    let triggered = late_call(last_unique_id, deps, agent_sdk_rust, 1, |a, b| {
+        vec![Hop::to(b).awaited(), Hop::to(a)]
+    })
+    .await?;
+
+    assert_eq!(
+        awaited,
+        vec!["err:reentrant-call"],
+        "A never accepts the awaited call"
+    );
+    assert_eq!(
+        triggered,
+        vec!["err:reentrant-call", "ok:1"],
+        "A runs the triggered call after the refused await"
+    );
+    Ok(())
+}
+
+/// With a free running slot, a late call back into its own agent starts beside the invocation
+/// that waits for it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_late_call_back_runs_on_an_agent_with_room(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let self_call = late_call(last_unique_id, deps, agent_sdk_rust, 2, |a, _| {
+        vec![Hop::to(a).awaited()]
+    })
+    .await?;
+    let cycle = late_call(last_unique_id, deps, agent_sdk_rust, 2, |a, b| {
+        vec![Hop::to(b).awaited(), Hop::to(a).awaited()]
+    })
+    .await?;
+
+    assert_eq!(self_call, vec!["ok:1", "ok:1"]);
+    assert_eq!(cycle, vec!["ok:1", "ok:1"]);
+    Ok(())
+}
+
+/// A settled invocation of non-serial A, which runs one invocation at a time. It left background
+/// work that waits on in-guest state, and it triggered B, which waits for `call_back` before it
+/// calls A.
+struct ParkedAncestor {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    a: HopAgent,
+    b: HopAgent,
+    call_back: PromiseId,
+    /// Ends the background work once it is woken.
+    work: PromiseId,
+}
+
+impl ParkedAncestor {
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        agent_sdk_rust: &PrecompiledComponent,
+        call_back_with: impl Fn(&HopAgent) -> Hop,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(deps, &context, resident_running_bound(1)).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
+        let b = HopAgent::start(&executor, &component, &context, "b", false).await?;
+        let call_back = create_release(&executor, &component, &b).await?;
+        let work = create_release(&executor, &component, &a).await?;
+        let _: String = invoke(
+            &executor,
+            &component,
+            &a,
+            "wait_when_woken",
+            data_value!(
+                work.clone(),
+                vec![
+                    Hop::to(&b).before(&call_back).detached(),
+                    call_back_with(&a)
+                ]
+            ),
+        )
+        .await?;
+        await_settled(&executor, &a.id, "wait_when_woken").await?;
+        Ok(Self {
+            executor,
+            component,
+            a,
+            b,
+            call_back,
+            work,
+        })
+    }
+
+    /// Fills A with an invocation of `method`, then lets B call A until A holds that call pending.
+    async fn queue_call_back(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+        accepted_before: usize,
+    ) -> anyhow::Result<()> {
+        self.executor
+            .invoke_agent_with_key(
+                &self.component,
+                &self.a.key,
+                &IdempotencyKey::fresh(),
+                method,
+                params,
+            )
+            .await?;
+        eventually(
+            "the invocation that fills A starts",
+            || started(&self.executor, &self.a, method),
+            |started| *started == 1,
+        )
+        .await?;
+        self.complete(&self.call_back).await?;
+        eventually(
+            "A holds B's call pending",
+            || pending(&self.executor, &self.a, "route"),
+            |pending| *pending == accepted_before + 1,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn complete(&self, promise: &PromiseId) -> anyhow::Result<()> {
+        self.executor
+            .complete_promise(&self.component.environment_id, promise, vec![1])
+            .await?;
+        Ok(())
+    }
+
+    async fn outcome_on_b(&self) -> anyhow::Result<Vec<String>> {
+        eventually(
+            "B's call back into A ends",
+            || outcomes(&self.executor, &self.component, &self.b),
+            |outcomes| !outcomes.is_empty(),
+        )
+        .await
+    }
+}
+
+/// Background work that waits only on in-guest state does not occupy its agent: a call that
+/// descends from its settled invocation waits for the running slot and then runs.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_from_the_tree_of_parked_background_work_waits_for_its_turn(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let parked = ParkedAncestor::start(last_unique_id, deps, agent_sdk_rust, |a| {
+        Hop::to(a).awaited()
+    })
+    .await?;
+    let slot = create_release(&parked.executor, &parked.component, &parked.a).await?;
+    parked
+        .queue_call_back(
+            "route",
+            data_value!(
+                Some(slot.clone()),
+                Vec::<Hop>::new(),
+                2u64,
+                Option::<PromiseId>::None
+            ),
+            1,
+        )
+        .await?;
+
+    parked.complete(&slot).await?;
+    assert_eq!(parked.outcome_on_b().await?, vec!["ok:3"]);
+    Ok(())
+}
+
+/// B's call waits in A while the background work of its ancestor is parked. The invocation that
+/// fills A then wakes that work and waits for it, and the work waits for a promise. The work now
+/// occupies A, so A ends the waiting call.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_call_is_ended_when_the_parked_work_of_its_ancestor_becomes_live(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let parked = ParkedAncestor::start(last_unique_id, deps, agent_sdk_rust, |a| {
+        Hop::to(a).awaited()
+    })
+    .await?;
+    let wake = create_release(&parked.executor, &parked.component, &parked.a).await?;
+    parked
+        .queue_call_back("wake_and_wait", data_value!(Some(wake.clone())), 0)
+        .await?;
+
+    parked.complete(&wake).await?;
+    assert_eq!(parked.outcome_on_b().await?, vec!["err:reentrant-call"]);
+    parked.complete(&parked.work).await?;
+    await_settled(&parked.executor, &parked.a.id, "wake_and_wait").await?;
+    assert_eq!(started(&parked.executor, &parked.a, "route").await?, 0);
+    Ok(())
+}
+
+/// Like `a_waiting_call_is_ended_when_the_parked_work_of_its_ancestor_becomes_live`, with a
+/// triggered call: B awaits its handle. Only that await is refused, and A runs the call later.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_await_is_refused_when_the_parked_work_of_its_ancestor_becomes_live(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The handle await gives no signal when it is registered; this bounds it before the wake.
+    const REGISTERED: Duration = Duration::from_secs(1);
+    let parked = ParkedAncestor::start(last_unique_id, deps, agent_sdk_rust, Hop::to).await?;
+    let wake = create_release(&parked.executor, &parked.component, &parked.a).await?;
+    parked
+        .queue_call_back("wake_and_wait", data_value!(Some(wake.clone())), 0)
+        .await?;
+    tokio::time::sleep(REGISTERED).await;
+
+    parked.complete(&wake).await?;
+    assert_eq!(parked.outcome_on_b().await?, vec!["err:reentrant-call"]);
+    parked.complete(&parked.work).await?;
+    eventually(
+        "A runs the triggered call",
+        || started(&parked.executor, &parked.a, "route"),
+        |started| *started == 1,
+    )
+    .await?;
     Ok(())
 }
 
