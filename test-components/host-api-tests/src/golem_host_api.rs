@@ -339,6 +339,16 @@ pub trait GolemHostApi {
         entry_index: u64,
         returned_index: u64,
     ) -> Result<(), String>;
+    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the oplog of
+    /// `agent_id`, which holds the serialized `result` and names the tool result contract at
+    /// `contract_index`.
+    async fn enrich_forged_finished_contract(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        contract_index: u64,
+        result: Vec<u8>,
+    ) -> Result<(), String>;
     /// Enriches a forged raw `End` at `entry_index` of the oplog of `agent_id`, whose call starts
     /// at `start_index` and whose inline response holds the serialized `response`.
     async fn enrich_forged_end(
@@ -1569,6 +1579,43 @@ impl GolemHostApi for GolemHostApiImpl {
                 component_revision: metadata.component_revision,
                 awaits_settlement: false,
                 tool_contract: None,
+            },
+        );
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn enrich_forged_finished_contract(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        contract_index: u64,
+        result: Vec<u8>,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::AgentInvocationFinished(
+            oplog::RawAgentInvocationFinishedParameters {
+                timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                invocation_id: oplog::Uuid {
+                    high_bits: 0x2244,
+                    low_bits: 0x2244,
+                },
+                result: oplog::FinishedResult::Payload(oplog::OplogPayload::Inline(result)),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: metadata.component_revision,
+                awaits_settlement: false,
+                tool_contract: Some(contract_index),
             },
         );
         oplog::enrich_oplog_entries(

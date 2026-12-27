@@ -445,13 +445,13 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
     use crate::scope_cards::{ScopeCardAuthority, configure_scope_card_root, scope_card_overrides};
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
     use golem_common::model::card::parse_polymorphic_permission;
-    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::PublicExternalToolResult;
+    use golem_common::model::oplog::payload::types::{
+        PublicInvocationAwait, SerializableInvocationOutput,
+    };
     use golem_common::model::oplog::types::{
         SerializableCustomToolError, SerializableRpcError, SerializableToolError,
         SerializableToolInvocationResult, SerializableToolRpcError,
-    };
-    use golem_common::model::oplog::{
-        HostResponseGolemRpcInvocationAwait, PublicExternalToolResult,
     };
     use golem_common::schema::schema_value::SecretOwner;
     use golem_common::schema::{SchemaGraph, SchemaType, SecretSpec, SecretValuePayload};
@@ -592,7 +592,7 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
                     _ => None,
                 })
                 .expect("the host records the await terminal before delivery");
-            let response = HostResponseGolemRpcInvocationAwait::from_value(response.value())?;
+            let response = PublicInvocationAwait::from_value(response.value())?;
             if allowed {
                 let expected = match terminal {
                     PublicExternalToolResult::Success(value) => {

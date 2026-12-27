@@ -36,6 +36,8 @@ pub enum Resolution {
     Completed {
         end_idx: OplogIndex,
         response: Option<OplogPayload<HostResponse>>,
+        /// The `ToolResultContract` entry that the `End` names.
+        tool_contract: Option<OplogIndex>,
         /// The physical guest-delivery boundary for oplogs recorded with completion markers.
         /// Host-side replay continues after `End`, but the result may not cross to the guest until
         /// the matching token positionally consumes this marker.
@@ -59,7 +61,15 @@ pub enum Resolution {
         end_idx: OplogIndex,
         marker_idx: OplogIndex,
         response: Option<OplogPayload<HostResponse>>,
+        tool_contract: Option<OplogIndex>,
     },
+}
+
+/// The `ToolResultContract` entry that the replayed `End` at `end` names, if it names one.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordedToolContract {
+    pub end: OplogIndex,
+    pub contract: Option<OplogIndex>,
 }
 
 /// The outcome of driving the replay cursor for a durable call.
@@ -75,6 +85,29 @@ pub enum ResolutionOutcome {
     Resolved(Resolution),
     /// Replay reached the end of the oplog (now live) without the call's `End`/`Cancelled`.
     Incomplete,
+}
+
+impl ResolutionOutcome {
+    pub(super) fn tool_contract(&self) -> Option<RecordedToolContract> {
+        match self {
+            Self::Resolved(
+                Resolution::Completed {
+                    end_idx,
+                    tool_contract,
+                    ..
+                }
+                | Resolution::CompletedButDiscarded {
+                    end_idx,
+                    tool_contract,
+                    ..
+                },
+            ) => Some(RecordedToolContract {
+                end: *end_idx,
+                contract: *tool_contract,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// The result of [`DurableCallSession::replay`].

@@ -477,16 +477,19 @@ mod tests {
                 end_idx: index,
                 response: None,
                 delivery_marker: None,
+                tool_contract: None,
             },
             Resolution::Completed {
                 end_idx: index,
                 response: None,
                 delivery_marker: Some(index.next()),
+                tool_contract: None,
             },
             Resolution::CompletedButDiscarded {
                 end_idx: index,
                 marker_idx: index.next(),
                 response: None,
+                tool_contract: None,
             },
             Resolution::Cancelled {
                 cancelled_idx: index,

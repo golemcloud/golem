@@ -3289,9 +3289,12 @@ async fn prepare_session(
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(AgentInvocationResult::AgentMethod {
-                        output: data_value!(1u32).value().clone(),
-                    }),
+                    Box::new(
+                        AgentInvocationResult::AgentMethod {
+                            output: data_value!(1u32).value().clone(),
+                        }
+                        .into(),
+                    ),
                 )),
                 method_name: Some("increment".into()),
                 consumed_fuel: 0,
@@ -3374,9 +3377,12 @@ async fn completion_receipt_precedes_fifo_status_fold(
             timestamp: Timestamp::now_utc(),
             invocation_id: idempotency_key,
             result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                Box::new(AgentInvocationResult::AgentMethod {
-                    output: data_value!(1u32).value().clone(),
-                }),
+                Box::new(
+                    AgentInvocationResult::AgentMethod {
+                        output: data_value!(1u32).value().clone(),
+                    }
+                    .into(),
+                ),
             )),
             method_name: Some("increment".into()),
             consumed_fuel: 0,
@@ -3541,7 +3547,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                Box::new(result.clone()),
+                Box::new(result.clone().into()),
             )),
             method_name: Some("increment".into()),
             consumed_fuel: 0,

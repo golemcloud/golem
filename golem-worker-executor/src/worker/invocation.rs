@@ -1236,7 +1236,7 @@ enum InFlightPhase {
     /// the terminal.
     ReadingTerminal {
         result: Result<InvokeResult, WorkerExecutorError>,
-        read: WaitFor<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>,
+        read: WaitFor<RecordedTerminal>,
     },
     /// The end of its own work, or the agent's idle; then it continues with `then`. `own`
     /// counts the tail work of the invocation.
@@ -1302,6 +1302,9 @@ type Materialized = Result<Result<SchemaValue, WorkerExecutorError>, InterruptKi
 
 type MaterializedReceiver = futures::channel::oneshot::Receiver<Materialized>;
 
+/// The recorded terminal of a replayed invocation, or `None` at the replay tail.
+pub type RecordedTerminal = Result<Option<Box<(OplogIndex, OplogEntry)>>, WorkerExecutorError>;
+
 /// A wait of an invocation in flight that needs no Store.
 pub(crate) type WaitFor<T> = Pin<Box<dyn Future<Output = T> + Send + Sync>>;
 
@@ -1310,7 +1313,7 @@ pub enum Waited {
     /// Its export returned.
     Returned(ReturnedExport),
     /// Its recorded terminal was read: `None` at the replay tail.
-    TerminalRead(Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>),
+    TerminalRead(RecordedTerminal),
     /// Its own work ended, or the agent is idle.
     Drained,
     /// Its recorded result can settle without driving the stopped Store.
@@ -1585,7 +1588,9 @@ impl InFlightInvocation {
                                 store
                                     .data_mut()
                                     .durable_ctx_mut()
-                                    .stash_replayed_invocation_terminal(terminal);
+                                    .stash_replayed_invocation_terminal(
+                                        terminal.map(|terminal| *terminal),
+                                    );
                             }
                         }
                         Ok(_) => unreachable!("a terminal read waits for the terminal"),
@@ -2391,7 +2396,7 @@ impl BusyWaits<'_> {
 /// One wait of a busy-period run, other than a drain.
 pub(crate) enum Wait<'a> {
     Return(&'a mut ExportReturn),
-    Terminal(&'a mut WaitFor<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>),
+    Terminal(&'a mut WaitFor<RecordedTerminal>),
     Walk(
         &'a mut WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
     ),

@@ -70,7 +70,7 @@ use golem_common::model::oplog::{
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef,
-    PromiseId,
+    PromiseId, RecordedInvocationResult,
 };
 use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
 use golem_common::schema::{
@@ -8006,6 +8006,75 @@ async fn oplog_enrichment_requires_the_grant_for_a_referred_result(
     Ok(())
 }
 
+/// `enrich-oplog-entries` reads the `ToolResultContract` that a raw entry with a tool result names.
+/// The guest chooses the index, so the grant of the reader must cover it. A reader whose grant
+/// covers only the index of the passed entry is refused, and the call does not read the contract.
+/// A reader whose grant also covers the contract gets the entry.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_requires_the_grant_for_a_named_tool_contract(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let forged = ForgedRpcEnd::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "named-contract",
+        |overrides| overrides,
+    )
+    .await?;
+    let target = forged.target.agent_id();
+    let entry = (ForgedRpcEnd::END, ForgedRpcEnd::END);
+    let contract = (ForgedRpcEnd::CONTRACT, ForgedRpcEnd::CONTRACT);
+    let result = golem_common::serialization::serialize(&RecordedInvocationResult::ExternalTool(
+        Ok(Some(SchemaValue::String("forged".to_string()))),
+    ))
+    .map_err(anyhow::Error::msg)?;
+
+    let mut results = Vec::new();
+    for (name, windows) in [
+        ("contract-ungranted", vec![entry]),
+        ("contract-granted", vec![entry, contract]),
+    ] {
+        let reader = forged.reader(host_api_tests, name, &windows).await?;
+        let reads = forged.executor.oplog_service_reads(&target).len();
+        let enriched = forged
+            .executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &reader.component,
+                &reader.agent,
+                "enrich_forged_finished_contract",
+                data_value!(
+                    target.clone(),
+                    ForgedRpcEnd::END.as_u64(),
+                    ForgedRpcEnd::CONTRACT.as_u64(),
+                    result.clone()
+                ),
+            )
+            .await?;
+        let reads = forged.executor.oplog_service_reads(&target)[reads..].to_vec();
+        results.push((name, enriched, reads_index(&reads, ForgedRpcEnd::CONTRACT)));
+    }
+
+    assert_eq!(
+        results,
+        vec![
+            (
+                "contract-ungranted",
+                Err("agent operation permission denied".to_string()),
+                false
+            ),
+            ("contract-granted", Ok(()), true),
+        ],
+        "the call reads the contract only with a grant for it"
+    );
+    Ok(())
+}
+
 /// The agent runs the entries of a region that a revert later drops with the revision of the
 /// update in the region, and the entries after the revert with the revision that the revert
 /// restores. The target starts on the revision without `set`. It is updated to the revision with
@@ -8528,13 +8597,13 @@ async fn an_oplog_enrichment_repair_reads_no_divergence_that_its_grant_check_omi
 }
 
 /// A target agent whose oplog holds the `Start` of an RPC at 60, its `RemoteResult` session record
-/// at 70, a forged RPC `End` at 120 whose response refers to that record, and a `FailedUpdate` at
-/// 125 whose divergence names the `Start`. Its readers read the `End` with `get-oplog` or
-/// `search-oplog`, or pass it to `enrich-oplog-entries`. The public form of the `End` reads the
-/// `Start` and the session record, which are outside a batch from the `End` and outside the search
-/// window of the `End`. A batch from the `End` and that search window also hold the `FailedUpdate`,
-/// whose details match a search for `End` entries, so their reads check the grant for the
-/// divergence index.
+/// at 70, a `ToolResultContract` at 80, a forged RPC `End` at 120 whose response refers to that
+/// session record, and a `FailedUpdate` at 125 whose divergence names the `Start`. Its readers read
+/// the `End` with `get-oplog` or `search-oplog`, or pass it to `enrich-oplog-entries`. The public
+/// form of the `End` reads the `Start` and the session record, which are outside a batch from the
+/// `End` and outside the search window of the `End`. A batch from the `End` and that search window
+/// also hold the `FailedUpdate`, whose details match a search for `End` entries, so their reads
+/// check the grant for the divergence index.
 struct ForgedRpcEnd {
     context: TestContext,
     authority: Arc<ScopeCardAuthority>,
@@ -8568,12 +8637,14 @@ enum ForgedRpcEndRead {
 impl ForgedRpcEnd {
     const RPC_START: OplogIndex = OplogIndex::from_u64(60);
     const SESSION: OplogIndex = OplogIndex::from_u64(70);
+    /// A `ToolResultContract` whose schema is a string.
+    const CONTRACT: OplogIndex = OplogIndex::from_u64(80);
     const END: OplogIndex = OplogIndex::from_u64(120);
     const FAILED_UPDATE: OplogIndex = OplogIndex::from_u64(125);
 
     /// Starts an executor with agent sockets and the overrides that `extend` adds, and a target
-    /// agent named after `name` whose oplog holds the `Start`, the session record, the `End` and
-    /// the `FailedUpdate`.
+    /// agent named after `name` whose oplog holds the `Start`, the session record, the contract,
+    /// the `End` and the `FailedUpdate`.
     async fn start(
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
@@ -8590,7 +8661,7 @@ impl ForgedRpcEnd {
         };
         use golem_common::model::oplog::{
             DurableFunctionType, HostResponseGolemRpcInvokeAndAwait, LogLevel, OplogPayload,
-            ReplayDivergence, ReplayHostCall, ReplayStep, UpdateFailureClass,
+            ReplayDivergence, ReplayHostCall, ReplayStep, ToolResultContract, UpdateFailureClass,
         };
         use prost::Message;
 
@@ -8619,6 +8690,21 @@ impl ForgedRpcEnd {
                 session_key: session_key.clone(),
             }),
         });
+        // The start of the target returns before its initialization settles. A late entry would take
+        // one of the fixed indexes that this fixture fills.
+        poll_until(
+            SETTLE_TIMEOUT,
+            STATE_POLL_INTERVAL,
+            "the initialization of the target to settle",
+            || async {
+                let history = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+                Ok(match history.last().map(|entry| &entry.entry) {
+                    Some(PublicOplogEntry::AgentInvocationSettled(_)) => Ok(()),
+                    _ => Err(history.describe()),
+                })
+            },
+        )
+        .await?;
         let tip = executor.get_oplog_last_index(&target).await?;
         assert!(tip < Self::RPC_START.as_u64());
         for index in (tip + 1)..=Self::FAILED_UPDATE.as_u64() {
@@ -8656,6 +8742,15 @@ impl ForgedRpcEnd {
                     ))),
                     summary: None,
                     tool_contract: None,
+                }
+            } else if index == Self::CONTRACT.as_u64() {
+                let contract = ToolResultContract {
+                    result: Some(SchemaGraph::anonymous(SchemaType::string())),
+                };
+                OplogEntry::ToolResultContract {
+                    timestamp,
+                    digest: contract.digest().map_err(anyhow::Error::msg)?,
+                    contract: OplogPayload::Inline(Box::new(contract)),
                 }
             } else if index == Self::END.as_u64() {
                 OplogEntry::end(

@@ -18,21 +18,23 @@ use super::{
     Arc, AttachmentController, ByteStreamFailure, DurabilityHost, DurableInputEndpoint,
     DurableStreamHandle, EntityBodyFinalization, EntityBodyOutcome, EntityCallMode,
     EntityInvocationKeyContext, FromSchema, Future, GuestCallSettlementError, HasNativeToolCatalog,
-    HasWorker, HostResponseEntityInvocation, InterruptKind, IntoTypedSchemaValue,
-    LiveStreamEndpoint, NativeToolInvocation, NativeToolKey, NativeToolTask, Resource,
-    RetainedEntityStore, RetainedNativeContext, SchemaGraph, SchemaType, SchemaValueStream,
+    HasWorker, HostResponseEntityInvocation, InterruptKind, LiveStreamEndpoint,
+    NativeToolInvocation, NativeToolKey, NativeToolTask, Resource, RetainedEntityStore,
+    RetainedNativeContext, SchemaGraph, SchemaType, SchemaValueStream,
     SerializableEntityBodyExecution, SerializableToolOperationTerminal, SerializableToolRpcError,
     SessionError, SessionStreamRole, StreamSession, ToolBodyStdin, ToolCallDispatch, ToolCallStdin,
     ToolCallTarget, ToolInvocationAttempt, ToolInvocationInput, ToolInvocationOutput,
     ToolOutputWriterEntry, ToolSidecarInvocation, Weak, WorkerCtx, WorkerCtxExecutable,
     WorkerExecutorError, admit_tool_response_secret_holds, anyhow, cleanup_failed_tool_dispatch,
     close_stdin, create_output_attachment, dispatch_tool_attempt, durability,
-    encode_tool_operation_terminal, encode_tool_terminal, first_output_limit_error, mcp,
-    native_output_handles, operation, reject_output, spawn_tool_execution,
-    tool_rpc_for_current_owner, validate_native_tool_output,
+    executed_tool_response, first_output_limit_error, mcp, native_output_handles, operation,
+    reject_output, spawn_tool_execution, tool_rpc_for_current_owner, validate_native_tool_output,
 };
 use crate::durable_host::stream_transport::accounted_relay_stream_pair;
+use crate::worker::tool_result_contracts::ToolContractUse;
 use crate::workerctx::EntityCallIdentity;
+use golem_common::model::oplog::ToolResultContract;
+use golem_common::model::tool::RecordedToolInvocationOutput;
 
 /// Runs an accepted external tool invocation against the actual primary context. The caller
 /// retains the context and its reconstruction task owner and drives their lifecycle.
@@ -355,22 +357,14 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
             parent_end,
             operation.has_pending_live_admission_rejection().await,
         );
-        let result = match result {
-            Ok(result) => {
-                if let Some(error) =
-                    first_output_limit_error(stdout_observer.as_ref(), stderr_observer.as_ref())
-                {
-                    encode_tool_operation_terminal(Err(error)).await
-                } else {
-                    encode_tool_operation_terminal(validate_native_tool_output(
-                        result,
-                        &output_contract,
-                    ))
-                    .await
+        let result = result.map(|result| {
+            match first_output_limit_error(stdout_observer.as_ref(), stderr_observer.as_ref()) {
+                Some(error) => executed_tool_response(Err(error)),
+                None => {
+                    executed_tool_response(validate_native_tool_output(result, &output_contract))
                 }
             }
-            Err(error) => Err(error),
-        };
+        });
         if result.is_err() {
             durability::abort_producer_disposals(&mut retained.context_mut().shared).await;
         }
@@ -468,32 +462,12 @@ pub(super) async fn guest_trap_output_failure(
 pub(super) fn resource_exhausted_terminal(
     body_execution: SerializableEntityBodyExecution,
 ) -> SerializableToolOperationTerminal {
-    SerializableToolOperationTerminal {
+    SerializableToolOperationTerminal::failed(
         body_execution,
-        admission_refusal: None,
-        result: Err(SerializableToolRpcError::ResourceExhausted(
+        SerializableToolRpcError::ResourceExhausted(
             "tool stdin exceeded the attachment byte limit".to_string(),
-        ))
-        .into(),
-    }
-}
-
-pub(super) async fn resource_exhausted_without_body()
--> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    encode_tool_terminal(
-        resource_exhausted_terminal(SerializableEntityBodyExecution::Skipped),
-        "failed to encode resource-exhausted tool terminal",
+        ),
     )
-    .await
-}
-
-pub(super) async fn resource_exhausted_after_body()
--> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    encode_tool_terminal(
-        resource_exhausted_terminal(SerializableEntityBodyExecution::Executed),
-        "failed to encode resource-exhausted tool terminal",
-    )
-    .await
 }
 
 pub(super) fn native_output_runtime_teardown_probe(
@@ -761,7 +735,7 @@ impl NativeToolTask {
         .await
         .map_err(wasmtime::Error::from_anyhow)?;
         if let Some((prepared, streams)) = &session {
-            let value = ToolInvocationOutput {
+            let output = ToolInvocationOutput {
                 outcome: response.clone(),
                 stdout: prepared
                     .stream_mappings
@@ -787,14 +761,24 @@ impl NativeToolTask {
                             },
                         )
                     }),
-            }
-            .into_typed_schema_value()
-            .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+            };
+            let (output, declared) = RecordedToolInvocationOutput::from_output(output);
+            let tool_contract = if output.has_declared_schema() {
+                let contracts = accessor.with_tool(|mut access| {
+                    let worker = access.get().public_state.worker();
+                    worker.tool_result_contracts().clone()
+                });
+                Some(ToolContractUse::new(
+                    contracts,
+                    ToolResultContract { result: declared },
+                ))
+            } else {
+                None
+            };
             streams
-                .materialize_result(
-                    value.value().clone(),
-                    value.graph(),
-                    value.root_type(),
+                .materialize_tool_output(
+                    output,
+                    tool_contract,
                     prepared.attempt.invocation.target_component_revision,
                 )
                 .await

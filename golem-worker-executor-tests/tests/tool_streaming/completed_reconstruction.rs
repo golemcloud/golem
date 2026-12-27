@@ -22,7 +22,7 @@ use super::support::{
     TOOL_OUTPUT_WRITE_FN, after_return_finished, after_return_settled, after_return_tool_starts,
     assert_evidence, assert_no_active_tool_work, assert_no_transient_stream_identity,
     configure_attachment_pool, fast_retry, is_start_of, provider_and_caller_env,
-    reach_awaiting_promise, reach_checkpoints, wait_for_active_tool_operations,
+    reach_awaiting_promise, reach_checkpoints, result_contracts, wait_for_active_tool_operations,
     wait_for_completed_entity_terminal,
 };
 use super::*;
@@ -1467,6 +1467,64 @@ async fn check_fire_replay_after_restart(
     )
     .await??;
     Ok(())
+}
+
+/// Results of one command share one `ToolResultContract` entry, also when a restart lies between
+/// them: the call after the restart finds the contract that the first call recorded.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn results_before_and_after_a_restart_name_one_contract(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture =
+        RustProviderFixture::start(deps, last_unique_id, provider, caller, Default::default())
+            .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "one-result-contract");
+    let owner = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+
+    assert_eq!(probe(&fixture, &agent, "first").await?, "leaf(first)");
+    let recorded = result_contracts(&fixture.executor, &owner.agent_id).await?;
+    assert_eq!(
+        recorded.schemas.len(),
+        1,
+        "the first result records its contract"
+    );
+    let contract = *recorded.schemas.keys().next().unwrap();
+    assert_eq!(recorded.named_by_ends, [contract]);
+
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    assert_eq!(probe(&fixture, &agent, "second").await?, "leaf(second)");
+
+    let recorded = result_contracts(&fixture.executor, &owner.agent_id).await?;
+    assert_eq!(recorded.schemas.into_keys().collect::<Vec<_>>(), [contract]);
+    assert_eq!(recorded.named_by_ends, [contract, contract]);
+    Ok(())
+}
+
+async fn probe(
+    fixture: &RustProviderFixture,
+    agent: &ParsedAgentKey,
+    value: &str,
+) -> anyhow::Result<String> {
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            agent,
+            "middleware_probe_once",
+            data_value!(value),
+        )
+        .await?
+        .into_typed()
 }
 
 /// A stop accepted during the drain of a method whose result was recorded at its export's return

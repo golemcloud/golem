@@ -459,9 +459,12 @@ impl Fixture {
                 timestamp: Timestamp::now_utc(),
                 invocation_id,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(AgentInvocationResult::AgentMethod {
-                        output: SchemaValue::U32(value),
-                    }),
+                    Box::new(
+                        AgentInvocationResult::AgentMethod {
+                            output: SchemaValue::U32(value),
+                        }
+                        .into(),
+                    ),
                 )),
                 method_name: Some("read".into()),
                 consumed_fuel: 17,

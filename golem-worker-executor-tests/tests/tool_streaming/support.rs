@@ -41,7 +41,7 @@ use golem_common::model::oplog::payload::types::{
     PublicToolOperationTerminal, SerializableToolError, SerializableToolRpcError,
 };
 use golem_common::model::oplog::{
-    HostResponseP3HttpClientRequestBodyTransmission, OplogIndex, PublicAgentEntityKind,
+    HostResponseP3HttpClientRequestBodyTransmission, OplogEntry, OplogIndex, PublicAgentEntityKind,
     PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::{
@@ -2411,4 +2411,44 @@ pub(super) async fn agent_caller_text(
         )
         .immediate,
     ))
+}
+
+/// The tool result contracts in the oplog of an agent.
+pub(super) struct ResultContracts {
+    /// The declared result schema of each `ToolResultContract` entry.
+    pub(super) schemas: BTreeMap<OplogIndex, Option<SchemaGraph>>,
+    /// The contract that each `End` with a tool result names, in oplog order.
+    pub(super) named_by_ends: Vec<OplogIndex>,
+}
+
+pub(super) async fn result_contracts(
+    executor: &TestWorkerExecutor,
+    agent_id: &AgentId,
+) -> anyhow::Result<ResultContracts> {
+    executor.commit_oplog(agent_id).await?;
+    let mut contracts = ResultContracts {
+        schemas: BTreeMap::new(),
+        named_by_ends: Vec::new(),
+    };
+    for (offset, entry) in executor
+        .stored_oplog(agent_id)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        match entry {
+            OplogEntry::ToolResultContract { contract, .. } => {
+                let contract = executor.stored_payload(agent_id, contract).await?;
+                contracts
+                    .schemas
+                    .insert(OplogIndex::from_u64(offset as u64 + 1), contract.result);
+            }
+            OplogEntry::End {
+                tool_contract: Some(contract),
+                ..
+            } => contracts.named_by_ends.push(contract),
+            _ => {}
+        }
+    }
+    Ok(contracts)
 }

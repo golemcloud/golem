@@ -2873,7 +2873,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(AgentInvocationResult::AgentInitialization),
+                    Box::new(AgentInvocationResult::AgentInitialization.into()),
                 )),
                 method_name: None,
                 consumed_fuel: 0,
@@ -3779,7 +3779,7 @@ fn finished_invocation(key: &InvocationId) -> OplogEntry {
         timestamp: Timestamp::now_utc(),
         invocation_id: *key,
         result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-            Box::new(AgentInvocationResult::AgentInitialization),
+            Box::new(AgentInvocationResult::AgentInitialization.into()),
         )),
         method_name: None,
         consumed_fuel: 0,
@@ -7683,7 +7683,7 @@ impl TestCaseBuilder {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(result),
+                    Box::new(result.into()),
                 )),
                 method_name: None,
                 consumed_fuel: 0,

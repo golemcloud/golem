@@ -4152,7 +4152,7 @@ fn invocation_finished_for(invocation_id: golem_common::model::InvocationId) -> 
         timestamp: Timestamp::now_utc(),
         invocation_id,
         result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-            Box::new(AgentInvocationResult::AgentInitialization),
+            Box::new(AgentInvocationResult::AgentInitialization.into()),
         )),
         method_name: None,
         consumed_fuel: 0,
@@ -5272,6 +5272,7 @@ async fn replay_resolves_completed_but_discarded() {
             end_idx,
             marker_idx,
             response,
+            tool_contract: None,
         } => {
             assert_eq!(end_idx, OplogIndex::from_u64(3));
             assert_eq!(marker_idx, OplogIndex::from_u64(4));
@@ -8701,6 +8702,7 @@ async fn reverted_completion_marker_can_be_replaced_and_reconstructed() {
                         end_idx,
                         marker_idx,
                         response,
+                        tool_contract: None,
                     } if !delivered => {
                         assert_eq!(end_idx, OplogIndex::from_u64(3));
                         assert_eq!(marker_idx, OplogIndex::from_u64(6));
@@ -8837,6 +8839,7 @@ async fn marker_recorded_at_runtime_is_visible_to_replay() {
             end_idx,
             marker_idx,
             response,
+            tool_contract: None,
         } => {
             assert_eq!(end_idx, OplogIndex::from_u64(3));
             assert_eq!(marker_idx, OplogIndex::from_u64(4));

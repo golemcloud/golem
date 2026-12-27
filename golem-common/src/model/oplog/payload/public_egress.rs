@@ -18,10 +18,14 @@ use super::external_durable_stream::{
     DurableStreamReaderOptions, DurableStreamTransport, DurableStreamWriterOptions,
 };
 use super::types::{
-    SecretSubstitution, SerializableHttpMethod, SerializableP3HttpRequestOptions,
-    SerializableP3HttpScheme, SerializableWebsocketReconstructionPolicy,
+    RecordedSecretHoldValue, SecretSubstitution, SerializableHttpMethod,
+    SerializableP3HttpRequestOptions, SerializableP3HttpScheme,
+    SerializableWebsocketReconstructionPolicy,
 };
-use crate::schema::{IntoTypedSchemaValue, TypedSchemaValue};
+use crate::schema::conversion::{IntoSchema, SchemaBuilder};
+use crate::schema::metadata::TypeId;
+use crate::schema::schema_type::SchemaType;
+use crate::schema::{IntoTypedSchemaValue, SchemaGraph, SchemaValue, TypedSchemaValue};
 use std::collections::HashMap;
 
 fn markers(substitutions: Vec<SecretSubstitution>) -> Vec<String> {
@@ -83,8 +87,48 @@ pub struct PublicDurableStreamAppend {
     close: bool,
 }
 
-/// Public request projection shared by oplog entries and replay diagnostics.
-pub fn host_request_to_public_value(request: HostRequest) -> Result<TypedSchemaValue, String> {
+/// The public form of a secret hold admission shows the inspected value with its schema.
+#[derive(Debug, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicSecretHoldAdmission {
+    pub value: TypedSchemaValue,
+}
+
+impl IntoSchema for PublicSecretHoldAdmission {
+    fn type_id() -> TypeId {
+        TypeId::new(
+            "golem_common.model.oplog.payload.HostRequestGolemToolResponseSecretHoldAdmission",
+        )
+    }
+
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        let id = Self::type_id();
+        if !builder.is_registered(&id) {
+            builder.reserve(id.clone());
+            let body =
+                SchemaType::record_from_fields([("value", TypedSchemaValue::register_in(builder))]);
+            builder.commit(
+                id.clone(),
+                Some("HostRequestGolemToolResponseSecretHoldAdmission".into()),
+                Default::default(),
+                body,
+            );
+        }
+        SchemaType::ref_to(id)
+    }
+
+    fn to_value(&self) -> SchemaValue {
+        SchemaValue::Record {
+            fields: vec![self.value.to_value()],
+        }
+    }
+}
+
+/// Public request projection shared by oplog entries and replay diagnostics. `declared` is the
+/// schema of a successful tool result in the request.
+pub fn host_request_to_public_value(
+    request: HostRequest,
+    declared: Option<SchemaGraph>,
+) -> Result<TypedSchemaValue, String> {
     match request {
         HostRequest::P3HttpClientSend(inner) => {
             let request = inner.request;
@@ -101,6 +145,16 @@ pub fn host_request_to_public_value(request: HostRequest) -> Result<TypedSchemaV
             }
             .into_typed_schema_value()
         }
+        HostRequest::GolemToolResponseSecretHoldAdmission(inner) => PublicSecretHoldAdmission {
+            value: match inner.value {
+                RecordedSecretHoldValue::Success(value) => TypedSchemaValue::new(
+                    declared.ok_or("recorded tool result has no declared schema")?,
+                    value,
+                ),
+                RecordedSecretHoldValue::CustomError(value) => *value,
+            },
+        }
+        .into_typed_schema_value(),
         HostRequest::WebsocketConnect(inner) => PublicWebsocketConnect {
             url: inner.url,
             headers: inner.headers,

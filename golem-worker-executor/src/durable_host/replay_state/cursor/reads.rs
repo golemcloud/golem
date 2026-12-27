@@ -1409,12 +1409,14 @@ impl ReplayState {
                 OplogEntry::AgentInvocationFinished {
                     invocation_id,
                     result,
+                    tool_contract,
                     ..
                 },
             ) => {
                 let (result, returned_index) = match result {
-                    FinishedResult::Payload(payload) => (
-                        self.cursor
+                    FinishedResult::Payload(payload) => {
+                        let recorded = self
+                            .cursor
                             .oplog
                             .download_payload_classified(payload)
                             .await
@@ -1424,9 +1426,17 @@ impl ReplayState {
                                     index,
                                     error,
                                 )
-                            })?,
-                        None,
-                    ),
+                            })?;
+                        let result = crate::services::oplog::restore_finished_payload(
+                            &self.cursor.oplog,
+                            &self.cursor.owned_agent_id.agent_id,
+                            index,
+                            recorded,
+                            tool_contract,
+                        )
+                        .await?;
+                        (result, None)
+                    }
                     FinishedResult::Returned(reference) => {
                         let unreadable = |error| {
                             unreadable_invocation_result(

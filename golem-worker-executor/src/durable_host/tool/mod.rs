@@ -87,20 +87,17 @@ use native::guest_body_accepts_admission_rejection;
 use native::guest_trap_output_failure;
 pub use native::invoke_external_tool_host;
 use native::invoke_native_tool;
-use native::resource_exhausted_after_body;
 use native::resource_exhausted_terminal;
-use native::resource_exhausted_without_body;
 use response::decode_guest_tool_error;
 use response::decode_tool_terminal;
 use response::decode_typed_tool_value;
-use response::encode_tool_operation_terminal;
 use response::encode_typed_tool_value;
+use response::executed_tool_response;
 use response::first_output_limit_error;
 pub(crate) use response::project_tool_error;
 use response::project_tool_response;
 pub(crate) use response::project_tool_response_value;
 use response::publish_output_completions;
-use response::terminal_from_response;
 use response::validate_declared_tool_error;
 use response::validate_declared_tool_result;
 use response::validate_native_tool_output;
@@ -135,7 +132,7 @@ use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::entity::{
     EntityInvocationDurability, EntityInvocationKeyContext, EntitySettlementContext,
     IncompleteLiveRepairBeforeBody, RecordedEntityTerminal, ToolInvocationReplayOutcome,
-    encode_tool_terminal, record_tool_rejection_access,
+    record_tool_rejection_access,
 };
 use crate::durable_host::secrets::secret_hold_targets_for_value;
 use crate::durable_host::stream_transport::LiveStreamEndpoint;

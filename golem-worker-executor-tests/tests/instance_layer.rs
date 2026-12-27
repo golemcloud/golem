@@ -54,7 +54,7 @@ use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{
     RecordedToolResult, SerializableEntityBodyExecution, SerializablePermissionCardLiveness,
-    SerializableToolOperationTerminal, SerializableToolStructuredResult,
+    SerializableToolOperationTerminal,
 };
 use golem_common::model::oplog::payload::{
     HostRequest, HostRequestEntityInvocation, HostRequestNoInput,
@@ -2436,11 +2436,9 @@ async fn finish_entity_boundary(
 ) -> Result<(), WorkerExecutorError> {
     let terminal = SerializableToolOperationTerminal {
         body_execution: SerializableEntityBodyExecution::Executed,
-        result: RecordedToolResult::Inline(Ok(SerializableToolStructuredResult { result: None })),
+        result: RecordedToolResult::Success(None),
         admission_refusal: None,
-    }
-    .into_typed_schema_value()
-    .unwrap();
+    };
     active
         .execution()
         .oplog()
@@ -2448,9 +2446,7 @@ async fn finish_entity_boundary(
             timestamp: Timestamp::now_utc(),
             start_index,
             response: Some(OplogPayload::Inline(Box::new(
-                HostResponse::EntityInvocation(HostResponseEntityInvocation {
-                    result: Ok(terminal),
-                }),
+                HostResponse::EntityInvocation(HostResponseEntityInvocation { terminal }),
             ))),
             forced_commit: false,
             span_finished: None,

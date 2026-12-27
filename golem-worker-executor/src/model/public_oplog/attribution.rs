@@ -105,6 +105,15 @@ pub trait OwnerStartAccess: Send {
         &mut self,
         index: OplogIndex,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+
+    /// As [`Self::check`], for the `ToolResultContract` entry at `index` that an entry of the read
+    /// names.
+    fn check_contract(
+        &mut self,
+        index: OplogIndex,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        self.check(index)
+    }
 }
 
 /// The access of a reader that may read every entry of the oplog.

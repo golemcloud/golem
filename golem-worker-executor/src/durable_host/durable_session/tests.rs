@@ -1919,15 +1919,16 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         [],
     );
-    let value = SchemaValue::String("outer ToolInvocationOutput".into());
-    let graph = SchemaGraph::anonymous(SchemaType::string());
+    let output = golem_common::model::tool::RecordedToolInvocationOutput {
+        outcome: Err(golem_common::model::tool::SerializableToolRpcError::Denied(
+            "native".into(),
+        )),
+        stdout: None,
+        stderr: None,
+    };
+    let value = golem_common::schema::IntoSchema::to_value(&output);
     streams
-        .materialize_result(
-            value.clone(),
-            &graph,
-            &graph.root,
-            ComponentRevision::INITIAL,
-        )
+        .materialize_tool_output(output, None, ComponentRevision::INITIAL)
         .await
         .unwrap();
     let reference = streams.remote_result_reference().await.unwrap().unwrap();
@@ -5040,11 +5041,13 @@ async fn byte_output_requires_a_terminal_but_recovers_consumer_cancellation_with
 
 #[test]
 async fn native_tool_results_bind_early_output_after_reconstruction_and_reject_changed_results() {
+    use crate::worker::tool_result_contracts::{ToolContractUse, ToolResultContracts};
+    use golem_common::model::oplog::ToolResultContract;
     use golem_common::model::tool::{
-        SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
-        SerializableToolRpcError, ToolInvocationOutput,
+        RecordedToolInvocationOutput, SerializableCustomToolError, SerializableToolError,
+        SerializableToolInvocationResult, SerializableToolRpcError, ToolInvocationOutput,
     };
-    use golem_common::schema::{FromSchema, IntoTypedSchemaValue, TypedSchemaValue};
+    use golem_common::schema::{FromSchema, TypedSchemaValue};
 
     let value = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::u64()),
@@ -5074,6 +5077,16 @@ async fn native_tool_results_bind_early_output_after_reconstruction_and_reject_c
         )
         .await
         .unwrap();
+        let mut prepared =
+            crate::services::worker_fork::lineage::tests::prepared(&identity.invocation);
+        prepared.attempt.invocation.target = PersistedInvocationTarget::ExternalTool {
+            tool_name: "native".into(),
+            command_path: vec!["run".into()],
+        };
+        producer
+            .append_session_record(None, StreamSessionRecord::Prepared(prepared))
+            .await
+            .unwrap();
         let mut request = registration(
             &identity,
             StreamRegistrationCoordinate::Root {
@@ -5147,28 +5160,32 @@ async fn native_tool_results_bind_early_output_after_reconstruction_and_reject_c
         .await
         .unwrap()
         .with_consumer_journal(Arc::new(TestConsumerJournal(oplog.clone())));
+        let contracts = Arc::new(ToolResultContracts::seeded(&Default::default()));
         let envelope = |outcome| {
-            ToolInvocationOutput {
-                outcome,
-                stdout: Some(SchemaValueStream::from_host_endpoint(
-                    RegisteredOutputStream {
-                        transport_stream_id: 47,
-                        role: SessionStreamRole::ToolStdout,
+            let (output, declared) =
+                RecordedToolInvocationOutput::from_output(ToolInvocationOutput {
+                    outcome,
+                    stdout: Some(SchemaValueStream::from_host_endpoint(
+                        RegisteredOutputStream {
+                            transport_stream_id: 47,
+                            role: SessionStreamRole::ToolStdout,
+                        },
+                    )),
+                    stderr: None,
+                });
+            let contract = declared.map(|schema| {
+                ToolContractUse::new(
+                    contracts.clone(),
+                    ToolResultContract {
+                        result: Some(schema),
                     },
-                )),
-                stderr: None,
-            }
-            .into_typed_schema_value()
-            .unwrap()
+                )
+            });
+            (output, contract)
         };
-        let value = envelope(response.clone());
+        let (output, contract) = envelope(response.clone());
         streams
-            .materialize_result(
-                value.value().clone(),
-                value.graph(),
-                value.root_type(),
-                ComponentRevision::INITIAL,
-            )
+            .materialize_tool_output(output, contract, ComponentRevision::INITIAL)
             .await
             .unwrap();
         let recorded_index = oplog.current_oplog_index().await;
@@ -5215,26 +5232,17 @@ async fn native_tool_results_bind_early_output_after_reconstruction_and_reject_c
             ToolInvocationOutput::from_value(&decoded).unwrap().outcome,
             response
         );
-        let value = envelope(response.clone());
+        let (output, contract) = envelope(response.clone());
         streams
-            .materialize_result(
-                value.value().clone(),
-                value.graph(),
-                value.root_type(),
-                ComponentRevision::INITIAL,
-            )
+            .materialize_tool_output(output, contract, ComponentRevision::INITIAL)
             .await
             .unwrap();
         assert_eq!(oplog.current_oplog_index().await, recorded_index);
-        let changed = envelope(Err(SerializableToolRpcError::Denied("different".into())));
+        let (changed, contract) =
+            envelope(Err(SerializableToolRpcError::Denied("different".into())));
         assert!(
             streams
-                .materialize_result(
-                    changed.value().clone(),
-                    changed.graph(),
-                    changed.root_type(),
-                    ComponentRevision::INITIAL
-                )
+                .materialize_tool_output(changed, contract, ComponentRevision::INITIAL)
                 .await
                 .is_err()
         );
@@ -6523,6 +6531,7 @@ async fn late_output_cancellation_selects_fields_and_preserves_replay_drains() {
                             SchemaGraph::anonymous(root.clone()),
                             root,
                             ComponentRevision::INITIAL,
+                            None,
                         )
                         .await
                 })

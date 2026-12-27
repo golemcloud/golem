@@ -256,7 +256,10 @@ pub(super) fn describe_tool_command(
                 .result
                 .as_ref()
                 .map(|result| golem_common::schema::SchemaGraph {
-                    defs: definition.schema.defs.clone(),
+                    defs: golem_common::schema::agent::reachable_defs(
+                        &definition.schema,
+                        &result.type_,
+                    ),
                     root: result.type_.clone(),
                 }),
             errors: body
@@ -811,7 +814,7 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
         {
             ToolInvocationReplayOutcome::Rejected(response) => {
                 return Ok(ToolCallDispatch::Rejected {
-                    response: Box::new(decode_tool_terminal(*response)?),
+                    response: Box::new(decode_tool_terminal(*response, None)?),
                     stdin,
                 });
             }
@@ -876,7 +879,7 @@ async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
             )
             .await?;
             Ok(ToolCallDispatch::Rejected {
-                response: Box::new(decode_tool_terminal(response)?),
+                response: Box::new(decode_tool_terminal(response, None)?),
                 stdin,
             })
         }

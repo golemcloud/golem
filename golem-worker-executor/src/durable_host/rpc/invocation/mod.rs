@@ -29,6 +29,7 @@ use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
+use crate::durable_host::concurrent::RecordedToolContract;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
 use crate::durable_host::durability::{HostFailureKind, InternalRetryResult};
 use crate::durable_host::schema_value_stream::StoreValueResolver;
@@ -37,7 +38,10 @@ use crate::preview2::golem::agent::host::HostInvocation;
 use crate::preview2::golem::agent::host::HostInvocationWithStore;
 use crate::preview2::golem::agent::host::InvocationStatus;
 use crate::preview2::golem::agent::host::RpcError;
+use crate::services::HasWorker;
+use crate::services::oplog::read_tool_result_contract;
 use crate::services::rpc::RpcError as InternalRpcError;
+use crate::worker::tool_result_contracts::ToolContractUse;
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::worker::{InvocationSessionResult, invocation_session_result};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -52,12 +56,14 @@ use golem_common::model::caller::Caller;
 use golem_common::model::oplog::host_functions::{
     GolemRpcInvocationAwait, GolemRpcInvocationCancel, GolemRpcInvocationStatus,
 };
-use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+use golem_common::model::oplog::payload::types::{
+    RecordedInvocationOutput, SerializableInvocationOutput,
+};
 use golem_common::model::oplog::types::{SerializableInvocationStatus, SerializableRpcError};
 use golem_common::model::oplog::{
     DurableFunctionType, HostPayloadPair, HostRequestGolemRpcInvocationHandle,
     HostResponseGolemRpcInvocationAwait, HostResponseGolemRpcInvocationCancel,
-    HostResponseGolemRpcInvocationStatus,
+    HostResponseGolemRpcInvocationStatus, ToolResultContract,
 };
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::wire as core_wire;
@@ -132,8 +138,16 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
         )
         .await?;
         let call_start = handle.is_persisted().then(|| handle.start_index());
-        let (response, delivery) = match replay_call_deferred(accessor, handle).await? {
-            CallResolution::Recorded(recorded) => recorded,
+        let (result, delivery) = match replay_call_deferred(accessor, handle).await? {
+            CallResolution::Recorded((response, delivery)) => {
+                match replayed_output(accessor, response.result, delivery.tool_contract()).await {
+                    Ok(result) => (result, delivery),
+                    Err(error) => {
+                        delivery.suppress();
+                        return Err(error.into());
+                    }
+                }
+            }
             CallResolution::Live(mut handle) => {
                 // `await` never admits work, so repairing an incomplete call asks the target
                 // again without triggering the invocation a second time.
@@ -148,19 +162,36 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
                 let result = admit_output_secret_holds(accessor, result)
                     .await
                     .map_err(|error| handle.trap(error))?;
-                handle
+                let result = result.map_err(SerializableRpcError::from);
+                let recorded = match result.clone() {
+                    Ok(output) => {
+                        let (output, schema) = RecordedInvocationOutput::from_output(output);
+                        if schema.is_some() {
+                            let contracts = accessor.with(|mut access| {
+                                let worker = access.get().public_state.worker();
+                                worker.tool_result_contracts().clone()
+                            });
+                            handle.set_tool_contract(ToolContractUse::new(
+                                contracts,
+                                ToolResultContract { result: schema },
+                            ));
+                        }
+                        Ok(output)
+                    }
+                    Err(error) => Err(error),
+                };
+                let (_, delivery) = handle
                     .complete_access_deferred(
                         accessor,
                         accessor.getter(),
-                        HostResponseGolemRpcInvocationAwait {
-                            result: result.map_err(SerializableRpcError::from),
-                        },
+                        HostResponseGolemRpcInvocationAwait { result: recorded },
                     )
-                    .await?
+                    .await?;
+                (result, delivery)
             }
         };
         deliver_rpc_result(accessor, delivery, None, |ctx| {
-            output_to_wire(response.result, ctx, call_start)
+            output_to_wire(result, ctx, call_start)
         })
         .await
     }
@@ -457,6 +488,37 @@ fn awaited_output(
             "invocation handle returned an output without a result",
         )),
     }
+}
+
+/// The typed result of a replayed `await`. The contract that its `End` names holds the schema of a
+/// tool value, so the target is not asked again.
+async fn replayed_output<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    result: Result<RecordedInvocationOutput, SerializableRpcError>,
+    contract: Option<RecordedToolContract>,
+) -> Result<Result<SerializableInvocationOutput, SerializableRpcError>, WorkerExecutorError> {
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => return Ok(Err(error)),
+    };
+    let declared = if output.has_declared_schema() {
+        let contract = contract.ok_or_else(|| {
+            WorkerExecutorError::runtime("a replayed await result has no recorded End")
+        })?;
+        let (oplog, agent_id) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.state.oplog.clone(), ctx.owned_agent_id.agent_id)
+        });
+        read_tool_result_contract(&oplog, &agent_id, contract.end, contract.contract)
+            .await?
+            .result
+    } else {
+        None
+    };
+    output
+        .into_output(declared)
+        .map(Ok)
+        .map_err(WorkerExecutorError::runtime)
 }
 
 /// Admit secret handles in both successful values and declared tool error payloads before

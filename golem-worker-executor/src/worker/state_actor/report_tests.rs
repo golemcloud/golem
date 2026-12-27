@@ -738,9 +738,12 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         timestamp: Timestamp::now_utc(),
                         invocation_id,
                         result: golem_common::model::oplog::FinishedResult::Payload(
-                            OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
-                                output: SchemaValue::U32(output),
-                            })),
+                            OplogPayload::Inline(Box::new(
+                                AgentInvocationResult::AgentMethod {
+                                    output: SchemaValue::U32(output),
+                                }
+                                .into(),
+                            )),
                         ),
                         method_name: Some("count".into()),
                         consumed_fuel: 17,

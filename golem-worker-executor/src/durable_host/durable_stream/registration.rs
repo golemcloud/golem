@@ -927,8 +927,8 @@ impl DurableStreamStore {
         index: OplogIndex,
         invocation_id: InvocationId,
     ) -> Result<ReturnedValue, StreamStoreError> {
-        use golem_common::model::AgentInvocationResult;
         use golem_common::model::oplog::FinishedResult;
+        use golem_common::model::{AgentInvocationResult, RecordedInvocationResult};
         use prost::Message;
 
         match self.oplog.read(&StreamResultRead(()).into(), index).await? {
@@ -964,7 +964,10 @@ impl DurableStreamStore {
                 }
                 FinishedResult::Payload(payload) => {
                     let result = self.download_result_payload(index, payload).await?;
-                    let AgentInvocationResult::AgentMethod { output } = result else {
+                    let RecordedInvocationResult::Other(AgentInvocationResult::AgentMethod {
+                        output,
+                    }) = result
+                    else {
                         return Err(StreamStoreError::CorruptHistory(
                             "session result is not a method result".into(),
                         ));
@@ -983,20 +986,29 @@ impl DurableStreamStore {
             },
             // A session whose prepared target is not an agent method, such as an external tool,
             // records its result as a session `RemoteResult` under its own `Local` key.
-            OplogEntry::StreamSession { record, .. } => {
-                match self.download_result_payload(index, record).await? {
-                    StreamSessionRecord::RemoteResult(record)
-                        if record.session_key
-                            == StreamRegistrationInvocation::Local(invocation_id) =>
-                    {
-                        Ok(ReturnedValue {
-                            value: record.result,
-                            stream_bindings: record.stream_mappings,
-                        })
-                    }
-                    _ => Err(StreamStoreError::RegistrationDivergence),
+            // The record leaves out the schema of a success, which the contract of the entry holds.
+            OplogEntry::StreamSession {
+                record,
+                tool_contract,
+                ..
+            } => match self.download_result_payload(index, record).await? {
+                StreamSessionRecord::RemoteResult(record)
+                    if record.session_key == StreamRegistrationInvocation::Local(invocation_id) =>
+                {
+                    Ok(ReturnedValue {
+                        value: crate::services::oplog::restore_session_tool_output(
+                            &self.oplog,
+                            &self.producer,
+                            index,
+                            &record.result,
+                            tool_contract,
+                        )
+                        .await?,
+                        stream_bindings: record.stream_mappings,
+                    })
                 }
-            }
+                _ => Err(StreamStoreError::RegistrationDivergence),
+            },
             _ => Err(StreamStoreError::RegistrationDivergence),
         }
     }

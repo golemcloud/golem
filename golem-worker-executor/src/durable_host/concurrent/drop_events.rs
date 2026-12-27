@@ -228,7 +228,6 @@ impl DroppedCall {
                 crate::durable_host::entity::cancelled_tool_terminal(
                     golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Skipped,
                 )
-                .await?
                 .into(),
             )))
         } else {

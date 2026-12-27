@@ -40,7 +40,7 @@ use golem_common::model::component::ComponentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{AgentError, LogLevel, OplogErrorKind};
 use golem_common::model::{AgentFingerprint, AgentMetadata, AgentStatusRecord, OwnedAgentId};
-use golem_common::model::{AgentInvocationPayload, RetryConfig};
+use golem_common::model::{AgentInvocationPayload, RecordedInvocationResult, RetryConfig};
 use golem_common::schema::{BinaryValuePayload, FromSchema, IntoTypedSchemaValue, SchemaValue};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
@@ -6962,18 +6962,20 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
             result: golem_common::model::oplog::FinishedResult::Payload(result),
             ..
         } => {
-            let result: AgentInvocationResult = oplog_service
+            let result: RecordedInvocationResult = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, result)
                 .await
                 .unwrap();
             match result {
-                AgentInvocationResult::AgentMethod { output } => match output {
-                    SchemaValue::Record { fields } => match fields.into_iter().next() {
-                        Some(SchemaValue::String(value)) => value,
-                        _ => panic!("unexpected element"),
-                    },
-                    _ => panic!("unexpected data value"),
-                },
+                RecordedInvocationResult::Other(AgentInvocationResult::AgentMethod { output }) => {
+                    match output {
+                        SchemaValue::Record { fields } => match fields.into_iter().next() {
+                            Some(SchemaValue::String(value)) => value,
+                            _ => panic!("unexpected element"),
+                        },
+                        _ => panic!("unexpected data value"),
+                    }
+                }
                 _ => panic!("unexpected result"),
             }
         }
@@ -9243,18 +9245,20 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
             result: golem_common::model::oplog::FinishedResult::Payload(result),
             ..
         } => {
-            let result: AgentInvocationResult = oplog_service
+            let result: RecordedInvocationResult = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, result)
                 .await
                 .unwrap();
             match result {
-                AgentInvocationResult::AgentMethod { output } => match output {
-                    SchemaValue::Record { fields } => match fields.into_iter().next() {
-                        Some(SchemaValue::Binary(BinaryValuePayload { bytes, .. })) => bytes,
-                        _ => panic!("unexpected element"),
-                    },
-                    _ => panic!("unexpected data value"),
-                },
+                RecordedInvocationResult::Other(AgentInvocationResult::AgentMethod { output }) => {
+                    match output {
+                        SchemaValue::Record { fields } => match fields.into_iter().next() {
+                            Some(SchemaValue::Binary(BinaryValuePayload { bytes, .. })) => bytes,
+                            _ => panic!("unexpected element"),
+                        },
+                        _ => panic!("unexpected data value"),
+                    }
+                }
                 _ => panic!("unexpected result"),
             }
         }

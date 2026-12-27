@@ -14,7 +14,7 @@
 
 use super::*;
 
-async fn deserialize_oplog_payload<T: BinaryCodec + Send + 'static>(
+pub(super) async fn deserialize_oplog_payload<T: BinaryCodec + Send + 'static>(
     bytes: Vec<u8>,
 ) -> Result<T, anyhow::Error> {
     join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
@@ -67,6 +67,17 @@ impl std::error::Error for OplogPayloadDownloadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Backend(error) | Self::Corrupt(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<RawOplogPayloadDownloadError> for OplogPayloadDownloadError {
+    fn from(error: RawOplogPayloadDownloadError) -> Self {
+        match error {
+            RawOplogPayloadDownloadError::Backend(error) => Self::Backend(error),
+            RawOplogPayloadDownloadError::Missing(payload_id) => Self::Corrupt(anyhow::anyhow!(
+                "referenced oplog payload {payload_id} is missing"
+            )),
         }
     }
 }
@@ -160,16 +171,7 @@ pub trait OplogOps: Oplog {
                 let bytes = self
                     .download_raw_payload_classified(payload_id, md5_hash)
                     .await
-                    .map_err(|error| match error {
-                        RawOplogPayloadDownloadError::Backend(error) => {
-                            OplogPayloadDownloadError::Backend(error)
-                        }
-                        RawOplogPayloadDownloadError::Missing(payload_id) => {
-                            OplogPayloadDownloadError::Corrupt(anyhow::anyhow!(
-                                "referenced oplog payload {payload_id} is missing"
-                            ))
-                        }
-                    })?;
+                    .map_err(OplogPayloadDownloadError::from)?;
                 deserialize_oplog_payload(bytes)
                     .await
                     .map_err(OplogPayloadDownloadError::Corrupt)
@@ -441,7 +443,7 @@ pub trait OplogOps: Oplog {
         let result = match returned {
             Some(index) => golem_common::model::oplog::FinishedResult::Returned(index),
             None => golem_common::model::oplog::FinishedResult::Payload(
-                self.upload_payload(result).await?,
+                self.upload_payload_owned(result.clone().into()).await?,
             ),
         };
         let entry = OplogEntry::AgentInvocationFinished {
@@ -564,16 +566,7 @@ pub trait OplogServiceOps: OplogService {
                         md5_hash,
                     )
                     .await
-                    .map_err(|error| match error {
-                        RawOplogPayloadDownloadError::Backend(error) => {
-                            OplogPayloadDownloadError::Backend(error)
-                        }
-                        RawOplogPayloadDownloadError::Missing(payload_id) => {
-                            OplogPayloadDownloadError::Corrupt(anyhow::anyhow!(
-                                "referenced oplog payload {payload_id} is missing"
-                            ))
-                        }
-                    })?;
+                    .map_err(OplogPayloadDownloadError::from)?;
                 deserialize_oplog_payload(bytes)
                     .await
                     .map_err(OplogPayloadDownloadError::Corrupt)

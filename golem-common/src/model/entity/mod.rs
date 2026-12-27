@@ -725,6 +725,14 @@ pub enum EntityInvocationDescriptor {
     Tool(ToolInvocationDescriptor),
 }
 
+impl EntityInvocationDescriptor {
+    /// The declared schema of a successful result.
+    pub fn declared_result(&self) -> Option<&crate::schema::SchemaGraph> {
+        let Self::Tool(descriptor) = self;
+        descriptor.output_contract.result.as_ref()
+    }
+}
+
 /// Immutable, outermost-to-innermost entity activations selected for one tool call. The complete
 /// plan is stored only on the root entity `Start`; child invocations identify a layer in that
 /// record with [`EntityInvocationPlanReference::Descendant`].

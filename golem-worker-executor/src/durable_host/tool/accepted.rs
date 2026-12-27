@@ -20,37 +20,33 @@ use super::{
     SerializableEntityBodyExecution, SerializableToolOperationTerminal, SerializableToolRpcError,
     SessionError, ToolBodyStdin, ToolCaller, ToolExecution, ToolInvokeResponse,
     ToolOutputWriterEntry, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx, WorkerExecutorError,
-    anyhow, attachment, decode_tool_terminal, encode_tool_terminal, invoke_native_tool, oneshot,
-    operation, publish_output_completions, resource_exhausted_after_body,
-    resource_exhausted_terminal, resource_exhausted_without_body, streams, terminal_from_response,
+    anyhow, attachment, decode_tool_terminal, invoke_native_tool, oneshot, operation,
+    publish_output_completions, resource_exhausted_terminal, streams,
 };
 #[cfg(test)]
 use super::{SkippedToolAttachmentEndpoints, ToolStdinEntry};
 use operation::TerminalResolution;
 
-pub(super) fn recorded_tool_body_is_skipped(
-    recorded: &RecordedEntityTerminal,
-) -> Result<bool, WorkerExecutorError> {
-    terminal_from_response(match recorded {
-        RecordedEntityTerminal::Completed(response)
-        | RecordedEntityTerminal::Cancelled(response) => response,
-    })
-    .map(|terminal| terminal.body_execution == SerializableEntityBodyExecution::Skipped)
+pub(super) fn recorded_tool_body_is_skipped(recorded: &RecordedEntityTerminal) -> bool {
+    let (RecordedEntityTerminal::Completed(response) | RecordedEntityTerminal::Cancelled(response)) =
+        recorded;
+    response.terminal.body_execution == SerializableEntityBodyExecution::Skipped
 }
 
 pub(super) fn skipped_attachment_failure(
     terminal: &SerializableToolOperationTerminal,
 ) -> ByteStreamFailure {
+    use golem_common::model::oplog::payload::types::RecordedToolResult;
     match &terminal.result {
-        golem_common::model::oplog::payload::types::RecordedToolResult::Inline(Err(
-            SerializableToolRpcError::ResourceExhausted(_),
-        )) => ByteStreamFailure::ResourceExhausted,
-        golem_common::model::oplog::payload::types::RecordedToolResult::Inline(Err(
-            SerializableToolRpcError::Cancelled,
-        )) => ByteStreamFailure::Cancelled,
-        golem_common::model::oplog::payload::types::RecordedToolResult::Inline(Err(
-            SerializableToolRpcError::RemoteInternalError(details),
-        )) if terminal.body_execution == SerializableEntityBodyExecution::Trapped => {
+        RecordedToolResult::Failure(SerializableToolRpcError::ResourceExhausted(_)) => {
+            ByteStreamFailure::ResourceExhausted
+        }
+        RecordedToolResult::Failure(SerializableToolRpcError::Cancelled) => {
+            ByteStreamFailure::Cancelled
+        }
+        RecordedToolResult::Failure(SerializableToolRpcError::RemoteInternalError(details))
+            if terminal.body_execution == SerializableEntityBodyExecution::Trapped =>
+        {
             ByteStreamFailure::Failed(details.clone())
         }
         _ => ByteStreamFailure::Failed("tool body was skipped during replay".to_string()),
@@ -240,28 +236,11 @@ where
             "tool invocation was fenced before no-body completion"
         ));
     }
-    let fallback_terminal = Arc::new(resource_exhausted_terminal(
+    let terminal = Arc::new(resource_exhausted_terminal(
         SerializableEntityBodyExecution::Skipped,
     ));
-    let response = match resource_exhausted_without_body().await {
-        Ok(response) => response,
-        Err(error) => {
-            operation
-                .resolve_ordinary(fallback_terminal, TerminalResolution::RolledBack)
-                .await?;
-            let _ = operation.select_infrastructure(error.clone()).await;
-            return Err(error.into());
-        }
-    };
-    let terminal = match terminal_from_response(&response) {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            operation
-                .resolve_ordinary(fallback_terminal, TerminalResolution::RolledBack)
-                .await?;
-            let _ = operation.select_infrastructure(error.clone()).await;
-            return Err(error.into());
-        }
+    let response = HostResponseEntityInvocation {
+        terminal: (*terminal).clone(),
     };
     let outcome = durability
         .complete_without_body_owned(&accessor.settlement, response)
@@ -274,8 +253,7 @@ where
             operation
                 .resolve_ordinary(terminal, TerminalResolution::Committed)
                 .await?;
-            let terminal = terminal_from_response(&response)?;
-            let failure = skipped_attachment_failure(&terminal);
+            let failure = skipped_attachment_failure(&response.terminal);
             complete_owner_attachment_terminals(
                 accessor,
                 &operation,
@@ -290,7 +268,8 @@ where
                 }
             }
             publish_no_body_terminals(stdin, stdout, stderr);
-            let response = decode_tool_terminal(*response)?;
+            let response =
+                decode_tool_terminal(*response, operation.context().descriptor.declared_result())?;
             operation.settle().await?;
             Ok(response)
         }
@@ -305,8 +284,7 @@ where
             operation
                 .resolve_cancel(TerminalResolution::Committed)
                 .await?;
-            let terminal = terminal_from_response(&response)?;
-            let failure = skipped_attachment_failure(&terminal);
+            let failure = skipped_attachment_failure(&response.terminal);
             complete_owner_attachment_terminals(
                 accessor,
                 &operation,
@@ -316,7 +294,8 @@ where
             )
             .await?;
             publish_no_body_terminals(stdin, stdout, stderr);
-            let response = decode_tool_terminal(*response)?;
+            let response =
+                decode_tool_terminal(*response, operation.context().descriptor.declared_result())?;
             operation.settle().await?;
             Ok(response)
         }
@@ -346,7 +325,7 @@ where
         RecordedEntityTerminal::Completed(response)
         | RecordedEntityTerminal::Cancelled(response) => response,
     };
-    let terminal = terminal_from_response(response)?;
+    let terminal = Arc::new(response.terminal.clone());
     if terminal.body_execution != SerializableEntityBodyExecution::Skipped {
         return Err(anyhow!(
             "recorded no-body tool replay selected an executed terminal"
@@ -446,7 +425,7 @@ where
     let response = match outcome {
         crate::durable_host::entity::EntityInvocationDurabilityOutcome::Completed(response, _)
         | crate::durable_host::entity::EntityInvocationDurabilityOutcome::Cancelled(response, _) => {
-            decode_tool_terminal(*response)?
+            decode_tool_terminal(*response, operation.context().descriptor.declared_result())?
         }
     };
     operation.settle().await?;
@@ -505,7 +484,7 @@ where
     let response = match outcome {
         crate::durable_host::entity::EntityInvocationDurabilityOutcome::Completed(response, _)
         | crate::durable_host::entity::EntityInvocationDurabilityOutcome::Cancelled(response, _) => {
-            decode_tool_terminal(*response)?
+            decode_tool_terminal(*response, operation.context().descriptor.declared_result())?
         }
     };
     operation.settle().await?;
@@ -724,14 +703,14 @@ where
         .recorded_terminal_owned(&accessor.settlement)
         .await?
     {
-        if recorded_tool_body_is_skipped(&recorded)? {
+        if recorded_tool_body_is_skipped(&recorded) {
             return execute_recorded_skipped_tool_call(
                 accessor, durability, operation, endpoints, recorded,
             )
             .await;
         }
         if let RecordedEntityTerminal::Completed(response) = &recorded
-            && let Some(refusal) = terminal_from_response(response)?.admission_refusal.clone()
+            && let Some(refusal) = response.terminal.admission_refusal.clone()
         {
             let replay = &accessor.settlement.replay;
             let (terminal_index, _) = replay
@@ -949,7 +928,11 @@ where
                             )
                         })?;
                     (
-                        resource_exhausted_after_body().await,
+                        Ok(HostResponseEntityInvocation {
+                            terminal: resource_exhausted_terminal(
+                                SerializableEntityBodyExecution::Executed,
+                            ),
+                        }),
                         rejection.ordinary_reserved(),
                     )
                 }
@@ -959,21 +942,12 @@ where
                 }
                 result => (result, false),
             };
-            let result = match (result, operation.observed_admission_refusal()) {
-                (Ok(response), Some(refusal)) => match terminal_from_response(&response) {
-                    Ok(selected) => {
-                        let mut selected = (*selected).clone();
-                        selected.admission_refusal = Some(refusal);
-                        encode_tool_terminal(
-                            selected,
-                            "failed to encode observed admission refusal",
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                },
-                (result, _) => result,
-            };
+            let result = result.map(|mut response| {
+                if let Some(refusal) = operation.observed_admission_refusal() {
+                    response.terminal.admission_refusal = Some(refusal);
+                }
+                response
+            });
             if result.is_err() && admission_rejection_preselected {
                 operation
                     .resolve_ordinary(
@@ -986,22 +960,7 @@ where
             }
             match &result {
                 Ok(response) => {
-                    let selected = match terminal_from_response(response) {
-                        Ok(selected) => selected,
-                        Err(error) => {
-                            if admission_rejection_preselected {
-                                operation
-                                    .resolve_ordinary(
-                                        Arc::new(resource_exhausted_terminal(
-                                            SerializableEntityBodyExecution::Executed,
-                                        )),
-                                        TerminalResolution::RolledBack,
-                                    )
-                                    .await?;
-                            }
-                            return Err(error);
-                        }
-                    };
+                    let selected = Arc::new(response.terminal.clone());
                     if !admission_rejection_preselected && !operation.begin_ordinary() {
                         if operation.cancellation_selected_if_active() {
                             return Ok(EntityBodyOutcome::Cancelled);
@@ -1185,7 +1144,8 @@ where
             );
             let response = streams::restore_response(
                 &result_streams,
-                terminal_from_response(&response)?.result.clone(),
+                response.terminal.result.clone(),
+                operation.context().descriptor.declared_result(),
             )
             .await?;
             operation.settle().await?;
@@ -1196,9 +1156,8 @@ where
             resources,
         )) => {
             let live_admission_rejected = operation.live_attachment_admission_was_rejected().await;
-            let response_terminal = terminal_from_response(&response)?;
             let no_body =
-                response_terminal.body_execution == SerializableEntityBodyExecution::Skipped;
+                response.terminal.body_execution == SerializableEntityBodyExecution::Skipped;
             let selected_terminal = terminal.lock().unwrap().take();
             if let Some(terminal) = selected_terminal {
                 operation
@@ -1231,7 +1190,7 @@ where
                 resources.settle_after_parent_end().await?;
             }
             if live_admission_rejected {
-                let failure = skipped_attachment_failure(&response_terminal);
+                let failure = skipped_attachment_failure(&response.terminal);
                 complete_owner_attachment_terminals(
                     accessor,
                     &operation,
@@ -1262,7 +1221,8 @@ where
                     .await
                     .map_err(SessionError::into_trap)?;
             }
-            let response = decode_tool_terminal(*response)?;
+            let response =
+                decode_tool_terminal(*response, operation.context().descriptor.declared_result())?;
             operation.settle().await?;
             if no_body {
                 publish_no_body_terminals(

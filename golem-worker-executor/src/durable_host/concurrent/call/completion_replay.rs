@@ -21,6 +21,11 @@ enum DeferredReplayResolution<Pair: HostPayloadPair, P: DropPolicy> {
 }
 
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
+    /// Names `contract` in the `End` that this call records.
+    pub(crate) fn set_tool_contract(&mut self, contract: ToolContractUse) {
+        self.tool_contract = Some(contract);
+    }
+
     /// Replays a call: drive the cursor until the call resolves, decode its response, then close the
     /// durable scope / commit via `end_durable_function`.
     ///
@@ -733,6 +738,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 return Err(error);
             }
         };
+        let tool_contract = outcome.tool_contract();
         match classify_replay_resolution(outcome) {
             ReplayedResolution::Delivered(payload, disposition) => {
                 self.state = pending_call.accept_terminal().into_session();
@@ -757,7 +763,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                             self.trap_context(),
                             self.cleanup_sink.clone(),
                             self.teardown_probe(),
-                        ),
+                        )
+                        .with_tool_contract(tool_contract),
                     ),
                 )))
             }
@@ -789,7 +796,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 Ok(DeferredReplayResolution::Resolved(Box::new(
                     DeferredCallReplayOutcome::Replayed(
                         response,
-                        CompletionDelivery::replay_discarded(),
+                        CompletionDelivery::replay_discarded().with_tool_contract(tool_contract),
                     ),
                 )))
             }
@@ -1107,9 +1114,11 @@ impl
         Ok(())
     }
 
+    /// Records the `End` of the entity. `declared` is the declared schema of a success.
     pub(crate) async fn complete_entity_owned<Ctx: WorkerCtx>(
         mut self,
         context: &EntitySettlementContext<Ctx>,
+        declared: Option<&golem_common::schema::SchemaGraph>,
         response: golem_common::model::oplog::HostResponseEntityInvocation,
         span: golem_common::model::oplog::SpanFinished,
     ) -> Result<golem_common::model::oplog::HostResponseEntityInvocation, WorkerExecutorError> {
@@ -1118,6 +1127,9 @@ impl
             return Err(WorkerExecutorError::runtime(
                 "owned completion requires a live entity session",
             ));
+        }
+        if response.terminal.result.has_declared_schema() {
+            self.tool_contract = Some(context.tool_contract(declared));
         }
         let (response, mut guard) = self
             .persist_guarded_terminal(context.oplog.clone(), None, response, Some(span))
@@ -1343,6 +1355,7 @@ pub(in crate::durable_host::concurrent) fn classify_replay_resolution(
             end_idx,
             marker_idx,
             response,
+            ..
         }) => ReplayedResolution::Undelivered(UndeliveredTerminal::CompletionDiscarded {
             end_idx,
             marker_idx,

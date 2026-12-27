@@ -5116,7 +5116,9 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
             .add(OplogEntry::agent_invocation_finished(
                 InvocationId::new(),
                 golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(golem_common::model::AgentInvocationResult::AgentInitialization),
+                    Box::new(
+                        golem_common::model::AgentInvocationResult::AgentInitialization.into(),
+                    ),
                 )),
                 None,
                 0,
@@ -5183,7 +5185,7 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
         .add(OplogEntry::agent_invocation_finished(
             scalar_session,
             golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(
-                golem_common::model::AgentInvocationResult::AgentInitialization,
+                golem_common::model::AgentInvocationResult::AgentInitialization.into(),
             ))),
             None,
             0,
@@ -5271,7 +5273,9 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
                 OplogEntry::agent_invocation_finished(
                     key,
                     golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                        Box::new(golem_common::model::AgentInvocationResult::AgentInitialization),
+                        Box::new(
+                            golem_common::model::AgentInvocationResult::AgentInitialization.into(),
+                        ),
                     )),
                     None,
                     0,

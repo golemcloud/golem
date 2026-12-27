@@ -2502,10 +2502,13 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
             PublicOplogEntry::AgentInvocationFinished(finished) => {
                 let raw_result = public_agent_invocation_result_to_raw(finished.result)?;
+                if raw_result.tool_schema().is_some() {
+                    return Err("Converting a tool result from public to raw oplog entry needs its ToolResultContract entry".to_string());
+                }
                 Ok(OplogEntry::AgentInvocationFinished {
                     timestamp: finished.timestamp,
                     invocation_id: finished.invocation_id,
-                    result: crate::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(raw_result))),
+                    result: crate::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(raw_result.into()))),
                     method_name: finished.method_name,
                     consumed_fuel: finished.consumed_fuel,
                     component_revision: finished.component_revision,

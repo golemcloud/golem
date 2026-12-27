@@ -31,7 +31,8 @@ pub use resolved_names::{
 pub use invocation::{
     AgentInvocation, AgentInvocationKind, AgentInvocationOutput, AgentInvocationPayload,
     AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, PendingInvocationRef,
-    RedactedAgentInvocationResult, StoredAgentInvocationPayload, TimestampedAgentInvocation,
+    RecordedInvocationResult, RedactedAgentInvocationResult, StoredAgentInvocationPayload,
+    TimestampedAgentInvocation,
 };
 pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,

@@ -8,8 +8,9 @@
 
 use super::generated_client_matrix::{MATRIX_OIDC_ISSUER, matrix_user};
 use super::support::{
-    ENTITY_INVOKE_FN, agent_caller_text, environment_string_secret, extracted_metadata,
-    merge_deployment, rust_provider_deployment, wait_for_no_active_tool_work,
+    ENTITY_INVOKE_FN, RustProviderFixture, agent_caller_text, environment_string_secret,
+    extracted_metadata, merge_deployment, result_contracts, rust_provider_deployment,
+    wait_for_no_active_tool_work,
 };
 use super::*;
 use golem_common::model::AgentEvent;
@@ -22,6 +23,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::entity::EntityInvocationRequest;
 use golem_common::model::oplog::HostRequest;
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::public_egress::PublicSecretHoldAdmission;
 use golem_common::model::type_id::TypeId;
 use golem_common::schema::tool::Tool;
 use golem_schema::model::{AgentId as SchemaAgentId, CardId as SchemaCardId};
@@ -629,6 +631,122 @@ resource_test!(
     typed_streams_have_exact_values_and_cleanup_across_all_rotations,
     ResourceContract::TypedStream
 );
+
+/// A guest that receives a secret from a tool holds it after an admission, whose record names the
+/// contract of the tool result. After a restart the recorded admissions replay, and the next call
+/// names the same contract.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn secret_admissions_of_a_guest_call_name_the_result_contract_across_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const AGENT_TYPE: &str = "RustResourceToolStreamingCaller";
+    let mut fixture =
+        RustProviderFixture::start(deps, last_unique_id, provider, caller, Default::default())
+            .await?;
+    fixture
+        .environment_state
+        .set_agent_secret(environment_string_secret(
+            fixture.context.default_environment_id,
+            "secret",
+            "matrix-secret-value",
+        ));
+    fixture.deploy(fixture.provider_deployment_bound_to(AGENT_TYPE));
+    let agent = agent_key!(AGENT_TYPE, "guest-secret-contract");
+    let owner = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+
+    // Each observation exchanges the secret with the tool twice.
+    exchange_secret_twice(&fixture, &agent).await?;
+    let contract = check_secret_admissions(&fixture.executor, &owner, 2).await?;
+
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    exchange_secret_twice(&fixture, &agent).await?;
+    assert_eq!(
+        check_secret_admissions(&fixture.executor, &owner, 4).await?,
+        contract
+    );
+    Ok(())
+}
+
+async fn exchange_secret_twice(
+    fixture: &RustProviderFixture,
+    agent: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let observation: ResourceObservation = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            agent,
+            "matrix_secret_observation",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert!(observation.secret_first_revealed);
+    assert!(observation.secret_second_revealed);
+    Ok(())
+}
+
+/// Checks that the oplog of `owner` holds `count` secret hold admissions, that they and the tool
+/// results name one contract, and that each public admission shows its value with the schema of
+/// that contract. Returns the contract.
+async fn check_secret_admissions(
+    executor: &TestWorkerExecutor,
+    owner: &OwnedAgentId,
+    count: usize,
+) -> anyhow::Result<OplogIndex> {
+    let contracts = result_contracts(executor, &owner.agent_id).await?;
+    let [(contract, Some(schema))] = contracts.schemas.iter().collect::<Vec<_>>()[..] else {
+        panic!("expected one contract with a result schema")
+    };
+    assert_eq!(contracts.named_by_ends, vec![*contract; count]);
+
+    let mut admissions = Vec::new();
+    for (offset, entry) in executor
+        .stored_oplog(&owner.agent_id)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        if let OplogEntry::Start {
+            function_name: HostFunctionName::GolemToolResponseSecretHoldAdmission,
+            tool_contract,
+            ..
+        } = entry
+        {
+            assert_eq!(tool_contract, Some(*contract));
+            admissions.push(OplogIndex::from_u64(offset as u64 + 1));
+        }
+    }
+    assert_eq!(admissions.len(), count);
+
+    let public = executor.get_oplog(owner, OplogIndex::INITIAL).await?;
+    for admission in admissions {
+        let entry = public
+            .iter()
+            .find(|entry| entry.oplog_index == admission)
+            .expect("the public oplog shows the admission");
+        let PublicOplogEntry::Start(start) = &entry.entry else {
+            panic!("the admission is a Start")
+        };
+        let request = start.request.as_ref().expect("the admission has a request");
+        let shown = PublicSecretHoldAdmission::from_value(request.value())?.value;
+        assert_eq!(shown.graph(), schema);
+        let SchemaValue::Record { fields } = shown.value() else {
+            panic!("the tool result is a record")
+        };
+        assert!(matches!(fields.last(), Some(SchemaValue::Secret(_))));
+    }
+    Ok(*contract)
+}
 
 #[derive(Debug, FromSchema)]
 struct TypeScriptByteEvidence {

@@ -666,7 +666,7 @@ fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
         timestamp: Timestamp::now_utc(),
         invocation_id: key,
         result: FinishedResult::Payload(OplogPayload::Inline(Box::new(
-            crate::model::AgentInvocationResult::AgentInitialization,
+            crate::model::AgentInvocationResult::AgentInitialization.into(),
         ))),
         method_name: None,
         consumed_fuel: 0,

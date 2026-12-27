@@ -985,6 +985,123 @@ impl crate::schema::conversion::IntoSchema for ToolInvocationOutput {
     }
 }
 
+/// A [`SerializableToolInvocationResult`] without the schema of its value.
+#[cfg(feature = "full")]
+#[derive(Clone, Debug, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema)]
+pub struct RecordedToolInvocationResult {
+    /// `None` when the command declares no result.
+    pub result: Option<crate::schema::SchemaValue>,
+}
+
+/// A [`ToolInvocationOutput`] as the session of the invocation records it. The
+/// `ToolResultContract` entry that the session entry names holds the schema of a success value.
+/// Without such a value the two forms encode to the same schema value. The output streams keep
+/// their field positions, because their registrations name these positions.
+#[cfg(feature = "full")]
+#[derive(Clone, Debug, golem_schema_derive::FromSchema)]
+pub struct RecordedToolInvocationOutput {
+    pub outcome: Result<RecordedToolInvocationResult, SerializableToolRpcError>,
+    pub stdout: Option<golem_schema::schema::SchemaValueStream>,
+    pub stderr: Option<golem_schema::schema::SchemaValueStream>,
+}
+
+#[cfg(feature = "full")]
+impl RecordedToolInvocationOutput {
+    /// The recorded form of `output` and the schema of its success.
+    pub fn from_output(output: ToolInvocationOutput) -> (Self, Option<crate::schema::SchemaGraph>) {
+        let (outcome, declared) = match output.outcome {
+            Ok(SerializableToolInvocationResult { result }) => {
+                let (declared, result) = result.map(|value| value.into_parts()).unzip();
+                (Ok(RecordedToolInvocationResult { result }), declared)
+            }
+            Err(error) => (Err(error), None),
+        };
+        (
+            Self {
+                outcome,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            },
+            declared,
+        )
+    }
+
+    /// Whether the output is a success whose schema the record leaves out.
+    pub fn has_declared_schema(&self) -> bool {
+        matches!(
+            self.outcome,
+            Ok(RecordedToolInvocationResult { result: Some(_) })
+        )
+    }
+
+    /// The typed output, with `declared` as the schema of a success.
+    pub fn into_output(
+        self,
+        declared: Option<crate::schema::SchemaGraph>,
+    ) -> Result<ToolInvocationOutput, String> {
+        let outcome = match self.outcome {
+            Ok(RecordedToolInvocationResult {
+                result: Some(value),
+            }) => Ok(SerializableToolInvocationResult {
+                result: Some(Box::new(crate::schema::TypedSchemaValue::new(
+                    declared.ok_or("recorded tool result has no declared schema")?,
+                    value,
+                ))),
+            }),
+            Ok(RecordedToolInvocationResult { result: None }) => {
+                Ok(SerializableToolInvocationResult { result: None })
+            }
+            Err(error) => Err(error),
+        };
+        Ok(ToolInvocationOutput {
+            outcome,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        })
+    }
+}
+
+#[cfg(feature = "full")]
+impl crate::schema::conversion::IntoSchema for RecordedToolInvocationOutput {
+    fn type_id() -> crate::schema::TypeId {
+        crate::schema::TypeId::new("golem.internal.RecordedToolInvocationOutput")
+    }
+
+    fn register_in(builder: &mut crate::schema::SchemaBuilder) -> crate::schema::SchemaType {
+        use crate::schema::{NamedFieldType, SchemaType};
+        let output = || SchemaType::option(SchemaType::stream(Some(SchemaType::u8())));
+        SchemaType::record(vec![
+            NamedFieldType {
+                name: "outcome".into(),
+                body: Result::<RecordedToolInvocationResult, SerializableToolRpcError>::register_in(
+                    builder,
+                ),
+                metadata: Default::default(),
+            },
+            NamedFieldType {
+                name: "stdout".into(),
+                body: output(),
+                metadata: Default::default(),
+            },
+            NamedFieldType {
+                name: "stderr".into(),
+                body: output(),
+                metadata: Default::default(),
+            },
+        ])
+    }
+
+    fn to_value(&self) -> crate::schema::SchemaValue {
+        crate::schema::SchemaValue::Record {
+            fields: vec![
+                self.outcome.to_value(),
+                self.stdout.to_value(),
+                self.stderr.to_value(),
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]

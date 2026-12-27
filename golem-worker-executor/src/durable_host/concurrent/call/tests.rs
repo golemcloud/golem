@@ -926,9 +926,7 @@ async fn tool_trap_disposal_entity_admission_records_typed_skipped_cancellation(
             .unwrap();
         let expected = crate::durable_host::entity::cancelled_tool_terminal(
             SerializableEntityBodyExecution::Skipped,
-        )
-        .await
-        .unwrap();
+        );
         assert!(
             matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
             OplogEntry::Cancelled { start_index, partial: Some(OplogPayload::Inline(payload)), span_finished: Some(_), .. }
@@ -1253,11 +1251,13 @@ fn a_replayed_cancellation_of_a_recorded_completion_has_the_end_as_expected_step
             end_idx: OplogIndex::from_u64(9),
             response: None,
             delivery_marker: None,
+            tool_contract: None,
         },
         Resolution::CompletedButDiscarded {
             end_idx: OplogIndex::from_u64(9),
             marker_idx: OplogIndex::from_u64(11),
             response: None,
+            tool_contract: None,
         },
     ] {
         let error = expect_cancelled_resolution(&resolution).unwrap_err();

@@ -48,6 +48,7 @@ fn completed(end_idx: u64) -> Resolution {
         end_idx: idx(end_idx),
         response: None,
         delivery_marker: None,
+        tool_contract: None,
     }
 }
 
@@ -272,6 +273,7 @@ async fn live_delivery_token_with_teardown(
     teardown: TeardownProbe,
 ) -> CompletionDelivery {
     CompletionDelivery {
+        tool_contract: None,
         state: CompletionDeliveryState::Live(Box::new(LiveDelivery {
             marker: marker_record_over(oplog).await,
             trap_context: DurableCallTrapContext { retry_from: idx(1) },
@@ -2703,6 +2705,7 @@ fn classify_completed_is_delivered() {
         end_idx: idx(3),
         response: Some(payload(vec![1, 2, 3])),
         delivery_marker: None,
+        tool_contract: None,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Delivered(
@@ -2723,6 +2726,7 @@ fn classify_completed_without_response_payload_is_delivered() {
         end_idx: idx(3),
         response: None,
         delivery_marker: None,
+        tool_contract: None,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Delivered(
@@ -2777,6 +2781,7 @@ fn classify_discarded_completion_is_undelivered_with_response() {
         end_idx: idx(7),
         marker_idx: idx(8),
         response: Some(payload(vec![4])),
+        tool_contract: None,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Undelivered(UndeliveredTerminal::CompletionDiscarded {
@@ -3152,8 +3157,6 @@ async fn a_tool_result_contract_is_appended_once_and_found_by_its_schema() {
     let oplog: Arc<dyn Oplog> = Arc::new(memory);
     let record = async |contracts: &Arc<ToolResultContracts>, contract: &ToolResultContract| {
         ToolContractUse::new(contracts.clone(), contract.clone())
-            .await
-            .unwrap()
             .record(&oplog)
             .await
             .unwrap()

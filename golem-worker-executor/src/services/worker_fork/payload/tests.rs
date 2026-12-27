@@ -73,6 +73,14 @@ impl InvocationResultReader for Reader {
     ) -> anyhow::Result<T> {
         panic!("fork validation must not download a value; copying owns the only download")
     }
+
+    async fn download_bytes(
+        &self,
+        _: golem_common::model::oplog::PayloadId,
+        _: Vec<u8>,
+    ) -> Result<Vec<u8>, crate::services::oplog::RawOplogPayloadDownloadError> {
+        panic!("no test payload is external")
+    }
 }
 
 #[test]

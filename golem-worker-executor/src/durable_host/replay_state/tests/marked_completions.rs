@@ -58,6 +58,7 @@ async fn outstanding_marked_calls_resolve_before_ordered_delivery() {
             end_idx,
             response: Some(response),
             delivery_marker,
+            tool_contract: None,
         } = replay.await_resolution(handle).await.unwrap()
         else {
             panic!("marked call must resolve before guest delivery");
@@ -191,6 +192,7 @@ async fn marked_external_completion_resolves_across_registration_chunk_boundary(
             end_idx,
             response: Some(payload),
             delivery_marker,
+            tool_contract: None,
         } = replay.await_resolution(handle).await.unwrap()
         else {
             panic!("marked external response must resolve before the intervening operations");

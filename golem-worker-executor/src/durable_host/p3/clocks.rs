@@ -210,6 +210,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> monotonic_clock::HostWithStore<U> for Du
                 owner,
                 replayed.is_some(),
                 HostRequestNoInput {},
+                None,
                 DurableFunctionType::ReadLocal,
                 async || {
                     let nanos = current_monotonic_now::<U, Ctx>(store)?;

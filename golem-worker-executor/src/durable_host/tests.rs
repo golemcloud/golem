@@ -740,7 +740,7 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
                     invocation_id: key,
                     result: golem_common::model::oplog::FinishedResult::Payload(
                         golem_common::model::oplog::OplogPayload::Inline(Box::new(
-                            golem_common::model::AgentInvocationResult::AgentInitialization,
+                            golem_common::model::AgentInvocationResult::AgentInitialization.into(),
                         )),
                     ),
                     method_name: None,

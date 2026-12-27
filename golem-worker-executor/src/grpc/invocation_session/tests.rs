@@ -803,7 +803,8 @@ async fn a_result_and_terminal_committed_between_the_reads_are_both_read() {
             FinishedResult::Payload(OplogPayload::Inline(Box::new(
                 golem_common::model::AgentInvocationResult::AgentMethod {
                     output: golem_common::schema::SchemaValue::U64(7),
-                },
+                }
+                .into(),
             ))),
             None,
             0,

@@ -24,9 +24,9 @@ use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use golem_common::model::agent::ToolResultContractRef;
 use golem_common::model::oplog::{OplogEntry, ToolResultContract};
 use golem_common::model::{OplogIndex, Timestamp};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 
 pub struct ToolResultContracts {
     by_digest: Mutex<HashMap<[u8; 32], OplogIndex>>,
@@ -89,41 +89,46 @@ struct EncodedContract {
 #[derive(Clone)]
 pub struct ToolContractUse {
     contracts: Arc<ToolResultContracts>,
-    contract: Arc<EncodedContract>,
+    contract: Arc<ToolResultContract>,
+    encoded: Arc<OnceCell<EncodedContract>>,
 }
 
 impl ToolContractUse {
-    /// Encodes `contract` on a fresh stack: a schema is recursive, and the caller can run inside a
-    /// Wasmtime fiber.
-    pub async fn new(
-        contracts: Arc<ToolResultContracts>,
-        contract: ToolResultContract,
-    ) -> Result<Self, WorkerExecutorError> {
-        let contract = join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
-            let (bytes, digest) = contract.encode()?;
-            Ok::<_, String>(EncodedContract {
-                contract: Arc::new(contract),
-                bytes,
-                digest,
-            })
-        }))
-        .await
-        .map_err(|error| {
-            WorkerExecutorError::runtime(format!(
-                "tool result contract encoding task failed: {error}"
-            ))
-        })?
-        .map_err(|error| {
-            WorkerExecutorError::runtime(format!("failed to encode tool result contract: {error}"))
-        })?;
-        Ok(Self {
+    pub fn new(contracts: Arc<ToolResultContracts>, contract: ToolResultContract) -> Self {
+        Self {
             contracts,
             contract: Arc::new(contract),
-        })
+            encoded: Arc::default(),
+        }
     }
 
-    /// The entry that the next entry of `oplog`, the worker's own oplog, names.
+    /// The entry that the next entry of `oplog`, the worker's own oplog, names. Only live
+    /// execution records, so replay encodes no contract.
     pub async fn record(&self, oplog: &Arc<dyn Oplog>) -> Result<OplogIndex, OplogError> {
-        self.contracts.find_or_append(oplog, &self.contract).await
+        let contract = self
+            .encoded
+            .get_or_try_init(|| encode(self.contract.clone()))
+            .await?;
+        self.contracts.find_or_append(oplog, contract).await
     }
+}
+
+/// Encodes `contract` on a fresh stack: a schema is recursive, and the caller can run inside a
+/// Wasmtime fiber.
+async fn encode(contract: Arc<ToolResultContract>) -> Result<EncodedContract, OplogError> {
+    join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
+        let (bytes, digest) = contract.encode()?;
+        Ok::<_, String>(EncodedContract {
+            contract,
+            bytes,
+            digest,
+        })
+    }))
+    .await
+    .map_err(|error| {
+        OplogError::Payload(format!(
+            "tool result contract encoding task failed: {error}"
+        ))
+    })?
+    .map_err(|error| OplogError::Payload(format!("failed to encode tool result contract: {error}")))
 }

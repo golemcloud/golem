@@ -57,7 +57,7 @@ use crate::model::oplog::types::{
     SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestBodyFrame,
     SerializableP3HttpWriteOutcome, SerializableP3IpNameLookupError, SerializableP3TcpChunk,
     SerializableRdbmsError, SerializableRdbmsRequest, SerializableRpcError,
-    SerializableToolInvocationResult, SerializableToolRpcError,
+    SerializableToolInvocationResult, SerializableToolOperationTerminal, SerializableToolRpcError,
 };
 use crate::model::oplog::{CardInstallFailure, PayloadId};
 use crate::model::retry_policy::{NamedRetryPolicy, PredicateValue, RetryPolicy};
@@ -559,7 +559,7 @@ oplog_payload! {
             environment: Vec<(String, String)>
         },
         GolemToolResponseSecretHoldAdmission {
-            value: TypedSchemaValue,
+            value: types::RecordedSecretHoldValue,
         },
         GolemToolAwaitInvokeResults {
             /// The entity invocation `Start` of each accepted call whose result the guest awaits.
@@ -730,7 +730,7 @@ oplog_payload! {
             result: Result<SerializableInvocationStatus, SerializableRpcError>
         },
         GolemRpcInvocationAwait {
-            result: Result<types::SerializableInvocationOutput, SerializableRpcError>
+            result: Result<types::RecordedInvocationOutput, SerializableRpcError>
         },
         GolemRpcInvocationCancel {
             result: Result<bool, SerializableRpcError>
@@ -1058,7 +1058,7 @@ oplog_payload! {
         GolemToolAwaitInvokeResults {},
         GolemToolCancel {},
         EntityInvocation {
-            result: Result<TypedSchemaValue, String>
+            terminal: SerializableToolOperationTerminal
         },
         ToolAttachmentCreated { created: ToolAttachmentCreated },
         ToolAttachmentWrite { outcome: ToolAttachmentWriteOutcome },

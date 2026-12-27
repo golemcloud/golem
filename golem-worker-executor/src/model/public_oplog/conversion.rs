@@ -15,21 +15,25 @@
 use super::*;
 use crate::services::oplog::{
     OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
+    read_tool_result_contract, restore_session_tool_output,
 };
+use golem_common::model::RecordedInvocationResult;
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 use golem_common::model::oplog::payload::types::{
-    PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
-    RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
-    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
-    SerializableToolStructuredResult,
+    PublicInvocationAwait, PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal,
+    RecordedRpcResult, RecordedSecretHoldValue, RecordedToolResult, RemoteResultReference,
+    SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
 };
 use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
-use golem_common::schema::FromSchema;
+use golem_common::schema::SchemaGraph;
 use prost::Message;
 
+/// The public value of a response without a stream reference. `declared` is the schema of a
+/// successful tool result.
 pub(super) fn host_response_to_public_value(
     response: HostResponse,
+    declared: Option<SchemaGraph>,
 ) -> Result<TypedSchemaValue, String> {
     match response {
         HostResponse::GolemRpcInvokeAndAwait(response) => PublicRpcResponse {
@@ -37,12 +41,19 @@ pub(super) fn host_response_to_public_value(
         }
         .into_typed_schema_value()
         .map_err(|error| error.to_string()),
-        HostResponse::EntityInvocation(HostResponseEntityInvocation { result: Ok(value) }) => {
-            let terminal = SerializableToolOperationTerminal::from_value(value.value())
-                .map_err(|error| error.to_string())?;
+        HostResponse::GolemRpcInvocationAwait(response) => PublicInvocationAwait {
+            result: match response.result {
+                Ok(output) => Ok(output.into_output(declared)?),
+                Err(error) => Err(error),
+            },
+        }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
+        HostResponse::EntityInvocation(response) => {
+            let terminal = response.terminal;
             PublicToolOperationTerminal {
                 body_execution: terminal.body_execution,
-                result: terminal.result.into_inline()?,
+                result: terminal.result.into_inline(declared.as_ref())?,
                 admission_refusal: terminal.admission_refusal,
             }
             .into_typed_schema_value()
@@ -205,20 +216,68 @@ async fn public_remote_result(
     Ok(crate::durable_host::durable_session::strip_streams(value))
 }
 
+/// The declared schema of the tool result that the entry at `user` holds. The contract entry is
+/// read only after `access` allows it.
+async fn public_declared_result(
+    tool_contract: Option<OplogIndex>,
+    user: OplogIndex,
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    access: &mut impl OwnerStartAccess,
+) -> Result<Option<SchemaGraph>, PublicEntryError> {
+    // The read refuses a missing contract and one that does not precede its user as corrupt
+    // history, without a read.
+    if let Some(index) = tool_contract.filter(|index| *index < user) {
+        access.check_contract(index).await?;
+    }
+    Ok(read_tool_result_contract(
+        &(oplog_service.as_ref(), owned_agent_id, agent_mode),
+        &owned_agent_id.agent_id,
+        user,
+        tool_contract,
+    )
+    .await?
+    .result)
+}
+
 /// The public value of `response`, the response of the call at `start` that the terminal at
 /// `terminal` records. An RPC response that refers to its remote result reads the `Start` of the
 /// call after `access` allows it. The attribution of the terminal also checks this `Start`, but
 /// with a retention that it reads itself, which can keep fewer entries than the retention of
-/// `access` when the agent was deleted and created again in between.
+/// `access` when the agent was deleted and created again in between. `tool_contract` is the entry
+/// with the schema of a successful tool result.
 async fn public_host_response(
     mut response: HostResponse,
     terminal: OplogIndex,
     start: OplogIndex,
+    tool_contract: Option<OplogIndex>,
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     access: &mut impl OwnerStartAccess,
 ) -> Result<TypedSchemaValue, PublicEntryError> {
+    let has_declared_schema = match &response {
+        HostResponse::EntityInvocation(response) => response.terminal.result.has_declared_schema(),
+        HostResponse::GolemRpcInvocationAwait(response) => response
+            .result
+            .as_ref()
+            .is_ok_and(|output| output.has_declared_schema()),
+        _ => false,
+    };
+    let declared = if has_declared_schema {
+        public_declared_result(
+            tool_contract,
+            terminal,
+            oplog_service,
+            owned_agent_id,
+            agent_mode,
+            access,
+        )
+        .await?
+    } else {
+        None
+    };
     match &mut response {
         HostResponse::GolemRpcInvokeAndAwait(response) => {
             if let RecordedRpcResult::Remote(reference) = &response.result {
@@ -253,47 +312,39 @@ async fn public_host_response(
                 .await?));
             }
         }
-        HostResponse::EntityInvocation(HostResponseEntityInvocation { result: Ok(value) }) => {
-            let mut tool = SerializableToolOperationTerminal::from_value(value.value())
-                .map_err(|error| error.to_string())?;
-            if let RecordedToolResult::Remote {
-                reference,
-                graph,
-                custom_error,
-            } = tool.result
+        HostResponse::EntityInvocation(response) => {
+            let result = &mut response.terminal.result;
+            if let RecordedToolResult::RemoteSuccess(reference)
+            | RecordedToolResult::RemoteCustomError { reference, .. } = &*result
             {
-                let result = TypedSchemaValue::new(
-                    graph,
-                    public_remote_result(
-                        &reference,
-                        terminal,
-                        Some(start),
-                        oplog_service,
-                        owned_agent_id,
-                        agent_mode,
-                        access,
-                    )
-                    .await?,
-                );
-                tool.result = RecordedToolResult::Inline(match custom_error {
-                    Some(name) => Err(SerializableToolRpcError::RemoteToolError(Box::new(
-                        SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
-                            name,
-                            payload: result,
-                        })),
-                    ))),
-                    None => Ok(SerializableToolStructuredResult {
-                        result: Some(SerializableToolResultValue::from_typed(&result)?),
-                    }),
-                });
-                *value = tool
-                    .into_typed_schema_value()
-                    .map_err(|error| error.to_string())?;
+                let value = public_remote_result(
+                    reference,
+                    terminal,
+                    Some(start),
+                    oplog_service,
+                    owned_agent_id,
+                    agent_mode,
+                    access,
+                )
+                .await?;
+                *result = match result {
+                    RecordedToolResult::RemoteCustomError { name, graph, .. } => {
+                        RecordedToolResult::Failure(SerializableToolRpcError::RemoteToolError(
+                            Box::new(SerializableToolError::CustomError(Box::new(
+                                SerializableCustomToolError {
+                                    name: std::mem::take(name),
+                                    payload: TypedSchemaValue::new((**graph).clone(), value),
+                                },
+                            ))),
+                        ))
+                    }
+                    _ => RecordedToolResult::Success(Some(value)),
+                };
             }
         }
         _ => {}
     }
-    Ok(host_response_to_public_value(response)?)
+    Ok(host_response_to_public_value(response, declared)?)
 }
 
 #[async_trait]
@@ -435,16 +486,18 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 durable_function_type,
                 span_started,
                 denial,
-                tool_contract: _,
+                tool_contract,
             } => {
                 let request_value = match request {
                     Some(request_payload) => Some(
                         public_host_request(
                             oplog_index,
                             request_payload,
+                            tool_contract,
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
+                            access,
                         )
                         .await?,
                     ),
@@ -470,7 +523,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 forced_commit,
                 span_finished,
                 span_attributes,
-                tool_contract: _,
+                tool_contract,
             } => {
                 let response_value = if let Some(response_payload) = response {
                     let host_response: HostResponse = oplog_service
@@ -484,6 +537,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             host_response,
                             oplog_index,
                             start_index,
+                            tool_contract,
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
@@ -523,6 +577,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             host_response,
                             oplog_index,
                             start_index,
+                            None,
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
@@ -656,15 +711,31 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 consumed_fuel,
                 component_revision: entry_component_revision,
                 awaits_settlement,
-                tool_contract: _,
+                tool_contract,
             } => {
                 let invocation_result: AgentInvocationResult = match result {
-                    golem_common::model::oplog::FinishedResult::Payload(payload) => oplog_service
-                        .download_payload(owned_agent_id, agent_mode, payload)
-                        .await
-                        .map_err(|error| {
-                            PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
-                        })?,
+                    golem_common::model::oplog::FinishedResult::Payload(payload) => {
+                        let recorded: RecordedInvocationResult = oplog_service
+                            .download_payload(owned_agent_id, agent_mode, payload)
+                            .await
+                            .map_err(|error| {
+                                PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                            })?;
+                        let declared = if recorded.has_declared_schema() {
+                            public_declared_result(
+                                tool_contract,
+                                oplog_index,
+                                &oplog_service,
+                                owned_agent_id,
+                                agent_mode,
+                                access,
+                            )
+                            .await?
+                        } else {
+                            None
+                        };
+                        recorded.into_result(declared)?
+                    }
                     golem_common::model::oplog::FinishedResult::Returned(reference) => {
                         // The resolution refuses a reference that does not precede the terminal
                         // as corrupt history, without a read.
@@ -673,9 +744,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         }
                         crate::services::oplog::resolve_finished_result(
                             &(oplog_service.as_ref(), owned_agent_id, agent_mode),
+                            &owned_agent_id.agent_id,
                             oplog_index,
                             invocation_id,
                             golem_common::model::oplog::FinishedResult::Returned(reference),
+                            None,
                         )
                         .await
                         .map_err(|error| {
@@ -1454,14 +1527,32 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 }))
             }
             OplogEntry::StreamSession {
-                timestamp, record, ..
+                timestamp,
+                record,
+                tool_contract,
+                ..
             } => {
-                let record = oplog_service
+                let mut record: StreamSessionRecord = oplog_service
                     .download_payload(owned_agent_id, agent_mode, record)
                     .await
                     .map_err(|error| {
                         PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
                     })?;
+                if let StreamSessionRecord::RemoteResult(result) = &mut record
+                    && let Some(contract) = tool_contract
+                {
+                    if contract < oplog_index {
+                        access.check_contract(contract).await?;
+                    }
+                    result.result = restore_session_tool_output(
+                        &(oplog_service.as_ref(), owned_agent_id, agent_mode),
+                        &owned_agent_id.agent_id,
+                        oplog_index,
+                        &result.result,
+                        tool_contract,
+                    )
+                    .await?;
+                }
                 Ok(PublicOplogEntry::StreamSession(StreamSessionParams {
                     timestamp,
                     record: record
@@ -1696,9 +1787,11 @@ fn make_plugin_installation_description(
 async fn public_host_request(
     oplog_index: OplogIndex,
     request_payload: OplogPayload<HostRequest>,
+    tool_contract: Option<OplogIndex>,
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    access: &mut impl OwnerStartAccess,
 ) -> Result<TypedSchemaValue, PublicEntryError> {
     let host_request: HostRequest = oplog_service
         .download_payload(owned_agent_id, agent_mode, request_payload)
@@ -1719,7 +1812,24 @@ async fn public_host_request(
                 .into_typed_schema_value()
                 .map_err(|error| error.to_string())?)
         }
-        other => Ok(host_request_to_public_value(other)?),
+        HostRequest::GolemToolResponseSecretHoldAdmission(request) => {
+            let declared = match &request.value {
+                RecordedSecretHoldValue::Success(_) => {
+                    public_declared_result(
+                        tool_contract,
+                        oplog_index,
+                        oplog_service,
+                        owned_agent_id,
+                        agent_mode,
+                        access,
+                    )
+                    .await?
+                }
+                RecordedSecretHoldValue::CustomError(_) => None,
+            };
+            Ok(host_request_to_public_value(request.into(), declared)?)
+        }
+        other => Ok(host_request_to_public_value(other, None)?),
     }
 }
 
@@ -1754,12 +1864,20 @@ pub(crate) async fn with_expected_request(
         Ok(Some(OplogEntry::Start {
             function_name,
             request: Some(request),
+            tool_contract,
             ..
-        })) if function_name.to_string() == expected.function_name => {
-            public_host_request(index, request, oplog_service, owned_agent_id, agent_mode)
-                .await
-                .map_err(|error| error.to_string())
-        }
+        })) if function_name.to_string() == expected.function_name => public_host_request(
+            index,
+            request,
+            tool_contract,
+            oplog_service,
+            owned_agent_id,
+            agent_mode,
+            // The reader may read the `Start`, so it may read the schema of its request.
+            &mut UnrestrictedOwnerStarts,
+        )
+        .await
+        .map_err(|error| error.to_string()),
         Ok(_) => Err(format!(
             "the entry at {index} is not a Start of {} with a request",
             expected.function_name

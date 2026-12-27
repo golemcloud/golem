@@ -1726,6 +1726,14 @@ mod tests {
         ) -> anyhow::Result<T> {
             panic!("an entry with a requester downloads no payload")
         }
+
+        async fn download_bytes(
+            &self,
+            _: golem_common::model::oplog::PayloadId,
+            _: Vec<u8>,
+        ) -> Result<Vec<u8>, crate::services::oplog::RawOplogPayloadDownloadError> {
+            panic!("an entry with a requester downloads no payload")
+        }
     }
 
     /// A fork copies every entry that holds a requester unchanged: both roles and the tokens of
