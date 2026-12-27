@@ -17,6 +17,7 @@
 
 use crate::Tracing;
 use crate::fork::fresh_fork_target;
+use crate::non_serial::await_settled;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ForkStreamSlotRequest, InvocationKind, InvocationLifecycleState, fork_stream_slot_response,
 };
@@ -40,8 +41,9 @@ use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestD
 use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, assert_snapshot_recovery_loaded, callers,
+    start,
 };
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
@@ -56,6 +58,10 @@ inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -1154,4 +1160,72 @@ async fn a_promise_wake_up_keeps_the_caller_of_the_waiting_invocation(
         "the caller before the wait and after the wake-up is the caller of the waiting request"
     );
     Ok(())
+}
+
+/// Bob's invocation starts a span and passes it to a task of Alice's settled invocation, which ends
+/// it. The span ends for both: Bob's current span is the outer one again, and his next span is a
+/// child of that. The current span of the task and the context that Bob captured before stay. A
+/// real restart replays the same.
+async fn check_a_shared_span_ends_for_its_creator(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    finish: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedSpan", "shared-span");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "leave_span_ender", data_value!(finish))
+        .await?;
+    await_settled(&executor, &worker, "leave_span_ender").await?;
+
+    let checks: Vec<(String, bool)> = executor
+        .invoke_and_await_typed(&component, &agent, "share_span", data_value!())
+        .await?;
+    let expected = [
+        "the task keeps its own current span",
+        "the current span is the outer one",
+        "a new span is a child of the outer one",
+        "the captured context keeps the ended span",
+    ]
+    .map(|check| (check.to_string(), true))
+    .to_vec();
+    assert_eq!(checks, expected);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<(String, bool)> = executor
+        .invoke_and_await_typed(&component, &agent, "span_checks", data_value!())
+        .await?;
+    assert_eq!(replayed, expected, "the replay ends the span the same way");
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_span_that_a_task_of_a_settled_invocation_finishes_ends_for_its_creator(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_a_shared_span_ends_for_its_creator(last_unique_id, deps, host_api_tests, true).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_span_that_a_task_of_a_settled_invocation_drops_ends_for_its_creator(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_a_shared_span_ends_for_its_creator(last_unique_id, deps, host_api_tests, false).await
 }

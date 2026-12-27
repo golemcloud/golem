@@ -3170,7 +3170,11 @@ is the loop's state until the next invocation begins, and that one starts from i
 
 A guest resource such as an RPC client can outlive the invocation that created it, and another
 invocation can use it. Its span is therefore kept for the Store (`resource_spans`) until the
-resource is dropped. `OwnerLane` accepts an ended agent invocation as the parent of an entity call
+resource is dropped. The task that ends such a span can belong to another invocation than its
+creator, so the end reaches every open and settled invocation (`Invocations::end_span`): one whose
+current span it was continues under the nearest open ancestor. The end of an invocation removes
+its inherited spans from its own context only, because their owner can be another invocation of the
+same agent. `OwnerLane` accepts an ended agent invocation as the parent of an entity call
 and as an awaiting caller: it runs no more, so it blocks on nothing.
 
 Tests: `non_serial.rs::{a_call_of_a_settled_invocations_task_has_a_key_of_that_invocation,

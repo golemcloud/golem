@@ -663,6 +663,22 @@ impl InvocationExecutionState {
         record
     }
 
+    /// Ends the span `span_id` in the invocation's context. When it was the current span, its
+    /// nearest open ancestor becomes the current one, or the root when none is open.
+    pub fn end_span(&mut self, span_id: &SpanId) {
+        let context = &mut self.invocation_context;
+        let parent = context.get(span_id).ok().and_then(|span| span.parent());
+        let _ = context.finish_span(span_id);
+        if &self.current_span_id == span_id {
+            self.current_span_id = std::iter::successors(parent, |span| span.parent())
+                .find(|span| context.get(span.span_id()).is_ok())
+                .map_or_else(
+                    || context.root.span_id().clone(),
+                    |span| span.span_id().clone(),
+                );
+        }
+    }
+
     pub fn streams(&self) -> &InvocationStreams {
         &self.streams
     }
@@ -996,6 +1012,14 @@ impl Invocations {
             .values_mut()
             .map(|entry| &mut entry.authority)
             .chain(std::iter::once(&mut self.closed_authority))
+    }
+
+    /// Ends the span `span_id` in the context of every invocation. The task that ends a span can
+    /// belong to another invocation than the one that started it.
+    pub fn end_span(&mut self, span_id: &SpanId) {
+        for state in self.entries.values_mut().chain(self.closed.values_mut()) {
+            state.end_span(span_id);
+        }
     }
 
     /// Takes the ordinal of the next scope card that `attributed` derives. `None` once the
@@ -1482,6 +1506,60 @@ mod tests {
         assert!(!invocations.focus(settled));
         assert_eq!(invocations.key(None), newer);
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    /// A shared span ends for its creator, for an invocation that used it and for one that
+    /// settled. A current span that is not the shared one stays, and a captured span is kept.
+    #[test]
+    fn a_span_ends_for_every_invocation_and_leaves_their_other_spans() {
+        let mut invocations = Invocations::default();
+        let (settled, creator, nested) = (invocation(), invocation(), invocation());
+        let start = |state: &mut InvocationExecutionState| {
+            let parent = state.current_span_id.clone();
+            let span = state.invocation_context.start_span(&parent, None).unwrap();
+            state.current_span_id = span.span_id().clone();
+            span
+        };
+
+        invocations.begin(creator);
+        invocations.set_in_flight(creator, true);
+        let outer = start(invocations.get_mut(Some(creator)));
+        let shared = start(invocations.get_mut(Some(creator)));
+        for key in [settled, nested] {
+            invocations.begin(key);
+            invocations.set_in_flight(key, true);
+            let state = invocations.get_mut(Some(key));
+            state.invocation_context.add_span(outer.clone());
+            state.invocation_context.add_span(shared.clone());
+            state.current_span_id = shared.span_id().clone();
+        }
+        let child = start(invocations.get_mut(Some(nested)));
+        invocations.close(settled);
+
+        invocations.end_span(shared.span_id());
+        for key in [settled, creator] {
+            let state = invocations.get(Some(key));
+            assert_eq!(&state.current_span_id, outer.span_id());
+            assert!(state.invocation_context.get(shared.span_id()).is_err());
+        }
+        assert_eq!(
+            &invocations.get(Some(nested)).current_span_id,
+            child.span_id()
+        );
+        assert_eq!(shared.parent().unwrap().span_id(), outer.span_id());
+
+        // The parent of the child has ended, so the next open ancestor becomes current.
+        invocations.end_span(child.span_id());
+        assert_eq!(
+            &invocations.get(Some(nested)).current_span_id,
+            outer.span_id()
+        );
+        invocations.end_span(outer.span_id());
+        let state = invocations.get(Some(creator));
+        assert_eq!(
+            &state.current_span_id,
+            state.invocation_context.root.span_id()
+        );
     }
 
     #[test]

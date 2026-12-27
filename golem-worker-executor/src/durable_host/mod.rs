@@ -1964,6 +1964,13 @@ impl PrivateDurableWorkerState {
         }
     }
 
+    /// Ends a span whose owner, a guest resource or a host operation, ended it. The invocation
+    /// that ends it can be another one than its creator.
+    fn end_owned_span(&mut self, span_id: &SpanId) {
+        self.resource_spans.remove(span_id);
+        self.invocations.end_span(span_id);
+    }
+
     /// Takes the mint ordinal of the next scope card that the calling code derives; see
     /// [`execution_state::Invocations::take_scope_card_mint_ordinal`].
     pub fn take_scope_card_mint_ordinal(&mut self) -> Option<u64> {

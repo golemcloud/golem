@@ -22,7 +22,7 @@ use crate::preview2::golem_api_1_x::context::{
     Attribute, AttributeChain, AttributeValue, Datetime, Host, HostInvocationContext, HostSpan,
     SpanId, TraceId,
 };
-use crate::workerctx::{InvocationContextManagement, WorkerCtx};
+use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::model::invocation_context::InvocationContextSpan;
 use golem_common::model::oplog::host_functions::{
@@ -107,7 +107,7 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
 
         if !entry.finished {
             record_released_resource_span(self, entry.creation_index, &entry.span_id).await?;
-            InvocationContextManagement::remove_span(self, &entry.span_id)?;
+            self.state.end_owned_span(&entry.span_id);
         }
 
         Ok(())
@@ -432,7 +432,7 @@ async fn finish_guest_span<Ctx: WorkerCtx>(
             )
             .await?;
     }
-    InvocationContextManagement::remove_span(ctx, span_id)?;
+    ctx.state.end_owned_span(span_id);
     Ok(())
 }
 

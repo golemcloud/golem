@@ -2194,42 +2194,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
+    /// Ends the span for the calling invocation only: an invocation ends its inherited spans with
+    /// it, and another invocation of the agent can own them.
     fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
-        self.state.resource_spans.remove(span_id);
-        if &self.state.invocation_state().current_span_id == span_id {
-            // Walk up to the parent if it still exists in the invocation context;
-            // otherwise fall back to the root.
-            let parent_id = self
-                .state
-                .invocation_state()
-                .invocation_context
-                .get(span_id)
-                .ok()
-                .and_then(|span| span.parent().map(|p| p.span_id().clone()));
-
-            self.state.invocation_state_mut().current_span_id = parent_id
-                .filter(|id| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .get(id)
-                        .is_ok()
-                })
-                .unwrap_or_else(|| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .root
-                        .span_id()
-                        .clone()
-                });
-        }
-        let _ = self
-            .state
-            .invocation_state_mut()
-            .invocation_context
-            .finish_span(span_id)
-            .map_err(WorkerExecutorError::runtime);
+        self.state.invocation_state_mut().end_span(span_id);
         Ok(())
     }
 
