@@ -32,8 +32,16 @@ func TestReflectedAndDynamicToolAdmissionAndReconstruction(t *testing.T) {
 		admissions, reconstructions := 0, 0
 		var scheduled *time.Time
 		output := witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.RpcError](witTypes.Some(witOf(golem.EncodeTypedValue("/result"))))
+		var expected []*link.ToolResultDecoder
 		ops := link.InvocationOps{
 			ID: id,
+			AwaitTool: func(d *link.ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError] {
+				expected = append(expected, d)
+				if output.IsErr() {
+					return witTypes.Err[witTypes.Option[types.SchemaValueTree]](output.Err())
+				}
+				return witTypes.Ok[witTypes.Option[types.SchemaValueTree], types.RpcError](witTypes.Some(output.Ok().Some().Value))
+			},
 			Status: func() witTypes.Result[host.InvocationStatus, types.RpcError] {
 				return witTypes.Ok[host.InvocationStatus, types.RpcError](host.InvocationStatusCompleted)
 			},
@@ -115,6 +123,15 @@ func TestReflectedAndDynamicToolAdmissionAndReconstruction(t *testing.T) {
 		var ce *tool.CallError
 		if _, err := rebuilt.AwaitResult(); !errors.As(err, &ce) || ce.Kind != tool.CallInvalidResult {
 			t.Fatalf("invalid result %v", err)
+		}
+		if len(expected) != 4 {
+			t.Fatalf("%d awaits named their declared result, want the four reflected ones", len(expected))
+		}
+		for _, d := range expected {
+			graph := d.Expected().Some()
+			if tag := graph.TypeNodes[graph.Root].Body.Tag(); d != expected[0] || tag != types.SchemaTypeBodyStringType {
+				t.Fatalf("a reflected await names %p of type tag %d", d, tag)
+			}
 		}
 	}
 }

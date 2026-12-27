@@ -49,6 +49,7 @@ type Invocation[Out any] struct {
 	ops        link.InvocationOps
 	decode     func(witTypes.Option[types.SchemaValueTree]) (Out, error)
 	decodeTool func(witTypes.Option[types.TypedSchemaValue]) (Out, error)
+	toolResult *link.ToolResultDecoder
 	toolError  func(types.RpcError) error
 }
 
@@ -73,8 +74,10 @@ func newInvocation[Out any](ops link.InvocationOps, method string, decode func(t
 
 // NewToolInvocation binds the SDK tool decoder to an accepted invocation.
 // SDK tool clients use this constructor for both admission and reconstruction.
-func NewToolInvocation[Out any](ops link.InvocationOps, command string, decode func(witTypes.Option[types.TypedSchemaValue]) (Out, error), toolError func(types.RpcError) error) *Invocation[Out] {
-	return &Invocation[Out]{id: invocationIDFromWit(ops.ID), method: command, ops: ops, decodeTool: decode, toolError: toolError}
+// A client that knows the declared result passes it; with nil, each awaited
+// result brings its schema.
+func NewToolInvocation[Out any](ops link.InvocationOps, command string, result *link.ToolResultDecoder, decode func(witTypes.Option[types.TypedSchemaValue]) (Out, error), toolError func(types.RpcError) error) *Invocation[Out] {
+	return &Invocation[Out]{id: invocationIDFromWit(ops.ID), method: command, ops: ops, decodeTool: decode, toolResult: result, toolError: toolError}
 }
 
 // InvocationOpsForID reconstructs the host operations without resubmitting work.
@@ -110,6 +113,21 @@ func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 // AwaitResult has no cancellation context. Use Cancel to request cancellation
 // of the invocation, or MethodDef.Call for a context-bound awaited call.
 func (i *Invocation[Out]) AwaitResult() (Out, error) {
+	if i.toolResult != nil {
+		res := i.ops.AwaitTool(i.toolResult)
+		if res.IsErr() {
+			var zero Out
+			return zero, i.rpcError(res.Err())
+		}
+		value := res.Ok()
+		result, ok := i.toolResult.Typed(value)
+		if !ok {
+			witschema.ReleaseTree(value.Some())
+			var zero Out
+			return zero, i.rpcError(types.MakeRpcErrorProtocolError("the tool returned a value for a command that declares no result"))
+		}
+		return i.decodeTool(result)
+	}
 	res := i.ops.Await()
 	if res.IsErr() {
 		var zero Out

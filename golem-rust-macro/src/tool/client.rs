@@ -1247,7 +1247,7 @@ fn client_result_type(output: &ReturnType, has_stdout: bool) -> TokenStream {
     quote! { ::std::result::Result<#ok_ty, golem_rust::agentic::ToolError<#err_ty>> }
 }
 
-fn handle_method_names(ir: &ToolDefinitionIr, command: &CommandIr) -> [Ident; 3] {
+fn handle_method_names(ir: &ToolDefinitionIr, command: &CommandIr) -> [Ident; 4] {
     let mut names: ::std::collections::BTreeSet<_> = ir
         .commands
         .iter()
@@ -1259,7 +1259,7 @@ fn handle_method_names(ir: &ToolDefinitionIr, command: &CommandIr) -> [Ident; 3]
         })
         .collect();
     for cmd in ir.commands.iter().filter(|cmd| cmd.subtree.is_none()) {
-        let generated = ["trigger", "schedule", "invocation"].map(|suffix| {
+        let generated = ["trigger", "schedule", "invocation", "result_decoder"].map(|suffix| {
             let mut name = format!(
                 "{}_{}",
                 cmd.method_ident.to_string().trim_start_matches("r#"),
@@ -1302,13 +1302,19 @@ fn synthesize_handle_methods(
     stdin_expr: TokenStream,
 ) -> TokenStream {
     let (at, schedule_args) = schedule;
-    let [trigger, schedule, invocation] = handle_method_names(ir, cmd);
+    let [trigger, schedule, invocation, result_decoder] = handle_method_names(ir, cmd);
     let result = client_result_type(&cmd.output, false);
     let handle = quote! { golem_rust::agentic::reflection::Invocation<#result> };
-    let (_, err) = split_result(&cmd.output);
+    let (ok, err) = split_result(&cmd.output);
     let err_ty = err
         .map(|ty| quote! { #ty })
         .unwrap_or_else(|| quote! { ::std::convert::Infallible });
+    let expected = match ok {
+        Some(ok) => {
+            quote! { ::std::option::Option::Some(golem_rust::schema::wit::direct::schema::<#ok>()) }
+        }
+        None => quote! { ::std::option::Option::None },
+    };
     let decode = decode_client_result(&cmd.output);
     let decoders = match err {
         Some(err) => quote! {
@@ -1334,7 +1340,7 @@ fn synthesize_handle_methods(
             pub async fn #schedule(&self, #at: golem_rust::ScheduledTime #schedule_args) -> ::std::result::Result<#handle, golem_rust::agentic::ToolError<#err_ty>> {
                 #input
                 golem_rust::agentic::schedule_tool_invocation_direct_input(
-                    &self.rpc, #at, &__command_path, __input,
+                    &self.rpc, #at, &__command_path, __input, Self::#result_decoder(),
                     |__result| { #decode }, #decoders,
                 ).await
             }
@@ -1344,7 +1350,7 @@ fn synthesize_handle_methods(
         pub async fn #trigger(&self #trigger_args) -> ::std::result::Result<#handle, golem_rust::agentic::ToolError<#err_ty>> {
             #input
             golem_rust::agentic::trigger_tool_invocation_direct_input(
-                &self.rpc, &__command_path, __input, #stdin_expr,
+                &self.rpc, &__command_path, __input, #stdin_expr, Self::#result_decoder(),
                 |__result| { #decode }, #decoders,
             ).await
         }
@@ -1352,7 +1358,15 @@ fn synthesize_handle_methods(
         #schedule_method
 
         pub fn #invocation(&self, id: &golem_rust::agentic::reflection::OwnedInvocationId) -> #handle {
-            golem_rust::agentic::tool_invocation(id, |__result| { #decode }, #decoders)
+            golem_rust::agentic::tool_invocation(id, Self::#result_decoder(), |__result| { #decode }, #decoders)
+        }
+
+        fn #result_decoder() -> golem_rust::agentic::ToolResultDecoder {
+            ::std::thread_local! {
+                static DECODER: golem_rust::agentic::ToolResultDecoder =
+                    golem_rust::agentic::ToolResultDecoder::new(|| #expected);
+            }
+            DECODER.with(::std::clone::Clone::clone)
         }
     }
 }

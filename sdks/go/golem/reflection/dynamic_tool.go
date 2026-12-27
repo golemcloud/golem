@@ -74,7 +74,7 @@ func (c *DynamicToolClient) Start(path []string, input golem.TypedValue, stdin i
 // Bind connects to the discovered tool. Nothing is checked until a call: the
 // tool is looked up by name when a command is invoked.
 func (r Tool) Bind() *ToolClient {
-	return &ToolClient{tool: r}
+	return &ToolClient{tool: r, results: map[int32]*link.ToolResultDecoder{}}
 }
 
 // BindTool binds a tool by name without retaining its metadata. Nothing is

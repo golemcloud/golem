@@ -15,6 +15,7 @@ import { liveToolStart, ToolClientError, ToolTransport } from "./Tool.js"
 import { schemaGraphsEquivalent, type TypedSchemaValue } from "./internal/schema-model/model.js"
 import { schemaValueMatches } from "./internal/reflection/schemaValidation.js"
 import { bindResultDetach, resultDetach, wholeToolCall } from "./internal/tool/resultObserver.js"
+import { ToolResultDecoder } from "./internal/tool/resultDecoder.js"
 import { CollectionOwnership } from "./internal/tool/collectionOwnership.js"
 import {
   decodedToolFailure,
@@ -28,7 +29,7 @@ import {
 } from "./internal/schema-model/wit.js"
 
 export * from "./Bridge.js"
-export { ToolTransport }
+export { schemaGraphToWit, ToolResultDecoder, ToolTransport }
 export type { ToolTransport as ToolTransportShape } from "./Tool.js"
 
 /** Effect input stream accepted by generated clients. @since 1.6.0 @category streams */
@@ -69,6 +70,7 @@ export interface ToolClientRuntime {
     input: TypedSchemaValue,
     stdin: ToolInputStream<unknown, any> | undefined,
     at: Host.Datetime | undefined,
+    resultDecoder: ToolResultDecoder,
     decode: (result: ToolInvocationResult) => Effect.Effect<T, ToolRuntimeError<E>>,
     onError: (error: unknown) => never,
   ): Effect.Effect<
@@ -78,6 +80,7 @@ export interface ToolClientRuntime {
   >
   getInvocation?<T, E>(
     id: InvocationId,
+    resultDecoder: ToolResultDecoder,
     decode: (result: ToolInvocationResult) => Effect.Effect<T, ToolRuntimeError<E>>,
     onError: (error: unknown) => never,
   ): Effect.Effect<
@@ -132,7 +135,7 @@ const byteStream = <E>(source: AsyncIterator<Host.ByteStreamItem>, channel: "std
 
 /** Adapt the contextual Effect tool transport to the exact generated-client runtime. @since 1.6.0 @category constructors */
 export const createToolClientRuntime = (tool: string, reflected = false): ToolClientRuntime => ({
-  accept: (path, input, stdin, at, decode, onError) =>
+  accept: (path, input, stdin, at, resultDecoder, decode, onError) =>
     Effect.gen(function* () {
       const host = yield* ToolClient
       return yield* withUnsentToolInput(
@@ -161,6 +164,7 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
                 },
                 catch: (error) => runtimeError<never>("tool acceptance failed", error),
               }),
+              resultDecoder,
               (terminal) =>
                 terminal.tag === "ok"
                   ? decode({ result: terminal.val })
@@ -172,7 +176,7 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
           }),
       )
     }),
-  getInvocation: (id, decode, onError) =>
+  getInvocation: (id, resultDecoder, decode, onError) =>
     Effect.gen(function* () {
       const host = yield* ToolClient
       return yield* toolInvocation(
@@ -187,6 +191,7 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
             }),
           catch: (error) => runtimeError<never>("invocation lookup failed", error),
         }),
+        resultDecoder,
         (terminal) =>
           terminal.tag === "ok"
             ? decode({ result: terminal.val })
@@ -413,6 +418,7 @@ export {
   type StartedToolInvocation as StartedFunctionInvocation,
   type ToolClientRuntime as FunctionClientRuntime,
   createToolClientRuntime as createFunctionClientRuntime,
+  ToolResultDecoder as FunctionResultDecoder,
   collectToolInvocation as collectFunctionInvocation,
   startedToolInvocation as startedFunctionInvocation,
   splitToolRpcError as splitFunctionRpcError,

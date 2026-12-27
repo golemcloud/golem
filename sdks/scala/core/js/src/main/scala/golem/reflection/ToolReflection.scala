@@ -11,7 +11,7 @@
 package golem.reflection
 
 import golem.host.js.JsComponentId
-import golem.runtime.tool.client.ToolRpcClient
+import golem.runtime.tool.client.{ToolResultDecoder, ToolRpcClient}
 import golem.runtime.tool.host.ToolHostApi
 import golem.runtime.rpc.Invocation
 import golem.{Datetime, InvocationId}
@@ -314,6 +314,9 @@ final class ToolCommand private[reflection] (
   val errors: List[(String, Option[SchemaRef])] =
     body.toList.flatMap(_.errors).map(error => error.name -> error.payload.map(tool.resultSchema))
 
+  private val resultDecoder =
+    ToolResultDecoder(result.map(schema => SchemaGraph(schema.graph.defs, schema.root)))
+
   def packJson(input: Json): Either[ToolError[Nothing], SchemaValue] =
     try
       inputSchema
@@ -509,7 +512,9 @@ final class ToolCommand private[reflection] (
     input match {
       case Left(error)   => Future.successful(Left(error))
       case Right(record) =>
-        ToolRpcClient.trigger(tool.lookupName, path, record, stdin, error => Right(error)).map(_.map(valueHandle))
+        ToolRpcClient
+          .trigger(tool.lookupName, path, record, stdin, Some(resultDecoder), error => Right(error))
+          .map(_.map(valueHandle))
     }
   }
 
@@ -525,12 +530,14 @@ final class ToolCommand private[reflection] (
     input match {
       case Left(error)   => Future.successful(Left(error))
       case Right(record) =>
-        ToolRpcClient.schedule(tool.lookupName, at, path, record, error => Right(error)).map(_.map(valueHandle))
+        ToolRpcClient
+          .schedule(tool.lookupName, at, path, record, Some(resultDecoder), error => Right(error))
+          .map(_.map(valueHandle))
     }
   }
 
   def getInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]] =
-    valueHandle(ToolRpcClient.get(id, error => Right(error)))
+    valueHandle(ToolRpcClient.get(id, Some(resultDecoder), error => Right(error)))
 
   private def valueHandle(
     handle: Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]
@@ -655,17 +662,17 @@ final class DynamicToolClient(val toolName: String) {
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream] = None
   ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]]] =
-    ToolRpcClient.trigger(toolName, path, input, stdin, error => Right(error))
+    ToolRpcClient.trigger(toolName, path, input, stdin, None, error => Right(error))
 
   def schedule(
     at: Datetime,
     path: List[String],
     input: TypedSchemaValue
   ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]]] =
-    ToolRpcClient.schedule(toolName, at, path, input, error => Right(error))
+    ToolRpcClient.schedule(toolName, at, path, input, None, error => Right(error))
 
   def getInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]] =
-    ToolRpcClient.get(id, error => Right(error))
+    ToolRpcClient.get(id, None, error => Right(error))
 }
 
 final case class DynamicToolInvocation(

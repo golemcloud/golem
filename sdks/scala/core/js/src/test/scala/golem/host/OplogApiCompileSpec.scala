@@ -325,7 +325,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 55)
+      assertTrue(distinctTags.size == 56)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(

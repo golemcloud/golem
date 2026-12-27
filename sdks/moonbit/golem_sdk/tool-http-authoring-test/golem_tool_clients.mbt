@@ -26,11 +26,23 @@ pub fn ReportClient::drop(self : ReportClient) -> Unit {
 
 ///|
 ///
+let __golem_ReportClient_generate_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn ReportClient::get_generate_invocation(
   _self : ReportClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_ReportClient_generate_result),
+  )
 }
 
 ///|
@@ -66,6 +78,7 @@ pub async fn ReportClient::trigger_generate(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_ReportClient_generate_result),
   )
 }
 
@@ -103,6 +116,7 @@ pub async fn ReportClient::schedule_generate(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_ReportClient_generate_result),
   )
 }
 
@@ -144,11 +158,23 @@ pub async fn ReportClient::generate(
 
 ///|
 ///
+let __golem_ReportClient_status_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn ReportClient::get_status_invocation(
   _self : ReportClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_ReportClient_status_result),
+  )
 }
 
 ///|
@@ -197,6 +223,7 @@ pub async fn ReportClient::trigger_status(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_ReportClient_status_result),
   )
 }
 
@@ -247,6 +274,7 @@ pub async fn ReportClient::schedule_status(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_ReportClient_status_result),
   )
 }
 
@@ -321,11 +349,23 @@ pub fn ReportClient::admin(self : ReportClient) -> ReportAdminClient {
 
 ///|
 ///
+let __golem_ReportAdminClient_administration_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn ReportAdminClient::get_administration_invocation(
   _self : ReportAdminClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_ReportAdminClient_administration_result),
+  )
 }
 
 ///|
@@ -361,6 +401,7 @@ pub async fn ReportAdminClient::trigger_administration(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_ReportAdminClient_administration_result),
   )
 }
 
@@ -398,6 +439,7 @@ pub async fn ReportAdminClient::schedule_administration(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_ReportAdminClient_administration_result),
   )
 }
 
@@ -436,11 +478,23 @@ pub async fn ReportAdminClient::administration(
 
 ///|
 ///
+let __golem_ReportAdminClient_purge_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn ReportAdminClient::get_purge_invocation(
   _self : ReportAdminClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_ReportAdminClient_purge_result),
+  )
 }
 
 ///|
@@ -489,6 +543,7 @@ pub async fn ReportAdminClient::trigger_purge(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_ReportAdminClient_purge_result),
   )
 }
 
@@ -539,6 +594,7 @@ pub async fn ReportAdminClient::schedule_purge(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_ReportAdminClient_purge_result),
   )
 }
 
@@ -641,11 +697,23 @@ pub fn RetainedClient::administration(
 
 ///|
 ///
+let __golem_RetainedAdministrationClient_administration_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn RetainedAdministrationClient::get_administration_invocation(
   _self : RetainedAdministrationClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_RetainedAdministrationClient_administration_result),
+  )
 }
 
 ///|
@@ -681,6 +749,7 @@ pub async fn RetainedAdministrationClient::trigger_administration(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_RetainedAdministrationClient_administration_result),
   )
 }
 
@@ -718,6 +787,7 @@ pub async fn RetainedAdministrationClient::schedule_administration(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_RetainedAdministrationClient_administration_result),
   )
 }
 
@@ -759,11 +829,23 @@ pub async fn RetainedAdministrationClient::administration(
 
 ///|
 ///
+let __golem_RetainedAdministrationClient_purge_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn RetainedAdministrationClient::get_purge_invocation(
   _self : RetainedAdministrationClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_RetainedAdministrationClient_purge_result),
+  )
 }
 
 ///|
@@ -812,6 +894,7 @@ pub async fn RetainedAdministrationClient::trigger_purge(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_RetainedAdministrationClient_purge_result),
   )
 }
 
@@ -862,6 +945,7 @@ pub async fn RetainedAdministrationClient::schedule_purge(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_RetainedAdministrationClient_purge_result),
   )
 }
 
@@ -940,11 +1024,23 @@ pub fn HttpOptionsClient::drop(self : HttpOptionsClient) -> Unit {
 
 ///|
 ///
+let __golem_HttpOptionsClient_run_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn HttpOptionsClient::get_run_invocation(
   _self : HttpOptionsClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_HttpOptionsClient_run_result),
+  )
 }
 
 ///|
@@ -1003,6 +1099,7 @@ pub async fn HttpOptionsClient::trigger_run(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_HttpOptionsClient_run_result),
   )
 }
 
@@ -1063,6 +1160,7 @@ pub async fn HttpOptionsClient::schedule_run(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_HttpOptionsClient_run_result),
   )
 }
 
@@ -1148,11 +1246,23 @@ pub fn EnvHintsClient::drop(self : EnvHintsClient) -> Unit {
 
 ///|
 ///
+let __golem_EnvHintsClient_env_hints_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn EnvHintsClient::get_env_hints_invocation(
   _self : EnvHintsClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_EnvHintsClient_env_hints_result),
+  )
 }
 
 ///|
@@ -1211,6 +1321,7 @@ pub async fn EnvHintsClient::trigger_env_hints(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_EnvHintsClient_env_hints_result),
   )
 }
 
@@ -1271,6 +1382,7 @@ pub async fn EnvHintsClient::schedule_env_hints(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_EnvHintsClient_env_hints_result),
   )
 }
 
@@ -1330,11 +1442,23 @@ pub async fn EnvHintsClient::env_hints(
 
 ///|
 ///
+let __golem_EnvHintsClient_run_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn EnvHintsClient::get_run_invocation(
   _self : EnvHintsClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_EnvHintsClient_run_result),
+  )
 }
 
 ///|
@@ -1451,6 +1575,7 @@ pub async fn EnvHintsClient::trigger_run(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_EnvHintsClient_run_result),
   )
 }
 
@@ -1569,6 +1694,7 @@ pub async fn EnvHintsClient::schedule_run(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_EnvHintsClient_run_result),
   )
 }
 

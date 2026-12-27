@@ -33,7 +33,7 @@ describe("native tool reflection", () => {
         owner: { tag: "tool", val: "effect-reflection" },
         id: { highBits: 1n, lowBits: 2n },
       }),
-      await_: async () => ({ tag: "tool", val: payload }),
+      awaitTool: async () => payload.value,
       [Symbol.dispose]: vi.fn(),
     }
     const trigger = vi.fn(async () => raw)
@@ -137,13 +137,9 @@ describe("native tool reflection", () => {
       "result",
       "dynamic",
       "custom",
-      "acceptedWrongGraph",
-      "reconstructedWrongGraph",
       "acceptedMalformedError",
       "reconstructedMalformedError",
       "acceptedJson",
-      "acceptedUnit",
-      "reconstructedUnit",
     ].flatMap((mode) => [
       { mode, tag: "secret-value", schema: ToolSchema.Secret(Schema.String) },
       { mode, tag: "quota-token-handle", schema: ToolSchema.QuotaToken() },
@@ -156,11 +152,7 @@ describe("native tool reflection", () => {
     ]),
   )("releases only undisclosed $tag payloads: $mode", async ({ mode, tag, schema }) => {
     const definition = toolDefinition("ownership").body((body) =>
-      body
-        .returns(mode.endsWith("Unit") ? Schema.Void : schema)
-        .error("custom", schema)
-        .output()
-        .stderr(),
+      body.returns(schema).error("custom", schema).output().stderr(),
     )
     const registration = { ...registered, definition: compileDefinition(definition).wire }
     const dispose = vi.fn()
@@ -178,17 +170,17 @@ describe("native tool reflection", () => {
       graph: Effect.runSync(compile(schema)).schemaGraph,
       value: { root: 0, valueNodes: [{ tag, val: raw } as never] },
     }
-    if (mode === "rejected" || mode.endsWith("WrongGraph") || mode.endsWith("MalformedError"))
+    if (mode === "rejected" || mode.endsWith("MalformedError"))
       payload.graph = schemaGraphToWit({ defs: new Map(), root: t.bool() })
     const rawInvocation = {
       id: () => ({ owner: { tag: "tool", val: "ownership" }, id: { highBits: 1n, lowBits: 2n } }),
-      await_: async () => {
+      awaitTool: async () => {
         if (mode.endsWith("MalformedError"))
           throw {
             tag: "remote-tool-error",
             val: { tag: "custom-error", val: { name: "custom", payload } },
           }
-        return { tag: "tool", val: payload }
+        return payload.value
       },
       [Symbol.dispose]: vi.fn(),
     }

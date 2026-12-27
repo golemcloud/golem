@@ -14,9 +14,9 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/tool"
 )
 
-func reflectedToolInvocation[O any](ops link.InvocationOps, name string, path []string, decode func(witTypes.Option[types.TypedSchemaValue]) (O, error)) *golem.Invocation[O] {
+func reflectedToolInvocation[O any](ops link.InvocationOps, name string, path []string, result *link.ToolResultDecoder, decode func(witTypes.Option[types.TypedSchemaValue]) (O, error)) *golem.Invocation[O] {
 	path = append([]string(nil), path...)
-	return golem.NewToolInvocation(ops, strings.Join(path, "."), decode, func(e types.RpcError) error { return link.ToolCallError(name, path, e) })
+	return golem.NewToolInvocation(ops, strings.Join(path, "."), result, decode, func(e types.RpcError) error { return link.ToolCallError(name, path, e) })
 }
 
 // Trigger accepts independent tool work, with optional stdin. Outputs are discarded.
@@ -45,7 +45,7 @@ func (c *ToolClient) admit(path []string, args map[string]any, stdin io.Reader, 
 	if err != nil {
 		return nil, err
 	}
-	return reflectedToolInvocation(ops, c.tool.Name(), path, cmd.resultDecoder(c.tool.Name(), path)), nil
+	return reflectedToolInvocation(ops, c.tool.Name(), path, c.expectedResult(cmd), cmd.resultDecoder(c.tool.Name(), path)), nil
 }
 
 // Invocation reconstructs observation using the discovered command's decoder.
@@ -54,7 +54,27 @@ func (c *ToolClient) Invocation(path []string, id golem.InvocationID) (*golem.In
 	if err != nil {
 		return nil, err
 	}
-	return reflectedToolInvocation(golem.InvocationOpsForID(id), c.tool.Name(), path, cmd.resultDecoder(c.tool.Name(), path)), nil
+	return reflectedToolInvocation(golem.InvocationOpsForID(id), c.tool.Name(), path, c.expectedResult(cmd), cmd.resultDecoder(c.tool.Name(), path)), nil
+}
+
+// expectedResult is the declared result of cmd, which its handles share.
+func (c *ToolClient) expectedResult(cmd Command) *link.ToolResultDecoder {
+	c.resultsMu.Lock()
+	defer c.resultsMu.Unlock()
+	result, found := c.results[cmd.index]
+	if !found {
+		result = link.NewToolResultDecoder(func() witTypes.Option[types.SchemaGraph] {
+			declared := cmd.node().Body.Some().Result
+			if declared.IsNone() {
+				return witTypes.None[types.SchemaGraph]()
+			}
+			graph := cmd.witGraph
+			graph.Root = declared.Some().Type
+			return witTypes.Some(graph)
+		})
+		c.results[cmd.index] = result
+	}
+	return result
 }
 
 func (c Command) resultDecoder(name string, path []string) func(witTypes.Option[types.TypedSchemaValue]) (any, error) {
@@ -112,10 +132,10 @@ func (c *DynamicToolClient) admit(path []string, input golem.TypedValue, stdin i
 		return nil, err
 	}
 	engine.MarkCardsSent(wire.Value.ValueNodes)
-	return reflectedToolInvocation(ops, c.toolName, path, dynamicToolResult), nil
+	return reflectedToolInvocation(ops, c.toolName, path, nil, dynamicToolResult), nil
 }
 
 // Invocation reconstructs observation without admitting more work.
 func (c *DynamicToolClient) Invocation(path []string, id golem.InvocationID) *golem.Invocation[golem.Option[golem.TypedValue]] {
-	return reflectedToolInvocation(golem.InvocationOpsForID(id), c.toolName, path, dynamicToolResult)
+	return reflectedToolInvocation(golem.InvocationOpsForID(id), c.toolName, path, nil, dynamicToolResult)
 }

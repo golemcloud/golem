@@ -526,6 +526,7 @@ pub async fn[E] ToolClient::trigger(
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
+  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> Result[
   @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
   ToolError[E],
@@ -549,6 +550,7 @@ pub async fn[E] ToolClient::trigger(
     stdin,
     fn(_, _) -> Result[NoToolError, String]? { None },
     result => Ok(result),
+    expected~,
   )
   model_accepted_invocation(accepted, decode_error)
 }

@@ -26,11 +26,23 @@ pub fn PresentedClient::drop(self : PresentedClient) -> Unit {
 
 ///|
 ///
+let __golem_PresentedClient_unit_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_unit_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_unit_result),
+  )
 }
 
 ///|
@@ -66,6 +78,7 @@ pub async fn PresentedClient::trigger_unit(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_unit_result),
   )
 }
 
@@ -103,6 +116,7 @@ pub async fn PresentedClient::schedule_unit(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_unit_result),
   )
 }
 
@@ -141,11 +155,23 @@ pub async fn PresentedClient::unit(
 
 ///|
 ///
+let __golem_PresentedClient_value_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[Int32])))
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_value_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_value_result),
+  )
 }
 
 ///|
@@ -194,6 +220,7 @@ pub async fn PresentedClient::trigger_value(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_value_result),
   )
 }
 
@@ -244,6 +271,7 @@ pub async fn PresentedClient::schedule_value(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_value_result),
   )
 }
 
@@ -295,11 +323,23 @@ pub async fn PresentedClient::value(
 
 ///|
 ///
+let __golem_PresentedClient_retry_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[Int32])))
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_retry_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_retry_result),
+  )
 }
 
 ///|
@@ -348,6 +388,7 @@ pub async fn PresentedClient::trigger_retry(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_retry_result),
   )
 }
 
@@ -398,6 +439,7 @@ pub async fn PresentedClient::schedule_retry(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_retry_result),
   )
 }
 
@@ -449,11 +491,23 @@ pub async fn PresentedClient::retry(
 
 ///|
 ///
+let __golem_PresentedClient_stdout_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_stdout_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_stdout_result),
+  )
 }
 
 ///|
@@ -489,6 +543,7 @@ pub async fn PresentedClient::trigger_stdout(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_stdout_result),
   )
 }
 
@@ -526,6 +581,7 @@ pub async fn PresentedClient::schedule_stdout(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_stdout_result),
   )
 }
 
@@ -570,11 +626,23 @@ pub async fn PresentedClient::stdout(
 
 ///|
 ///
+let __golem_PresentedClient_abandon_stdout_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    None
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_abandon_stdout_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_abandon_stdout_result),
+  )
 }
 
 ///|
@@ -610,6 +678,7 @@ pub async fn PresentedClient::trigger_abandon_stdout(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_abandon_stdout_result),
   )
 }
 
@@ -647,6 +716,7 @@ pub async fn PresentedClient::schedule_abandon_stdout(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_empty,
+    expected=Some(__golem_PresentedClient_abandon_stdout_result),
   )
 }
 
@@ -694,11 +764,23 @@ pub async fn PresentedClient::abandon_stdout(
 
 ///|
 ///
+let __golem_PresentedClient_value_stdout_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[Int32])))
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_value_stdout_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_value_stdout_result),
+  )
 }
 
 ///|
@@ -747,6 +829,7 @@ pub async fn PresentedClient::trigger_value_stdout(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_value_stdout_result),
   )
 }
 
@@ -797,6 +880,7 @@ pub async fn PresentedClient::schedule_value_stdout(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_value_stdout_result),
   )
 }
 
@@ -857,6 +941,13 @@ pub async fn PresentedClient::value_stdout(
 
 ///|
 ///
+let __golem_PresentedClient_io_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn PresentedClient::get_io_invocation(
   _self : PresentedClient,
   id : @rpc.InvocationId,
@@ -875,6 +966,7 @@ pub fn PresentedClient::get_io_invocation(
       }
     },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_io_result),
   )
 }
 
@@ -926,6 +1018,7 @@ pub async fn PresentedClient::trigger_io(
       }
     },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedClient_io_result),
   )
 }
 
@@ -1010,11 +1103,23 @@ pub fn PresentedClient::admin(
 
 ///|
 ///
+let __golem_PresentedAdminClient_run_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn PresentedAdminClient::get_run_invocation(
   _self : PresentedAdminClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedAdminClient_run_result),
+  )
 }
 
 ///|
@@ -1071,6 +1176,7 @@ pub async fn PresentedAdminClient::trigger_run(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedAdminClient_run_result),
   )
 }
 
@@ -1129,6 +1235,7 @@ pub async fn PresentedAdminClient::schedule_run(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_PresentedAdminClient_run_result),
   )
 }
 
@@ -1215,11 +1322,23 @@ pub fn StorageClient::drop(self : StorageClient) -> Unit {
 
 ///|
 ///
+let __golem_StorageClient_fetch_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {
+    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
+  },
+)
+
+///|
+///
 pub fn StorageClient::get_fetch_invocation(
   _self : StorageClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+  @tool.get_invocation(
+    id,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+    expected=Some(__golem_StorageClient_fetch_result),
+  )
 }
 
 ///|
@@ -1268,6 +1387,7 @@ pub async fn StorageClient::trigger_fetch(
     None,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_StorageClient_fetch_result),
   )
 }
 
@@ -1318,6 +1438,7 @@ pub async fn StorageClient::schedule_fetch(
     __golem_input,
     fn(_, _) { None },
     @tool.decode_wire_result_value,
+    expected=Some(__golem_StorageClient_fetch_result),
   )
 }
 

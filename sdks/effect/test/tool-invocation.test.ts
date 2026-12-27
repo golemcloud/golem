@@ -6,7 +6,7 @@ import { ToolClient } from "../src/host/ToolClient.js"
 import * as InvocationId from "../src/InvocationId.js"
 import { compile } from "../src/WitCodec.js"
 import * as ToolSchema from "../src/Schema.js"
-import { createToolClientRuntime } from "../src/BridgeTool.js"
+import { createToolClientRuntime, ToolResultDecoder } from "../src/BridgeTool.js"
 import { withUnsentToolInput } from "../src/internal/tool/invocation.js"
 import {
   createGuestPermissionCardHandle,
@@ -42,7 +42,7 @@ describe("accepted tool invocations", () => {
     const error = { tag, val: "terminal details" }
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async () => {
+      awaitTool: async () => {
         throw error
       },
       [Symbol.dispose]: vi.fn(),
@@ -107,6 +107,7 @@ describe("accepted tool invocations", () => {
             },
             failure === "stdin" ? Stream.make(new Uint8Array([1])) : undefined,
             undefined,
+            new ToolResultDecoder(() => undefined),
             () => Effect.void,
             fail,
           )
@@ -167,7 +168,7 @@ describe("accepted tool invocations", () => {
       }
       const raw = {
         id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-        await_: async () => {
+        awaitTool: async () => {
           throw {
             tag: "remote-tool-error",
             val: { tag: "custom-error", val: { name: "failed", payload } },
@@ -211,10 +212,7 @@ describe("accepted tool invocations", () => {
     const raw = {
       id: () => ({ owner, id: uuid }),
       status: async () => "completed",
-      await_: async (): Promise<Core.InvocationOutput> => ({
-        tag: "tool",
-        val: payload,
-      }),
+      awaitTool: vi.fn(async (_decoder: { readonly schema: unknown }) => payload.value),
       cancel: async () => false,
       [Symbol.dispose]: vi.fn(),
     }
@@ -243,9 +241,13 @@ describe("accepted tool invocations", () => {
       ).pipe(Effect.provideService(ToolClient, host)),
     )
     expect(raw[Symbol.dispose]).toHaveBeenCalledTimes(3)
+    const decoders = raw.awaitTool.mock.calls.map(([decoder]) => decoder)
+    expect(decoders).toHaveLength(3)
+    expect(new Set(decoders).size).toBe(1)
+    expect(decoders[0].schema).toEqual(payload.graph)
   })
 
-  it("disposes unexpected generated unit payloads before the decoder can adopt them", async () => {
+  it("disposes a result that the decoder of a generated client rejects", async () => {
     const resource = { [Symbol.dispose]: vi.fn() }
     const result = {
       ...payload,
@@ -253,7 +255,7 @@ describe("accepted tool invocations", () => {
     }
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async () => ({ tag: "tool", val: result }),
+      awaitTool: async () => result.value,
       [Symbol.dispose]: vi.fn(),
     }
     const runtime = createToolClientRuntime("probe")
@@ -265,6 +267,7 @@ describe("accepted tool invocations", () => {
             { graph: schemaGraphFromWit(input.graph), value: v.record([]) },
             undefined,
             undefined,
+            new ToolResultDecoder(() => result.graph),
             () =>
               Effect.fail({
                 tag: "rpc" as const,
@@ -289,7 +292,7 @@ describe("accepted tool invocations", () => {
   it("decodes a declared error on an accepted invocation", async () => {
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async (): Promise<Core.InvocationOutput> => {
+      awaitTool: async () => {
         throw {
           tag: "remote-tool-error",
           val: {

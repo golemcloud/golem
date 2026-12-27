@@ -77,6 +77,7 @@ export type {
 export {
   createToolClientTransport as createFunctionClientTransport,
   createToolClientRuntime as createFunctionClientRuntime,
+  ToolResultDecoder as FunctionResultDecoder,
   splitToolRpcError as splitFunctionRpcError,
   ToolStreamError as FunctionStreamError,
   mapSettledToolResult as mapSettledFunctionResult,

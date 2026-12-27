@@ -450,6 +450,8 @@ const resourceDrops = {
   "accepted-tool-call": 0,
   "invocation-rebuild": 0,
   "invocation-drop": 0,
+  "tool-result-decoder": 0,
+  "tool-result-decoder-drop": 0,
   "tool-rpc-drop": 0,
   "tool-output-readable": 0,
   "tool-output-cancel-read": 0,
@@ -601,6 +603,26 @@ const importObject = {
         memory.setInt32(ret + 44, 1, true)
       } else {
         memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(None)
+      }
+      return 2
+    },
+    "[constructor]tool-result-decoder"() {
+      return 8000 + ++resourceDrops["tool-result-decoder"]
+    },
+    "[resource-drop]tool-result-decoder"() { resourceDrops["tool-result-decoder-drop"]++ },
+    "[async-lower][method]invocation.await-tool"(_handle, decoder, ret) {
+      if (decoder <= 8000) throw new Error("unknown tool result decoder")
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 44).fill(0)
+      if (acceptedToolCancelled) {
+        memory.setUint8(ret, 1)
+        memory.setUint8(ret + 4, 7)
+        permissionHostWriteString(memory, ret + 8, "invocation was cancelled")
+      } else if (toolHostMode === 16) {
+        // Some(schema-value-tree) with the value node of `tool-host-reply`.
+        memory.setUint8(ret + 4, 1)
+        memory.setInt32(ret + 8, toolReplyNode, true)
+        memory.setInt32(ret + 12, 1, true)
       }
       return 2
     },
@@ -763,6 +785,10 @@ const importObject = {
           return resourceDrops["invocation-drop"]
         case 14:
           return resourceDrops["tool-rpc-drop"]
+        case 15:
+          return resourceDrops["tool-result-decoder"]
+        case 16:
+          return resourceDrops["tool-result-decoder-drop"]
         default:
           throw new Error(`unknown resource kind requested by test: ${kind}`)
       }

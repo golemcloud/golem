@@ -283,6 +283,11 @@ Module._load = function (request) {
           return missingHostImport("invocationGet")(...args);
         }
       },
+      ToolResultDecoder: class {
+        constructor(schema) {
+          this.schema = schema;
+        }
+      },
     };
   }
   if (request === "golem:agent/invocation-context@2.0.0") {

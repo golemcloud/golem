@@ -19,7 +19,7 @@ package golem.runtime.rpc.host
 import golem.{CancellationSignal, Datetime, FutureInterop, InvocationId}
 import golem.concurrent.CancellationController
 import golem.host.js.{JsAgentId, JsDatetime}
-import golem.host.js.schema.{JsAgentError, JsSchemaValueTree, JsTypedAgentConfigValue, JsUuid}
+import golem.host.js.schema.{JsAgentError, JsSchemaGraph, JsSchemaValueTree, JsTypedAgentConfigValue, JsUuid}
 import golem.host.js.tool.JsToolError
 import golem.runtime.rpc.{InvocationMetadata, InvocationResult}
 
@@ -294,11 +294,17 @@ private[golem] object WasmRpcApi {
   @js.native
   @JSImport("golem:agent/host@2.0.0", "Invocation")
   private[golem] class RawInvocation extends js.Object {
-    def id(): RawInvocationIdRecord               = js.native
-    def status(): js.Promise[String]              = js.native
-    def await_(): js.Promise[RawInvocationOutput] = js.native
-    def cancel(): js.Promise[Boolean]             = js.native
+    def id(): RawInvocationIdRecord                                                         = js.native
+    def status(): js.Promise[String]                                                        = js.native
+    def await_(): js.Promise[RawInvocationOutput]                                           = js.native
+    def awaitTool(decoder: RawToolResultDecoder): js.Promise[js.UndefOr[JsSchemaValueTree]] = js.native
+    def cancel(): js.Promise[Boolean]                                                       = js.native
   }
+
+  /** The `tool-result-decoder` resource of `golem:agent/host`. */
+  @js.native
+  @JSImport("golem:agent/host@2.0.0", "ToolResultDecoder")
+  private[golem] class RawToolResultDecoder(schema: js.UndefOr[JsSchemaGraph]) extends js.Object
 
   @js.native
   @JSImport("golem:agent/host@2.0.0", "Invocation")

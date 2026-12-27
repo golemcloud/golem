@@ -32,6 +32,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 const SCALA_NOTHING: &str = "_root_.scala.Nothing";
+const RESULT_DECODERS_OBJECT: &str = "__GolemResultDecoders";
 
 #[derive(Clone)]
 struct ClientNode {
@@ -56,6 +57,7 @@ pub struct ScalaToolBridgeGenerator {
     clients: BTreeMap<usize, ClientNode>,
     error_names: BTreeMap<usize, String>,
     schema_graphs: RefCell<SchemaGraphRegistry>,
+    result_decoders: Vec<String>,
 }
 
 impl ScalaToolBridgeGenerator {
@@ -97,6 +99,7 @@ impl ScalaToolBridgeGenerator {
             clients,
             error_names,
             schema_graphs: RefCell::new(SchemaGraphRegistry::default()),
+            result_decoders: Vec::new(),
         })
     }
 
@@ -173,6 +176,14 @@ impl ScalaToolBridgeGenerator {
             writer.blank();
             writer.line(definition);
         }
+        writer.blank();
+        writer.line(format!("private object {RESULT_DECODERS_OBJECT} {{"));
+        writer.indent();
+        for decoder in &self.result_decoders {
+            writer.line(decoder);
+        }
+        writer.dedent();
+        writer.line("}");
         self.function_type_aliases(&mut writer)?;
 
         Ok(self.inner.rewrite_guest_runtime_refs(writer.finish()))
@@ -474,6 +485,18 @@ impl ScalaToolBridgeGenerator {
         let accepted = format!(
             "_root_.scala.concurrent.Future[_root_.scala.Either[_root_.golem.tool.ToolError[{error_type}], {handle}]]"
         );
+        let expected = match self.plan.result_schema(body) {
+            Some(result) => format!(
+                "_root_.scala.Some({})",
+                self.schema_graphs.borrow_mut().intern(result)
+            ),
+            None => "_root_.scala.None".to_string(),
+        };
+        self.result_decoders.push(format!(
+            "val command{command_index} = _root_.golem.runtime.tool.client.ToolResultDecoder({expected})"
+        ));
+        let result_decoder =
+            format!("_root_.scala.Some({RESULT_DECODERS_OBJECT}.command{command_index})");
         let tool_name = scala_string_literal(&self.rpc_tool_name);
         for schedule in [false, true] {
             writer.blank();
@@ -497,11 +520,11 @@ impl ScalaToolBridgeGenerator {
                 self.write_input(writer, &schema, &remaining_fields, &param_names)?;
                 let call = if schedule {
                     format!(
-                        "_root_.golem.runtime.tool.client.ToolRpcClient.schedule[{error_type}]({tool_name}, __at, {path_expr}, __record, {error_decoder})"
+                        "_root_.golem.runtime.tool.client.ToolRpcClient.schedule[{error_type}]({tool_name}, __at, {path_expr}, __record, {result_decoder}, {error_decoder})"
                     )
                 } else {
                     format!(
-                        "_root_.golem.runtime.tool.client.ToolRpcClient.trigger[{error_type}]({tool_name}, {path_expr}, __record, {stdin_expr}, {error_decoder})"
+                        "_root_.golem.runtime.tool.client.ToolRpcClient.trigger[{error_type}]({tool_name}, {path_expr}, __record, {stdin_expr}, {result_decoder}, {error_decoder})"
                     )
                 };
                 writer.line(format!("val __call = __input match {{ case _root_.scala.Left(__e) => _root_.scala.concurrent.Future.successful(_root_.scala.Left(__e)); case _root_.scala.Right(__record) => {call} }}"));
@@ -520,7 +543,7 @@ impl ScalaToolBridgeGenerator {
             acceptance_names[2]
         ));
         writer.indent();
-        writer.line(format!("_root_.golem.runtime.tool.client.ToolRpcClient.decodeInvocation[{error_type}, {result_ty}](_root_.golem.runtime.tool.client.ToolRpcClient.get[{error_type}](__id, {error_decoder})) {{ __result =>"));
+        writer.line(format!("_root_.golem.runtime.tool.client.ToolRpcClient.decodeInvocation[{error_type}, {result_ty}](_root_.golem.runtime.tool.client.ToolRpcClient.get[{error_type}](__id, {result_decoder}, {error_decoder})) {{ __result =>"));
         writer.indent();
         self.result_decode(writer, body)?;
         writer.dedent();

@@ -829,7 +829,7 @@ fn owned_invocation_id(id: &golem_rust::schema::wit::wire::InvocationId) -> Stri
     )
 }
 
-/// The invocation that `await_built_tool_value` awaits and the result that it expects, as
+/// The invocation that `await_built_value` awaits and the result that it expects, as
 /// `built-await:<invocation>,<result>;`. The result `any` awaits without a decoder. A test
 /// replaces this text in the built component, and gets a revision that runs differently on the
 /// same recorded history.

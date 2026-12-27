@@ -127,6 +127,7 @@ object ToolRpcCodegen {
     private val lookupName = localName("__lookupName")
 
     private val wrapperDefs     = mutable.ListBuffer.empty[String]
+    private val resultDecoders  = mutable.ListBuffer.empty[String]
     private val toolsByFqn      = allTools.map(tool => tool.fqn -> tool).toMap
     private val requiredImports = ToolProjectionIR
       .reachableTools(root, toolsByFqn)
@@ -231,6 +232,12 @@ ${indent}def ${names(2)}(id: _root_.golem.InvocationId): ${handleType(shape)}"""
           s"_root_.golem.tool.WireToolClientRuntime.decodeValue($resultName, _root_.golem.schema.wire.ConcreteCodec.derived[$t])"
         )
         .getOrElse(s"_root_.golem.tool.WireToolClientRuntime.decodeUnit($resultName)")
+      val declaredResult = shape.okType
+        .map(t => s"_root_.scala.Some(_root_.golem.schema.wire.ConcreteCodec.derived[$t].graph)")
+        .getOrElse("_root_.scala.None")
+      val resultDecoder = localName(s"__resultDecoder${resultDecoders.size}_")
+      resultDecoders +=
+        s"  private val $resultDecoder = _root_.golem.runtime.tool.client.ToolResultDecoder.wire($declaredResult)"
       val input = if (isWrapper) {
         val fields = kept.filterNot(isStreamParam).map(wireField(tool, m, _))
         s"_root_.golem.tool.WireToolClientRuntime.inputFields($graphName, __inheritedPrefix ++ ${listExpr(fields, s"$indent ")})"
@@ -247,14 +254,14 @@ ${indent}def ${names(2)}(id: _root_.golem.InvocationId): ${handleType(shape)}"""
         if (kept.exists(_.isStdin))
           "_root_.scala.concurrent.Future.successful(_root_.scala.Left(_root_.golem.tool.ToolError.InvalidInput(\"scheduled command requires stdin\")))"
         else
-          s"_root_.golem.runtime.tool.client.ToolRpcClient.scheduleWire[$err, $ok](this.$lookupName, $atName, $path, $inputName, $errorDecoder)($resultName => $decoder)"
+          s"_root_.golem.runtime.tool.client.ToolRpcClient.scheduleWire[$err, $ok](this.$lookupName, $atName, $path, $inputName, $resultDecoder, $errorDecoder)($resultName => $decoder)"
       val scheduleBody =
         if (kept.exists(_.isStdin)) schedule
         else s"val $graphName = $graph\n$indent  val $inputName = $input\n$indent  $schedule"
       s"""${indent}def ${names(0)}(${kept.map(paramDecl).mkString(", ")}): ${acceptedType(shape)} = {
 $indent  val $graphName = $graph
 $indent  val $inputName = $input
-$indent  _root_.golem.runtime.tool.client.ToolRpcClient.triggerWire[$err, $ok](this.$lookupName, $path, $inputName, $stdin, $errorDecoder)($resultName => $decoder)
+$indent  _root_.golem.runtime.tool.client.ToolRpcClient.triggerWire[$err, $ok](this.$lookupName, $path, $inputName, $stdin, $resultDecoder, $errorDecoder)($resultName => $decoder)
 $indent}
 
 ${indent}def ${names(1)}($scheduleParams): ${acceptedType(shape)} = {
@@ -262,7 +269,7 @@ $indent  $scheduleBody
 $indent}
 
 ${indent}def ${names(2)}(id: _root_.golem.InvocationId): ${handleType(shape)} =
-$indent  _root_.golem.runtime.tool.client.ToolRpcClient.getWire[$err, $ok](id, $errorDecoder)($resultName => $decoder)"""
+$indent  _root_.golem.runtime.tool.client.ToolRpcClient.getWire[$err, $ok](id, $resultDecoder, $errorDecoder)($resultName => $decoder)"""
     }
 
     private def macroTypeRef(tool: Tool): String =
@@ -579,6 +586,7 @@ ${methods.mkString("\n\n")}
       sb.append(s"object $clientName {\n\n")
       sb.append(s"""  val toolName: _root_.scala.Predef.String = "${root.toolName}"\n\n""")
       sb.append("  def functionName: _root_.scala.Predef.String = toolName\n\n")
+      if (resultDecoders.nonEmpty) sb.append(resultDecoders.mkString("", "\n", "\n\n"))
       sb.append(s"  def apply(): $clientName = apply(toolName)\n\n")
       sb.append(s"  def apply(lookupName: _root_.scala.Predef.String): $clientName = new Root(lookupName)\n\n")
 

@@ -23,6 +23,7 @@ func TestAcceptedToolUsesInvocationAndTypedDecoder(t *testing.T) {
 	when := time.Unix(123, 456)
 	var scheduled *time.Time
 	var command string
+	var expected []*link.ToolResultDecoder
 	result := witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.RpcError](witTypes.Some(types.TypedSchemaValue{Value: types.SchemaValueTree{ValueNodes: []types.SchemaValueNode{types.MakeSchemaValueNodeStringValue("typed")}}}))
 	admitToolCall = func(name string, path []string, _ types.TypedSchemaValue, stdin io.Reader, at *time.Time) (link.InvocationOps, error) {
 		if name != "accepted" || stdin != nil {
@@ -31,11 +32,12 @@ func TestAcceptedToolUsesInvocationAndTypedDecoder(t *testing.T) {
 		command, scheduled = path[0], at
 		return link.InvocationOps{
 			ID: types.InvocationId{Owner: types.MakeInvocationOwnerTool(name)},
-			Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+			AwaitTool: func(d *link.ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError] {
+				expected = append(expected, d)
 				if result.IsErr() {
-					return witTypes.Err[types.InvocationOutput](result.Err())
+					return witTypes.Err[witTypes.Option[types.SchemaValueTree]](result.Err())
 				}
-				return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(result.Ok()))
+				return witTypes.Ok[witTypes.Option[types.SchemaValueTree], types.RpcError](witTypes.Some(result.Ok().Some().Value))
 			},
 		}, nil
 	}
@@ -64,6 +66,13 @@ func TestAcceptedToolUsesInvocationAndTypedDecoder(t *testing.T) {
 		}
 		result = witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.RpcError](witTypes.Some(types.TypedSchemaValue{Value: types.SchemaValueTree{ValueNodes: []types.SchemaValueNode{types.MakeSchemaValueNodeStringValue("typed")}}}))
 	}
+	if len(expected) != 4 || expected[0] != expected[1] || expected[2] != expected[3] || expected[0] == expected[2] {
+		t.Fatalf("awaits of a command do not share its declared result: %v", expected)
+	}
+	graph := expected[0].Expected().Some()
+	if tag := graph.TypeNodes[graph.Root].Body.Tag(); tag != types.SchemaTypeBodyStringType {
+		t.Fatalf("declared result has the type tag %d, want string", tag)
+	}
 	if command != "streamed" || scheduled == nil || !scheduled.Equal(when) {
 		t.Fatal("schedule arguments lost")
 	}
@@ -91,8 +100,11 @@ func TestAcceptedToolDecodesEverySharedRPCError(t *testing.T) {
 		t.Run(tc.kind.String(), func(t *testing.T) {
 			inv := accepted[golem.Unit](command.ce, "accepted-errors", link.InvocationOps{
 				ID: types.InvocationId{Owner: types.MakeInvocationOwnerTool("accepted-errors")},
-				Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
-					return witTypes.Err[types.InvocationOutput](tc.wire)
+				AwaitTool: func(d *link.ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError] {
+					if d.Expected().IsSome() {
+						t.Fatal("a command without a result declares one")
+					}
+					return witTypes.Err[witTypes.Option[types.SchemaValueTree]](tc.wire)
 				},
 				Status: func() witTypes.Result[host.InvocationStatus, types.RpcError] {
 					return witTypes.Err[host.InvocationStatus](tc.wire)
@@ -125,6 +137,22 @@ func TestAcceptedToolDecodesEverySharedRPCError(t *testing.T) {
 	}
 }
 
+func TestAcceptedToolRejectsAValueOfACommandWithoutAResult(t *testing.T) {
+	def := defineToolInto[Gate](newToolRegistry(), newDefinitions(), "accepted-unit", Spec{}, true)
+	command := def.Command[golem.Unit, golem.Unit]("plain", nil)
+	inv := accepted[golem.Unit](command.ce, "accepted-unit", link.InvocationOps{
+		ID: types.InvocationId{Owner: types.MakeInvocationOwnerTool("accepted-unit")},
+		AwaitTool: func(*link.ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError] {
+			return witTypes.Ok[witTypes.Option[types.SchemaValueTree], types.RpcError](witTypes.Some(types.SchemaValueTree{ValueNodes: []types.SchemaValueNode{types.MakeSchemaValueNodeStringValue("unexpected")}}))
+		},
+	})
+	_, err := inv.AwaitResult()
+	var ce *CallError
+	if !errors.As(err, &ce) || ce.Kind != CallProtocolError {
+		t.Fatalf("a value without a declared result gave %T %v, want a protocol error", err, err)
+	}
+}
+
 func TestAcceptedToolDeclaredErrorTransfersACardPayload(t *testing.T) {
 	def := defineToolInto[Keys](newToolRegistry(), newDefinitions(), "accepted-cards", Spec{}, true)
 	command := def.Command[golem.Unit, golem.Unit]("get", nil)
@@ -132,10 +160,10 @@ func TestAcceptedToolDeclaredErrorTransfersACardPayload(t *testing.T) {
 	awaits := 0
 	inv := accepted[golem.Unit](command.ce, "accepted-cards", link.InvocationOps{
 		ID: types.InvocationId{Owner: types.MakeInvocationOwnerTool("accepted-cards")},
-		Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+		AwaitTool: func(*link.ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError] {
 			awaits++
 			payload := hostValue(t, func(card func() golem.PermissionCard) CardPayload { return CardPayload{Card: card()} })
-			return witTypes.Err[types.InvocationOutput](types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: witOf(payload)})))
+			return witTypes.Err[witTypes.Option[types.SchemaValueTree]](types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: witOf(payload)})))
 		},
 	})
 	for range 2 {

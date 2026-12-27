@@ -25,15 +25,36 @@ fn ToolCommand::wire_error_decoder(
 }
 
 ///|
+/// The declared result as one handle expects it. The handle releases it, because
+/// nothing releases a reflected command.
+fn ToolCommand::expected_result(self : ToolCommand) -> @rpc.ToolResultDecoder {
+  @rpc.ToolResultDecoder::for_handle(() => {
+    match self.result {
+      Some(schema) =>
+        Some(
+          @model.schema_graph_to_wit({
+            defs: schema.graph.defs,
+            root: schema.root,
+          }),
+        )
+      None => None
+    }
+  })
+}
+
+///|
 pub fn ToolCommand::get_invocation(
   self : ToolCommand,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[
   Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]],
 ] {
-  @tool.get_invocation(id, self.wire_error_decoder(), value => {
-    self.decode_result(value)
-  })
+  @tool.get_invocation(
+    id,
+    self.wire_error_decoder(),
+    value => self.decode_result(value),
+    expected=Some(self.expected_result()),
+  )
 }
 
 ///|
@@ -83,6 +104,7 @@ pub async fn ToolCommand::schedule_value(
     wire,
     self.wire_error_decoder(),
     value => self.decode_result(value),
+    expected=Some(self.expected_result()),
   )
 }
 

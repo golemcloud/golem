@@ -1089,9 +1089,14 @@ pub async fn ToolCommand::trigger_value(
     Ok(wire) => wire
     Err(error) => return Err(error)
   }
-  client.trigger_wire(self.path, wire, stdin, self.wire_error_decoder(), value => {
-    self.decode_result(value)
-  })
+  client.trigger_wire(
+    self.path,
+    wire,
+    stdin,
+    self.wire_error_decoder(),
+    value => self.decode_result(value),
+    expected=Some(self.expected_result()),
+  )
 }
 
 ///|

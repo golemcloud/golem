@@ -105,6 +105,9 @@ type InvocationOps struct {
 	Status func() witTypes.Result[host.InvocationStatus, types.RpcError]
 	// Await waits for the invocation's result.
 	Await func() witTypes.Result[types.InvocationOutput, types.RpcError]
+	// AwaitTool waits for the result of a tool invocation, which the host
+	// checks against the decoder's schema and returns without it.
+	AwaitTool func(*ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError]
 	// Cancel withdraws pending work or requests cancellation of running work.
 	Cancel func() witTypes.Result[bool, types.RpcError]
 }

@@ -4,7 +4,7 @@
 import { Invocation as HostInvocation, WasmRpc } from 'golem:agent/host@2.0.0';
 import * as wasiEnv from 'wasi:cli/environment@0.3.0';
 import { withSignal } from 'wasm-rquickjs:import-abort';
-import type { RpcError, SchemaValueTree } from 'golem:core/types@2.0.0';
+import type { InvocationOutput, RpcError, SchemaValueTree } from 'golem:core/types@2.0.0';
 import type { Datetime } from 'golem:agent/host@2.0.0';
 import { awaitAbortable, throwIfAborted } from '../internal/pollableUtils';
 import {
@@ -29,6 +29,7 @@ import { compileSchema } from '../schema/adapter';
 import { borrowScopeCardInternal, type ScopeCard } from '../host/permissions';
 import { PERMISSION_CARD_INTERNAL } from '../internal/schema-model/permissionCardInternal';
 import { restoreGuestPermissionCardHandleFromWire } from '../internal/schema-model/permissionCardHandle';
+import type { ToolResultDecoder } from '../internal/tool/resultDecoder';
 import { withWireValueOwnership } from '../tool';
 
 export type RemoteAgentError<Value = TypedSchemaValue> =
@@ -133,9 +134,7 @@ export interface InvocationAwaitOptions {
 }
 
 type DecodeInvocationOutput<T> = (output: SchemaValueTree | undefined) => T;
-type DecodeTerminal<T> = (
-  output: import('golem:core/types@2.0.0').InvocationOutput,
-) => T | Promise<T>;
+type DecodeTerminal<T> = (output: InvocationOutput) => T | Promise<T>;
 
 /** The host handle and release state that every view of one invocation handle shares. */
 interface InvocationResource {
@@ -201,6 +200,7 @@ export class Invocation<T> {
         invocation.decodeFailure
           ? async (error) => f(await invocation.decodeFailure!(error))
           : undefined,
+        invocation.resultDecoder,
       );
     };
   }
@@ -210,13 +210,18 @@ export class Invocation<T> {
     decode: DecodeTerminal<T>,
     id: InvocationId,
     private readonly decodeFailure?: (error: RpcError) => T | Promise<T>,
+    private readonly resultDecoder?: ToolResultDecoder,
   ) {
     this.#resource = resource;
     this.#decode = decode;
     this.id = id;
   }
 
-  /** @internal Wrap a tool invocation with its command-specific result and error decoder. */
+  /**
+   * @internal Wrap a tool invocation with its command-specific result and error decoder. A client
+   * that knows the declared result passes `resultDecoder`; without it, each awaited result brings
+   * its schema.
+   */
   static fromTool<T>(
     raw: HostInvocation,
     decode: (
@@ -225,6 +230,7 @@ export class Invocation<T> {
         import('golem:core/types@2.0.0').RpcError
       >,
     ) => T | Promise<T>,
+    resultDecoder?: ToolResultDecoder,
   ): Invocation<T> {
     return new Invocation(
       { raw, disposed: false, released: false, pending: 0 },
@@ -234,6 +240,7 @@ export class Invocation<T> {
       },
       invocationIdFromHost(raw.id()),
       (error) => decode({ tag: 'err', val: error }),
+      resultDecoder,
     );
   }
 
@@ -276,9 +283,15 @@ export class Invocation<T> {
   async awaitResult(options: InvocationAwaitOptions = {}): Promise<T> {
     const { signal } = options;
     throwIfAborted(signal);
-    let output;
+    const { resultDecoder } = this;
+    let output: InvocationOutput;
     try {
-      output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
+      output = await this.#use(
+        async (raw): Promise<InvocationOutput> =>
+          resultDecoder
+            ? { tag: 'tool', val: await resultDecoder.await(raw, signal) }
+            : withSignal(signal, () => raw.await_()),
+      );
     } catch (error) {
       if (signal?.aborted && Object.is(error, signal.reason)) throw error;
       if (this.decodeFailure) {

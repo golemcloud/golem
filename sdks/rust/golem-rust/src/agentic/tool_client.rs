@@ -703,17 +703,58 @@ fn decode_direct_wire_invocation_result<E>(
             "tool result unexpectedly contained an embedded output stream",
         ));
     }
-    match result.result {
-        Some(value) => Ok(DirectInvocationResult {
-            root: Some(value.value.root),
-            snapshot: Rc::new(crate::schema::wit::direct::WireSnapshot::new(
-                value.value.value_nodes,
-            )),
-        }),
-        None => Ok(DirectInvocationResult {
-            root: None,
-            snapshot: Rc::new(crate::schema::wit::direct::WireSnapshot::new(Vec::new())),
-        }),
+    Ok(direct_invocation_result(
+        result.result.map(|result| result.value),
+    ))
+}
+
+fn direct_invocation_result(
+    value: Option<crate::schema::wit::wire::SchemaValueTree>,
+) -> DirectInvocationResult {
+    let (root, nodes) = match value {
+        Some(value) => (Some(value.root), value.value_nodes),
+        None => (None, Vec::new()),
+    };
+    DirectInvocationResult {
+        root,
+        snapshot: Rc::new(crate::schema::wit::direct::WireSnapshot::new(nodes)),
+    }
+}
+
+/// The result that a client expects of one tool command. All handles of the command share it, so
+/// its schema crosses the component boundary once, when a handle first awaits a result.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ToolResultDecoder(Rc<ToolResultDecoderState>);
+
+struct ToolResultDecoderState {
+    expected: Box<dyn Fn() -> Option<crate::schema::wit::wire::SchemaGraph>>,
+    raw: OnceCell<crate::bindings::golem::agent::host::ToolResultDecoder>,
+}
+
+impl std::fmt::Debug for ToolResultDecoder {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolResultDecoder").finish_non_exhaustive()
+    }
+}
+
+impl ToolResultDecoder {
+    /// `expected` returns the declared result, or `None` for a command that declares none.
+    pub fn new(
+        expected: impl Fn() -> Option<crate::schema::wit::wire::SchemaGraph> + 'static,
+    ) -> Self {
+        Self(Rc::new(ToolResultDecoderState {
+            expected: Box::new(expected),
+            raw: OnceCell::new(),
+        }))
+    }
+
+    pub(crate) fn raw(&self) -> &crate::bindings::golem::agent::host::ToolResultDecoder {
+        self.0.raw.get_or_init(|| {
+            crate::bindings::golem::agent::host::ToolResultDecoder::new(
+                (self.0.expected)().as_ref(),
+            )
+        })
     }
 }
 
@@ -984,18 +1025,12 @@ fn direct_tool_decoder<T, E>(
         i32,
     ) -> Result<Option<E>, String>
     + 'static,
-) -> impl Fn(super::reflection::ToolWireResult) -> Result<T, ToolError<E>> {
-    move |result| {
-        let value = result.map_err(|error| {
+) -> impl Fn(super::reflection::ToolWireValue) -> Result<T, ToolError<E>> {
+    move |value| {
+        let value = value.map_err(|error| {
             decode_cached_direct_error(cache_direct_error(error, recognizes_error), &decode_error)
         })?;
-        decode(decode_direct_wire_invocation_result(
-            host::InvocationResult {
-                result: value,
-                stdout: None,
-                stderr: None,
-            },
-        )?)
+        decode(direct_invocation_result(value))
     }
 }
 
@@ -1013,15 +1048,30 @@ pub(crate) fn model_tool_decoder<T, E>(
     }
 }
 
-pub(crate) async fn accept_tool_invocation<T: 'static, E: 'static>(
+/// Decodes the value of a result whose schema the host checked against a [`ToolResultDecoder`].
+pub(crate) fn model_tool_value_decoder<T, E>(
+    decode: impl Fn(Option<crate::SchemaValue>) -> Result<T, ToolError<E>> + 'static,
+    decode_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + 'static,
+) -> impl Fn(super::reflection::ToolWireValue) -> Result<T, ToolError<E>> {
+    move |value| {
+        let value = value
+            .map_err(|error| map_rpc_error(error, &decode_error))?
+            .map(crate::decode_schema_value)
+            .transpose()
+            .map_err(|error| protocol_error(format!("failed to decode tool result: {error}")))?;
+        decode(value)
+    }
+}
+
+/// Starts a top-level tool invocation, or schedules it when `at` is set.
+pub(crate) async fn accept_tool_invocation<E>(
     rpc: &agentic_host_api::ToolRpc,
     at: Option<crate::ScheduledTime>,
     path: &[String],
     input: &TypedSchemaValue,
     stdin: Option<InputStream>,
-    decode: impl Fn(InvocationResult) -> Result<T, ToolError<E>> + 'static,
-    decode_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + 'static,
-) -> Result<super::reflection::Invocation<Result<T, ToolError<E>>>, ToolError<E>> {
+    decode_error: &impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String>,
+) -> Result<crate::bindings::golem::agent::host::Invocation, ToolError<E>> {
     let input = crate::encode_typed_schema_value_async(input)
         .await
         .map_err(|error| tool_protocol_error(error.to_string()))?;
@@ -1032,17 +1082,16 @@ pub(crate) async fn accept_tool_invocation<T: 'static, E: 'static>(
                 .await
         }
     }
-    .map_err(|error| map_rpc_error(error, &decode_error))?;
-    let raw =
-        unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
-    super::reflection::Invocation::from_tool(raw, model_tool_decoder(decode, decode_error))
-        .map_err(|error| tool_protocol_error(error.to_string()))
+    .map_err(|error| map_rpc_error(error, decode_error))?;
+    // Both bindings import the same `invocation` resource, so its handle moves between them.
+    Ok(unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) })
 }
 
 /// Rebuilds a typed tool handle without starting or resolving its target.
 #[doc(hidden)]
 pub fn tool_invocation<T: 'static, E: 'static>(
     id: &super::reflection::OwnedInvocationId,
+    decoder: ToolResultDecoder,
     decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
     recognizes_error: fn(&str) -> bool,
     decode_error: impl Fn(
@@ -1052,10 +1101,12 @@ pub fn tool_invocation<T: 'static, E: 'static>(
     ) -> Result<Option<E>, String>
     + 'static,
 ) -> super::reflection::Invocation<Result<T, ToolError<E>>> {
-    super::reflection::Invocation::tool_from_id(
-        id,
+    super::reflection::Invocation::from_tool_value(
+        super::reflection::raw_invocation(id),
+        decoder,
         direct_tool_decoder(decode, recognizes_error, decode_error),
     )
+    .expect("an owned invocation ID is already validated")
 }
 
 /// Durably accepts a top-level tool invocation using already encoded input.
@@ -1065,6 +1116,7 @@ pub async fn trigger_tool_invocation_direct_input<T: 'static, E: 'static>(
     command_path: &[String],
     input: crate::schema::wit::wire::TypedSchemaValue,
     stdin: Option<InputStream>,
+    decoder: ToolResultDecoder,
     decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
     recognizes_error: fn(&str) -> bool,
     decode_error: impl Fn(
@@ -1083,8 +1135,9 @@ pub async fn trigger_tool_invocation_direct_input<T: 'static, E: 'static>(
         })?;
     let raw =
         unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
-    super::reflection::Invocation::from_tool(
+    super::reflection::Invocation::from_tool_value(
         raw,
+        decoder,
         direct_tool_decoder(decode, recognizes_error, decode_error),
     )
     .map_err(|error| tool_protocol_error(error.to_string()))
@@ -1097,6 +1150,7 @@ pub async fn schedule_tool_invocation_direct_input<T: 'static, E: 'static>(
     at: crate::ScheduledTime,
     command_path: &[String],
     input: crate::schema::wit::wire::TypedSchemaValue,
+    decoder: ToolResultDecoder,
     decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
     recognizes_error: fn(&str) -> bool,
     decode_error: impl Fn(
@@ -1115,8 +1169,9 @@ pub async fn schedule_tool_invocation_direct_input<T: 'static, E: 'static>(
         })?;
     let raw =
         unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
-    super::reflection::Invocation::from_tool(
+    super::reflection::Invocation::from_tool_value(
         raw,
+        decoder,
         direct_tool_decoder(decode, recognizes_error, decode_error),
     )
     .map_err(|error| tool_protocol_error(error.to_string()))

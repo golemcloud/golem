@@ -9,6 +9,7 @@ import { Cause, Context, Deferred, Duration, Effect, Exit, Schema, Scope, Stream
 import { AbortableStreamIterable } from "./internal/abortableStreamIterable.js"
 import { ToolClient } from "./host/ToolClient.js"
 import { toolInvocation, withUnsentToolInput } from "./internal/tool/invocation.js"
+import { ToolResultDecoder } from "./internal/tool/resultDecoder.js"
 import type { Invocation, InvocationId } from "./InvocationId.js"
 import { parseUuid } from "golem:core/types@2.0.0"
 import { agentIdToWit } from "./internal/agentId.js"
@@ -619,6 +620,11 @@ function clientCompiled(
         ),
       )
     }
+    let declaredResult: ToolResultDecoder | undefined
+    const resultDecoder = Effect.map(command.output ?? Effect.succeed(undefined), (codec) => {
+      declaredResult ??= new ToolResultDecoder(() => codec?.schemaGraph)
+      return declaredResult
+    })
     const accept = (
       input: Record<string, unknown>,
       at?: Host.Datetime,
@@ -627,6 +633,7 @@ function clientCompiled(
       Effect.gen(function* () {
         const host = yield* ToolClient
         const codec = yield* command.input
+        const expected = yield* resultDecoder
         const canonical = Object.fromEntries(
           command.fields.map((field) => [
             field,
@@ -652,6 +659,7 @@ function clientCompiled(
                 },
                 catch: (cause) => new ToolClientError("invoke", cause),
               }),
+              expected,
               decode,
             )
           }),
@@ -678,6 +686,7 @@ function clientCompiled(
                 }),
               catch: (cause) => new ToolClientError("invoke", cause),
             }),
+            yield* resultDecoder,
             decode,
           )
         }),

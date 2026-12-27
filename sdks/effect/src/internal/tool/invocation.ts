@@ -1,6 +1,7 @@
 import { Effect } from "effect"
 import type * as Core from "golem:core/types@2.0.0"
 import type * as Host from "golem:agent/host@2.0.0"
+import type { ToolResultDecoder } from "./resultDecoder.js"
 import { withSignal } from "wasm-rquickjs:import-abort"
 import { makeInvocation } from "../rpc.js"
 import { restoreEncodedCapabilities } from "../schema-model/wit.js"
@@ -35,8 +36,13 @@ export const withUnsentToolInput = <A, E, R, E2, R2>(
     }),
   )
 
+/**
+ * The handle of an accepted tool invocation. A client that knows the declared result passes
+ * `resultDecoder`; without it, each awaited result brings its schema.
+ */
 export const toolInvocation = <A, E, E2, R>(
   acquire: Effect.Effect<Host.Invocation, E>,
+  resultDecoder: ToolResultDecoder | undefined,
   decode: (
     output: Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>,
   ) => Effect.Effect<A, E2, R>,
@@ -53,6 +59,7 @@ export const toolInvocation = <A, E, E2, R>(
             signal,
           ): Promise<Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>> => {
             try {
+              if (resultDecoder) return { tag: "ok", val: await resultDecoder.await(raw, signal) }
               const output = await withSignal(signal, () => raw.await_())
               if (output.tag !== "tool")
                 throw { tag: "protocol-error", val: "expected a tool invocation output" }

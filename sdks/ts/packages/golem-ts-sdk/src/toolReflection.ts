@@ -50,6 +50,7 @@ import {
   type ToolClientRuntime,
   type ToolInputStream,
 } from './bridge/tool';
+import { ToolResultDecoder } from './internal/tool/resultDecoder';
 import { ToolCallError } from './toolClient';
 
 /** A declared tool argument with its selected value schema. */
@@ -101,6 +102,7 @@ export class ToolCommand {
   readonly children: readonly ToolCommand[];
   private readonly wireInputGraph?: SchemaGraph;
   private readonly omittedDefaults: RecordFieldDefaults;
+  private readonly resultDecoder = new ToolResultDecoder(() => this.result?.graph);
 
   constructor(
     readonly toolName: string,
@@ -430,12 +432,16 @@ export class ToolCommand {
   }
 
   private wrapInvocation(raw: HostInvocation): Invocation<SchemaValue | undefined> {
-    return Invocation.fromTool(raw, (terminal) => {
-      if (terminal.tag === 'err') throw this.mapFailure(terminal.val);
-      return this.decodeResult({
-        result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
-      });
-    });
+    return Invocation.fromTool(
+      raw,
+      (terminal) => {
+        if (terminal.tag === 'err') throw this.mapFailure(terminal.val);
+        return this.decodeResult({
+          result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
+        });
+      },
+      this.resultDecoder,
+    );
   }
 
   private mapFailure(error: unknown): unknown {
@@ -637,6 +643,7 @@ export class DynamicToolClient {
       input,
       stdin,
       undefined,
+      undefined,
       (result) => result.result,
       (error) => {
         throw error;
@@ -654,6 +661,7 @@ export class DynamicToolClient {
       input,
       undefined,
       at,
+      undefined,
       (result) => result.result,
       (error) => {
         throw error;
@@ -664,6 +672,7 @@ export class DynamicToolClient {
   getInvocation(id: InvocationId): Invocation<TypedSchemaValue | undefined> {
     return this.runtime.getInvocation!(
       id,
+      undefined,
       (result) => result.result,
       (error) => {
         throw error;

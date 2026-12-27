@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
@@ -479,6 +480,11 @@ func (c Command) pack(args map[string]any) (types.TypedSchemaValue, error) {
 // validated against the snapshot before anything is sent.
 type ToolClient struct {
 	tool Tool
+
+	resultsMu sync.Mutex
+	// results holds the declared result of each command that was admitted or
+	// reconstructed, by the index of its node.
+	results map[int32]*link.ToolResultDecoder
 }
 
 // Tool returns the snapshot this client was built from.

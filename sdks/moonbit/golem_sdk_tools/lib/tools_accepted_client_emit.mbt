@@ -62,6 +62,21 @@ fn emit_accepted_tool_client_methods(
   } else {
     "@tool.decode_wire_result_value"
   }
+  let expected = "__golem_" + receiver + "_" + command.source_name + "_result"
+  let declared = match command.success_type {
+    Some(success_type) if !is_unit(command.success_type) =>
+      "Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[" +
+      emit_type(success_type) +
+      "])))"
+    _ => "None"
+  }
+  buf.write_string(
+    "///|\nlet " +
+    expected +
+    " : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => " +
+    declared +
+    ")\n\n",
+  )
   buf.write_string(
     "///|\npub fn " +
     receiver +
@@ -75,7 +90,9 @@ fn emit_accepted_tool_client_methods(
     decode_error +
     ", " +
     decode +
-    ") }\n\n",
+    ", expected=Some(" +
+    expected +
+    ")) }\n\n",
   )
   for scheduled in [false, true] {
     if scheduled &&
@@ -155,7 +172,9 @@ fn emit_accepted_tool_client_methods(
       decode_error +
       ", " +
       decode +
-      ")\n}\n\n",
+      ", expected=Some(" +
+      expected +
+      "))\n}\n\n",
     )
   }
 }

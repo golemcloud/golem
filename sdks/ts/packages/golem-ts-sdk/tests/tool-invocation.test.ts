@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { ToolRpc, createOutput, createStdin } from 'golem:tool/host@0.1.0';
 import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
-import type { InvocationOutput, InvocationOwner } from 'golem:core/types@2.0.0';
+import type { InvocationOwner } from 'golem:core/types@2.0.0';
 import { toolDefinition, getExtendedToolDefinition } from '../src/tool';
 import { ToolType } from '../src/toolReflection';
 import { encodeTool } from '../src/internal/tool';
@@ -27,7 +27,7 @@ describe('tool invocation handles and native calls', () => {
       takeDroppedImports();
       const raw = {
         id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-        await_: vi.fn(() => new Promise<never>(() => {})),
+        awaitTool: vi.fn(() => new Promise<never>(() => {})),
         cancel: vi.fn(),
         [Symbol.dispose]: vi.fn(),
       };
@@ -40,7 +40,7 @@ describe('tool invocation handles and native calls', () => {
       const rejected = expect(handle.awaitResult({ signal: controller.signal })).rejects.toBe(
         reason,
       );
-      await vi.waitFor(() => expect(raw.await_).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(raw.awaitTool).toHaveBeenCalledOnce());
       handle[Symbol.dispose]();
       expect(raw[Symbol.dispose]).not.toHaveBeenCalled();
       controller.abort(reason);
@@ -56,7 +56,7 @@ describe('tool invocation handles and native calls', () => {
     const error = { tag: 'denied', val: 'remote denial' };
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: () => {
+      awaitTool: () => {
         const terminal = Promise.reject(error);
         queueMicrotask(() => queueMicrotask(() => controller.abort(new Error('too late'))));
         return terminal;
@@ -87,7 +87,7 @@ describe('tool invocation handles and native calls', () => {
     const error = { tag, val: 'terminal details' };
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: async () => {
+      awaitTool: async () => {
         throw error;
       },
       [Symbol.dispose]: vi.fn(),
@@ -104,7 +104,7 @@ describe('tool invocation handles and native calls', () => {
 
   it.each(
     ['accepted', 'reconstructed'].flatMap((mode) =>
-      ['wrongGraph', 'unit', 'malformedError', 'json'].flatMap((failure) =>
+      ['malformedError', 'json'].flatMap((failure) =>
         ['secret-value', 'quota-token-handle', 'permission-card-handle', 'stream-value'].map(
           (tag) => ({ mode, failure, tag }),
         ),
@@ -141,29 +141,23 @@ describe('tool invocation handles and native calls', () => {
       value: v.string('unused'),
     });
     payload.value = { root: 0, valueNodes: [{ tag, val: raw } as never] };
-    if (failure === 'wrongGraph' || failure === 'malformedError') payload.graph = text('').graph;
-    const terminal: InvocationOutput = {
-      tag: 'tool',
-      val: payload,
-    };
+    if (failure === 'malformedError') payload.graph = text('').graph;
     const invocation = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: async () => {
+      awaitTool: async () => {
         if (failure === 'malformedError')
           throw {
             tag: 'remote-tool-error',
             val: { tag: 'custom-error', val: { name: 'failed', payload } },
           };
-        return terminal;
+        return payload.value;
       },
       [Symbol.dispose]: vi.fn(),
     };
     vi.mocked(ToolRpc.create).mockReturnValue({ trigger: async () => invocation } as never);
     vi.mocked(HostInvocation.get).mockReturnValue(invocation as never);
     const definition = toolDefinition('probe').body((body) =>
-      body
-        .returns(failure === 'unit' ? z.void() : schema)
-        .error('failed', { kind: 'runtime', exitCode: 1, payload: schema }),
+      body.returns(schema).error('failed', { kind: 'runtime', exitCode: 1, payload: schema }),
     );
     const command = new ToolType({
       lookupName: 'probe',
@@ -241,10 +235,15 @@ describe('tool invocation handles and native calls', () => {
     });
     const input = { graph: { defs: new Map(), root: t.record([]) }, value: v.record([]) };
     await expect(
-      runtime.accept!([], input, undefined, undefined, () => undefined, onError),
+      runtime.accept!([], input, undefined, undefined, undefined, () => undefined, onError),
     ).rejects.toBe(mapped);
     expect(() =>
-      runtime.getInvocation!(new InvocationId({ tool: 'probe' }, uuid), () => undefined, onError),
+      runtime.getInvocation!(
+        new InvocationId({ tool: 'probe' }, uuid),
+        undefined,
+        () => undefined,
+        onError,
+      ),
     ).toThrow(mapped);
     expect(onError).toHaveBeenNthCalledWith(1, denied);
     expect(onError).toHaveBeenNthCalledWith(2, denied);
@@ -257,12 +256,7 @@ describe('tool invocation handles and native calls', () => {
     const raw = {
       id: () => ({ owner, id: uuid }),
       status: vi.fn(async () => 'completed' as const),
-      await_: vi.fn(
-        async (): Promise<InvocationOutput> => ({
-          tag: 'tool',
-          val: text('done'),
-        }),
-      ),
+      awaitTool: vi.fn(async (_decoder: { readonly schema: unknown }) => text('done').value),
       cancel: vi.fn(async () => false),
       [Symbol.dispose]: vi.fn(),
     };
@@ -285,6 +279,10 @@ describe('tool invocation handles and native calls', () => {
     expect(schedule).toHaveBeenCalledWith(at, [], expect.anything());
     await expect(method.getInvocation(parsed).awaitResult()).resolves.toBe('done');
     expect(HostInvocation.get).toHaveBeenCalledWith({ owner, id: uuid });
+    const decoders = raw.awaitTool.mock.calls.map(([decoder]) => decoder);
+    expect(decoders).toHaveLength(3);
+    expect(new Set(decoders).size).toBe(1);
+    expect(decoders[0].schema).toEqual(text('').graph);
     handle[Symbol.dispose]();
     expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
   });
@@ -292,7 +290,7 @@ describe('tool invocation handles and native calls', () => {
   it('decodes the command-specific declared error from an accepted terminal', async () => {
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: async (): Promise<InvocationOutput> => {
+      awaitTool: async () => {
         throw {
           tag: 'remote-tool-error',
           val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },

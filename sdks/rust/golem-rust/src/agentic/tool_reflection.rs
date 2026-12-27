@@ -15,9 +15,13 @@
 //! Tool discovery and calls driven by a caller-visible metadata snapshot.
 
 use super::InputStream;
-use super::reflection::{GolemReflectError, Invocation, OwnedInvocationId, SchemaRef};
-use super::tool_client::{self, InvocationResult, ToolError, ToolInvocation};
+use super::reflection::{
+    GolemReflectError, Invocation, OwnedInvocationId, SchemaRef, raw_invocation,
+};
+use super::tool_client::{self, InvocationResult, ToolError, ToolInvocation, ToolResultDecoder};
+use crate::bindings::golem::agent::host as agent_host;
 use crate::golem_agentic::golem::tool::host::{self, ToolRpc};
+use crate::schema::graph::reachable_defs;
 use crate::schema::tool::canonical::CanonicalSurfaceRef;
 use crate::schema::tool::validation::validate_tool;
 use crate::schema::tool::wit::decode_tool;
@@ -317,7 +321,13 @@ impl ToolType {
                 self.definition.commands.nodes[node_index].name.clone()
             })
             .collect();
+        let result_decoder = result_decoder(
+            body.result
+                .as_ref()
+                .map(|spec| SchemaRef::with_root(self.schema.clone(), spec.type_.clone())),
+        );
         Ok(ToolCommand {
+            result_decoder,
             tool: self.clone(),
             index,
             path: canonical_path,
@@ -432,6 +442,7 @@ pub struct ToolCommand {
     input: SchemaRef,
     wire_input: SchemaGraph,
     arguments: Vec<ToolArgument>,
+    result_decoder: ToolResultDecoder,
 }
 
 impl ToolCommand {
@@ -687,18 +698,17 @@ impl ToolCommand {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             }))
         })?;
-        let command = self.clone();
-        tool_client::accept_tool_invocation(
+        let raw = tool_client::accept_tool_invocation(
             &rpc,
             None,
             &self.path,
             &input,
             stdin,
-            move |result| command.decode_result(result),
-            self.error_decoder(),
+            &self.error_decoder(),
         )
         .await
-        .map_err(ToolReflectionError::Tool)
+        .map_err(ToolReflectionError::Tool)?;
+        accepted_handle(self.handle(raw))
     }
 
     pub async fn schedule_value(
@@ -717,54 +727,76 @@ impl ToolCommand {
         let rpc = ToolRpc::create(self.tool.lookup_name()).map_err(|error| {
             ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
         })?;
-        let command = self.clone();
-        tool_client::accept_tool_invocation(
+        let raw = tool_client::accept_tool_invocation(
             &rpc,
             Some(at),
             &self.path,
             &input,
             None,
-            move |result| command.decode_result(result),
-            self.error_decoder(),
+            &self.error_decoder(),
         )
         .await
-        .map_err(ToolReflectionError::Tool)
+        .map_err(ToolReflectionError::Tool)?;
+        accepted_handle(self.handle(raw))
     }
 
     pub fn invocation(
         &self,
         id: &OwnedInvocationId,
     ) -> ReflectedToolInvocation<Option<SchemaValue>> {
+        self.handle(raw_invocation(id))
+            .expect("an owned invocation ID is already validated")
+    }
+
+    fn handle(
+        &self,
+        raw: agent_host::Invocation,
+    ) -> Result<ReflectedToolInvocation<Option<SchemaValue>>, GolemReflectError> {
         let command = self.clone();
-        Invocation::tool_from_id(
-            id,
-            tool_client::model_tool_decoder(
-                move |result| command.decode_result(result),
+        Invocation::from_tool_value(
+            raw,
+            self.result_decoder.clone(),
+            tool_client::model_tool_value_decoder(
+                move |value| command.decode_value(value),
                 self.error_decoder(),
             ),
         )
     }
+
     fn decode_result(
         &self,
         result: InvocationResult,
     ) -> Result<Option<SchemaValue>, ToolError<ReflectedToolCustomError>> {
-        match (self.output_schema(), result.result) {
+        if let (Some(schema), Some(value)) = (self.output_schema(), &result.result)
+            && !is_equivalent_cross_graph(
+                value.graph(),
+                &value.graph().root,
+                schema.graph(),
+                schema.root(),
+            )
+        {
+            return Err(ToolError::MalformedRemoteOutput(
+                "mismatched structured result".to_string(),
+            ));
+        }
+        self.decode_value(result.result.map(|value| value.into_parts().1))
+    }
+
+    /// Checks a value whose schema is the declared one.
+    fn decode_value(
+        &self,
+        value: Option<SchemaValue>,
+    ) -> Result<Option<SchemaValue>, ToolError<ReflectedToolCustomError>> {
+        match (self.output_schema(), value) {
             (None, None) => Ok(None),
-            (Some(schema), Some(value))
-                if is_equivalent_cross_graph(
-                    value.graph(),
-                    &value.graph().root,
-                    schema.graph(),
-                    schema.root(),
-                ) =>
-            {
+            (Some(schema), Some(value)) => {
                 schema
-                    .validate_value(value.value())
+                    .validate_value(&value)
                     .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))?;
-                Ok(Some(value.into_parts().1))
+                Ok(Some(value))
             }
             _ => Err(ToolError::MalformedRemoteOutput(
-                "missing, unexpected, or mismatched structured result".to_string(),
+                "missing or unexpected structured result".to_string(),
             )),
         }
     }
@@ -983,6 +1015,7 @@ impl TypedToolClient {
         ensure_schema::<I>(&definition.input, "input")?;
         ensure_schema::<O>(output, "output")?;
         Ok(TypedToolCommand {
+            result_decoder: result_decoder(definition.output.clone()),
             definition,
             rpc: self.rpc.clone(),
             marker: PhantomData,
@@ -1005,6 +1038,7 @@ impl TypedToolClient {
         }
         ensure_schema::<I>(&definition.input, "input")?;
         Ok(TypedUnitToolCommand {
+            result_decoder: result_decoder(None),
             definition,
             rpc: self.rpc.clone(),
             marker: PhantomData,
@@ -1052,6 +1086,7 @@ fn ensure_schema<T: crate::IntoSchema>(
 pub struct TypedToolCommand<I, O> {
     definition: ToolClientCommandDefinition,
     rpc: Rc<ToolRpc>,
+    result_decoder: ToolResultDecoder,
     marker: PhantomData<fn(I) -> O>,
 }
 
@@ -1111,43 +1146,48 @@ where
             .validate_value(&value)
             .map_err(ToolReflectionError::InvalidInput)?;
         let input = TypedSchemaValue::new(self.definition.input.graph().clone(), value);
-        tool_client::accept_tool_invocation(
+        let raw = tool_client::accept_tool_invocation(
             &self.rpc,
             at,
             &self.definition.path,
             &input,
             None,
-            self.decoder(),
-            |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+            &any_custom_error,
         )
         .await
-        .map_err(ToolReflectionError::Tool)
+        .map_err(ToolReflectionError::Tool)?;
+        accepted_handle(self.handle(raw))
     }
 
     pub fn invocation(&self, id: &OwnedInvocationId) -> ReflectedToolInvocation<O> {
-        Invocation::tool_from_id(
-            id,
-            tool_client::model_tool_decoder(self.decoder(), |name, payload| {
-                Ok(Some(ReflectedToolCustomError { name, payload }))
-            }),
-        )
+        self.handle(raw_invocation(id))
+            .expect("an owned invocation ID is already validated")
     }
 
-    fn decoder(
+    fn handle(
         &self,
-    ) -> impl Fn(InvocationResult) -> Result<O, ToolError<ReflectedToolCustomError>> + 'static {
+        raw: agent_host::Invocation,
+    ) -> Result<ReflectedToolInvocation<O>, GolemReflectError> {
         let definition = self.definition.clone();
-        move |result| {
-            let value = decode_caller_owned_result(&definition, result)?;
-            O::from_value(&value)
-                .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))
-        }
+        Invocation::from_tool_value(
+            raw,
+            self.result_decoder.clone(),
+            tool_client::model_tool_value_decoder(
+                move |value| {
+                    let value = validate_caller_owned_value(&definition, value)?;
+                    O::from_value(&value)
+                        .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))
+                },
+                any_custom_error,
+            ),
+        )
     }
 }
 
 pub struct TypedUnitToolCommand<I> {
     definition: ToolClientCommandDefinition,
     rpc: Rc<ToolRpc>,
+    result_decoder: ToolResultDecoder,
     marker: PhantomData<fn(I)>,
 }
 
@@ -1204,28 +1244,70 @@ impl<I: crate::IntoSchema> TypedUnitToolCommand<I> {
             .validate_value(&value)
             .map_err(ToolReflectionError::InvalidInput)?;
         let input = TypedSchemaValue::new(self.definition.input.graph().clone(), value);
-        tool_client::accept_tool_invocation(
+        let raw = tool_client::accept_tool_invocation(
             &self.rpc,
             at,
             &self.definition.path,
             &input,
             None,
-            |result| tool_client::expect_no_value(result.result),
-            |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+            &any_custom_error,
         )
         .await
-        .map_err(ToolReflectionError::Tool)
+        .map_err(ToolReflectionError::Tool)?;
+        accepted_handle(self.handle(raw))
     }
 
     pub fn invocation(&self, id: &OwnedInvocationId) -> ReflectedToolInvocation<()> {
-        Invocation::tool_from_id(
-            id,
-            tool_client::model_tool_decoder(
-                |result| tool_client::expect_no_value(result.result),
-                |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+        self.handle(raw_invocation(id))
+            .expect("an owned invocation ID is already validated")
+    }
+
+    fn handle(
+        &self,
+        raw: agent_host::Invocation,
+    ) -> Result<ReflectedToolInvocation<()>, GolemReflectError> {
+        Invocation::from_tool_value(
+            raw,
+            self.result_decoder.clone(),
+            tool_client::model_tool_value_decoder(
+                |value| match value {
+                    None => Ok(()),
+                    Some(_) => Err(ToolError::MalformedRemoteOutput(
+                        "tool returned a value instead of unit".to_string(),
+                    )),
+                },
+                any_custom_error,
             ),
         )
     }
+}
+
+/// A caller that does not know the errors of a tool keeps each one as it is.
+fn any_custom_error(
+    name: String,
+    payload: TypedSchemaValue,
+) -> Result<Option<ReflectedToolCustomError>, String> {
+    Ok(Some(ReflectedToolCustomError { name, payload }))
+}
+
+fn accepted_handle<T>(
+    handle: Result<ReflectedToolInvocation<T>, GolemReflectError>,
+) -> Result<ReflectedToolInvocation<T>, ToolReflectionError> {
+    handle.map_err(|error| {
+        ToolReflectionError::Tool(tool_client::tool_protocol_error(error.to_string()))
+    })
+}
+
+fn result_decoder(expected: Option<SchemaRef>) -> ToolResultDecoder {
+    ToolResultDecoder::new(move || {
+        expected.as_ref().map(|expected| {
+            crate::encode_schema_graph(&SchemaGraph {
+                defs: reachable_defs(expected.graph(), expected.root()),
+                root: expected.root().clone(),
+            })
+            .expect("a declared result schema encodes")
+        })
+    })
 }
 
 fn decode_caller_owned_result(
@@ -1233,23 +1315,34 @@ fn decode_caller_owned_result(
     result: InvocationResult,
 ) -> Result<SchemaValue, ToolError<ReflectedToolCustomError>> {
     let expected = definition.output.as_ref().expect("value command");
-    let value = result.result.ok_or_else(|| {
-        ToolError::MalformedRemoteOutput("tool returned unit instead of a value".to_string())
-    })?;
-    if !is_equivalent_cross_graph(
-        value.graph(),
-        &value.graph().root,
-        expected.graph(),
-        expected.root(),
-    ) {
+    if let Some(value) = &result.result
+        && !is_equivalent_cross_graph(
+            value.graph(),
+            &value.graph().root,
+            expected.graph(),
+            expected.root(),
+        )
+    {
         return Err(ToolError::MalformedRemoteOutput(
             "tool result schema does not match the caller-owned definition".to_string(),
         ));
     }
+    validate_caller_owned_value(definition, result.result.map(|value| value.into_parts().1))
+}
+
+/// Checks a value whose schema is the one in the caller-owned definition.
+fn validate_caller_owned_value(
+    definition: &ToolClientCommandDefinition,
+    value: Option<SchemaValue>,
+) -> Result<SchemaValue, ToolError<ReflectedToolCustomError>> {
+    let expected = definition.output.as_ref().expect("value command");
+    let value = value.ok_or_else(|| {
+        ToolError::MalformedRemoteOutput("tool returned unit instead of a value".to_string())
+    })?;
     expected
-        .validate_value(value.value())
+        .validate_value(&value)
         .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))?;
-    Ok(value.into_parts().1)
+    Ok(value)
 }
 
 pub struct DynamicToolClient {
@@ -1332,10 +1425,10 @@ impl DynamicToolClient {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             })
         })?;
-        tool_client::accept_tool_invocation(&rpc, None, path, input, stdin, Ok, |name, payload| {
-            Ok(Some(ReflectedToolCustomError { name, payload }))
-        })
-        .await
+        let raw =
+            tool_client::accept_tool_invocation(&rpc, None, path, input, stdin, &any_custom_error)
+                .await?;
+        Self::handle(raw).map_err(|error| tool_client::tool_protocol_error(error.to_string()))
     }
 
     pub async fn schedule(
@@ -1350,25 +1443,28 @@ impl DynamicToolClient {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             })
         })?;
-        tool_client::accept_tool_invocation(
+        let raw = tool_client::accept_tool_invocation(
             &rpc,
             Some(at),
             path,
             input,
             None,
-            Ok,
-            |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+            &any_custom_error,
         )
-        .await
+        .await?;
+        Self::handle(raw).map_err(|error| tool_client::tool_protocol_error(error.to_string()))
     }
 
     pub fn invocation(&self, id: &OwnedInvocationId) -> ReflectedToolInvocation<InvocationResult> {
-        Invocation::tool_from_id(
-            id,
-            tool_client::model_tool_decoder(Ok, |name, payload| {
-                Ok(Some(ReflectedToolCustomError { name, payload }))
-            }),
-        )
+        Self::handle(raw_invocation(id)).expect("an owned invocation ID is already validated")
+    }
+
+    /// The handle of an invocation whose declared result this client does not know, so each
+    /// awaited result brings its schema.
+    fn handle(
+        raw: agent_host::Invocation,
+    ) -> Result<ReflectedToolInvocation<InvocationResult>, GolemReflectError> {
+        Invocation::from_tool(raw, tool_client::model_tool_decoder(Ok, any_custom_error))
     }
 }
 

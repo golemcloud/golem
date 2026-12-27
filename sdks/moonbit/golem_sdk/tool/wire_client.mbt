@@ -16,15 +16,19 @@ pub fn[T, E] decode_invocation_output(
 }
 
 ///|
+/// Rebuilds a tool handle without submitting work. A client that knows the
+/// declared result passes `expected`.
 pub fn[T, E] get_invocation(
   id : @rpc.InvocationId,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
   decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> @rpc.Invocation[Result[T, ToolError[E]]] {
   @rpc.Invocation::get_output(
     id,
     output => decode_invocation_output(output, decode),
     decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
+    tool_result=expected,
   )
 }
 
@@ -80,6 +84,7 @@ pub async fn[T, E] ToolClient::trigger_wire(
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
   decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]] {
   if self.dropped.val {
     @model.drop_wit_capabilities(input.value)
@@ -102,6 +107,7 @@ pub async fn[T, E] ToolClient::trigger_wire(
           raw,
           output => decode_invocation_output(output, decode),
           decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
+          tool_result=expected,
         ),
       )
     Err(error) => Err(map_wire_rpc_error(error, decode_error))
@@ -116,6 +122,7 @@ pub async fn[T, E] ToolClient::schedule_wire(
   input : @types.TypedSchemaValue,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
   decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]] {
   if self.dropped.val {
     @model.drop_wit_capabilities(input.value)
@@ -135,6 +142,7 @@ pub async fn[T, E] ToolClient::schedule_wire(
           raw,
           output => decode_invocation_output(output, decode),
           decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
+          tool_result=expected,
         ),
       )
     Err(error) => Err(map_wire_rpc_error(error, decode_error))
@@ -148,6 +156,7 @@ pub async fn[E] ToolClient::schedule(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
+  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> Result[
   @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
   ToolError[E],
@@ -164,6 +173,7 @@ pub async fn[E] ToolClient::schedule(
     wire,
     fn(_, _) -> Result[NoToolError, String]? { None },
     result => Ok(result),
+    expected~,
   )
   model_accepted_invocation(accepted, decode_error)
 }

@@ -21,7 +21,7 @@ use golem_common::schema::agent::{
 use golem_common::schema::graph::{SchemaGraph, reachable_defs};
 use golem_common::schema::tool::canonical::record_schema_from_field_graphs;
 use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
-use golem_common::schema::tool::{CommandIndex, CommandNode, Tool};
+use golem_common::schema::tool::{CommandBody, CommandIndex, CommandNode, Tool};
 use golem_schema::Empty;
 use heck::ToUpperCamelCase;
 use std::collections::BTreeSet;
@@ -181,6 +181,14 @@ impl ToolPlan {
             .collect::<Vec<_>>();
         record_schema_from_field_graphs(graphs.iter().map(|(name, graph)| (*name, graph)))
             .map_err(|e| anyhow!("failed to build tool input record schema: {e}"))
+    }
+
+    /// The declared result of a command, or `None` when it declares none.
+    pub fn result_schema(&self, body: &CommandBody) -> Option<SchemaGraph> {
+        body.result.as_ref().map(|result| SchemaGraph {
+            defs: reachable_defs(&self.tool.schema, &result.type_),
+            root: result.type_.clone(),
+        })
     }
 }
 

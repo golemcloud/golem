@@ -149,7 +149,7 @@ func TestSharedErrorsAndWrongInvocationOutputsReleaseRejectedCapabilities(t *tes
 					Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
 						return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(witTypes.Some(tree)))
 					},
-				}, "command", func(witTypes.Option[types.TypedSchemaValue]) (golem.Unit, error) {
+				}, "command", nil, func(witTypes.Option[types.TypedSchemaValue]) (golem.Unit, error) {
 					t.Fatal("wrong output reached the tool decoder")
 					return golem.Unit{}, nil
 				}, nil)

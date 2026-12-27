@@ -13,6 +13,7 @@ import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
 import type { InvocationId } from '../invocationId';
 import { Invocation } from './agent';
 export { InvocationId } from '../invocationId';
+export { ToolResultDecoder } from '../internal/tool/resultDecoder';
 export type ToolError = import('golem:core/types@2.0.0').ToolError;
 export type RpcError = import('golem:core/types@2.0.0').RpcError;
 import {
@@ -23,6 +24,7 @@ import {
   type TypedSchemaValue,
 } from '../internal/schema-model';
 import { relinquishSchemaValueCapabilities } from '../schema/codec';
+import type { ToolResultDecoder } from '../internal/tool/resultDecoder';
 import { discardUnsentToolInput, withWireValueOwnership } from '../tool';
 import {
   decodedToolError,
@@ -329,11 +331,13 @@ export interface ToolClientRuntime {
     input: TypedSchemaValue,
     stdin: ToolInputStream | undefined,
     at: Parameters<ToolRpc['schedule']>[0] | undefined,
+    resultDecoder: ToolResultDecoder | undefined,
     decode: (result: ToolInvocationResult) => T,
     onError: (error: unknown) => never,
   ): Promise<Invocation<T>>;
   getInvocation?<T>(
     id: InvocationId,
+    resultDecoder: ToolResultDecoder | undefined,
     decode: (result: ToolInvocationResult) => T,
     onError: (error: unknown) => never,
   ): Invocation<T>;
@@ -357,30 +361,40 @@ export function createToolClientRuntime(
 ): ToolClientRuntime {
   const wrap = <T>(
     raw: HostInvocation,
+    resultDecoder: ToolResultDecoder | undefined,
     decode: (result: ToolInvocationResult) => T,
     onError: (error: unknown) => never,
   ) =>
-    Invocation.fromTool(raw, (terminal) => {
-      if (terminal.tag === 'err') return onError(terminal.val);
-      return decode({
-        result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
-      });
-    });
+    Invocation.fromTool(
+      raw,
+      (terminal) => {
+        if (terminal.tag === 'err') return onError(terminal.val);
+        return decode({
+          result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
+        });
+      },
+      resultDecoder,
+    );
   return {
-    async accept(commandPath, input, stdin, at, decode, onError) {
+    async accept(commandPath, input, stdin, at, resultDecoder, decode, onError) {
       if (!transport.accept) throw new Error('The transport does not support invocation handles');
       const encoded = await typedSchemaValueToWitAsync(input);
       try {
-        return wrap(await transport.accept(commandPath, encoded, stdin, at), decode, onError);
+        return wrap(
+          await transport.accept(commandPath, encoded, stdin, at),
+          resultDecoder,
+          decode,
+          onError,
+        );
       } catch (error) {
         return onError(error);
       }
     },
-    getInvocation(id, decode, onError) {
+    getInvocation(id, resultDecoder, decode, onError) {
       if (!transport.getInvocation)
         throw new Error('The transport does not support invocation handles');
       try {
-        return wrap(transport.getInvocation(id), decode, onError);
+        return wrap(transport.getInvocation(id), resultDecoder, decode, onError);
       } catch (error) {
         return onError(error);
       }

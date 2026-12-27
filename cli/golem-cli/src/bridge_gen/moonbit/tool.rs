@@ -379,6 +379,21 @@ impl MoonBitToolBridgeGenerator {
             success_type.clone()
         };
 
+        let expected = format!("__golem_{}_{method_name}_result", client.struct_name);
+        if accepted == Some(false) {
+            let declared = match self.plan.result_schema(body) {
+                Some(result) => format!(
+                    "Some(@model.schema_graph_to_wit({}))",
+                    emit_schema_graph_literal(&result)
+                ),
+                None => "None".to_string(),
+            };
+            writer.line("///|");
+            writer.line(format!(
+                "let {expected} : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {declared})"
+            ));
+            writer.blank();
+        }
         write_doc(writer, &node);
         writer.line("///|");
         writer.line("#warnings(\"-unused_try\")");
@@ -460,10 +475,12 @@ impl MoonBitToolBridgeGenerator {
         if let Some(scheduled) = accepted {
             let call = if scheduled {
                 format!(
-                    "self.client.schedule(__golem_scheduled_at, {path}, input, {error_decoder})"
+                    "self.client.schedule(__golem_scheduled_at, {path}, input, {error_decoder}, expected=Some({expected}))"
                 )
             } else {
-                format!("self.client.trigger({path}, input, {stdin}, {error_decoder})")
+                format!(
+                    "self.client.trigger({path}, input, {stdin}, {error_decoder}, expected=Some({expected}))"
+                )
             };
             writer.line(format!("match {call} {{"));
             writer.indent();
@@ -492,7 +509,7 @@ impl MoonBitToolBridgeGenerator {
                 writer.indent();
                 self.result_decode(writer, body, true)?;
                 writer.dedent();
-                writer.line("})");
+                writer.line(format!("}}, expected=Some({expected}))"));
                 writer.dedent();
                 writer.line("}");
             }

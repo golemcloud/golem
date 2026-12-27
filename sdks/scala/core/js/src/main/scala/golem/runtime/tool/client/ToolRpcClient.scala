@@ -57,11 +57,16 @@ object ToolRpcClient {
         Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
     }
 
+  /**
+   * Accepts independent work. A client that knows the declared result of the
+   * command passes `result`; without it, each awaited result brings its schema.
+   */
   def trigger[E](
     toolName: String,
     commandPath: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream],
+    result: Option[ToolResultDecoder],
     decodeError: NamedToolError => Either[String, E]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]] =
     accept(
@@ -73,13 +78,15 @@ object ToolRpcClient {
       ToolHostApi.decodeRpcFailure,
       ToolRpcFailure.ProtocolError(_)
     )
-      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, decodeError)))
+      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, result, decodeError)))
 
+  /** [[trigger]] that starts no earlier than `at`. */
   def schedule[E](
     toolName: String,
     at: Datetime,
     commandPath: List[String],
     input: TypedSchemaValue,
+    result: Option[ToolResultDecoder],
     decodeError: NamedToolError => Either[String, E]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]] =
     accept(
@@ -91,14 +98,15 @@ object ToolRpcClient {
       ToolHostApi.decodeRpcFailure,
       ToolRpcFailure.ProtocolError(_)
     )
-      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, decodeError)))
+      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, result, decodeError)))
 
   /** Rebuilds a tool handle without submitting work or making a remote call. */
   def get[E](
     id: InvocationId,
+    result: Option[ToolResultDecoder],
     decodeError: NamedToolError => Either[String, E]
   ): Invocation[Either[ToolError[E], ToolInvokeResult]] =
-    modelHandle(WasmRpcApi.getInvocation(id), decodeError)
+    modelHandle(WasmRpcApi.getInvocation(id), result, decodeError)
 
   /**
    * Applies the external generated client's codec without changing handle
@@ -173,26 +181,28 @@ object ToolRpcClient {
     commandPath: List[String],
     input: Either[ToolError[Nothing], WitTypedSchemaValue],
     stdin: Option[ToolInputStream],
+    result: ToolResultDecoder,
     decodeError: WireCustomToolError => Either[String, E]
   )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
-    acceptWire(toolName, commandPath, input, stdin, None, decodeError)(decode)
+    acceptWire(toolName, commandPath, input, stdin, None, result, decodeError)(decode)
 
   def scheduleWire[E, A](
     toolName: String,
     at: Datetime,
     commandPath: List[String],
     input: Either[ToolError[Nothing], WitTypedSchemaValue],
+    result: ToolResultDecoder,
     decodeError: WireCustomToolError => Either[String, E]
   )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
-    acceptWire(toolName, commandPath, input, None, Some(at), decodeError)(decode)
+    acceptWire(toolName, commandPath, input, None, Some(at), result, decodeError)(decode)
 
-  def getWire[E, A](id: InvocationId, decodeError: WireCustomToolError => Either[String, E])(
+  def getWire[E, A](id: InvocationId, result: ToolResultDecoder, decodeError: WireCustomToolError => Either[String, E])(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
-  ): Invocation[Either[ToolError[E], A]] = wireHandle(WasmRpcApi.getInvocation(id), decodeError)(decode)
+  ): Invocation[Either[ToolError[E], A]] = wireHandle(WasmRpcApi.getInvocation(id), result, decodeError)(decode)
 
   private def acceptWire[E, A](
     toolName: String,
@@ -200,6 +210,7 @@ object ToolRpcClient {
     input: Either[ToolError[Nothing], WitTypedSchemaValue],
     stdin: Option[ToolInputStream],
     at: Option[Datetime],
+    result: ToolResultDecoder,
     decodeError: WireCustomToolError => Either[String, E]
   )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
@@ -217,7 +228,7 @@ object ToolRpcClient {
           WireToolRpcFailure.ProtocolError(_)
         ).map {
           case Left(error) => Left(mapWireFailure(error, decodeError))
-          case Right(raw)  => Right(wireHandle(raw, decodeError)(decode))
+          case Right(raw)  => Right(wireHandle(raw, result, decodeError)(decode))
         }
     }
 
@@ -279,19 +290,28 @@ object ToolRpcClient {
     }
   }
 
-  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.UndefOr[JsTypedSchemaValue] =
-    if (output.tag == "tool") output.value.asInstanceOf[js.UndefOr[JsTypedSchemaValue]]
+  private def awaitTool(
+    raw: WasmRpcApi.RawInvocation,
+    result: Option[ToolResultDecoder]
+  ): Future[Option[JsTypedSchemaValue]] =
+    result.fold(FutureInterop.fromPromise(raw.await_()).map(toolOutput))(_.awaitResult(raw))
+
+  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): Option[JsTypedSchemaValue] =
+    if (output.tag == "tool") output.value.asInstanceOf[js.UndefOr[JsTypedSchemaValue]].toOption
     else throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
 
-  private def modelHandle[E](raw: WasmRpcApi.RawInvocation, decodeError: NamedToolError => Either[String, E]) =
-    Invocation.fromHostDecoded(raw)(
+  private def modelHandle[E](
+    raw: WasmRpcApi.RawInvocation,
+    result: Option[ToolResultDecoder],
+    decodeError: NamedToolError => Either[String, E]
+  ) =
+    Invocation.fromHostDecoded(raw, awaitTool(raw, result))(
       output => {
-        val result  = toolOutput(output)
         var payload = Option.empty[TypedSchemaValue]
         Future.successful(ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(value.value))) {
           Right(
             ToolInvokeResult(
-              result.toOption.map { value =>
+              output.map { value =>
                 val lifted = SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value))
                 payload = Some(lifted)
                 lifted
@@ -303,11 +323,14 @@ object ToolRpcClient {
       error => terminalFailure(error)(mapModelFailure(ToolHostApi.decodeRpcFailure(error), decodeError))
     )
 
-  private def wireHandle[E, A](raw: WasmRpcApi.RawInvocation, decodeError: WireCustomToolError => Either[String, E])(
+  private def wireHandle[E, A](
+    raw: WasmRpcApi.RawInvocation,
+    result: ToolResultDecoder,
+    decodeError: WireCustomToolError => Either[String, E]
+  )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
-  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw)(
+  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw, awaitTool(raw, Some(result)))(
     output => {
-      val result  = toolOutput(output)
       var payload = Option.empty[WitTypedSchemaValue]
       Future.successful(
         ownedTerminal(
@@ -315,7 +338,7 @@ object ToolRpcClient {
         ) {
           decode(
             WireToolInvokeResult(
-              result.toOption.map { value =>
+              output.map { value =>
                 val lifted = SchemaWireInterop.typedFromJs(value)
                 payload = Some(lifted)
                 lifted

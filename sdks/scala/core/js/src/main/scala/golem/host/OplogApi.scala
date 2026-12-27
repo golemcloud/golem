@@ -709,7 +709,11 @@ object OplogApi {
     final case class PromiseCreated(params: PromiseCreatedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
-    /** The declared result schema of a tool, or `None` when the tool declares no result. */
+
+    /**
+     * The declared result schema of a tool, or `None` when the tool declares no
+     * result.
+     */
     final case class ToolResultContract(ts: ContextApi.DateTime, result: Option[SchemaGraph]) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }

@@ -165,6 +165,10 @@ const invocationIdOf = (serial: number) => ({
   id: { highBits: 0n, lowBits: BigInt(serial) },
 })
 
+export class ToolResultDecoder {
+  constructor(readonly schema: any) {}
+}
+
 /** A handle of an accepted invocation whose await settles with `response`. */
 export class Invocation {
   constructor(

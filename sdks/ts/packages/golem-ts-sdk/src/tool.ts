@@ -98,6 +98,7 @@ import {
   ToolMiddlewareRegistry,
 } from './internal/registry/toolMiddlewareRegistry';
 import { closeAsyncIterable, isAsyncIterable } from './internal/tool/asyncIterable';
+import { ToolResultDecoder } from './internal/tool/resultDecoder';
 import { compileSchema, SchemaCompilationError } from './schema/adapter';
 import {
   directSchemaValueFromWit,
@@ -2181,16 +2182,21 @@ function createToolClientMethod(
       );
     }
   };
+  const resultDecoder = new ToolResultDecoder(() => commandBody.result?.codec.graph);
   const wrap = (raw: import('golem:agent/host@2.0.0').Invocation) =>
-    Invocation.fromTool(raw, async (terminal) => {
-      if (terminal.tag === 'err')
-        throw await mapFailure(terminal.val, { phase: 'result', body: commandBody, callName });
-      try {
-        return await decodeToolClientResult(commandBody, { result: terminal.val }, callName);
-      } catch (error) {
-        throw await mapFailure(error, { phase: 'result', body: commandBody, callName });
-      }
-    });
+    Invocation.fromTool(
+      raw,
+      async (terminal) => {
+        if (terminal.tag === 'err')
+          throw await mapFailure(terminal.val, { phase: 'result', body: commandBody, callName });
+        try {
+          return await decodeToolClientResult(commandBody, { result: terminal.val }, callName);
+        } catch (error) {
+          throw await mapFailure(error, { phase: 'result', body: commandBody, callName });
+        }
+      },
+      resultDecoder,
+    );
   const accept = async (
     args: Record<string, unknown>,
     at?: import('golem:tool/host@0.1.0').Datetime,

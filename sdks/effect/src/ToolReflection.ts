@@ -11,6 +11,7 @@ import {
 } from "./BridgeTool.js"
 import { ToolClient } from "./host/ToolClient.js"
 import { toolInvocation } from "./internal/tool/invocation.js"
+import { ToolResultDecoder } from "./internal/tool/resultDecoder.js"
 import type { Invocation, InvocationId } from "./InvocationId.js"
 import { mapInvocation } from "./internal/rpc.js"
 import { parseUuid } from "golem:core/types@2.0.0"
@@ -132,6 +133,9 @@ export class ToolCommand {
   readonly errors: ReadonlyArray<{ readonly name: string; readonly payload?: SchemaRef }>
   readonly annotations?: Common.CommandAnnotations
   private readonly wireGraph?: SchemaGraph
+  private readonly resultDecoder = new ToolResultDecoder(
+    () => this.result && schemaGraphToWit(this.result.graph),
+  )
 
   /** Registered function name. @since 1.6.0 @category models */
   get functionName() {
@@ -648,7 +652,7 @@ export class ToolCommand {
   }
 
   private wrapInvocation(raw: import("golem:agent/host@2.0.0").Invocation) {
-    return toolInvocation(Effect.succeed(raw), (terminal) => {
+    return toolInvocation(Effect.succeed(raw), this.resultDecoder, (terminal) => {
       if (terminal.tag === "err")
         return Effect.fail(this.mapFailure({ tag: "rpc", error: terminal.val }))
       const payload = terminal.val
@@ -911,6 +915,7 @@ export class DynamicToolClient {
               ? ({ tag: "rpc", error: cause } as ToolRuntimeError<never>)
               : new ToolReflectionError("invoke", cause),
         }),
+        undefined,
         (terminal) =>
           terminal.tag === "ok"
             ? Effect.succeed(terminal.val)
@@ -935,6 +940,7 @@ export class DynamicToolClient {
             }),
           catch: (cause) => new ToolReflectionError("invoke", cause),
         }),
+        undefined,
         (terminal) =>
           terminal.tag === "ok"
             ? Effect.succeed(terminal.val)

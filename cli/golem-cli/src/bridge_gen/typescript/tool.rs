@@ -249,7 +249,7 @@ impl TypeScriptToolBridgeGenerator {
                     SourceDialect::Promise => self.write_leaf(out, index, &name)?,
                     SourceDialect::Effect => self.write_effect_leaf(out, index, &name)?,
                 }
-                self.write_handle_methods(out, index, &name, dialect)?;
+                self.write_handle_methods(out, &client.class_name, index, &name, dialect)?;
             }
         }
         out.push_str("}\n\n");
@@ -473,6 +473,7 @@ impl TypeScriptToolBridgeGenerator {
     fn write_handle_methods(
         &self,
         out: &mut String,
+        class_name: &str,
         index: usize,
         name: &str,
         dialect: SourceDialect,
@@ -508,6 +509,21 @@ impl TypeScriptToolBridgeGenerator {
         };
         let decode_name = format!("$decode{name}");
         let error_name = format!("$error{name}");
+        let result_decoder = format!("$result{name}");
+        let expected = match (&body.result, effect) {
+            (None, _) => "undefined".to_string(),
+            (Some(result), false) => self.schema_graph(&result.type_),
+            (Some(result), true) => {
+                format!(
+                    "base.schemaGraphToWit({})",
+                    self.schema_graph(&result.type_)
+                )
+            }
+        };
+        out.push_str(&format!(
+            "  private static readonly {result_decoder} = new base.ToolResultDecoder(() => {expected});\n"
+        ));
+        let result_decoder = format!("{class_name}.{result_decoder}");
         if effect {
             out.push_str(&format!("  private {decode_name}(invocationResult: base.ToolInvocationResult): Effect.Effect<{result}, base.ToolRuntimeError<{error}>> {{\n    return Effect.suspend(() => {{ try {{\n"));
             if body.result.is_none() {
@@ -565,9 +581,9 @@ impl TypeScriptToolBridgeGenerator {
                 "{{ graph: {graph}, value: {{ tag: 'record' as const, fields: [...{inherited}, {encoded}] }} }}"
             );
             if effect {
-                out.push_str(&format!("    return Effect.try({{ try: (): base.TypedSchemaValue => ({input}), catch: error => protocol('failed to encode tool input', error) }}).pipe(Effect.flatMap(input => this.runtime.accept!({path}, input, {stdin}, {at}, value => this.{decode_name}(value), error => this.{error_name}(error))));\n"));
+                out.push_str(&format!("    return Effect.try({{ try: (): base.TypedSchemaValue => ({input}), catch: error => protocol('failed to encode tool input', error) }}).pipe(Effect.flatMap(input => this.runtime.accept!({path}, input, {stdin}, {at}, {result_decoder}, value => this.{decode_name}(value), error => this.{error_name}(error))));\n"));
             } else {
-                out.push_str(&format!("    return this.runtime.accept!({path}, {input}, {stdin}, {at}, value => this.{decode_name}(value), error => this.{error_name}(error));\n"));
+                out.push_str(&format!("    return this.runtime.accept!({path}, {input}, {stdin}, {at}, {result_decoder}, value => this.{decode_name}(value), error => this.{error_name}(error));\n"));
             }
             out.push_str("  }\n");
         }
@@ -578,7 +594,7 @@ impl TypeScriptToolBridgeGenerator {
         } else {
             format!("base.Invocation<{result}>")
         };
-        out.push_str(&format!("  $get{name}Invocation(id: base.InvocationId): {return_type} {{\n    return this.runtime.getInvocation!(id, value => this.{decode_name}(value), error => this.{error_name}(error));\n  }}\n"));
+        out.push_str(&format!("  $get{name}Invocation(id: base.InvocationId): {return_type} {{\n    return this.runtime.getInvocation!(id, {result_decoder}, value => this.{decode_name}(value), error => this.{error_name}(error));\n  }}\n"));
         Ok(())
     }
 
