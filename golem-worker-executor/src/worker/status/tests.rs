@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::PrimaryOplogService;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::oplog::tests::{
+    default_execution_status, default_last_known_status, make_agent_metadata,
+};
+use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
+use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
@@ -6830,6 +6836,146 @@ fn revert_repair_fixture(
 
 #[test]
 #[test_r::timeout("30s")]
+async fn committed_mixed_receipt_preserves_cached_external_session_without_blob_reads() {
+    let mut test_case = TestCase::builder(0).build();
+    test_case.payload_unavailable = true;
+    let service = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        100,
+        1024,
+        0,
+        RetryConfig::default(),
+    )
+    .await;
+    let owned = &test_case.owned_agent_id;
+    let oplog = service
+        .create_fresh(
+            &mut service.lock_lifecycle(&owned.agent_id).await,
+            owned,
+            AgentMode::Durable,
+            test_case.entries[0].oplog_entry.clone(),
+            make_agent_metadata(owned.agent_id, AccountId::new(), owned.environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let key = StreamInvocationId {
+        callee_environment_id: owned.environment_id,
+        callee: owned.agent_id(),
+        callee_fingerprint: AgentFingerprint::new(),
+        idempotency_key: InvocationId::new(),
+    };
+    let prepared =
+        StreamSessionRecord::Prepared(crate::services::worker_fork::lineage::tests::prepared(&key));
+    let payload = oplog.upload_payload(&prepared).await.unwrap();
+    assert!(matches!(
+        payload,
+        OplogPayload::SerializedInline {
+            cached: Some(_),
+            ..
+        }
+    ));
+    let prepared_index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: payload,
+            summary: None,
+        })
+        .await
+        .unwrap();
+    // The second buffered entry forces auto-commit, and zero retained batches erases its cache.
+    oplog.add(OplogEntry::suspend()).await.unwrap();
+    let intent = StreamConsumerCancelIntentRecord {
+        format_version: 1,
+        session_key: StreamRegistrationInvocation::Remote(key.clone()),
+        consumer_invocation: key.idempotency_key,
+        source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(29))),
+        epoch: 11,
+        cancellation: StreamCancellationRequest {
+            direction: SessionStreamRole::Output,
+            side: StreamEndpointSide::Consumer,
+            authored_by: StreamTerminalAuthor::Host,
+            terminal: StreamTerminal::Failed(StreamError::Interrupted("cancelled".repeat(256))),
+        },
+    };
+    let payload = oplog
+        .upload_payload(&StreamSessionRecord::ConsumerCancelIntent(intent.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        payload,
+        OplogPayload::External {
+            cached: Some(_),
+            ..
+        }
+    ));
+    let horizon = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: payload,
+            summary: None,
+        })
+        .await
+        .unwrap();
+    let receipt = oplog.commit(CommitLevel::Always).await.unwrap();
+    assert!(matches!(
+        receipt.get(&prepared_index),
+        Some(OplogEntry::StreamSession {
+            record: OplogPayload::SerializedInline { cached: None, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        receipt.get(&horizon),
+        Some(OplogEntry::StreamSession {
+            record: OplogPayload::External {
+                cached: Some(_),
+                ..
+            },
+            ..
+        })
+    ));
+
+    let (folded, repair, projected_through) = fold_committed_status(
+        &test_case,
+        owned,
+        oplog.as_ref(),
+        AgentMode::Durable,
+        CommitLevel::Always,
+        horizon,
+        test_case.entries[0].expected_status.clone(),
+        receipt,
+    )
+    .await;
+    let folded = folded.unwrap().unwrap();
+    assert!(repair, "only the older uncached record needs repair");
+    assert_eq!(projected_through, horizon);
+    assert_eq!(folded.oplog_idx, horizon);
+    assert_eq!(
+        folded.pending_durable_stream_cancellations,
+        HashMap::from([((intent.source.clone(), intent.epoch), vec![intent])])
+    );
+    assert_eq!(
+        folded
+            .durable_stream_sessions
+            .get(&key.idempotency_key)
+            .unwrap()
+            .prepared,
+        Some(prepared_index)
+    );
+    assert!(test_case.read_starts.lock().unwrap().is_empty());
+    oplog.retire();
+    oplog.closed().await.unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn committed_stream_session_records_match_stored_reconstruction_without_payload_reads() {
     let mut test_case = TestCase::builder(0)
         .agent_mode(AgentMode::Ephemeral)
@@ -6863,7 +7009,7 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
             direction: SessionStreamRole::Output,
             side: StreamEndpointSide::Consumer,
             authored_by: StreamTerminalAuthor::Host,
-            terminal: StreamTerminal::Failed(StreamError::Interrupted("stream cancelled".into())),
+            terminal: StreamTerminal::Failed(StreamError::Interrupted("cancelled".repeat(256))),
         },
     };
     let remaining = StreamConsumerCancelIntentRecord {
@@ -6883,13 +7029,15 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
         .unwrap();
 
     let records = [
-        (attached, HashMap::new()),
+        (attached, false, HashMap::new()),
         (
             StreamSessionRecord::ConsumerCancelIntent(intent.clone()),
+            true,
             HashMap::from([((intent.source.clone(), intent.epoch), vec![intent.clone()])]),
         ),
         (
             StreamSessionRecord::ConsumerCancelIntent(remaining.clone()),
+            true,
             HashMap::from([
                 ((intent.source.clone(), intent.epoch), vec![intent.clone()]),
                 (
@@ -6903,6 +7051,7 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
                 format_version: 1,
                 intent: intent.clone(),
             }),
+            true,
             HashMap::from([(
                 (remaining.source.clone(), remaining.epoch),
                 vec![remaining.clone()],
@@ -6911,19 +7060,26 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
     ];
     let mut baseline = AgentStatusRecord::default();
     let mut stored_entries = BTreeMap::new();
-    for (record, expected) in records {
+    for (record, external, expected) in records {
         // Exercise the real upload/append boundary, not an Inline-only receipt fixture.
         let payload = fixture.oplog.upload_payload(&record).await.unwrap();
-        assert!(matches!(
-            payload,
-            OplogPayload::SerializedInline {
-                cached: Some(_),
-                ..
-            } | OplogPayload::External {
-                cached: Some(_),
-                ..
-            }
-        ));
+        if external {
+            assert!(matches!(
+                payload,
+                OplogPayload::External {
+                    cached: Some(_),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                payload,
+                OplogPayload::SerializedInline {
+                    cached: Some(_),
+                    ..
+                }
+            ));
+        }
         if let OplogPayload::External { payload_id, .. } = &payload {
             test_case.raw_payloads.lock().unwrap().push((
                 payload_id.clone(),

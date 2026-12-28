@@ -83,6 +83,7 @@ impl<'a> StatusOplogReader<'a> {
         Self {
             service: this.oplog_service(),
             opened,
+            committed_entries: None,
             owned_agent_id,
             agent_mode,
             horizon,
@@ -341,8 +342,8 @@ where
     };
     let baseline_is_readable = delivery_snapshots_are_readable(&baseline);
     let deleted = deleted_regions(baseline.deleted_regions.clone(), &entries);
-    // Re-read receipts can lack the decoded records that live appends retain. Reconstruct them
-    // through the storage path rather than loading payloads in the live fold.
+    // Re-read receipts can lack decoded records. Reconstruction keeps the supplied entries so
+    // repairing an older record never loses a newer append's decoded external payload.
     let has_uncached_session = entries.iter().any(|(index, entry)| {
         !deleted.is_in_deleted_region(*index)
             && matches!(entry, OplogEntry::StreamSession { .. })
@@ -370,7 +371,9 @@ where
         (status, false, horizon)
     } else {
         // Opened-oplog reads include ephemeral handoffs. Never flush the newer buffered tail.
-        let reader = StatusOplogReader::new(this, owned_agent_id, agent_mode, Some(oplog), horizon);
+        let mut reader =
+            StatusOplogReader::new(this, owned_agent_id, agent_mode, Some(oplog), horizon);
+        reader.committed_entries = Some(&entries);
         let baseline = if baseline_is_readable {
             baseline
         } else {
@@ -622,7 +625,9 @@ where
 {
     validate_delivery_snapshots(owned_agent_id, deleted_regions, entries)?;
     for (index, entry) in entries.iter_mut() {
-        if deleted_regions.is_in_deleted_region(*index) {
+        if deleted_regions.is_in_deleted_region(*index)
+            || cached_stream_session_record(entry).is_some()
+        {
             continue;
         }
         if let OplogEntry::StreamSession { record, .. } = entry {

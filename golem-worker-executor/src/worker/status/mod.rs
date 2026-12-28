@@ -128,6 +128,7 @@ impl From<StatusError> for WorkerExecutorError {
 pub(super) struct StatusOplogReader<'a> {
     service: Arc<dyn OplogService>,
     opened: Option<&'a dyn Oplog>,
+    committed_entries: Option<&'a BTreeMap<OplogIndex, OplogEntry>>,
     owned_agent_id: &'a OwnedAgentId,
     agent_mode: AgentMode,
     horizon: OplogIndex,
