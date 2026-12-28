@@ -622,21 +622,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn suspension_policy(
         &self,
     ) -> Option<(
-        WakeupScheduler,
+        crate::worker::suspension::ScheduleWakeup,
         crate::services::golem_config::SuspendConfig,
     )> {
         // A never-live owner never suspends: its wakeup would create a promise and schedule its
         // completion in the shared scheduler.
         (self.agent_mode() == AgentMode::Durable && !self.state.never_live).then(|| {
-            (
-                self.state.wakeup_scheduler(
-                    self.public_state
-                        .worker()
-                        .get_initial_worker_metadata()
-                        .fingerprint,
-                ),
-                self.state.config.suspend.clone(),
-            )
+            let scheduler = self.state.wakeup_scheduler(
+                self.public_state
+                    .worker()
+                    .get_initial_worker_metadata()
+                    .fingerprint,
+            );
+            let schedule: crate::worker::suspension::ScheduleWakeup = Arc::new(move |when| {
+                let scheduler = scheduler.clone();
+                Box::pin(async move { scheduler.sleep_until(when).await })
+            });
+            (schedule, self.state.config.suspend.clone())
         })
     }
 

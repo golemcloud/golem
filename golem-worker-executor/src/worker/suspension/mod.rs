@@ -1211,6 +1211,21 @@ impl<F: Future> Future for CoordinatedRpc<F> {
 pub(crate) type SuspensionHold =
     Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
 
+/// Persists a wakeup that starts the suspended owner at the given time.
+pub(crate) type ScheduleWakeup = Arc<
+    dyn Fn(
+            jiff::Timestamp,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(), golem_service_base::error::worker_executor::WorkerExecutorError>,
+        > + Send
+        + Sync,
+>;
+
+/// Held by an attempt to suspend the owner, or by a root that is about to end the run only to look
+/// at the Store. The other one waits, so such a root does not throw away what the attempt did.
+pub(crate) type SuspensionTurn = tokio::sync::OwnedMutexGuard<()>;
+
 pub(crate) struct RuntimeStore {
     owner: Arc<OwnerSuspension>,
     store_id: u64,
@@ -1225,6 +1240,28 @@ pub(crate) struct RuntimeStore {
     suspension_hold: Mutex<Option<SuspensionHold>>,
     /// Notified when the owner would suspend, but the root holds the suspension.
     suspension_held: tokio::sync::Notify,
+    suspension_checks: Mutex<SuspensionChecks>,
+    suspension_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// When the policy of a run of the event loop checks whether the owner can suspend.
+#[derive(Default)]
+struct SuspensionChecks {
+    /// The next check of the current run or of the last one, or the check that runs.
+    next: Option<tokio::time::Instant>,
+    /// A check of an earlier run that the next run makes too.
+    kept: Option<tokio::time::Instant>,
+}
+
+impl SuspensionChecks {
+    /// The first check of a run whose own checks start at `start`. A kept check that is due earlier
+    /// comes before them.
+    fn first(&mut self, start: tokio::time::Instant) -> tokio::time::Instant {
+        self.kept
+            .take()
+            .filter(|kept| *kept < start)
+            .unwrap_or(start)
+    }
 }
 
 /// The wait of a root in [`RuntimeStore::idle_or`]: the owner is idle and `quiet` holds, or
@@ -1279,6 +1316,8 @@ impl RuntimeStore {
             idle_reached: tokio::sync::Notify::new(),
             suspension_hold: Mutex::new(None),
             suspension_held: tokio::sync::Notify::new(),
+            suspension_checks: Mutex::new(SuspensionChecks::default()),
+            suspension_turn: Arc::default(),
         })
     }
 
@@ -1299,6 +1338,26 @@ impl RuntimeStore {
         *self.suspension_hold.lock().unwrap() = Some(hold);
         let _released = Released(self);
         held.await;
+    }
+
+    /// When the last run of the event loop would have checked next whether the owner can suspend.
+    pub fn next_suspension_check(&self) -> Option<tokio::time::Instant> {
+        self.suspension_checks.lock().unwrap().next
+    }
+
+    /// Makes the next run of the event loop also check for a suspension at `check`, if that is
+    /// before its own first check. A root that ends a run only to look at the Store does not put
+    /// off the suspension with it. With `None`, the next run makes only its own checks.
+    pub fn keep_suspension_check(&self, check: Option<tokio::time::Instant>) {
+        self.suspension_checks.lock().unwrap().kept = check;
+    }
+
+    /// Completes when no attempt to suspend the owner is in progress. None starts while the result is
+    /// held. An attempt is in progress from the check that the root did not hold until it failed, or
+    /// until the end of the run. A caller waits outside the run: a wake of the run invalidates the
+    /// attempt.
+    pub async fn suspension_turn(&self) -> SuspensionTurn {
+        self.suspension_turn.clone().lock_owned().await
     }
 
     /// Whether the root holds a suspension of the owner now; it then ends its run.
@@ -1740,10 +1799,7 @@ impl RuntimeStore {
         self: &Arc<Self>,
         future: impl Future<Output = wasmtime::Result<R>>,
         entity: Option<&EntityInvocationId>,
-        policy: Option<(
-            crate::durable_host::WakeupScheduler,
-            crate::services::golem_config::SuspendConfig,
-        )>,
+        policy: Option<(ScheduleWakeup, crate::services::golem_config::SuspendConfig)>,
         detect_deadlock: bool,
     ) -> wasmtime::Result<R> {
         let _delegated = entity.and_then(|entity| self.delegate(entity));
@@ -1865,20 +1921,28 @@ impl RuntimeStore {
         }));
 
         // Keep policy in the same task as the Wasmtime driver: dropping this future drops both.
-        let Some((scheduler, config)) = policy else {
+        let Some((schedule_wakeup, config)) = policy else {
             return driver.await;
         };
         let policy = async {
-            let mut delay = config.wait_suspend_grace;
+            let start = tokio::time::Instant::now() + config.wait_suspend_grace;
+            let mut due = Some(self.suspension_checks.lock().unwrap().first(start));
             loop {
-                tokio::time::sleep(delay).await;
-                delay = config.wait_suspend_check_interval;
+                let check = due.take().unwrap_or_else(|| {
+                    tokio::time::Instant::now() + config.wait_suspend_check_interval
+                });
+                self.suspension_checks.lock().unwrap().next = Some(check);
+                tokio::time::sleep_until(check).await;
+                if check < start {
+                    due = Some(start);
+                }
                 let Some(attempt) = self.owner.prepare(Instant::now(), config.suspend_after) else {
                     continue;
                 };
                 if self.suspension_is_held().await {
                     continue;
                 }
+                let turn = self.suspension_turn().await;
                 // Each eligible RPC wait registers with its target before the owner suspends, so
                 // that the target's wake, not a poll, resumes the owner; the attempt is then
                 // prepared again with the registrations' outcome.
@@ -1907,29 +1971,33 @@ impl RuntimeStore {
                         + jiff::SignedDuration::try_from(
                             deadline.saturating_duration_since(Instant::now()),
                         )?;
-                    scheduler.sleep_until(when).await?;
+                    schedule_wakeup(when).await?;
                 }
                 if self
                     .owner
                     .commit(&attempt, Instant::now(), config.suspend_after)
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<SuspensionTurn, anyhow::Error>(turn);
                 }
             }
         };
         enum Completion<R> {
             Driver(wasmtime::Result<R>),
-            Policy(anyhow::Result<()>),
+            Policy(anyhow::Result<SuspensionTurn>),
         }
         // Separate wake registration prevents scheduler persistence from spuriously polling
         // the driver and invalidating the very blocked evidence being persisted.
         let mut tasks = FuturesUnordered::new();
         tasks.push(Either::Left(driver.map(Completion::Driver)));
         tasks.push(Either::Right(policy.map(Completion::Policy)));
+        // The owner stops now, and this run still has to end with that.
+        let mut _committed = None;
         while let Some(completion) = tasks.next().await {
             match completion {
                 Completion::Driver(result) => return result,
-                Completion::Policy(result) => result.map_err(wasmtime::Error::from_anyhow)?,
+                Completion::Policy(result) => {
+                    _committed = Some(result.map_err(wasmtime::Error::from_anyhow)?);
+                }
             }
         }
         unreachable!("driver completion returns from the loop")

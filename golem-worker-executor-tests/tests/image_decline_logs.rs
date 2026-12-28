@@ -52,6 +52,13 @@ impl Subscription {
         }
         unreachable!("the collector keeps the sender until the subscription is dropped");
     }
+
+    /// The times of the images that were postponed and that no earlier call took.
+    pub fn times(&mut self) -> Vec<Timestamp> {
+        std::iter::from_fn(|| self.receive.try_recv().ok())
+            .map(|image| image.at)
+            .collect()
+    }
 }
 
 impl Drop for Subscription {

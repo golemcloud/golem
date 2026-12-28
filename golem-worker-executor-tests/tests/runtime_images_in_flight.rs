@@ -7015,6 +7015,127 @@ async fn two_waiting_receives_share_a_new_connection_after_a_start_from_an_image
     Ok(())
 }
 
+/// The host work that postpones an image can end without an entry, so the agent tries again while the
+/// oplog has no later entry.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_postponed_image_is_tried_again_before_a_later_entry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    // The peer is silent, so the connect of the dropped operation runs until the test ends.
+    let silent_peer = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", silent_peer.local_addr()?);
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let _run = fixture.spawn("drop_operation", data_value!(url, 5_000u64));
+    let oplog = fixture
+        .recorded("the timer after the operation", |oplog| {
+            oplog.iter().filter(|entry| is_timer(entry)).count() == 2
+        })
+        .await?;
+    let last = oplog.last().expect("the entries of the wait").oplog_index;
+    for _ in 0..3 {
+        postponed_after(&mut images, &oplog, last, "pending host future(s)").await?;
+    }
+    assert_eq!(
+        fixture.oplog().await?.last().map(|entry| entry.oplog_index),
+        Some(last),
+        "the attempts were made in the same wait"
+    );
+    Ok(())
+}
+
+/// The time that a new wait has before the agent can suspend in it, with
+/// [`frequent_images_and_long_grace`]. It is longer than all the retries of an image take from the
+/// shortest wait on.
+const LONG_GRACE: Duration = Duration::from_secs(2);
+
+fn frequent_images_and_long_grace(config: &mut GolemConfig) {
+    frequent_images(config);
+    config.suspend.suspend_after = Duration::from_secs(1);
+    config.suspend.wait_suspend_grace = LONG_GRACE;
+    config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+}
+
+/// The agent waits in an open custom operation, which no image can hold. Each retry ends the run of the
+/// Store, and the next run still suspends at the time of the first one. If a retry started the grace
+/// period again, the suspension would come at least a grace period after the last retry.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn the_retries_of_a_postponed_image_do_not_put_off_the_suspension(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images_and_long_grace,
+    )
+    .await?;
+    let gate = fixture
+        .executor
+        .invoke_and_await_typed::<PromiseId>(
+            &fixture.component,
+            &fixture.agent_id,
+            "create_gate",
+            data_value!(),
+        )
+        .await?;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn("finish_operation", data_value!(gate.clone(), 100u64));
+    fixture.suspended(1).await?;
+    let oplog = fixture.oplog().await?;
+    let suspended = oplog
+        .iter()
+        .position(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
+        .expect("the suspension");
+    let since = oplog[suspended - 1].entry.timestamp();
+    let suspended = oplog[suspended].entry.timestamp();
+    let attempts = images
+        .times()
+        .into_iter()
+        .filter(|at| (since..suspended).contains(at))
+        .collect::<Vec<_>>();
+    assert!(
+        attempts.len() >= 2,
+        "the image was tried again: {attempts:?}"
+    );
+    let last = attempts[attempts.len() - 1];
+    let waited = Duration::from_millis(suspended.to_millis() - last.to_millis());
+    assert!(
+        waited < LONG_GRACE,
+        "the agent suspended {waited:?} after the last of the attempts {attempts:?}"
+    );
+
+    fixture
+        .executor
+        .complete_promise(&fixture.worker_id.environment_id, &gate, b"open".to_vec())
+        .await?;
+    run.await??;
+    assert_eq!(
+        fixture.finished().await?.len(),
+        1,
+        "the invocation ran once"
+    );
+    Ok(())
+}
+
 /// The length of a message for which the buffers of a connection have no room while the peer does
 /// not read.
 const LARGE_MESSAGE: u32 = 15_000_000;

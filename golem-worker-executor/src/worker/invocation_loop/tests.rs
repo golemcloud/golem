@@ -1,4 +1,5 @@
 use super::admission::{AdmissionPolicy, Occupancy};
+use super::busy_period::{ImageAttempt, next_image_attempt, next_image_turn};
 use super::{
     CommandOutcome, ConcurrentAgentPermitState, InvocationLoop, MonthlyResourceAdmission,
     OwnerFailureWinner, PeriodicFailure, PeriodicSnapshotAction, PermitAcquisition,
@@ -24,10 +25,17 @@ use crate::services::agent_filesystem::{
     filesystem_activity, flush, metered_resident_with_open_node_for_unload_test,
     resident_for_unload_test, seal,
 };
+use crate::services::golem_config::SuspendConfig;
 use crate::services::resource_limits::{
     AtomicResourceEntry, MonthlyResourceCapacityError, MonthlyResourceExhaustion,
 };
 use crate::span_test_support::{Tracing, get_tracing_dependency as test_r_get_dep_tracing};
+use crate::worker::suspension::tests::{blocked_run, blocked_timer, passive_rpc_task};
+use crate::worker::suspension::{
+    OwnerSuspension, RegisterWaiter, RpcWaitTarget, RuntimeStore, ScheduleWakeup, SuspensionWait,
+    WaiterRegistration,
+};
+use futures::FutureExt;
 use golem_common::model::InvocationId;
 use uuid::Uuid;
 
@@ -67,10 +75,11 @@ use golem_common::model::oplog::AgentError;
 use golem_common::model::{OplogIndex, Timestamp};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use test_r::{test, timeout};
+use tokio::sync::Semaphore;
 
 #[test]
 fn ephemeral_outer_loop_restarts_become_terminal_interruptions() {
@@ -2619,4 +2628,257 @@ fn invocation_tracing_span_carries_the_invocation_and_its_target(tracing: &Traci
         assert_eq!(fields.get(target.0), Some(&target.1), "{fields:?}");
         assert_eq!(fields.get(absent), None, "{fields:?}");
     }
+}
+
+/// The times of the attempts to take an image in a wait that starts now, after `last`, when each
+/// attempt is declined and the oplog ends at `end` for a long time.
+async fn declined_attempts_at(last: &mut Option<ImageAttempt>, end: OplogIndex) -> Vec<Duration> {
+    let started = tokio::time::Instant::now();
+    let mut attempts = Vec::new();
+    while tokio::time::timeout(
+        Duration::from_secs(3600),
+        next_image_attempt(*last, Duration::ZERO, &|| async { end }),
+    )
+    .await
+    .is_ok()
+    {
+        attempts.push(started.elapsed());
+        assert!(attempts.len() <= 6, "the attempts end: {attempts:?}");
+        *last = Some(ImageAttempt::declined(*last, end));
+    }
+    attempts
+}
+
+#[test]
+fn a_declined_image_is_tried_again_a_few_times_before_a_later_entry() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut last = None;
+            assert_eq!(
+                declined_attempts_at(&mut last, OplogIndex::from_u64(20)).await,
+                [0, 20, 60, 140, 300, 620].map(Duration::from_millis),
+                "the first attempt and five retries, with doubling waits"
+            );
+            assert_eq!(
+                declined_attempts_at(&mut last, OplogIndex::from_u64(21))
+                    .await
+                    .len(),
+                6,
+                "a later entry gives all attempts again"
+            );
+            // The wait has reached its maximum. The first attempt is due at once, because the
+            // last one was long ago.
+            assert_eq!(
+                declined_attempts_at(&mut last, OplogIndex::from_u64(22)).await,
+                [0, 1, 2, 3, 4, 5].map(Duration::from_secs)
+            );
+        });
+}
+
+#[test]
+fn a_settled_image_attempt_is_repeated_only_after_a_later_entry() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let end = OplogIndex::from_u64(20);
+            let declined = ImageAttempt::declined(None, end);
+            assert!(declined.is_retried_at(end));
+            let mut settled = Some(ImageAttempt::settled(end));
+            assert_eq!(
+                declined_attempts_at(&mut settled, end).await,
+                [Duration::ZERO; 0]
+            );
+            assert_eq!(
+                declined_attempts_at(&mut settled, end.next()).await.len(),
+                6
+            );
+        });
+}
+
+/// A Store whose guest waits for a timer. Its suspension calls the services that the test gates.
+struct SuspendingStore {
+    store: Arc<RuntimeStore>,
+    policy: (ScheduleWakeup, SuspendConfig),
+    schedules: Arc<AtomicUsize>,
+    _timer: SuspensionWait,
+}
+
+/// The first suspension check of a run. The first retry of an image is due before it, and the second
+/// one after it.
+const GRACE: Duration = Duration::from_millis(30);
+
+/// The end of the oplog while the guest waits.
+const WAIT: OplogIndex = OplogIndex::from_u64(20);
+
+impl SuspendingStore {
+    fn new(schedule_gate: Arc<Semaphore>) -> Self {
+        let owner = OwnerSuspension::new();
+        let (store, _, timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+        let schedules = Arc::new(AtomicUsize::new(0));
+        let counted = schedules.clone();
+        let schedule: ScheduleWakeup = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let gate = schedule_gate.clone();
+            Box::pin(async move {
+                let _open = gate.acquire().await.unwrap();
+                Ok(())
+            })
+        });
+        let config = SuspendConfig {
+            suspend_after: Duration::ZERO,
+            wait_suspend_grace: GRACE,
+            wait_suspend_check_interval: GRACE,
+            ..Default::default()
+        };
+        Self {
+            store,
+            policy: (schedule, config),
+            schedules,
+            _timer: timer,
+        }
+    }
+
+    /// Runs the Store until an image is due after `last`, while the oplog ends at `end`.
+    async fn run(&self, last: ImageAttempt, end: &Arc<AtomicU64>) {
+        let end = end.clone();
+        let wait = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(next_image_turn(
+            Some(last),
+            Duration::ZERO,
+            move || {
+                let end = OplogIndex::from_u64(end.load(Ordering::SeqCst));
+                async move { end }
+            },
+            Some(self.store.clone()),
+        )));
+        let run = blocked_run(&self.store, async { wait.await.unwrap() });
+        let _turn = self
+            .store
+            .drive(run, None, Some(self.policy.clone()), false)
+            .await
+            .unwrap();
+    }
+
+    /// Runs the Store with a wait that no image can hold, and counts the attempts in `attempts`, until
+    /// the agent suspends.
+    async fn run_until_suspended(&self, attempts: &AtomicUsize) {
+        let end = Arc::new(AtomicU64::new(WAIT.into()));
+        let mut last = ImageAttempt::declined(None, WAIT);
+        let suspended = self.store.suspended();
+        tokio::pin!(suspended);
+        loop {
+            tokio::select! {
+                _ = &mut suspended => return,
+                () = self.run(last, &end) => {}
+            }
+            attempts.fetch_add(1, Ordering::SeqCst);
+            last = ImageAttempt::declined(Some(last), WAIT);
+        }
+    }
+}
+
+fn block_on_paused(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(test)
+}
+
+/// Holds one step of a suspension until all the retries of an image would be due, and checks that the
+/// agent then suspends with the steps that it had started.
+async fn assert_suspends_once(
+    suspending: SuspendingStore,
+    started: &AtomicUsize,
+    gate: &Semaphore,
+) {
+    let attempts = AtomicUsize::new(0);
+    let open_gate = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1, "the step runs");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "only the retry before the suspension check ended a run"
+        );
+        gate.add_permits(1);
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(suspending.run_until_suspended(&attempts), open_gate)
+    })
+    .await
+    .expect("the agent suspends");
+    assert_eq!(started.load(Ordering::SeqCst), 1, "the step ran once");
+    assert_eq!(suspending.schedules.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_retry_of_an_image_waits_for_the_wakeup_that_a_suspension_schedules() {
+    block_on_paused(async {
+        let gate = Arc::new(Semaphore::new(0));
+        let suspending = SuspendingStore::new(gate.clone());
+        let schedules = suspending.schedules.clone();
+        assert_suspends_once(suspending, &schedules, &gate).await;
+    });
+}
+
+#[test]
+fn a_retry_of_an_image_waits_for_the_registration_that_a_suspension_makes() {
+    block_on_paused(async {
+        let suspending = SuspendingStore::new(Arc::new(Semaphore::new(1)));
+        let gate = Arc::new(Semaphore::new(0));
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let (counted, closed) = (registrations.clone(), gate.clone());
+        let register: RegisterWaiter = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let gate = closed.clone();
+            Box::pin(async move {
+                let _open = gate.acquire().await.unwrap();
+                WaiterRegistration::Registered
+            })
+        });
+        let rpc = suspending.store.rpc_activity(
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Some(RpcWaitTarget {
+                register,
+                wake_fallback_after: Duration::from_secs(3600),
+            }),
+        );
+        let _task = passive_rpc_task(rpc);
+        assert_suspends_once(suspending, &registrations, &gate).await;
+    });
+}
+
+/// A later entry gives the agent new work to capture, so its image does not wait. A run that ends
+/// during a suspension leaves nothing behind that holds off a retry.
+#[test]
+fn an_image_after_a_later_entry_does_not_wait_for_a_suspension() {
+    block_on_paused(async {
+        let suspending = SuspendingStore::new(Arc::new(Semaphore::new(0)));
+        let end = Arc::new(AtomicU64::new(WAIT.into()));
+        let last = ImageAttempt::declined(Some(ImageAttempt::declined(None, WAIT)), WAIT);
+        let later_entry = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(suspending.schedules.load(Ordering::SeqCst), 1);
+            end.store(21, Ordering::SeqCst);
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(suspending.run(last, &end), later_entry)
+        })
+        .await
+        .expect("the later entry ends the run");
+        assert!(suspending.store.suspended().now_or_never().is_none());
+        assert!(
+            suspending.store.suspension_turn().now_or_never().is_some(),
+            "the suspension ended with the run"
+        );
+    });
 }

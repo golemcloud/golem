@@ -4021,12 +4021,17 @@ subtask.
 
 Every durable call in flight must be one that a start can issue again from its recorded `Start`:
 timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, an HTTP
-`client.send`, and the two receives of a websocket (`is_reissued`). Any other open call, such as a running tool, postpones the image
-until its retry time
-passed and the oplog has a new entry; `golem_runtime_image_postponed_total` counts these by
+`client.send`, and the two receives of a websocket (`is_reissued`). Any other open call, such as a running tool, postpones the image,
+and so does a task of the host that is still in the Store. That can be the task that wrote the last
+entry, whose end no entry records. So the loop tries again at the same end of the oplog, but only
+`IMAGE_RETRIES` times, with the wait doubling from 20 ms to 1 s. Then it waits for a new entry, which
+gives the retries again; `golem_runtime_image_postponed_total` counts these by
 function. An agent that is ready to suspend does not wait for the retry time: the loop makes one
 attempt when the oplog has a new entry, and then the agent may suspend with or without an image
-until the oplog has another one. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
+until the oplog has another one. An attempt that the snapshot policy made for that entry counts
+too. A retry ends the run of the Store, but keeps its next suspension check
+(`RuntimeStore::keep_suspension_check`), and waits while a suspension registers its waits or
+schedules its wakeup (`RuntimeStore::suspension_turn`), so retries do not put off the suspension. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
 open invocation (`codec::InvocationImage`), and the record names their entries in `open_entries`.
 
 A `Start` without a terminal is not always a call in flight. The guest drops a custom durable
