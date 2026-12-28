@@ -20,6 +20,7 @@ use super::publication::{STREAM_SEGMENT_MAX_EVENTS, STREAM_SEGMENT_TARGET_BYTES}
 use super::registration::{registration_matches, registration_record};
 use super::terminals::fenced_by_terminal;
 use super::*;
+use prost::Message;
 
 /// Latest committed position and terminal state of a durable stream.
 pub struct StreamHead {
@@ -148,7 +149,7 @@ impl DurableStreamStore {
                 head_offset: head,
                 closed,
                 cancelled,
-                terminal,
+                terminal: terminal.map(deliverable_terminal).transpose()?,
             });
         }
         if request.max_bytes == 0 {
@@ -208,6 +209,17 @@ impl DurableStreamStore {
         }
         events.truncate(count);
         let next_offset = events.last().map(|event| event.offset).or(request.after);
+        // The terminal event carries the whole failure, and `terminal` reports it.
+        events.retain(|event| {
+            !matches!(
+                event.payload,
+                CommittedProducerStreamEventPayload::Terminal(_)
+            )
+        });
+        let terminal = terminal
+            .filter(|_| events.is_empty())
+            .map(deliverable_terminal)
+            .transpose()?;
         Ok(StreamHandleReadResult {
             events,
             next_offset,
@@ -1359,4 +1371,27 @@ impl DurableStreamStore {
             newly_registered_stream_count: count,
         })
     }
+}
+
+/// `terminal`, or a `ResourceExhausted` failure in place of a declared failure that is larger than
+/// an item may be in one of the encodings that carry it. Nothing bounds a declared failure when the
+/// guest writes it.
+fn deliverable_terminal(terminal: StreamTerminal) -> Result<StreamTerminal, StreamStoreError> {
+    let StreamTerminal::Failed(StreamError::Failed(value)) = &terminal else {
+        return Ok(terminal);
+    };
+    let stored = golem_common::serialization::serialize(value.as_ref())
+        .map_err(StreamStoreError::CorruptHistory)?;
+    let message =
+        golem_schema::proto::golem::schema::TypedSchemaValue::try_from(value.as_ref().clone())
+            .map_err(|error| StreamStoreError::CorruptHistory(error.to_string()))?;
+    Ok(
+        if stored.len().max(message.encoded_len()) > MAX_DURABLE_STREAM_ITEM_SIZE {
+            StreamTerminal::Failed(StreamError::ResourceExhausted(format!(
+                "the declared failure is larger than {MAX_DURABLE_STREAM_ITEM_SIZE} bytes"
+            )))
+        } else {
+            terminal
+        },
+    )
 }

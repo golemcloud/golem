@@ -157,6 +157,13 @@ pub trait DurableStreamAgent {
     #[endpoint(get = "/sse-failing?fail_after={fail_after}", mode = "sse")]
     fn sse_failing(&self, fail_after: u32) -> AgentStream<String>;
 
+    /// Like `sse_failing`, with other result fields and a failure of `reason_bytes` bytes.
+    #[endpoint(
+        get = "/sse-failing-report?fail_after={fail_after}&reason_bytes={reason_bytes}",
+        mode = "sse"
+    )]
+    fn sse_failing_report(&self, fail_after: u32, reason_bytes: u32) -> SseReport;
+
     #[endpoint(get = "/sse-invocations")]
     fn sse_invocations(&self) -> u64;
 }
@@ -384,23 +391,16 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
 
     fn sse_failing(&self, fail_after: u32) -> AgentStream<String> {
         SSE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
-        let (mut writer, output) = AgentStream::new();
-        spawn_local(async move {
-            for i in 1..=fail_after {
-                if writer.write_one(format!("item-{i}")).await.is_err() {
-                    return;
-                }
-            }
-            // An accepted item can still be unpublished, and a failure would drop it.
-            golem_rust::wasip3::clocks::monotonic_clock::wait_for(500_000_000).await;
-            let error =
-                golem_rust::schema::try_into_typed_schema_value(&"out of paper".to_string())
-                    .expect("a string has a schema");
-            let _ = writer
-                .finish(Err(StreamError::Failed(Box::new(error))))
-                .await;
-        });
-        output
+        failing_stream(fail_after, "out of paper".to_string())
+    }
+
+    fn sse_failing_report(&self, fail_after: u32, reason_bytes: u32) -> SseReport {
+        SSE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        SseReport {
+            model: "reporter".to_string(),
+            items: failing_stream(fail_after, "x".repeat(reason_bytes as usize)),
+            count: fail_after,
+        }
     }
 
     fn sse_invocations(&self) -> u64 {
@@ -551,4 +551,24 @@ impl PhantomStreamAgent for PhantomStreamAgentImpl {
             0,
         )
     }
+}
+
+/// Writes `fail_after` items and then fails with `reason`.
+fn failing_stream(fail_after: u32, reason: String) -> AgentStream<String> {
+    let (mut writer, output) = AgentStream::new();
+    spawn_local(async move {
+        for i in 1..=fail_after {
+            if writer.write_one(format!("item-{i}")).await.is_err() {
+                return;
+            }
+        }
+        // An accepted item can still be unpublished, and a failure would drop it.
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(500_000_000).await;
+        let error = golem_rust::schema::try_into_typed_schema_value(&reason)
+            .expect("a string has a schema");
+        let _ = writer
+            .finish(Err(StreamError::Failed(Box::new(error))))
+            .await;
+    });
+    output
 }

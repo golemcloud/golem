@@ -1038,9 +1038,7 @@ message ReadStreamSlotRequest {
   string route_scope = 13;
   // Makes a continuation at the end of a closed slot whose stream did not fail also wait, within
   // wait_millis, until the session's invocation ends, and return the value_parts of a completed
-  // one. A read that returns items then omits terminal, outcome and value_parts, because all of
-  // them together can exceed a message; the read after the last item returns them. A declared
-  // failure that is larger than a stream item may be is returned as resource-exhausted.
+  // one. A read that returns items then omits outcome too; the read after the last item returns it.
   bool await_outcome = 14;
 }
 
@@ -1090,13 +1088,15 @@ message ReadStreamSlotSuccess {
   golem.common.UUID agent_fingerprint = 18;
   // The slot's stream; absent for a value slot and before the session started.
   golem.common.UUID stream_id = 19;
-  // The terminal recorded by the slot's stream once it closed.
+  // The terminal recorded by the slot's stream once it closed. A read that returns items omits it,
+  // because the items and a declared failure can together exceed a message. A declared failure that
+  // is larger than a stream item may be is returned as resource-exhausted.
   golem.worker.StreamTerminal terminal = 20;
   // Present only once the session's invocation ended.
   StreamSlotInvocationOutcome outcome = 21;
   // The fields of the method's result record that contain no stream, for a read with
-  // await_outcome that returns a completed outcome and no items. Absent when the result has no such
-  // field.
+  // await_outcome that returns a completed outcome, a finished terminal and no items. Absent when
+  // the result has no such field.
   golem.schema.TypedSchemaValue value_parts = 22;
 }
 

@@ -249,6 +249,32 @@ async fn a_failed_stream_ends_with_a_failure_event(
     Ok(())
 }
 
+/// The failure is larger than a gRPC message may be, so no read of the stream can return it.
+#[test]
+#[timeout("2 minutes")]
+async fn a_stream_with_an_oversized_failure_still_resumes_and_ends(
+    #[dimension(db)] http: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let agent = SseAgent::new(http);
+    let route = format!(
+        "sse-failing-report?fail_after=3&reason_bytes={}",
+        33 * 1024 * 1024
+    );
+    let events = SseReader::new(agent.start(&route).await?).rest().await?;
+    assert_eq!(items(&events)?, expected_items(1..=3));
+    let failure = events.last().unwrap();
+    assert_eq!(failure.name.as_deref(), Some("failure"));
+    assert_eq!(failure.json()?["kind"], "resource-exhausted");
+
+    let resumed = agent.resume(&route, id(&events[1])).await?;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    assert_eq!(SseReader::new(resumed).rest().await?, events[2..]);
+    let ended = agent.resume(&route, id(failure)).await?;
+    assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+    assert_eq!(agent.invocations().await?, 1);
+    Ok(())
+}
+
 #[test]
 #[timeout("2 minutes")]
 async fn an_event_id_of_no_known_invocation_answers_as_unknown(

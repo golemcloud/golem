@@ -20,7 +20,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionExpiryPolicy,
     StreamSlotReadAdmission, TypedStreamSlotItems, append_to_stream_slot_request,
     append_to_stream_slot_response, create_stream_session_response, fork_stream_slot_response,
-    read_stream_slot_response, stream_slot_item,
+    read_stream_slot_response, stream_slot_invocation_outcome::Outcome, stream_slot_item,
 };
 use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
@@ -1786,6 +1786,39 @@ async fn an_outcome_read_returns_a_declared_failure_after_the_last_item(
         panic!("{terminal:?}");
     };
     assert_eq!(failure.value(), &SchemaValue::String("out of paper".into()));
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_outcome_read_of_a_failed_stream_returns_no_value_parts(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let input = data_value!(3u32, 4u32);
+    let OutcomeReads { page, end } =
+        read_after_invocation(&executor, &component, "sse_failing_report", input, "items").await?;
+
+    assert_page_without_end(&page, 3);
+    let outcome = end.outcome.and_then(|outcome| outcome.outcome);
+    assert!(
+        matches!(outcome, Some(Outcome::Completed(_))),
+        "the method itself succeeds: {outcome:?}"
+    );
+    let terminal = StreamTerminal::try_from(end.terminal.expect("the stream failed"))
+        .map_err(anyhow::Error::msg)?;
+    assert!(
+        matches!(terminal, StreamTerminal::Failed(StreamError::Failed(_))),
+        "{terminal:?}"
+    );
+    assert_eq!(end.value_parts, None);
     Ok(())
 }
 

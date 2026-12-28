@@ -365,12 +365,15 @@ pub struct ProducerWriteOutcome<T> {
 #[derive(Clone, Debug, PartialEq, desert_rust::BinaryCodec)]
 /// A bounded durable read plus the cursor and terminal state needed to continue it.
 pub struct StreamHandleReadResult {
+    /// The item events; `next_offset` also passes the terminal event.
     pub events: Vec<CommittedProducerStreamEvent>,
     pub next_offset: Option<StreamOffset>,
     pub head_offset: Option<StreamOffset>,
     pub closed: bool,
     pub cancelled: bool,
-    /// The recorded terminal once the stream is closed.
+    /// The recorded terminal once the stream is closed, for a read that returns no events. Events
+    /// and a declared failure can together exceed a message. A declared failure that is larger than
+    /// an item may be is replaced with `ResourceExhausted`.
     pub terminal: Option<StreamTerminal>,
 }
 

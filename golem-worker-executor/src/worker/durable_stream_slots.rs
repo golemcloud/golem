@@ -24,10 +24,10 @@ use golem_common::model::IdempotencyKey;
 use golem_common::model::ScheduledAction;
 use golem_common::model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, DurableStreamHandle, DurableStreamReadRequest,
-    ExternalProducerId, MAX_DURABLE_STREAM_ITEM_SIZE, PersistedInvocationTarget, StreamError,
-    StreamHandleReadRequest, StreamId, StreamItemsPayload, StreamOffset,
-    StreamRegistrationInvocation, StreamSessionExpiredRecord, StreamSessionExpiryPolicy,
-    StreamSessionExpiryRefreshedRecord, StreamSessionKey, StreamTerminal, StreamTerminalAuthor,
+    ExternalProducerId, PersistedInvocationTarget, StreamHandleReadRequest, StreamId,
+    StreamItemsPayload, StreamOffset, StreamRegistrationInvocation, StreamSessionExpiredRecord,
+    StreamSessionExpiryPolicy, StreamSessionExpiryRefreshedRecord, StreamSessionKey,
+    StreamTerminal, StreamTerminalAuthor,
 };
 use golem_common::model::invocation_session_public::validate_durable_stream_session_id;
 use golem_common::schema::{
@@ -139,7 +139,7 @@ pub struct ReadStreamSlotResult {
     pub agent_fingerprint: AgentFingerprint,
     /// The slot's stream; `None` for a value slot and before the session started.
     pub stream_id: Option<StreamId>,
-    /// The terminal recorded by the slot's stream once it closed.
+    /// The terminal recorded by the slot's stream once it closed; `None` in a read with items.
     pub terminal: Option<StreamTerminal>,
     /// The outcome of the session's invocation, once it ended. A recorded success is `Ok`,
     /// also when background work failed after it, because the result stands.
@@ -242,24 +242,6 @@ struct Slot {
     queued: bool,
     /// The recorded result record that holds the slot's stream in one of its fields.
     result_record: Option<ResultRecord>,
-}
-
-/// `terminal`, or a `ResourceExhausted` failure in place of a declared failure that is larger than
-/// an item may be. Nothing bounds a declared failure when the guest writes it.
-fn deliverable_terminal(terminal: StreamTerminal) -> Result<StreamTerminal, WorkerExecutorError> {
-    let StreamTerminal::Failed(StreamError::Failed(value)) = &terminal else {
-        return Ok(terminal);
-    };
-    let encoded =
-        golem_schema::proto::golem::schema::TypedSchemaValue::try_from(value.as_ref().clone())
-            .map_err(WorkerExecutorError::runtime)?;
-    Ok(if encoded.encoded_len() > MAX_DURABLE_STREAM_ITEM_SIZE {
-        StreamTerminal::Failed(StreamError::ResourceExhausted(format!(
-            "the declared failure is larger than {MAX_DURABLE_STREAM_ITEM_SIZE} bytes"
-        )))
-    } else {
-        terminal
-    })
 }
 
 struct ResultRecord {
@@ -1721,12 +1703,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
         if request.await_outcome && !response.items.is_empty() {
-            // Each of the items, a declared failure and the value parts can be as large as an item
-            // may be. Together they can exceed a message, so the next read returns the end.
-            response.terminal = None;
+            // Like the terminal, the outcome comes only with the read after the last item.
             response.outcome = None;
         } else if request.await_outcome && response.closed && response.up_to_date {
-            response.terminal = response.terminal.map(deliverable_terminal).transpose()?;
             // A failure is returned at once.
             if response.outcome.is_none()
                 && !matches!(response.terminal, Some(StreamTerminal::Failed(_)))
@@ -1735,9 +1714,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .wait_for_stream_session_outcome(&content_key, deadline)
                     .await?;
             }
-            if let (Some(Ok(())), Some(record), Some(graph)) =
-                (&response.outcome, result_record, &response.element_schema)
-            {
+            // A declared failure and the value parts can each be as large as an item may be, so a
+            // response never has both.
+            if let (Some(StreamTerminal::Finished), Some(Ok(())), Some(record), Some(graph)) = (
+                &response.terminal,
+                &response.outcome,
+                result_record,
+                &response.element_schema,
+            ) {
                 response.value_parts = record.value_parts(graph)?;
             }
         }
@@ -2278,7 +2262,7 @@ fn queued_slot_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::schema::{InputSchema, IntoTypedSchemaValue, NamedField, NamedFieldType};
+    use golem_common::schema::{InputSchema, NamedField, NamedFieldType};
     use test_r::test;
     use uuid::Uuid;
 
@@ -2310,21 +2294,6 @@ mod tests {
                 (true, true)
             );
         }
-    }
-
-    #[test]
-    fn a_declared_failure_larger_than_an_item_is_returned_as_resource_exhausted() {
-        let declared = |len: usize| {
-            let value = "x".repeat(len).into_typed_schema_value().unwrap();
-            StreamTerminal::Failed(StreamError::Failed(Box::new(value)))
-        };
-        // Leaves room for the schema and the framing of the value.
-        let fits = declared(MAX_DURABLE_STREAM_ITEM_SIZE - 1024);
-        assert_eq!(deliverable_terminal(fits.clone()).unwrap(), fits);
-        assert!(matches!(
-            deliverable_terminal(declared(MAX_DURABLE_STREAM_ITEM_SIZE)).unwrap(),
-            StreamTerminal::Failed(StreamError::ResourceExhausted(_))
-        ));
     }
 
     #[test]
