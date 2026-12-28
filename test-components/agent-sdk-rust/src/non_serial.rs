@@ -1,5 +1,6 @@
 use golem_rust::agentic::{AgentStream, Cancelled, InvocationContext, Principal, spawn_local};
 use golem_rust::durability::{Durability, DurableFunctionType};
+use golem_rust::golem_agentic::golem::agent::host::{Datetime, WasmRpc};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::quota::QuotaToken;
 use golem_rust::retry::{
@@ -366,6 +367,10 @@ pub trait SharedTally {
     /// `1..=n` and closes the stream, then adds `n`.
     fn count_to(&self, release: Option<PromiseId>, n: u64) -> AgentStream<u64>;
 
+    /// Runs `count_to(None, n)` beside a task that waits for the cancel request of this
+    /// invocation and for nothing else.
+    fn count_beside_cancel_watcher(&self, n: u64) -> AgentStream<u64>;
+
     fn total(&self) -> u64;
 
     /// The total, as a read-only method whose result the executor may cache.
@@ -392,19 +397,48 @@ pub trait SharedTally {
     /// channel that only `wake_waiters` completes. Once woken, it does `action`: `set-policy`
     /// sets the named retry policy `woken`, `custom` runs a root custom durable invocation,
     /// `http` sends a `POST` with a guest-written body to `url`, `print` writes the line
-    /// `woken line` to stdout and completes the channels of `wake_until_woken_line`, and
-    /// `print-later` waits one second on a timer and then writes the line `late woken line` to
-    /// stdout. Then it adds 1 and commits the oplog.
+    /// `woken line` to stdout, `print-later` waits one second on a timer and then writes the
+    /// line `late woken line` to stdout, and `read-cancel` keeps in the probe reports whether
+    /// the host says that its invocation is asked to cancel, and whether the cancel future
+    /// completes within 200 milliseconds. `identify` keeps in the probe reports what the host
+    /// attributes to it, and `http-untraced` turns the trace context headers off and then does
+    /// `http`. `schedule-kept` schedules a call for 2100 through the RPC client that
+    /// `keep_client_and_wake` keeps, and keeps in the probe reports whether the target accepted it.
+    /// Then it completes the channels of the methods that wait for woken work, adds 1 and
+    /// commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
+
+    /// `leave_worker` as a read-only method.
+    #[read_only]
+    async fn read_and_leave_worker(&self, action: String, url: String) -> String;
 
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
     /// many it completed.
     fn wake_waiters(&self) -> u64;
 
+    /// Creates an RPC client of `SharedTally(target)`, keeps it in the agent and wakes the waiters
+    /// as `wake_waiters` does. Returns how many it woke only after a woken work of `leave_worker`
+    /// did its action.
+    async fn keep_client_and_wake(&self, target: String) -> u64;
+
     /// Writes the line `waking line` to stdout, wakes the waiters as `wake_waiters` does, and
     /// returns how many it woke only after a woken `print` work of `leave_worker` wrote its line,
     /// so that line is written while this invocation runs.
     async fn wake_until_woken_line(&self) -> u64;
+
+    /// Wakes the waiters as `wake_waiters` does, waits until a woken work of `leave_worker` did
+    /// its action, and then sends a `POST` to `url`. Returns how many it woke.
+    async fn wake_then_post(&self, url: String) -> u64;
+
+    /// Wakes the waiters as `wake_waiters` does, as a read-only method, and returns how many it
+    /// woke only after a woken work of `leave_worker` did its action.
+    #[read_only]
+    async fn read_until_woken_work(&self) -> u64;
+
+    /// Waits for the cancel request of this invocation, wakes the waiters as `wake_waiters`
+    /// does, and returns how many it woke only after a woken work of `leave_worker` did its
+    /// action.
+    async fn wake_after_cancel(&self, ctx: InvocationContext) -> u64;
 
     /// Waits on a local channel that only `wake_waiters` completes, so until then the invocation
     /// waits on in-guest state alone, then adds `amount` and returns the new total.
@@ -529,6 +563,19 @@ async fn lend_scope_card(scope: &golem_rust::permissions::ScopeCard) -> String {
     }
 }
 
+/// Sends a `POST` of `body` to `url` and reads the response.
+async fn post_and_read(url: String, body: &[u8]) {
+    let request = golem_rust::http::Request::post(url)
+        .body(body.to_vec())
+        .expect("the request is valid");
+    let response = golem_rust::http::send(request)
+        .await
+        .expect("the request succeeds");
+    golem_rust::http::response_bytes(response)
+        .await
+        .expect("the response body is read");
+}
+
 fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
     golem_rust::wasip3::filesystem::preopens::get_directories()
         .into_iter()
@@ -543,10 +590,11 @@ struct SharedTallyImpl {
     additions: Rc<RefCell<Vec<u64>>>,
     spins: Rc<Cell<u64>>,
     waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
-    woken_line_waiters: Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>,
+    woken_work_waiters: Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>,
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
     probe_reports: Rc<RefCell<Vec<String>>>,
+    kept_client: Rc<RefCell<Option<Rc<WasmRpc>>>>,
     shared_quota_token: RefCell<Option<Rc<QuotaToken>>>,
     oplog_reader: RefCell<Option<Rc<golem_rust::bindings::golem::api::oplog::GetOplog>>>,
 }
@@ -566,6 +614,20 @@ impl SharedTallyImpl {
             Principal::from(caller.original),
             Principal::from(caller.immediate)
         )
+    }
+
+    /// Completes the channels of the waiting background work and waits until a woken work of
+    /// `leave_worker` did its action. Returns how many channels it completed.
+    async fn wake_and_await_woken_work(&self) -> u64 {
+        let (done, woken_work) = futures::channel::oneshot::channel::<()>();
+        self.woken_work_waiters.borrow_mut().push(done);
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        let count = waiters.len() as u64;
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+        let _ = woken_work.await;
+        count
     }
 
     /// Calls `caller_summary` on `InvocationContextProbe(probe)` and keeps what it saw.
@@ -605,10 +667,11 @@ impl SharedTally for SharedTallyImpl {
             additions: Rc::default(),
             spins: Rc::default(),
             waiters: RefCell::default(),
-            woken_line_waiters: Rc::default(),
+            woken_work_waiters: Rc::default(),
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
             probe_reports: Rc::default(),
+            kept_client: Rc::default(),
             shared_quota_token: RefCell::default(),
             oplog_reader: RefCell::default(),
         }
@@ -679,7 +742,6 @@ impl SharedTally for SharedTallyImpl {
                             .collect())
                     }
                     "rpc-upsert" | "rpc-upsert-new" | "rpc-get-by-id" | "rpc-bind-self" => {
-                        use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
                         let rpc = match lookup.as_str() {
                             "rpc-upsert" | "rpc-upsert-new" => {
                                 let name = if lookup == "rpc-upsert-new" {
@@ -2716,6 +2778,13 @@ impl SharedTally for SharedTallyImpl {
         output
     }
 
+    fn count_beside_cancel_watcher(&self, n: u64) -> AgentStream<u64> {
+        spawn_local(async {
+            invocation_context::cancel_requested().await;
+        });
+        self.count_to(None, n)
+    }
+
     fn total(&self) -> u64 {
         self.total.get()
     }
@@ -2764,7 +2833,9 @@ impl SharedTally for SharedTallyImpl {
         self.waiters.borrow_mut().push(wake);
         let total = self.total.clone();
         let additions = self.additions.clone();
-        let woken_line_waiters = self.woken_line_waiters.clone();
+        let woken_work_waiters = self.woken_work_waiters.clone();
+        let probe_reports = self.probe_reports.clone();
+        let kept_client = self.kept_client.clone();
         spawn_local(async move {
             let _ = woken.await;
             match action.as_str() {
@@ -2789,28 +2860,58 @@ impl SharedTally for SharedTallyImpl {
                     .await;
                     assert_eq!(result, "woken");
                 }
-                "http" => {
-                    let request = golem_rust::http::Request::post(url)
-                        .body(b"woken".to_vec())
-                        .expect("the request is valid");
-                    let response = golem_rust::http::send(request)
-                        .await
-                        .expect("the request succeeds");
-                    golem_rust::http::response_bytes(response)
-                        .await
-                        .expect("the response body is read");
+                "http" => post_and_read(url, b"woken").await,
+                "http-untraced" => {
+                    golem_rust::bindings::golem::api::context::allow_forwarding_trace_context_headers(
+                        false,
+                    );
+                    post_and_read(url, b"woken").await
                 }
-                "print" => {
-                    println!("woken line");
-                    for waiter in std::mem::take(&mut *woken_line_waiters.borrow_mut()) {
-                        let _ = waiter.send(());
-                    }
+                "identify" => probe_reports.borrow_mut().push(observed_attribution()),
+                "schedule-kept" => {
+                    let client = kept_client.borrow().clone().expect("a kept client");
+                    let accepted = client
+                        .schedule(
+                            Datetime {
+                                seconds: 4_102_444_800,
+                                nanoseconds: 0,
+                            },
+                            "total".to_string(),
+                            golem_rust::encode_schema_value(&golem_rust::SchemaValue::Record {
+                                fields: Vec::new(),
+                            })
+                            .expect("method input"),
+                        )
+                        .await
+                        .is_ok();
+                    probe_reports
+                        .borrow_mut()
+                        .push(format!("scheduled={accepted}"));
                 }
+                "print" => println!("woken line"),
                 "print-later" => {
                     golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000_000_000).await;
                     println!("late woken line");
                 }
+                "read-cancel" => {
+                    let requested = invocation_context::is_cancel_requested();
+                    let cancel =
+                        std::pin::pin!(invocation_context::cancel_requested().into_future());
+                    let timeout = std::pin::pin!(
+                        golem_rust::wasip3::clocks::monotonic_clock::wait_for(200_000_000)
+                    );
+                    let delivered = matches!(
+                        futures::future::select(cancel, timeout).await,
+                        futures::future::Either::Left(_)
+                    );
+                    probe_reports
+                        .borrow_mut()
+                        .push(format!("requested={requested} delivered={delivered}"));
+                }
                 other => panic!("unknown action {other}"),
+            }
+            for waiter in std::mem::take(&mut *woken_work_waiters.borrow_mut()) {
+                let _ = waiter.send(());
             }
             Self::add(&total, &additions, 1);
             golem_rust::oplog_commit(1).await;
@@ -2827,13 +2928,40 @@ impl SharedTally for SharedTallyImpl {
         count
     }
 
+    async fn keep_client_and_wake(&self, target: String) -> u64 {
+        let input = golem_rust::encode_schema_value(&golem_rust::SchemaValue::Record {
+            fields: vec![golem_rust::SchemaValue::String(target)],
+        })
+        .expect("constructor input");
+        let client = WasmRpc::upsert("SharedTally".into(), input)
+            .await
+            .expect("upsert binding");
+        *self.kept_client.borrow_mut() = Some(Rc::new(client));
+        self.wake_and_await_woken_work().await
+    }
+
     async fn wake_until_woken_line(&self) -> u64 {
         println!("waking line");
-        let (written, woken_line) = futures::channel::oneshot::channel::<()>();
-        self.woken_line_waiters.borrow_mut().push(written);
-        let woken = self.wake_waiters();
-        let _ = woken_line.await;
+        self.wake_and_await_woken_work().await
+    }
+
+    async fn wake_then_post(&self, url: String) -> u64 {
+        let woken = self.wake_and_await_woken_work().await;
+        post_and_read(url, b"waker").await;
         woken
+    }
+
+    async fn read_and_leave_worker(&self, action: String, url: String) -> String {
+        self.leave_worker(action, url).await
+    }
+
+    async fn read_until_woken_work(&self) -> u64 {
+        self.wake_and_await_woken_work().await
+    }
+
+    async fn wake_after_cancel(&self, ctx: InvocationContext) -> u64 {
+        ctx.signal().cancelled().await;
+        self.wake_and_await_woken_work().await
     }
 
     async fn wait_local(&self, amount: u64) -> u64 {
@@ -3248,6 +3376,10 @@ pub trait SharedTallyStreamCaller {
     /// Calls `count_to` on `SharedTally(tally)` and collects the stream it returns.
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64>;
 
+    /// Calls `count_beside_cancel_watcher` on `SharedTally(tally)` and collects the stream it
+    /// returns.
+    async fn collect_count_beside_cancel_watcher(&self, tally: String, n: u64) -> Vec<u64>;
+
     /// Returns a stream at once. Its producer, which runs after this method returned, calls
     /// `caller_summary` on `InvocationContextProbe(probe)`, writes what the probe saw and closes
     /// the stream.
@@ -3300,6 +3432,16 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
         SharedTallyClient::upsert(tally)
             .await
             .count_to(release, n)
+            .await
+            .collect()
+            .await
+            .expect("the output stream is read to its end")
+    }
+
+    async fn collect_count_beside_cancel_watcher(&self, tally: String, n: u64) -> Vec<u64> {
+        SharedTallyClient::upsert(tally)
+            .await
+            .count_beside_cancel_watcher(n)
             .await
             .collect()
             .await

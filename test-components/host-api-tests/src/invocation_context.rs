@@ -1,11 +1,14 @@
 use crate::raw_http;
 use crate::raw_http::Method;
+use golem_rust::agentic::spawn_local;
 use golem_rust::bindings::golem::api::context::{
-    Attribute, AttributeValue, current_context, start_span,
+    Attribute, AttributeValue, Span, current_context, start_span,
 };
 use golem_rust::{agent_definition, agent_implementation};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[agent_definition]
 pub trait InvocationContext {
@@ -216,4 +219,157 @@ fn broadcast_current_invocation_context(from: &str) {
         Some(&json),
         Some("application/json"),
     );
+}
+
+/// An agent whose invocations share a span resource: a task of a settled invocation ends the span
+/// that another invocation started and passed to it.
+#[agent_definition(serial = false)]
+pub trait SharedSpan {
+    fn new(name: String) -> Self;
+
+    /// Spawns a task and returns at once. The task waits on in-guest state until `share_span`
+    /// passes it a span. It then starts a span of its own and ends the passed one, with `finish` or
+    /// by dropping it.
+    fn leave_span_ender(&self, finish: bool);
+
+    /// Starts a span below an outer one, passes it to the task of `leave_span_ender`, and waits
+    /// until the task ended it. Returns the named checks of this invocation and of the task.
+    async fn share_span(&self) -> Vec<(String, bool)>;
+
+    /// The checks that `share_span` returned.
+    fn span_checks(&self) -> Vec<(String, bool)>;
+
+    /// Starts a span and calls this agent twice in it, then uses and ends the span. Returns the
+    /// named checks.
+    async fn call_self_in_span(&self) -> Vec<(String, bool)>;
+
+    /// The IDs of the current span and its ancestors.
+    fn span_stack(&self) -> Vec<String>;
+}
+
+type Checks = Rc<RefCell<Vec<(String, bool)>>>;
+
+#[derive(Default)]
+struct SharedSpanImpl {
+    name: String,
+    pass: RefCell<Option<futures::channel::oneshot::Sender<Span>>>,
+    ended: RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
+    checks: Checks,
+}
+
+fn record(checks: &Checks, check: &str, holds: bool) {
+    checks.borrow_mut().push((check.to_string(), holds));
+}
+
+#[agent_implementation]
+impl SharedSpan for SharedSpanImpl {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
+    }
+
+    fn leave_span_ender(&self, finish: bool) {
+        let (pass, passed) = futures::channel::oneshot::channel::<Span>();
+        let (end, ended) = futures::channel::oneshot::channel::<()>();
+        *self.pass.borrow_mut() = Some(pass);
+        *self.ended.borrow_mut() = Some(ended);
+        let checks = self.checks.clone();
+        spawn_local(async move {
+            let Ok(shared) = passed.await else {
+                return;
+            };
+            let _own = start_span("own");
+            let own_id = current_context().span_id();
+            // Makes the span known to the invocation of this task.
+            shared.set_attribute("user", &AttributeValue::String("task".to_string()));
+            if finish {
+                shared.finish();
+            }
+            drop(shared);
+            record(
+                &checks,
+                "the task keeps its own current span",
+                current_context().span_id() == own_id,
+            );
+            let _ = end.send(());
+        });
+    }
+
+    async fn share_span(&self) -> Vec<(String, bool)> {
+        let _outer = start_span("outer");
+        let outer_id = current_context().span_id();
+        let shared = start_span("shared");
+        let captured = current_context();
+        let shared_id = captured.span_id();
+        let pass = self.pass.take().expect("no task waits");
+        assert!(pass.send(shared).is_ok(), "the task waits");
+        let ended = self.ended.take().expect("no task waits");
+        ended.await.expect("the task ended the span");
+
+        record(
+            &self.checks,
+            "the current span is the outer one",
+            current_context().span_id() == outer_id,
+        );
+        let _child = start_span("child");
+        record(
+            &self.checks,
+            "a new span is a child of the outer one",
+            current_context().parent().map(|parent| parent.span_id()) == Some(outer_id),
+        );
+        record(
+            &self.checks,
+            "the captured context keeps the ended span",
+            captured.span_id() == shared_id,
+        );
+        self.span_checks()
+    }
+
+    fn span_checks(&self) -> Vec<(String, bool)> {
+        self.checks.borrow().clone()
+    }
+
+    async fn call_self_in_span(&self) -> Vec<(String, bool)> {
+        let _outer = start_span("outer");
+        let outer_id = current_context().span_id();
+        let owned = start_span("owned");
+        let owned_id = current_context().span_id();
+        let checks = Checks::default();
+        // The agent has ended the first nested invocation when it runs the second one.
+        for _ in 0..2 {
+            let mut client = SharedSpanClient::upsert(self.name.clone()).await;
+            let nested = client.span_stack().await;
+            record(
+                &checks,
+                "the nested invocation inherits the span",
+                nested.contains(&owned_id),
+            );
+        }
+        record(
+            &checks,
+            "the span stays current",
+            current_context().span_id() == owned_id,
+        );
+        owned.set_attribute("user", &AttributeValue::String("owner".to_string()));
+        record(
+            &checks,
+            "the span takes an attribute",
+            current_context().get_attribute("user", false).is_some(),
+        );
+        owned.finish();
+        record(
+            &checks,
+            "the outer span is current after the end of the span",
+            current_context().span_id() == outer_id,
+        );
+        checks.take()
+    }
+
+    fn span_stack(&self) -> Vec<String> {
+        std::iter::successors(Some(current_context()), |context| context.parent())
+            .map(|context| context.span_id())
+            .collect()
+    }
 }

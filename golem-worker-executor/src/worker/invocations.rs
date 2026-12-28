@@ -222,11 +222,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// The wait follows the agent across its generations: when the observed generation retires
     /// for an interrupt or a revert, the wait goes on in the generation that replaces it, which
     /// is loaded suspended, as this incarnation, once the retiring one has left the cache.
+    ///
+    /// While the invocation has not started, the wait is refused with `reentrant-call` when it
+    /// would wait for an invocation of the awaiter's call tree `ancestors`, so it would never
+    /// end; a started one is awaited whatever the call tree. Each generation marks the wait
+    /// before it checks this, so when the invocation starts to wait for that call tree after the
+    /// check, the invocation loop refuses the wait. The check runs again when background work of
+    /// a settled invocation of that call tree starts a host call. The invocation stays pending
+    /// for its other awaiters.
     pub async fn observe_invocation_result(
         self: &Arc<Self>,
         key: &InvocationId,
+        ancestors: &golem_common::base_model::InvocationAncestors,
     ) -> Result<Result<ObservedInvocationResult, WorkerExecutorError>, WorkerExecutorError> {
         let mut owner = self.clone();
+        let ancestors_here = ancestors
+            .on(&self.owned_agent_id.agent_id)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let reentrant_call = || {
+            Err(WorkerExecutorError::reentrant_call(
+                &self.owned_agent_id.agent_id,
+            ))
+        };
+        let mut awaiting = owner.await_invocation(*key, ancestors_here.clone());
         let mut subscription = self.events().subscribe();
         let mut ownership_check = tokio::time::interval(INVOCATION_OWNERSHIP_RECHECK_INTERVAL);
         // A streaming invocation prepares its session only when its execution starts, so a
@@ -246,11 +265,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if let Some(error) = reroute.take() {
                 return Err(error);
             }
+            // Before the check, so that a host call which starts during it is not missed.
+            let next_host_call = owner.resident_work().next_host_call(&ancestors_here);
+            if owner.await_reenters(key, &ancestors_here).await? {
+                return Ok(reentrant_call());
+            }
 
             let stopped = tokio::select! {
                 biased;
                 _ = owner.tasks.stopped() => true,
                 _ = owner.owner_retirement_requested.cancelled() => true,
+                () = awaiting.refused() => return Ok(reentrant_call()),
+                () = next_host_call => false,
                 _ = ownership_check.tick() => {
                     // Only a moved shard ends the wait; an assignment that is not set yet does
                     // not, as in `wait_for_invocation_result`.
@@ -294,6 +320,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     // A stream session is bound to the generation that opened it.
                     session = None;
                     owner = owner.successor_generation().await?;
+                    awaiting = owner.await_invocation(*key, ancestors_here.clone());
                 } else {
                     reroute = Some(owner.retirement_error());
                 }

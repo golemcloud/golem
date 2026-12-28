@@ -3,6 +3,7 @@
 //! so a refused call reads as `err:reentrant-call` instead of a trap.
 
 use golem_rust::agentic::spawn_local;
+use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::{
     FromSchema, FromWire, GolemReflectError, IntoSchema, IntoWire, PromiseId, ScheduledTime,
     WireSchema, agent_client, agent_definition, agent_implementation, await_promise,
@@ -21,7 +22,7 @@ pub struct Hop {
     pub before: Option<PromiseId>,
     /// Waited for after the hop forwarded the call, before it reads the forwarded result.
     pub after: Option<PromiseId>,
-    /// Forward with an awaited call, which traps on an RPC error, rather than a trigger.
+    /// Forward with an awaited call rather than a trigger whose handle is awaited.
     pub awaited: bool,
     /// Forward with a trigger and return at once, without reading the forwarded result.
     pub detach: bool,
@@ -32,6 +33,15 @@ pub trait SerialHop {
     fn new(name: String) -> Self;
 
     async fn create_release(&self) -> PromiseId;
+
+    /// Waits for `before`, then returns and leaves a task that waits for the cancel request of
+    /// this invocation, and also for the promise `beside` when it is set. The task records
+    /// `cancelled` or `released` as an outcome.
+    async fn leave_cancel_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> String;
 
     /// Waits for `before`, forwards the call to `path[0]` (or, with an empty path, adds `amount`),
     /// waits for `after`, and returns the outcome: `ok:<total>` from the hop that added, or
@@ -87,11 +97,33 @@ pub trait SerialHopPeeker {
     fn peek(&self) -> u64;
 }
 
+/// A method-only client of both hop agents, whose awaited calls return RPC errors instead of
+/// trapping.
+#[agent_client]
+pub trait HopRouter {
+    fn route(
+        &self,
+        before: Option<PromiseId>,
+        path: Vec<Hop>,
+        amount: u64,
+        after: Option<PromiseId>,
+    ) -> String;
+}
+
 #[agent_definition(serial = false)]
 pub trait SharedHop {
     fn new(name: String) -> Self;
 
     async fn create_release(&self) -> PromiseId;
+
+    /// Waits for `before`, then returns and leaves a task that waits for the cancel request of
+    /// this invocation, and also for the promise `beside` when it is set. The task records
+    /// `cancelled` or `released` as an outcome.
+    async fn leave_cancel_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> String;
 
     /// See `SerialHop::route`.
     async fn route(
@@ -120,6 +152,21 @@ pub trait SharedHop {
     /// agent, and returns the outcome of that call back.
     async fn create_callback(&self, name: String) -> String;
 
+    /// Leaves background work that waits on in-guest state until `wake_and_wait`. Once woken, it
+    /// routes a call of `amount` 1 along `path` and records its outcome in `outcomes`.
+    fn route_when_woken(&self, path: Vec<Hop>) -> String;
+
+    /// Leaves background work that waits on in-guest state until `wake_and_wait`, and routes a
+    /// call of `amount` 1 along each of `paths`. Once woken, the work waits for `release`.
+    async fn wait_when_woken(&self, release: PromiseId, paths: Vec<Vec<Hop>>) -> Vec<String>;
+
+    /// Like `wait_when_woken`, but the woken work leaves a task that waits only for the cancel
+    /// request of this invocation, and ends.
+    async fn watch_cancel_when_woken(&self, paths: Vec<Vec<Hop>>) -> Vec<String>;
+
+    /// Waits for `before`, wakes the background work, and waits on in-guest state until it ended.
+    async fn wake_and_wait(&self, before: Option<PromiseId>) -> String;
+
     /// Awaits `peek` on the `SerialHop` named `target` and returns `ok:<total>`, or
     /// `err:<rpc-error>` when the call is refused.
     async fn peek_on(&self, target: String) -> String;
@@ -135,6 +182,13 @@ struct HopState {
     shared: bool,
     total: Cell<u64>,
     outcomes: Rc<RefCell<Vec<String>>>,
+    parked: RefCell<Vec<ParkedWork>>,
+}
+
+/// Background work that waits on in-guest state.
+struct ParkedWork {
+    wake: futures::channel::oneshot::Sender<()>,
+    ended: futures::channel::oneshot::Receiver<()>,
 }
 
 fn outcome_of(error: &GolemReflectError) -> String {
@@ -166,7 +220,55 @@ impl HopState {
             shared,
             total: Cell::new(0),
             outcomes: Rc::new(RefCell::new(Vec::new())),
+            parked: RefCell::default(),
         }
+    }
+
+    /// Spawns `work`, which starts when `wake_and_wait` wakes it.
+    fn park(&self, work: impl Future<Output = ()> + 'static) {
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        let (end, ended) = futures::channel::oneshot::channel::<()>();
+        self.parked.borrow_mut().push(ParkedWork { wake, ended });
+        spawn_local(async move {
+            let _ = woken.await;
+            work.await;
+            let _ = end.send(());
+        });
+    }
+
+    async fn wake_and_wait(&self, before: Option<PromiseId>) -> String {
+        wait_for(&before).await;
+        for work in self.parked.take() {
+            let _ = work.wake.send(());
+            let _ = work.ended.await;
+        }
+        "woken work ended".to_string()
+    }
+
+    async fn leave_cancel_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> String {
+        wait_for(&before).await;
+        let outcomes = self.outcomes.clone();
+        spawn_local(async move {
+            let cancelled = Box::pin(invocation_context::cancel_requested().into_future());
+            let released = Box::pin(async move {
+                match beside {
+                    Some(release) => {
+                        await_promise(&release).await;
+                    }
+                    None => futures::future::pending().await,
+                }
+            });
+            let outcome = match futures::future::select(cancelled, released).await {
+                futures::future::Either::Left(_) => "cancelled",
+                futures::future::Either::Right(_) => "released",
+            };
+            outcomes.borrow_mut().push(outcome.to_string());
+        });
+        "returned".to_string()
     }
 
     fn add(&self, amount: u64) -> u64 {
@@ -292,16 +394,26 @@ async fn route_along(mut path: Vec<Hop>) -> String {
 async fn forward(hop: Hop, rest: Vec<Hop>, amount: u64, after: Option<PromiseId>) -> String {
     let (before_next, after_next) = (hop.before.clone(), hop.after.clone());
     if hop.awaited {
-        let outcome = if hop.shared {
-            SharedHopClient::upsert(hop.name.clone())
-                .await
+        let routed = async {
+            let agent_id = if hop.shared {
+                SharedHopClient::upsert(hop.name.clone())
+                    .await
+                    .agent_id()
+                    .await?
+            } else {
+                SerialHopClient::upsert(hop.name.clone())
+                    .await
+                    .agent_id()
+                    .await?
+            };
+            HopRouterClient::get_by_id(&agent_id)
+                .await?
                 .route(before_next, rest, amount, after_next)
                 .await
-        } else {
-            SerialHopClient::upsert(hop.name.clone())
-                .await
-                .route(before_next, rest, amount, after_next)
-                .await
+        };
+        let outcome = match routed.await {
+            Ok(output) => output.value,
+            Err(error) => outcome_of(&error),
         };
         wait_for(&after).await;
         return outcome;
@@ -345,6 +457,14 @@ impl SerialHop for SerialHopImpl {
 
     async fn create_release(&self) -> PromiseId {
         create_promise().await
+    }
+
+    async fn leave_cancel_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> String {
+        self.0.leave_cancel_watcher(before, beside).await
     }
 
     async fn route(
@@ -415,6 +535,14 @@ impl SharedHop for SharedHopImpl {
         create_promise().await
     }
 
+    async fn leave_cancel_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> String {
+        self.0.leave_cancel_watcher(before, beside).await
+    }
+
     async fn route(
         &self,
         before: Option<PromiseId>,
@@ -443,6 +571,46 @@ impl SharedHop for SharedHopImpl {
 
     async fn create_callback(&self, name: String) -> String {
         self.0.create_callback(name).await
+    }
+
+    fn route_when_woken(&self, path: Vec<Hop>) -> String {
+        let outcomes = self.0.outcomes.clone();
+        self.0.park(async move {
+            let outcome = route_along(path).await;
+            outcomes.borrow_mut().push(outcome);
+        });
+        "returned".to_string()
+    }
+
+    async fn wait_when_woken(&self, release: PromiseId, paths: Vec<Vec<Hop>>) -> Vec<String> {
+        self.0.park(async move {
+            await_promise(&release).await;
+        });
+        let mut outcomes = Vec::new();
+        for path in paths {
+            outcomes.push(route_along(path).await);
+        }
+        outcomes
+    }
+
+    async fn watch_cancel_when_woken(&self, paths: Vec<Vec<Hop>>) -> Vec<String> {
+        self.0.park(async move {
+            let mut cancel = Box::pin(invocation_context::cancel_requested().into_future());
+            let pending = futures::poll!(&mut cancel).is_pending();
+            assert!(pending, "no cancel request arrives");
+            spawn_local(async move {
+                cancel.await;
+            });
+        });
+        let mut outcomes = Vec::new();
+        for path in paths {
+            outcomes.push(route_along(path).await);
+        }
+        outcomes
+    }
+
+    async fn wake_and_wait(&self, before: Option<PromiseId>) -> String {
+        self.0.wake_and_wait(before).await
     }
 
     async fn peek_on(&self, target: String) -> String {
