@@ -717,12 +717,17 @@ impl DurableStreamStore {
     }
 
     /// Atomically persists bindings and topology with method start or tool acceptance.
+    ///
+    /// `accept` runs once every check of the request passed, right before the batch with
+    /// `pending_invocation` is written, and can still change that entry. Its error refuses the
+    /// invocation: nothing is stored, and the payload of the entry is deleted.
     pub async fn prepare_session(
         &self,
         context: Option<&StreamWriteContext>,
         requests: Vec<(u64, ProducerRegistrationRequest)>,
         foreign_topologies: Vec<StreamTopologyPreparedRecord>,
         pending_invocation: OplogEntry,
+        accept: impl FnOnce(&mut OplogEntry) -> Result<(), WorkerExecutorError> + Send + 'static,
         committed: oneshot::Sender<()>,
         make_prepared: impl FnOnce(Vec<StreamBindingRecord>) -> StreamSessionPreparedRecord
         + Send
@@ -739,6 +744,7 @@ impl DurableStreamStore {
                     requests,
                     foreign_topologies,
                     pending_invocation,
+                    accept,
                     committed,
                     make_prepared,
                 )
@@ -752,7 +758,8 @@ impl DurableStreamStore {
         context: &StreamWriteContext,
         requests: Vec<(u64, ProducerRegistrationRequest)>,
         foreign_topologies: Vec<StreamTopologyPreparedRecord>,
-        pending_invocation: OplogEntry,
+        mut pending_invocation: OplogEntry,
+        accept: impl FnOnce(&mut OplogEntry) -> Result<(), WorkerExecutorError> + Send + 'static,
         committed: oneshot::Sender<()>,
         make_prepared: impl FnOnce(Vec<StreamBindingRecord>) -> StreamSessionPreparedRecord
         + Send
@@ -866,6 +873,12 @@ impl DurableStreamStore {
             ));
         }
         let epoch = self.attachment_epoch_floor();
+        if let Err(refused) = accept(&mut pending_invocation) {
+            self.oplog
+                .delete_unappended_payload(&self.producer, pending_invocation)
+                .await;
+            return Err(StreamStoreError::InvocationRefused(Box::new(refused)));
+        }
         context.begin_durable_effect();
         let entries = self
             .oplog

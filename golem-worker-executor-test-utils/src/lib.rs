@@ -5342,10 +5342,10 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         this: &T,
         acceptance: &golem_worker_executor::worker::InvocationAcceptance<'_>,
     ) -> Result<Option<InvocationCreationRecord>, WorkerExecutorError> {
-        Ok(this
-            .extra_deps()
+        this.extra_deps()
             .creation_records
-            .map(|supplier| supplier.supply(acceptance)))
+            .map(|supplier| supplier.supply(acceptance))
+            .transpose()
     }
 
     async fn prepare_instance(

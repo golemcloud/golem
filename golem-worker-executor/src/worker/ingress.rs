@@ -2403,7 +2403,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .append_delivery(invocation_id, invocation, target, &mut uploaded)
                     .await;
                 if let Some(entry) = uploaded {
-                    self.delete_unappended_send(entry).await;
+                    self.oplog
+                        .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                        .await;
                 }
                 result
             }
@@ -2451,7 +2453,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let instance_guard = match self.lock_for_send().await {
                     Ok(instance_guard) => instance_guard,
                     Err(error) => {
-                        self.delete_unappended_send(entry).await;
+                        self.oplog
+                            .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                            .await;
                         return Err(error);
                     }
                 };
@@ -2464,11 +2468,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     Ok(SendOutcome::Accepted) => Ok(SendOutcome::Accepted),
                     Ok(outcome) => {
-                        self.delete_unappended_send(entry).await;
+                        self.oplog
+                            .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                            .await;
                         Ok(outcome)
                     }
                     Err(SendAppendError::NotStored(error)) => {
-                        self.delete_unappended_send(entry).await;
+                        self.oplog
+                            .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                            .await;
                         Err(error)
                     }
                     Err(SendAppendError::MaybeStored(error)) => Err(error),
@@ -2550,37 +2558,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     return Err(error);
                 }
             }
-        }
-    }
-
-    /// Deletes the external payload of a send that no append stored, the request of a webhook
-    /// delivery or the value of a promise send, so a refused send leaves no payload behind.
-    async fn delete_unappended_send(&self, entry: OplogEntry) {
-        if let OplogEntry::PendingAgentInvocation {
-            payload:
-                OplogPayload::External {
-                    payload_id,
-                    md5_hash,
-                    ..
-                },
-            ..
-        }
-        | OplogEntry::PromiseCompleted {
-            value:
-                OplogPayload::External {
-                    payload_id,
-                    md5_hash,
-                    ..
-                },
-            ..
-        } = entry
-            && let Err(error) = self.oplog.delete_raw_payload(payload_id, md5_hash).await
-        {
-            warn!(
-                agent_id = %self.owned_agent_id,
-                error = %error,
-                "Failed to delete the payload of a send that was not stored"
-            );
         }
     }
 

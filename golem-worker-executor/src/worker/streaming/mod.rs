@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::worker::*;
+use golem_common::model::caller::Caller;
 use golem_common::model::durable_stream::{AttachmentId, StreamInvocationId};
 use golem_common::serialization::DecodeError;
 use std::ops::ControlFlow;
@@ -487,14 +488,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// The acceptance entry of `invocation`. It runs the acceptance hook, so the caller has
-    /// decided under the lifecycle lock that the invocation is new, and writes the entry next.
+    /// The acceptance entry of `invocation`, before its acceptance hook
+    /// (`accept_streaming_invocation`).
     pub(in crate::worker) async fn pending_streaming_invocation_entry(
         &self,
         invocation: AgentInvocation,
     ) -> Result<OplogEntry, WorkerExecutorError> {
         self.accept_ephemeral_invocation(&invocation)?;
-        let caller = invocation.caller().cloned();
         let (idempotency_key, invocation_payload, invocation_context, ancestors) =
             invocation.into_parts();
         let invocation_context = invocation_context
@@ -509,7 +509,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 ))
             })?;
         let invocation_context_spans = invocation_context.to_oplog_data();
-        let mut entry = OplogEntry::pending_agent_invocation(
+        Ok(OplogEntry::pending_agent_invocation(
             None,
             idempotency_key,
             Box::new(operation),
@@ -520,16 +520,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Box::new(ancestors),
             true,
             None,
-        );
+        ))
+    }
+
+    /// Runs the acceptance hook for `entry`, the acceptance entry of a streaming invocation that
+    /// `caller` started. The caller has decided under the lifecycle lock that the invocation is
+    /// new, and writes the entry next.
+    fn accept_streaming_invocation(
+        &self,
+        caller: Option<&Caller>,
+        entry: &mut OplogEntry,
+    ) -> Result<(), WorkerExecutorError> {
         accept_pending_invocation(
             &self.deps,
             &self.owned_agent_id,
             self.initial_worker_metadata.fingerprint,
-            caller.as_ref(),
-            &mut entry,
-        )?;
-        Ok(entry)
+            caller,
+            entry,
+        )
     }
+
     /// Accepts a durable streaming invocation with metering and attempt reporting.
     pub async fn accept_durable_streaming_invocation(
         self: &Arc<Self>,
@@ -743,6 +753,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     })
             })
             .collect::<Result<HashMap<_, _>, _>>()?;
+        let caller = request.invocation.caller().cloned();
         let mut invocation = Some(request.invocation);
         let mut acceptance_committed = Some(request.acceptance_committed);
         let mut attached_during_prepare = false;
@@ -950,6 +961,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     Vec::new(),
                     topologies,
                     pending,
+                    {
+                        let (worker, caller) = (self.clone(), caller.clone());
+                        move |entry| worker.accept_streaming_invocation(caller.as_ref(), entry)
+                    },
                     acceptance_committed
                         .take()
                         .expect("fresh durable session has a commit notification"),
@@ -980,6 +995,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     request.registrations.clone(),
                     Vec::new(),
                     pending,
+                    {
+                        let (worker, caller) = (self.clone(), caller.clone());
+                        move |entry| worker.accept_streaming_invocation(caller.as_ref(), entry)
+                    },
                     acceptance_committed
                         .take()
                         .expect("fresh durable session has a commit notification"),
@@ -1091,7 +1110,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         }
         if !retained_acceptance && !attached_during_prepare {
-            let pending = self
+            let mut pending = self
                 .pending_streaming_invocation_entry(
                     invocation
                         .take()
@@ -1100,6 +1119,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await?;
             let attached_attempt = prepared.attempt.clone();
             let attached_acceptance = prepared.acceptance();
+            if let Err(refused) = self.accept_streaming_invocation(caller.as_ref(), &mut pending) {
+                self.oplog
+                    .delete_unappended_payload(&self.owned_agent_id.agent_id, pending)
+                    .await;
+                return Err(refused);
+            }
             self.oplog
                 .add_pair(
                     pending,

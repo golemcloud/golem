@@ -6430,6 +6430,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                     vec![(29, output_registration), (17, registration)],
                     Vec::new(),
                     pending,
+                    |_| Ok(()),
                     committed,
                     move |bindings| StreamSessionPreparedRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
@@ -6636,6 +6637,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
                 Vec::new(),
                 vec![topology],
                 pending,
+                |_| Ok(()),
                 committed,
                 move |_| prepared,
             )

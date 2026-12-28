@@ -19,19 +19,32 @@ use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::entity::EntityInvocationId;
 use golem_common::model::{InvocationId, OwnedAgentId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_worker_executor::worker::{AcceptedInvocation, InvocationAcceptance, Worker};
+use golem_worker_executor::worker::{
+    AcceptedInvocation, DurableStreamingInvocationRequest, InvocationAcceptance, Worker,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// The details of the `InvalidRequest` with which [`CreationRecordSupplier`] refuses.
+pub const REFUSAL: &str = "the owner of the creation records refuses the invocation";
+
 /// Supplies a different creation record each time the executor runs the acceptance hook, and
 /// keeps every record it supplied. So a second run for an invocation shows as a second record.
+/// While it refuses invocations, it supplies no record and the hook returns an error.
 #[derive(Default)]
 pub struct CreationRecordSupplier {
     agent_invocations: Mutex<Vec<(InvocationId, InvocationCreationRecord)>>,
     tool_invocations: Mutex<Vec<(EntityInvocationId, InvocationCreationRecord)>>,
+    refusing: AtomicBool,
 }
 
 impl CreationRecordSupplier {
+    /// Refuses every new invocation from now on, or stops refusing them.
+    pub fn refuse_invocations(&self, refuse: bool) {
+        self.refusing.store(refuse, Ordering::SeqCst);
+    }
+
     /// The records supplied for the agent invocation `id`, one per run of the hook.
     pub fn supplied_for(&self, id: &InvocationId) -> Vec<InvocationCreationRecord> {
         self.agent_invocations
@@ -48,7 +61,13 @@ impl CreationRecordSupplier {
         self.tool_invocations.lock().unwrap().clone()
     }
 
-    pub(crate) fn supply(&self, acceptance: &InvocationAcceptance<'_>) -> InvocationCreationRecord {
+    pub(crate) fn supply(
+        &self,
+        acceptance: &InvocationAcceptance<'_>,
+    ) -> Result<InvocationCreationRecord, WorkerExecutorError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(WorkerExecutorError::invalid_request(REFUSAL));
+        }
         let record = InvocationCreationRecord(Uuid::new_v4().as_bytes().to_vec());
         match &acceptance.invocation {
             AcceptedInvocation::Agent { invocation_id, .. } => self
@@ -62,7 +81,7 @@ impl CreationRecordSupplier {
                 .unwrap()
                 .push(((*invocation).clone(), record.clone())),
         }
-        record
+        Ok(record)
     }
 }
 
@@ -99,6 +118,19 @@ impl TestWorkerExecutor {
             .await?
             .tool_creation_record(invocation)
             .await
+    }
+
+    /// Starts a durable streaming invocation of `agent`, past the checks of the gRPC request.
+    pub async fn accept_durable_streaming_invocation(
+        &self,
+        agent: &OwnedAgentId,
+        request: DurableStreamingInvocationRequest,
+    ) -> Result<(), WorkerExecutorError> {
+        self.unstarted_worker(agent)
+            .await?
+            .accept_durable_streaming_invocation(request)
+            .await
+            .map(|_| ())
     }
 
     async fn unstarted_worker(

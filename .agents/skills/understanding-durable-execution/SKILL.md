@@ -3234,9 +3234,11 @@ reads queued on the same state actor wait behind it. Actual traps and constructo
 **Creation records.** `ExternalOperations::on_invocation_accepted` lets the owner of the
 `WorkerCtx` supply an opaque `InvocationCreationRecord` for a new invocation. It runs once per
 acceptance, after the dedupe and the admission checks, inside the step that writes the acceptance
-entry: the append job, the streaming acceptance under the lifecycle lock, or the append of the
-`Start` of a tool or middleware invocation. The raw entry stores the record in the same write; the
-public oplog omits it. A same-key retry, a scheduled wake and replay do not run the hook.
+entry: the append job, the streaming acceptance (`prepare_session`, after its checks and right
+before its batch), or the append of the `Start` of a tool or middleware invocation. The raw entry
+stores the record in the same write; the public oplog omits it. An error of the hook refuses the
+invocation: no entry is stored, and `OplogOps::delete_unappended_payload` deletes the uploaded
+request. A same-key retry, a scheduled wake and replay do not run the hook.
 The fold keeps the record with the pending, running or finished invocation, and in
 `tool_creation_records` by `Start` index for tools, so `Worker::invocation_creation_record` and
 `Worker::tool_creation_record` read it without starting the agent. The executor's own work,

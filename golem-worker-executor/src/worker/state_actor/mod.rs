@@ -1317,13 +1317,22 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     append_admission.check(&status, &state.owned_agent_id.agent_id)?;
                                 }
                                 drop(status);
-                                accept_pending_invocation(
+                                if let Err(refused) = accept_pending_invocation(
                                     &state.deps,
                                     &state.owned_agent_id,
                                     state.fingerprint,
                                     caller.as_deref(),
                                     &mut entry,
-                                )?;
+                                ) {
+                                    state
+                                        .oplog
+                                        .delete_unappended_payload(
+                                            &state.owned_agent_id.agent_id,
+                                            *entry,
+                                        )
+                                        .await;
+                                    return Err(refused);
+                                }
                                 let appended = if let Some(mut attachment) = attachment {
                                     state.oplog.add_pair(*entry, Box::new(move |index| {
                                         attachment.pending_invocation_oplog_index = index;

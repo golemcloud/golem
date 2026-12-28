@@ -17,18 +17,36 @@
 
 use crate::Tracing;
 use crate::active_agents::{ComponentLoadGate, GatedComponentService};
+use crate::webhooks_and_promises::{PayloadBlobs, external_payloads};
 use golem_common::base_model::InvocationCreationRecord;
+use golem_common::base_model::durable_stream::{
+    AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, MAX_DURABLE_STREAMS_PER_SESSION,
+    PersistedInvocationTarget, PersistedStreamInvocationDescriptor, SessionStreamRole,
+    StartAttemptDescriptor, StreamInvocationId, StreamRegistrationCoordinate,
+    StreamRegistrationInvocation, StreamRootKind, StreamSessionExpiryPolicy, StreamSessionMapping,
+    StreamSourceKind,
+};
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::{ComponentDto, ComponentRevision};
+use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::{
-    IdempotencyKey, InvocationId, InvocationRequestKey, OwnedAgentId, PromiseId,
+    AgentFingerprint, AgentInvocation, IdempotencyKey, InvocationId, InvocationRequestKey,
+    OwnedAgentId, PromiseId,
 };
+use golem_common::schema::{SchemaGraph, SchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_schema::schema::SchemaFingerprintV1;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until, within};
 use golem_test_framework::oplog::OplogView;
-use golem_worker_executor_test_utils::creation_records::CreationRecordSupplier;
+use golem_worker_executor::durable_host::durable_stream::ProducerRegistrationRequest;
+use golem_worker_executor::worker::DurableStreamingInvocationRequest;
+use golem_worker_executor_test_utils::creation_records::{CreationRecordSupplier, REFUSAL};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, callers, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -288,5 +306,298 @@ async fn pending_running_and_finished_invocations_keep_their_creation_records(
             record
         );
     }
+    Ok(())
+}
+
+/// An idle agent whose oplog payloads are all in blob storage, and the owner of the creation
+/// records of its invocations.
+struct ExternalPayloadAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_key: ParsedAgentKey,
+    agent: OwnedAgentId,
+    blobs: Arc<PayloadBlobs>,
+    supplier: Arc<CreationRecordSupplier>,
+}
+
+impl ExternalPayloadAgent {
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let blobs = Arc::new(PayloadBlobs::default());
+        let supplier = Arc::new(CreationRecordSupplier::default());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            external_payloads(&blobs).with_creation_records(&supplier),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        let agent_key = agent_key!("GolemHostApi", "refused-acceptance");
+        let agent = executor
+            .start_agent(&component.id, agent_key.clone())
+            .await?;
+        executor
+            .invoke_and_await_agent(&component, &agent_key, "create_promise", data_value!())
+            .await?;
+        Ok(Self {
+            executor,
+            component,
+            agent_key,
+            agent,
+            blobs,
+            supplier,
+        })
+    }
+
+    /// The uploads since the first `before` ones, each with whether its blob is still stored.
+    fn uploads_after(&self, before: usize) -> Vec<bool> {
+        let stored = self.blobs.stored(&self.agent.agent_id);
+        self.blobs
+            .uploads(&self.agent.agent_id)
+            .iter()
+            .skip(before)
+            .map(|path| stored.contains(path))
+            .collect()
+    }
+
+    fn upload_count(&self) -> usize {
+        self.blobs.uploads(&self.agent.agent_id).len()
+    }
+
+    /// Asserts that the invocation `id` was accepted once, with the one record its owner supplied.
+    async fn assert_accepted_once(&self, id: InvocationId) {
+        let supplied = self.supplier.supplied_for(&id);
+        assert_eq!(supplied.len(), 1, "one hook run for {id}");
+        assert_eq!(
+            stored_records(&self.executor, &self.agent, id).await,
+            [supplied.into_iter().next()]
+        );
+    }
+}
+
+/// An owner that refuses an invocation leaves neither its pending entry nor its uploaded request.
+#[test]
+#[timeout("2m")]
+async fn a_refused_invocation_leaves_no_entry_and_no_payload(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = ExternalPayloadAgent::start(last_unique_id, deps, host_api_tests).await?;
+    let key = IdempotencyKey::fresh();
+    let id = invocation_id(&fixture.executor, &fixture.agent, &key, "create_promise").await?;
+
+    fixture.supplier.refuse_invocations(true);
+    let uploads = fixture.upload_count();
+    let error = fixture
+        .executor
+        .invoke_agent_with_key(
+            &fixture.component,
+            &fixture.agent_key,
+            &key,
+            "create_promise",
+            data_value!(),
+        )
+        .await
+        .unwrap_err();
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvalidRequest { details } if details == REFUSAL
+    );
+    assert_eq!(
+        stored_records(&fixture.executor, &fixture.agent, id).await,
+        []
+    );
+    assert_eq!(
+        fixture.uploads_after(uploads),
+        [false],
+        "the request is uploaded once, and deleted with the refusal"
+    );
+
+    fixture.supplier.refuse_invocations(false);
+    fixture
+        .executor
+        .invoke_and_await_agent_with_key(
+            &fixture.component,
+            &fixture.agent_key,
+            &key,
+            "create_promise",
+            data_value!(),
+        )
+        .await?;
+    fixture.assert_accepted_once(id).await;
+    Ok(())
+}
+
+/// The start of the streaming invocation `id` of `create_promise`, whose input has
+/// `input_streams` streams. The method has no such input, but the durable acceptance does not
+/// compare the streams with the method.
+fn streaming_invocation(
+    agent: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    id: InvocationId,
+    input_streams: usize,
+) -> DurableStreamingInvocationRequest {
+    let session_key = StreamInvocationId {
+        callee_environment_id: agent.environment_id,
+        callee: agent.agent_id,
+        callee_fingerprint: fingerprint,
+        idempotency_key: id,
+    };
+    let attachment_id = AttachmentId::primary(agent.environment_id, &agent.agent_id, &id).unwrap();
+    let registration = ProducerRegistrationRequest {
+        entity_parent_start_index: None,
+        coordinate: StreamRegistrationCoordinate::Root {
+            invocation_id: session_key.clone(),
+            root_kind: StreamRootKind::MethodInput,
+            recursive_value_path: Vec::new(),
+        },
+        source_kind: StreamSourceKind::ExternalInlineInput,
+        source_invocation: StreamRegistrationInvocation::Local(id),
+        component_revision: ComponentRevision::INITIAL,
+        element_schema_fingerprint: SchemaFingerprintV1([0; 32]),
+        session_mapping: Some(StreamSessionMapping {
+            session_key: session_key.clone(),
+            attachment_id,
+            role: SessionStreamRole::Input,
+        }),
+    };
+    let input = SchemaValue::Record { fields: Vec::new() };
+    DurableStreamingInvocationRequest {
+        attempt: StartAttemptDescriptor {
+            format_version: DURABLE_STREAM_FORMAT_VERSION,
+            session_key: session_key.clone(),
+            attachment_id,
+            expected_callee_fingerprint: fingerprint,
+            attempt_id: AttemptId(uuid::Uuid::new_v4()),
+            invocation: PersistedStreamInvocationDescriptor {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key,
+                target_component_revision: ComponentRevision::INITIAL,
+                target: PersistedInvocationTarget::AgentMethod {
+                    method_name: "create_promise".to_string(),
+                },
+                invocation_value: Vec::new(),
+                stream_handles: Vec::new(),
+                execution_config: Vec::new(),
+                effective_identity: Vec::new(),
+            },
+            effective_identity: Vec::new(),
+            live_join_buffer_events: 8,
+        },
+        public_session_id: id.to_string(),
+        expiry_policy: StreamSessionExpiryPolicy::None,
+        expiry_deadline_millis: None,
+        registrations: (0..input_streams as u64)
+            .map(|transport_id| (transport_id, registration.clone()))
+            .collect(),
+        foreign_mappings: Vec::new(),
+        input_schema: Arc::new(SchemaGraph::empty()),
+        input_element_types: Vec::new(),
+        invocation: AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
+            idempotency_key: id,
+            method_name: "create_promise".to_string(),
+            allow_streams: true,
+            input: input.try_into().unwrap(),
+            invocation_context: InvocationContextStack::fresh(),
+            caller: callers::anonymous(),
+            scope_card: None,
+        },
+        acceptance_committed: tokio::sync::oneshot::channel().0,
+    }
+}
+
+/// A streaming invocation whose preparation fails was never accepted, so its owner does not learn
+/// of it. A valid retry is accepted once.
+#[test]
+#[timeout("2m")]
+async fn a_streaming_invocation_with_too_many_streams_does_not_reach_its_owner(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = ExternalPayloadAgent::start(last_unique_id, deps, host_api_tests).await?;
+    let fingerprint = fixture
+        .executor
+        .agent_fingerprint(&fixture.agent.agent_id)
+        .await?;
+    let id = InvocationId::new();
+    let start = |input_streams| {
+        fixture.executor.accept_durable_streaming_invocation(
+            &fixture.agent,
+            streaming_invocation(&fixture.agent, fingerprint, id, input_streams),
+        )
+    };
+
+    let error = start(MAX_DURABLE_STREAMS_PER_SESSION + 1)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("StreamLimit"),
+        "the preparation counts the streams of the session: {error}"
+    );
+    assert_eq!(fixture.supplier.supplied_for(&id), []);
+    assert_eq!(
+        stored_records(&fixture.executor, &fixture.agent, id).await,
+        []
+    );
+
+    start(0).await?;
+    fixture.assert_accepted_once(id).await;
+    Ok(())
+}
+
+/// An owner that refuses a streaming invocation leaves neither its pending entry nor its uploaded
+/// request, and the agent accepts the next start of the session.
+#[test]
+#[timeout("2m")]
+async fn a_refused_streaming_invocation_leaves_no_entry_and_no_payload(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = ExternalPayloadAgent::start(last_unique_id, deps, host_api_tests).await?;
+    let fingerprint = fixture
+        .executor
+        .agent_fingerprint(&fixture.agent.agent_id)
+        .await?;
+    let id = InvocationId::new();
+    let start = || {
+        fixture.executor.accept_durable_streaming_invocation(
+            &fixture.agent,
+            streaming_invocation(&fixture.agent, fingerprint, id, 0),
+        )
+    };
+
+    fixture.supplier.refuse_invocations(true);
+    let uploads = fixture.upload_count();
+    assert_eq!(
+        start().await,
+        Err(WorkerExecutorError::invalid_request(REFUSAL))
+    );
+    assert_eq!(
+        stored_records(&fixture.executor, &fixture.agent, id).await,
+        []
+    );
+    assert_eq!(
+        fixture.uploads_after(uploads),
+        [false],
+        "the request is uploaded once, and deleted with the refusal"
+    );
+
+    fixture.supplier.refuse_invocations(false);
+    start().await?;
+    fixture.assert_accepted_once(id).await;
     Ok(())
 }

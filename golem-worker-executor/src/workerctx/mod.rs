@@ -678,8 +678,10 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     /// Supplies the creation record of a new invocation, which its acceptance entry stores.
     ///
     /// Called once per accepted invocation, right before the durable write that accepts it. A
-    /// retry that finds the invocation already accepted does not reach it. An error refuses the
-    /// invocation. The call runs in the writer of the agent's oplog, so it must not block.
+    /// retry that finds the invocation already accepted does not reach it, and neither does a
+    /// request that an admission check or the preparation of its streams refuses. An error refuses
+    /// the invocation: nothing is stored, and the uploaded request is deleted. The call runs in
+    /// the writer of the agent's oplog, so it must not block.
     fn on_invocation_accepted<T: HasAll<Ctx> + Send + Sync>(
         _this: &T,
         _acceptance: &crate::worker::InvocationAcceptance<'_>,

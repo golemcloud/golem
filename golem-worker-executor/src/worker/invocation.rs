@@ -247,6 +247,8 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                             request.registrations,
                             topologies,
                             started,
+                            // The acceptance of this invocation is already stored.
+                            |_| Ok(()),
                             request.acceptance_committed,
                             move |bindings| StreamSessionPreparedRecord {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,

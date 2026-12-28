@@ -1032,6 +1032,7 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
                 requests.clone(),
                 vec![],
                 pending.clone(),
+                |_| Ok(()),
                 committed,
                 move |bindings| {
                     descriptor.stream_mappings = bindings;
