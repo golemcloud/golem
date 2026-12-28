@@ -15,13 +15,16 @@
 //! The WebSocket message: a text or a binary message, as an item of a stream on
 //! a `webSocket` route.
 //!
-//! An item of this type is one WebSocket message of the same kind. An item of
-//! any other type is one text message that holds the item's JSON form.
+//! When the stream is the only item stream in its direction, an item of this
+//! type is one WebSocket message of the same kind, and an item of any other type
+//! is one text message that holds the item's JSON form. With several item
+//! streams in a direction, every item is a text message with the envelope
+//! `{"stream": <name>, "item": <JSON form>}`.
 
 use crate::schema::graph::{RefResolutionError, SchemaGraph};
 use crate::schema::metadata::Role;
 use crate::schema::multimodal::{case, compare_shape, has_role};
-use crate::schema::schema_type::SchemaType;
+use crate::schema::schema_type::{BinaryRestrictions, SchemaType};
 use crate::schema::schema_value::{BinaryValuePayload, SchemaValue, VariantValuePayload};
 
 /// The name of the [`Role::Other`] role that marks a WebSocket message type.
@@ -52,13 +55,27 @@ fn websocket_message_role() -> Role {
 }
 
 /// Whether `ty` (resolved against `graph`) is the WebSocket message: it carries
-/// the role and has the shape of [`websocket_message_schema_type`].
+/// the role, has the shape of [`websocket_message_schema_type`], and does not
+/// restrict its binary payload.
 pub fn is_websocket_message_schema_type(
     graph: &SchemaGraph,
     ty: &SchemaType,
 ) -> Result<bool, RefResolutionError> {
-    Ok(has_role(graph, ty, &websocket_message_role())?
-        && compare_shape(graph, &websocket_message_schema_type(), ty, &mut Vec::new()).is_ok())
+    if !has_role(graph, ty, &websocket_message_role())?
+        || compare_shape(graph, &websocket_message_schema_type(), ty, &mut Vec::new()).is_err()
+    {
+        return Ok(false);
+    }
+    let SchemaType::Variant { cases, .. } = graph.resolve_ref(ty)? else {
+        return Ok(false);
+    };
+    let Some(payload) = &cases[BINARY_CASE as usize].payload else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        graph.resolve_ref(payload)?,
+        SchemaType::Binary { restrictions, .. } if *restrictions == BinaryRestrictions::default()
+    ))
 }
 
 pub fn text_message_value(text: String) -> SchemaValue {
@@ -103,5 +120,18 @@ mod tests {
         ]);
         byte_list.metadata_mut().role = message.metadata().role.clone();
         assert!(!is_websocket_message_schema_type(&graph, &byte_list).unwrap());
+
+        let mut restricted = SchemaType::variant(vec![
+            case(TEXT_CASE_NAME, SchemaType::string()),
+            case(
+                BINARY_CASE_NAME,
+                SchemaType::binary(BinaryRestrictions {
+                    max_bytes: Some(4),
+                    ..Default::default()
+                }),
+            ),
+        ]);
+        restricted.metadata_mut().role = message.metadata().role.clone();
+        assert!(!is_websocket_message_schema_type(&graph, &restricted).unwrap());
     }
 }

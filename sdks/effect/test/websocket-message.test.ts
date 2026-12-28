@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect, Schema } from "effect"
 import * as Websocket from "../src/Websocket.js"
 import { toWitCodec } from "../src/WitCodec.js"
+import * as WitTypes from "../src/WitTypes.js"
 import { validateSchemaGraph } from "../src/internal/schema-model/validation.js"
 import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
 
@@ -24,6 +25,24 @@ describe("Websocket.Message", () => {
         const wire = schemaValueFromWit(schemaValueToWit(encoded))
         expect(yield* Schema.decodeEffect(codec.codec)(wire)).toEqual(message)
       }
+    }),
+  )
+
+  it.effect("marks only the message type of a field, and keeps another custom role", () =>
+    Effect.gen(function* () {
+      const role = { tag: "other", val: "custom" } as const
+      const codec = yield* toWitCodec(
+        Schema.Struct({
+          msg: Websocket.Message,
+          custom: Schema.String.pipe(WitTypes.metadata({ role })),
+        }),
+      )
+      const body = codec.graph.root.body
+      if (body.tag !== "record") throw new Error(`expected a record, got ${body.tag}`)
+      const [msg, custom] = body.fields
+      expect(msg!.body.metadata.role).toEqual({ tag: "other", val: "web-socket-message" })
+      expect(msg!.metadata.role).toBeUndefined()
+      expect(custom!.metadata.role).toEqual(role)
     }),
   )
 })

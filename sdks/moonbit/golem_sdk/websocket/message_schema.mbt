@@ -1,7 +1,9 @@
 // The schema of a WebSocket message, `variant { text(string), binary(binary) }`
 // marked with a role. It matches `golem_schema::schema::websocket_message` on
 // the host. On a `webSocket` route, each item of a stream of `Message` is one
-// text or binary message of the connection.
+// text or binary message of the connection when this is the only item stream in
+// its direction. With several, each message is the JSON envelope
+// `{"stream": name, "item": value}`.
 
 ///|
 let message_role : @types.Role = @types.Other("web-socket-message")

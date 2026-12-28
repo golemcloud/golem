@@ -90,7 +90,8 @@ export type Message = string | Uint8Array
 /**
  * The schema of a {@link Message}. On a `webSocket` route, each item of an
  * `AgentStream(Websocket.Message)` is one text or binary message of the
- * connection.
+ * connection when this is the only item stream in its direction. With several,
+ * each message is the JSON envelope `{"stream": name, "item": value}`.
  *
  * @since 2.0.0
  * @category schemas

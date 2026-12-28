@@ -112,7 +112,8 @@ type (
 
 // WebSocketMessage is a text or binary WebSocket message; see the core values
 // package. On a webSocket route, each item of a stream of it is one message of
-// the connection.
+// the connection when it is the only item stream in its direction. With several,
+// each message is the JSON envelope {"stream": name, "item": value}.
 type WebSocketMessage = values.WebSocketMessage
 
 // Secret is a handle to a secret, obtained from the agent's config ([Context.Config] /

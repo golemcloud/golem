@@ -26,7 +26,9 @@ import scala.collection.immutable.ListMap
  * A WebSocket message: text or binary.
  *
  * It is a schema type, so it can be the item type of a stream. On a `webSocket`
- * route, each item is one text or binary message of the connection.
+ * route, each item is one text or binary message of the connection when this is
+ * the only item stream in its direction. With several, each message is the JSON
+ * envelope `{"stream": name, "item": value}`.
  *
  * The schema is `variant { text(string), binary(binary) }` with the
  * `web-socket-message` role, as `golem_schema::schema::websocket_message`
