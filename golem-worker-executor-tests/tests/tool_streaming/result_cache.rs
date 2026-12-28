@@ -128,6 +128,26 @@ impl CacheFixture {
         Self::with_layers(deps, runtime, layers).await
     }
 
+    /// Starts an owner without middleware whose cache is swept every [`SHORT_SWEEP_INTERVAL`].
+    async fn with_short_sweeps(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let runtime = RustProviderFixture::start(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            TestExecutorOverrides::configured(|config| {
+                config.read_only_cache.cache_eviction_interval = SHORT_SWEEP_INTERVAL;
+            }),
+        )
+        .await?;
+        Self::with_layers(deps, runtime, &[]).await
+    }
+
     /// Starts an owner whose `cache-probe` passes one `cache-layer` for each value of `layers`,
     /// which tells whether a cached result may skip that layer.
     async fn with_layers(
@@ -427,17 +447,7 @@ async fn a_sweep_keeps_a_result_that_can_still_be_reused(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let runtime = RustProviderFixture::start(
-        deps,
-        last_unique_id,
-        provider,
-        caller,
-        TestExecutorOverrides::configured(|config| {
-            config.read_only_cache.cache_eviction_interval = SHORT_SWEEP_INTERVAL;
-        }),
-    )
-    .await?;
-    let fixture = CacheFixture::with_layers(deps, runtime, &[]).await?;
+    let fixture = CacheFixture::with_short_sweeps(deps, last_unique_id, provider, caller).await?;
     fixture.run(["write:note=one"]).await?;
     let card = registry_test_card();
     fixture
@@ -451,6 +461,33 @@ async fn a_sweep_keeps_a_result_that_can_still_be_reused(
     let after_sweeps = fixture.hosted_read("note").await?;
 
     assert_eq!(after_sweeps, first);
+    Ok(())
+}
+
+/// The owner does not hold the revoked card, so its wallet stays the same and only the sweep can
+/// drop the result.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_sweep_drops_results_while_a_revocation_is_queued(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = CacheFixture::with_short_sweeps(deps, last_unique_id, provider, caller).await?;
+
+    let first = fixture.hosted_read("note").await?;
+    fixture
+        .runtime
+        .executor
+        .queue_card_revocation(&fixture.owner.agent_id, CardId::new())
+        .await?;
+    tokio::time::sleep(SHORT_SWEEP_INTERVAL * 5).await;
+    let after_sweeps = fixture.hosted_read("note").await?;
+
+    assert_ne!(after_sweeps, first);
     Ok(())
 }
 

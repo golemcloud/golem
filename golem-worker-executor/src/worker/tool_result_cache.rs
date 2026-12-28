@@ -27,7 +27,7 @@
 
 use crate::services::agent_filesystem::SettledTree;
 use crate::services::golem_config::ReadOnlyCacheConfig;
-use crate::worker::owner_wallet::{AuthorityScopeInputs, OwnerWallet};
+use crate::worker::owner_wallet::{AuthorityScopeInputs, OwnerWallet, WalletSnapshot};
 use crate::worker::read_only_cache::ResultCacheKey;
 use crate::worker::*;
 use golem_common::model::oplog::payload::types::SerializableToolStructuredResult;
@@ -93,8 +93,9 @@ impl ToolResultCache {
     }
 
     /// `current_freshness` tells the sweep which results can still be reused. It gives `None` when
-    /// no file tree is settled: the agent is unloaded, or a call that can change a file runs. The
-    /// sweep then drops every result, which only costs another run.
+    /// no result can be: no file tree is settled, or the next call first has card events or
+    /// expired cards to process. The sweep then drops every result. When a result could have been
+    /// reused later, this only costs another run.
     async fn insert<F>(
         &self,
         key: ToolResultCacheKey,
@@ -177,6 +178,12 @@ async fn remove_unusable(
     }
 }
 
+/// Whether the next call first has queued card events or expired cards to process. The sweep only
+/// looks for them, because processing them writes to the oplog.
+fn has_unprocessed_cards(status: &AgentStatusRecord, wallet: &WalletSnapshot) -> bool {
+    !status.pending_card_events.is_empty() || !wallet.expired_cards().is_empty()
+}
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn tool_results(&self) -> &ToolResultCache {
         &self.tool_results
@@ -193,8 +200,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let worker = worker.clone();
                 async move {
                     let worker = worker.upgrade()?;
-                    let wallet = worker.owner_execution.wallet().await.ok()?;
-                    worker.freshness_with_wallet(wallet.snapshot().generation)
+                    let status = worker.try_get_last_known_status().await.ok()?;
+                    let wallet = worker.owner_execution.wallet().await.ok()?.snapshot();
+                    if has_unprocessed_cards(&status, &wallet) {
+                        return None;
+                    }
+                    worker.freshness_with_wallet(wallet.generation)
                 }
             })
             .await;

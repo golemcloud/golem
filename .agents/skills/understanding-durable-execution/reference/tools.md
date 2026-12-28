@@ -559,8 +559,9 @@ every time. Only a successful result is stored.
   that a body reads is not part of the freshness; the documentation tells authors to omit the TTL when
   a rotation must take effect at once.
 - **Memory.** The first stored result creates the cache. Each stored result, and a sweep every
-  `cache_eviction_interval`, remove the entries that expired or have another freshness; the sweep also
-  removes those not used for `max_entry_age`.
+  `cache_eviction_interval`, remove the entries that expired or have another freshness. The sweep does
+  not synchronize the wallet: it removes all entries when card events are queued or a card expired. It
+  also removes those not used for `max_entry_age`.
 - **Lookup** is in `execute_accepted_tool_call_inner`, after authorization and after `Start`, just
   before the body would start. Thus a refused caller never reaches it, and a cancel that already won
   the operation keeps its cancelled terminal. A hit records an `End` with `body_execution: Skipped`

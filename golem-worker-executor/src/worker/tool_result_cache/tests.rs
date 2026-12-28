@@ -14,8 +14,10 @@
 
 use super::*;
 use crate::worker::read_only_cache::CacheTarget;
-use golem_common::model::card::RequestAuthority;
+use golem_common::model::PendingCardEventRef;
+use golem_common::model::card::{Card, CardId, RequestAuthority};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::QueuedCardEvent;
 use test_r::test;
 use tokio::runtime::Handle;
 use uuid::Uuid;
@@ -179,4 +181,45 @@ fn a_sweep_releases_a_result_that_was_not_used_for_the_maximum_age() {
 
         assert!(result.upgrade().is_none());
     });
+}
+
+#[test]
+fn queued_card_events_and_expired_cards_are_unprocessed() {
+    let wallet = |expires_at| {
+        let card_id = CardId::new();
+        let card = Card {
+            card_id,
+            parent_ids: Vec::new(),
+            lower_positive: Vec::new(),
+            lower_negative: Vec::new(),
+            upper_positive: Vec::new(),
+            upper_negative: Vec::new(),
+            created_at: jiff::Timestamp::UNIX_EPOCH,
+            expires_at,
+            system_card: false,
+            managed_by: None,
+        };
+        WalletSnapshot {
+            cards: [(card_id, Arc::new(card.into()))].into_iter().collect(),
+            generation: 1,
+            wallet_id_hash: [0; 32],
+            metadata: None,
+        }
+    };
+    let unexpired = wallet(Some(jiff::Timestamp::MAX));
+    let settled = AgentStatusRecord::default();
+    let mut revoking = AgentStatusRecord::default();
+    revoking.pending_card_events.push(PendingCardEventRef {
+        timestamp: Timestamp::now_utc(),
+        oplog_index: OplogIndex::from_u64(2),
+        entity_parent_start_index: None,
+        event: QueuedCardEvent::revoke(CardId::new()),
+    });
+
+    assert!(!has_unprocessed_cards(&settled, &unexpired));
+    assert!(has_unprocessed_cards(&revoking, &unexpired));
+    assert!(has_unprocessed_cards(
+        &settled,
+        &wallet(Some(jiff::Timestamp::UNIX_EPOCH))
+    ));
 }
