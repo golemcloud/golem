@@ -15,7 +15,7 @@ rewinding a cursor.
 ## Invocation acceptance and results
 
 - An invocation is accepted only after its `PendingAgentInvocation` entry is committed
-  (`enqueue_worker_invocation_with_effect`). Never report acceptance to a caller — local or
+  (`enqueue_worker_invocation_admitted`). Never report acceptance to a caller — local or
   remote — before that commit.
 - A webhook delivery or a promise send goes through `Worker::send_to_owner` only: it acquires the
   existing owner without creating it, and one status job (`StatusJob::AppendSend`) checks the

@@ -386,7 +386,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
             ..options("-1".into(), "catch-up".into())
                 .map_err(|details| ReadFailure::Other { details })?
         };
-        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options);
+        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options).await;
         let mut values = Vec::new();
         loop {
             match stream.next().await {

@@ -22,7 +22,6 @@ use golem_common::base_model::InvocationAncestors;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
-use super::lifecycle::UpdateRefusal;
 use super::state_actor::{
     DeliveryAppendOutcome, InvocationAdmission, InvocationAppendOutcome, InvocationObservation,
     ResultGenerations, SendAppendError, SendOutcome, SendRefusal, SendTarget, StoredAppend,
@@ -512,9 +511,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         env_overlay: golem_common::model::entity::EnvOverlay,
         ancestors: InvocationAncestors,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
-        let accepted_index = self
-            .durable_stream_session_status(&idempotency_key)
-            .await?
+        let accepted_session = self.durable_stream_session_status(&idempotency_key).await?;
+        let accepted_index = accepted_session
+            .as_ref()
             .and_then(|status| status.initial_pending_invocation_oplog_index);
         let accepted_payload = self.accepted_invocation_payload(&idempotency_key).await?;
         let already_accepted = accepted_payload.is_some() || accepted_index.is_some();
@@ -529,25 +528,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             };
             activation
         } else if let Some(index) = accepted_index {
-            let OplogEntry::PendingAgentInvocation {
-                invocation_id: accepted_key,
-                operation,
-                payload,
-                ..
-            } = self.oplog.read(index).await?
+            self.oplog
+                .retention()
+                .check_agent_from(&self.agent_id(), index)?;
+            let Some(request) = accepted_session
+                .as_ref()
+                .filter(|session| session.validated_initial_pending_invocation == Some(index))
+                .and_then(|session| session.initial_request.as_ref())
             else {
                 return Err(WorkerExecutorError::runtime(
                     "native session does not reference a pending invocation",
                 ));
             };
-            if accepted_key != idempotency_key {
+            if request.invocation_id != idempotency_key {
                 return Err(WorkerExecutorError::runtime(
                     "native session references a different invocation key",
                 ));
             }
             let payload = self
                 .oplog
-                .download_request_classified(*operation, payload)
+                .download_request_classified(request.operation.clone(), request.payload.clone())
                 .await
                 .map_err(|error| {
                     self.invocation_payload_read_error(
@@ -957,7 +957,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // execution is still reachable from the request that started it.
                 //
                 // Captured before the wait span rather than inside it, unlike
-                // `enqueue_worker_invocation_with_effect`: N callers coalesce onto one
+                // `enqueue_worker_invocation_admitted`: N callers coalesce onto one
                 // execution, so linking to any one
                 // caller's wait would pick an arbitrary winner. The request that owns the
                 // execution is the honest originator.
@@ -1593,94 +1593,61 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .any(|pending| pending.is_due(now))
     }
 
-    /// Reads the `PendingAgentInvocation` oplog entry referenced by `pending` and reconstructs the
-    /// full invocation, downloading its payload from external storage if needed. The status record
-    /// only keeps a lightweight reference, so callers that need to execute the invocation hydrate
-    /// it on demand.
-    ///
-    /// A storage that did not answer gives `RecoveryRequired`. An entry or payload that does not
-    /// decode, or another entry at the referenced index, gives `OplogFailed` for this agent.
+    /// Materialize only the selected request, using its committed trace and payload reference.
     pub(in crate::worker) async fn hydrate_pending_invocation(
         &self,
         pending: &PendingInvocationRef,
+        status: &AgentStatusRecord,
     ) -> Result<HydratedInvocation, WorkerExecutorError> {
-        let entry = self.oplog.read(pending.oplog_index).await?;
-        match entry {
-            OplogEntry::PendingAgentInvocation {
-                invocation_id: idempotency_key,
-                operation,
-                payload,
-                trace_id,
-                trace_states,
-                invocation_context,
-                ancestors,
-                ..
-            } => {
-                let operation = *operation;
-                let agent_payload = self
-                    .oplog
-                    .download_request_classified(operation.clone(), payload.clone())
-                    .await
-                    .map_err(|error| {
-                        self.invocation_payload_read_error(
-                            "pending invocation request payload",
-                            pending.oplog_index,
-                            error,
-                        )
-                    })?;
-                let invocation_context = InvocationContextStack::from_oplog_data(
-                    trace_id,
-                    trace_states,
-                    invocation_context,
-                );
-                let invocation = AgentInvocation::from_parts(
-                    idempotency_key,
-                    agent_payload,
-                    invocation_context,
-                    *ancestors,
-                );
-                Ok(HydratedInvocation {
-                    invocation,
-                    operation,
-                    payload,
-                })
-            }
-            other => Err(WorkerExecutorError::oplog_failed(
-                self.agent_id(),
-                format!(
-                    "expected a PendingAgentInvocation oplog entry at index {}, but found {other:?}",
-                    pending.oplog_index
-                ),
-            )),
-        }
-    }
-    /// Enqueue invocation of an exported function. Uses
-    /// `UnknownAssumeMutating` as a safe default for callers without
-    /// classification; the epoch is no longer bumped at enqueue time.
-    pub(in crate::worker) async fn enqueue_worker_invocation(
-        &self,
-        invocation: AgentInvocation,
-    ) -> Result<OplogIndex, WorkerExecutorError> {
-        match self
-            .enqueue_worker_invocation_with_effect(
-                invocation,
-                read_only_cache::InvocationEffect::UnknownAssumeMutating,
-                None,
-            )
-            .await?
-        {
-            EnqueueInvocationOutcome::Appended {
-                stored: StoredAppend::Reported(index),
-                ..
-            } => Ok(index),
-            EnqueueInvocationOutcome::Appended {
-                stored: StoredAppend::Unreported(error),
-                ..
-            } => Err(error.into()),
-            EnqueueInvocationOutcome::Existing => {
-                unreachable!("keyless manual update admission always appends an oplog entry")
-            }
-        }
+        let index = pending.oplog_index;
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        let (request, context) = status
+            .history
+            .requests
+            .get(&index)
+            .zip(status.history.pending_contexts.get(&index))
+            .filter(|(request, _)| {
+                pending
+                    .idempotency_key
+                    .is_none_or(|key| key == request.invocation_id)
+            })
+            .ok_or_else(|| {
+                WorkerExecutorError::oplog_failed(
+                    self.agent_id(),
+                    format!("Missing pending invocation at index {index}"),
+                )
+            })?;
+        let operation = request.operation.clone();
+        let payload = request.payload.clone();
+        let agent_payload = self
+            .oplog
+            .download_request_classified(operation.clone(), payload.clone())
+            .await
+            .map_err(|error| {
+                self.invocation_payload_read_error(
+                    "pending invocation request payload",
+                    pending.oplog_index,
+                    error,
+                )
+            })?;
+        let invocation_context = InvocationContextStack::from_oplog_data(
+            context.trace_id.clone(),
+            context.trace_states.clone(),
+            context.invocation_context.clone(),
+        );
+        let invocation = AgentInvocation::from_parts(
+            request.invocation_id,
+            agent_payload,
+            invocation_context,
+            context.ancestors.clone(),
+        );
+        Ok(HydratedInvocation {
+            invocation,
+            operation,
+            payload,
+        })
     }
     pub(in crate::worker) async fn pending_invocation_entry(
         &self,
@@ -1723,41 +1690,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// For `ReadOnly`, returns the epoch captured before admission. Populating
     /// the cache later must use this captured epoch, not the current one, to
     /// avoid storing a stale result under a post-mutation epoch.
-    pub(in crate::worker) async fn enqueue_worker_invocation_with_effect(
-        &self,
-        invocation: AgentInvocation,
-        read_only_cache_effect: read_only_cache::InvocationEffect,
-        not_before: Option<Timestamp>,
-    ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
-        self.enqueue_worker_invocation_with_attachment(
-            invocation,
-            read_only_cache_effect,
-            not_before,
-            None,
-            true,
-        )
-        .await
-    }
-
-    pub(in crate::worker) async fn enqueue_worker_invocation_with_attachment(
-        &self,
-        invocation: AgentInvocation,
-        read_only_cache_effect: read_only_cache::InvocationEffect,
-        not_before: Option<Timestamp>,
-        attachment: Option<StreamSessionAttachedRecord>,
-        caller_waits: bool,
-    ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
-        self.enqueue_worker_invocation_admitted(
-            invocation,
-            read_only_cache_effect,
-            not_before,
-            attachment,
-            None,
-            caller_waits,
-        )
-        .await
-    }
-
     pub async fn enqueue_worker_invocation_admitted(
         &self,
         invocation: AgentInvocation,
@@ -1809,14 +1741,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             if let Some(err) = instance_guard.startup_failure().cloned() {
-                drop(instance_guard);
-                if matches!(invocation, AgentInvocation::ManualUpdate { .. })
-                    && let Some(refusal) = UpdateRefusal::of_manual_update(
-                        self.try_get_repaired_status().await?.status,
-                    )
-                {
-                    return Err(refusal.error());
-                }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
                 }
@@ -2003,14 +1927,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                 }
             } else {
-                // A keyless update has no key to look up after a failed report, so the stored
-                // entry is reported as stored, and the loop is woken for it.
-                self.state_actor
-                    .append_manual_update(entry, instance_guard)
-                    .await
-                    .inspect_err(|error| {
-                        self.retire_if_shard_lost(error);
-                    })?
+                return Err(WorkerExecutorError::runtime(
+                    "only a manual update has no idempotency key, and `enqueue_manual_update` accepts it",
+                ));
             };
             if let StoredAppend::Unreported(_) = stored {
                 return Ok(EnqueueInvocationOutcome::Appended {
@@ -2421,14 +2340,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     return Ok(outcome);
                 }
                 let schema_entry = status.promises[&number].schema_entry;
+                self.oplog
+                    .retention()
+                    .check_agent_from(&self.agent_id(), schema_entry)?;
+                let schema = status.promises[&number].schema.clone();
                 drop(status);
-                let OplogEntry::PromiseCreated { schema, .. } =
-                    self.oplog.read(schema_entry).await?
-                else {
-                    return Err(WorkerExecutorError::runtime(format!(
-                        "the schema entry {schema_entry} of promise {number} is not a PromiseCreated entry"
-                    )));
-                };
                 let schema = self
                     .oplog
                     .download_payload(schema)

@@ -33,6 +33,8 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+pub struct RevertRead(());
+
 /// How long the scheduled resume of a revert waits before it retries the start that the revert
 /// runs at once.
 const REVERT_START_RETRY_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
@@ -661,7 +663,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .enqueue_manual_update(target_revision, requester, drain.timeout)
                     .await?;
                 if drain.cancel_in_flight {
-                    worker.cancel_running_invocations().await?;
+                    worker
+                        .cancel_invocations_started_before(update_attempt_index)
+                        .await?;
                 }
 
                 match decision {
@@ -782,7 +786,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let oplog_service = oplog_service.clone();
             async move {
                 oplog_service
-                    .read_exact(owned_agent_id, agent_mode, index, 1)
+                    .read_exact(&RevertRead(()).into(), owned_agent_id, agent_mode, index, 1)
                     .await?
                     .remove(&index)
                     .ok_or_else(|| {
@@ -1252,16 +1256,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drop(instance_guard);
         Ok(oplog_index)
     }
-    /// Enqueues a manual update.
+    /// Enqueues a manual update, and gives the index of its admission.
     ///
     /// This enqueues a special function invocation that saves the component's state and
     /// triggers a restart immediately. From its acceptance no other invocation starts, and it
     /// runs once the agent is idle. When the agent is not idle within `drain_timeout`, the update
     /// fails ([`Self::expire_update_drain`]).
     ///
-    /// The timeout is scheduled before the update is accepted, so every accepted update has it. A
-    /// failed acceptance leaves the schedule in place: the error can follow a stored update, and
-    /// the timeout of an update that was not stored changes nothing.
+    /// The instance lock is held from before the expiry of the drain is scheduled until the
+    /// admission is committed. The expiry takes the same lock, so one that is delivered at once
+    /// finds the admission. A failed acceptance leaves the schedule in place: the error can follow
+    /// a stored update, and the expiry of an update that was not stored changes nothing.
     pub async fn enqueue_manual_update(
         &self,
         target_revision: ComponentRevision,
@@ -1269,7 +1274,40 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drain_timeout: Duration,
     ) -> Result<OplogIndex, WorkerExecutorError> {
         self.ensure_component_agent_ingress("manual update")?;
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        if instance_guard.ensure_not_deleting().is_err() {
+            return Err(WorkerExecutorError::invalid_request(
+                "Cannot enqueue invocation to a deleting worker",
+            ));
+        }
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
+        }
+        if let Some(error) = instance_guard.startup_failure().cloned() {
+            drop(instance_guard);
+            let status = self.try_get_repaired_status().await?;
+            return Err(UpdateRefusal::of_manual_update(status.status)
+                .map_or(error, |refusal| refusal.error()));
+        }
+        if self.never_live() {
+            return Err(WorkerExecutorError::AgentNeverLive {
+                agent_id: self.owned_agent_id.agent_id,
+            });
+        }
+
         let update = InvocationId::new();
+        let (_, entry) = self
+            .pending_invocation_entry(
+                &self.oplog,
+                AgentInvocation::ManualUpdate {
+                    idempotency_key: update,
+                    target_revision,
+                    requester,
+                },
+                None,
+                true,
+            )
+            .await?;
         let drain_timeout_nanos = u64::try_from(drain_timeout.as_nanos()).unwrap_or(u64::MAX);
         self.deps
             .scheduler_service()
@@ -1283,20 +1321,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 },
             )
             .await;
-        self.enqueue_worker_invocation(AgentInvocation::ManualUpdate {
-            idempotency_key: update,
-            target_revision,
-            requester,
-        })
-        .await
+        // The update has no key to look up after a failed report, so the stored entry is reported
+        // as stored, and the loop is woken for it.
+        match self
+            .state_actor
+            .append_manual_update(entry, instance_guard)
+            .await
+            .inspect_err(|error| {
+                self.retire_if_shard_lost(error);
+            })? {
+            StoredAppend::Reported(index) => Ok(index),
+            StoredAppend::Unreported(error) => Err(error.into()),
+        }
     }
 
-    /// Requests the cancellation of every invocation that runs, and of the background work of
-    /// every invocation that returned, for a manual update that is accepted already, so nothing
-    /// starts after the requests. Code that ignores its request goes on.
-    async fn cancel_running_invocations(self: &Arc<Self>) -> Result<(), WorkerExecutorError> {
+    /// Requests the cancellation of the invocations that the manual update admitted at
+    /// `admission_index` waits for: every one that started before the admission and still runs,
+    /// or whose background work runs. An invocation that started after it runs because the drain
+    /// ended. Code that ignores its request goes on.
+    pub(in crate::worker) async fn cancel_invocations_started_before(
+        self: &Arc<Self>,
+        admission_index: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
         let status = self.try_get_repaired_status().await?;
-        for running in status.running.executing().chain(status.running.settling()) {
+        for running in status
+            .running
+            .iter()
+            .filter(|running| running.request().index < admission_index)
+        {
             self.cancel_invocation(*running.key(), None).await?;
         }
         Ok(())
@@ -1343,9 +1395,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mut expired = None;
         for pending in &status.pending_invocations {
             if let Some(target_revision) = pending.manual_update_target_revision
-                && let OplogEntry::PendingAgentInvocation { invocation_id, .. } =
-                    self.oplog.read(pending.oplog_index).await?
-                && invocation_id == update
+                && status
+                    .history
+                    .requests
+                    .get(&pending.oplog_index)
+                    .is_some_and(|request| request.invocation_id == update)
             {
                 expired = Some((pending.oplog_index, target_revision));
                 break;
@@ -1386,41 +1440,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // redelivery finds no pending update and only repeats this start.
         Worker::start_for_pending_work(self.clone()).await?;
         Ok(())
-    }
-
-    /// Reads the `PendingUpdate` oplog entry referenced by `pending` and reconstructs the full
-    /// update description, including any snapshot payload reference. The status record only keeps
-    /// a lightweight reference, so callers that apply the update hydrate it on demand.
-    pub(in crate::worker) async fn hydrate_pending_update(
-        &self,
-        pending: &PendingUpdateRef,
-    ) -> Result<HydratedUpdate, WorkerExecutorError> {
-        let entry = self.oplog.read(pending.oplog_index).await?;
-        match entry {
-            OplogEntry::PendingUpdate { description, .. } => Ok(HydratedUpdate {
-                reference: pending.clone(),
-                description,
-            }),
-            other => Err(WorkerExecutorError::unknown(format!(
-                "Expected a PendingUpdate oplog entry at index {}, but found {other:?}",
-                pending.oplog_index
-            ))),
-        }
-    }
-    /// The requester of the automatic update admitted at `admission_index`: the `requester` of
-    /// the `PendingUpdate` there. The executor writes the strategy entry of that update with the
-    /// same requester.
-    pub(in crate::worker) async fn requester_of_admission(
-        &self,
-        admission_index: OplogIndex,
-    ) -> Result<Caller, WorkerExecutorError> {
-        match self.oplog.read(admission_index).await? {
-            OplogEntry::PendingUpdate { requester, .. } => Ok(*requester),
-            other => Err(WorkerExecutorError::unknown(format!(
-                "Expected the PendingUpdate that admitted an update at index {admission_index}, \
-                 but found {other:?}"
-            ))),
-        }
     }
     pub(crate) async fn persist_successful_update(
         self: &Arc<Self>,
@@ -2131,7 +2150,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // expired.
         let entries = self
             .oplog
-            .read_exact(OplogIndex::INITIAL, region_end.as_u64())
+            .read_exact(
+                &RevertRead(()).into(),
+                OplogIndex::INITIAL,
+                region_end.as_u64(),
+            )
             .await?;
         if let Some(number_of_invocations) = number_of_invocations {
             // An invocation that the revert left pending and that started after it is progress
@@ -2465,7 +2488,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         if let Some(snapshot) = &status.authoritative_snapshot {
-            self.preflight_snapshot_update_payload(snapshot.index)
+            self.preflight_snapshot_update_payload(status, snapshot.index)
                 .await?;
         }
         // The record of a pending baseline, when the start uses it: its update is the checked
@@ -2489,7 +2512,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .as_ref()
                     .map(|snapshot| snapshot.index)
         {
-            self.preflight_snapshot_update_payload(snapshot_index)
+            self.preflight_snapshot_update_payload(status, snapshot_index)
                 .await?;
         }
 
@@ -2514,32 +2537,44 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         Ok(Some(active_component))
     }
-    pub(in crate::worker) async fn preflight_snapshot_update_payload(
+    pub fn update_record<'a>(
         &self,
+        status: &'a AgentStatusRecord,
+        index: OplogIndex,
+    ) -> Result<&'a (UpdateDescription, Caller), WorkerExecutorError> {
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        status
+            .history
+            .updates
+            .get(&index)
+            .map(Arc::as_ref)
+            .ok_or_else(|| {
+                WorkerExecutorError::oplog_failed(
+                    self.agent_id(),
+                    format!("Missing pending update at index {index}"),
+                )
+            })
+    }
+
+    async fn preflight_snapshot_update_payload(
+        &self,
+        status: &AgentStatusRecord,
         snapshot_index: OplogIndex,
     ) -> Result<(), WorkerExecutorError> {
-        match self.oplog.read(snapshot_index).await? {
-            OplogEntry::PendingUpdate {
-                description: UpdateDescription::SnapshotBased { payload, .. },
-                ..
-            } => {
-                self.oplog
-                    .download_payload(payload)
-                    .await
-                    .map_err(WorkerExecutorError::runtime)?;
-            }
-            OplogEntry::Snapshot { data, .. } => {
-                self.oplog
-                    .download_payload(data)
-                    .await
-                    .map_err(WorkerExecutorError::runtime)?;
-            }
-            _ => {
-                return Err(WorkerExecutorError::runtime(format!(
+        let (payload, _) = self
+            .oplog
+            .retained_snapshot(&self.agent_id(), status, snapshot_index)?
+            .ok_or_else(|| {
+                WorkerExecutorError::runtime(format!(
                     "Expected snapshot payload at oplog index {snapshot_index}"
-                )));
-            }
-        }
+                ))
+            })?;
+        self.oplog
+            .download_payload(payload)
+            .await
+            .map_err(WorkerExecutorError::runtime)?;
         Ok(())
     }
 }

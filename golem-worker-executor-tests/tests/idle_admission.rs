@@ -17,26 +17,41 @@
 //! which is not serial.
 
 use crate::Tracing;
+use async_trait::async_trait;
 use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
-use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::component::{ComponentDto, ComponentRevision};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::model::{AgentEvent, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
+use golem_common::model::{
+    AgentEvent, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, ScheduleId, ScheduledAction,
+    ShardId,
+};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
+use golem_common::serialization::deserialize;
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::UpdateDrainOptions;
+use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts, failed_updates, within};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
+use golem_worker_executor::storage::scheduler::SchedulerStorageError;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies,
+    BlobStorageDecorator, BlobStorageInner, ExecutorTest, LastUniqueId, PrecompiledComponent,
+    Teardown, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    WrappedBlobStorage,
 };
 use pretty_assertions::assert_eq;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::Notify;
+use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -89,17 +104,27 @@ impl Tally {
         agent_sdk_rust: &PrecompiledComponent,
         configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
-        let ExecutorTest {
-            executor,
-            component,
-            ..
-        } = ExecutorTest::start_with_overrides(
+        Self::start_with_overrides(
             deps,
             last_unique_id,
             agent_sdk_rust,
             TestExecutorOverrides::configured(configure),
         )
-        .await?;
+        .await
+    }
+
+    async fn start_with_overrides(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        agent_sdk_rust: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start_with_overrides(deps, last_unique_id, agent_sdk_rust, overrides)
+            .await?;
         let key = agent_key!("SnapshotTally", "tally");
         let agent_id = executor.start_agent(&component.id, key.clone()).await?;
         Ok(Self {
@@ -308,6 +333,83 @@ impl Tally {
 struct Held {
     release: PromiseId,
     invocation: InvocationId,
+}
+
+/// Returns the receipt of a scheduled drain expiry only after the scheduler delivered and
+/// acknowledged the expiry, or after [`SHORT`] when the delivery waits.
+#[derive(Debug, Default)]
+struct ExpiryBeforeReceipt {
+    expiry: OnceLock<ScheduleId>,
+    acknowledged: Notify,
+}
+
+#[async_trait]
+impl SchedulerStorageDecorator for ExpiryBeforeReceipt {
+    async fn insert(
+        &self,
+        inner: &InnerSchedulerStorage,
+        schedule_id: ScheduleId,
+        due_at: jiff::Timestamp,
+        shard_id: ShardId,
+        action: &[u8],
+    ) -> Result<(), SchedulerStorageError> {
+        let expiry = matches!(
+            deserialize::<ScheduledAction>(action).unwrap(),
+            ScheduledAction::ExpireUpdateDrain { .. }
+        );
+        if expiry {
+            self.expiry.set(schedule_id).unwrap();
+        }
+        inner.insert(schedule_id, due_at, shard_id, action).await?;
+        if expiry {
+            let _ = tokio::time::timeout(SHORT, self.acknowledged.notified()).await;
+        }
+        Ok(())
+    }
+
+    async fn ack(
+        &self,
+        inner: &InnerSchedulerStorage,
+        schedule_id: &ScheduleId,
+        lease_owner: Uuid,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        let acknowledged = inner.ack(schedule_id, lease_owner, now).await?;
+        if self.expiry.get() == Some(schedule_id) {
+            self.acknowledged.notify_one();
+        }
+        Ok(acknowledged)
+    }
+}
+
+/// Holds the next load of an invocation payload once it is armed.
+#[derive(Debug, Default)]
+struct PayloadLoadGate {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl BlobStorageDecorator for PayloadLoadGate {
+    async fn get_raw_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if matches!(namespace, BlobStorageNamespace::OplogPayload { .. })
+            && self.armed.swap(false, Ordering::AcqRel)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        inner
+            .get_raw_at(target_label, op_label, namespace, path)
+            .await
+    }
 }
 
 /// Checks that `accepted` was refused because the agent has too many pending invocations.
@@ -559,6 +661,136 @@ async fn a_manual_update_fails_when_its_drain_times_out_and_the_agent_goes_on(
     let tally = tally.restart().await?;
     assert_eq!(tally.additions().await?, vec![2, 1]);
     tally.drain_timed_out().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_drain_that_expires_before_its_update_is_accepted_times_out(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(
+                Arc::new(ExpiryBeforeReceipt::default()).wrap_scheduler_storage(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    tally
+        .request_manual_update(revision, drain(Duration::ZERO, false))
+        .await?;
+    tally.drain_timed_out().await?;
+
+    let sum: u64 = tally
+        .call("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    assert_eq!(sum, 2);
+    tally.release(&held.release).await?;
+    tally.settled(&held.invocation).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_holds_an_invocation_that_was_selected_before_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let gate = Arc::new(PayloadLoadGate::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+            // Every payload is a blob, so the start of an invocation loads one.
+            ..TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 0)
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    gate.armed.store(true, Ordering::Release);
+    let selected = tally
+        .accept("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the selected invocation to load its payload",
+        gate.entered.notified(),
+    )
+    .await?;
+    tally
+        .request_manual_update(revision, drain(UNREACHED, false))
+        .await?;
+    gate.release.notify_one();
+    tally.release(&held.release).await?;
+
+    let updated_at = tally.updated_to(revision).await?;
+    let selected = tally.settled(&selected).await?;
+    assert!(
+        updated_at < selected.started,
+        "the invocation started at {}, before the update at {updated_at}",
+        selected.started
+    );
+    assert_eq!(tally.additions().await?, vec![1, 2]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_revert_to_the_admission_of_a_timed_out_update_does_not_drain_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |_| {}).await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+    let admission = tally
+        .request_manual_update(revision, drain(SHORT, false))
+        .await?;
+    tally.drain_timed_out().await?;
+
+    tally
+        .executor
+        .revert(
+            &tally.agent_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: admission,
+            }),
+        )
+        .await?;
+
+    // The held invocation still waits, so a restored drain would hold this call.
+    let sum: u64 = within(
+        SETTLE_TIMEOUT,
+        "a call beside the held invocation",
+        tally.call("add_when_released", data_value!(None::<PromiseId>, 2u64)),
+    )
+    .await??;
+    assert_eq!(sum, 2);
+    tally.release(&held.release).await?;
+    tally.settled(&held.invocation).await?;
+    assert_eq!(tally.additions().await?, vec![2, 1]);
     Ok(())
 }
 

@@ -59,6 +59,7 @@ pub struct InvocationListEntry {
     pub key: InvocationId,
     /// The accepted request entry, when the status fold saw it.
     pub request_index: Option<OplogIndex>,
+    active_request: Option<Arc<golem_common::model::agent::InvocationPayloadRef>>,
     /// `None` when its request entry is not known: the fold that found its result did not see
     /// the request.
     pub operation: Option<InvocationOperation>,
@@ -89,6 +90,9 @@ impl InvocationListEntry {
         Self {
             key,
             request_index: position.request,
+            active_request: position
+                .request
+                .and_then(|index| status.history.requests.get(&index).cloned()),
             state: match position.end {
                 InvocationEnd::Completed => InvocationState::Completed,
                 InvocationEnd::Retrying if position.terminal > status.oplog_idx => {
@@ -106,10 +110,16 @@ impl InvocationListEntry {
         }
     }
 
-    fn of_pending(key: InvocationId, pending: &PendingInvocationRef, now: Timestamp) -> Self {
+    fn of_pending(
+        key: InvocationId,
+        pending: &PendingInvocationRef,
+        now: Timestamp,
+        status: &AgentStatusRecord,
+    ) -> Self {
         Self {
             key,
             request_index: Some(pending.oplog_index),
+            active_request: status.history.requests.get(&pending.oplog_index).cloned(),
             operation: pending.operation.clone(),
             // A scheduled invocation becomes pending at its deadline without an entry, so this
             // changes neither its order nor its `changed_at`.
@@ -146,6 +156,11 @@ impl InvocationListEntry {
         Some(Self {
             key: *running.key(),
             request_index: Some(running.request().index),
+            active_request: status
+                .history
+                .requests
+                .get(&running.request().index)
+                .cloned(),
             operation: running.request().operation.clone(),
             state,
             accepted_at: Some(running.request().accepted_at.rounded()),
@@ -524,32 +539,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let Some(index) = entry.request_index else {
             return Ok(None);
         };
-        let entries = self.oplog.read_exact(index, 1).await?;
-        let payload = match entries.get(&index) {
-            Some(
-                OplogEntry::PendingAgentInvocation {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                }
-                | OplogEntry::AgentInvocationStarted {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                },
-            ) if invocation_id == &entry.key => self
-                .oplog
-                .download_request(operation.as_ref().clone(), payload.clone())
-                .await
-                .map_err(WorkerExecutorError::runtime)?,
-            _ => {
-                return Err(WorkerExecutorError::runtime(
-                    "indexed request entry does not hold the accepted invocation",
-                ));
-            }
-        };
+        let payload = self
+            .request_payload(entry.active_request.as_ref(), &entry.key, index)
+            .await?;
         let caller = match &payload {
             golem_common::model::AgentInvocationPayload::AgentInitialization { caller, .. }
             | golem_common::model::AgentInvocationPayload::AgentMethod { caller, .. }
@@ -817,7 +809,7 @@ pub(crate) fn merge_invocations(
             && !results.contains_key(&key)
             && !status.is_executing(&key)
         {
-            entries.push(InvocationListEntry::of_pending(key, pending, now));
+            entries.push(InvocationListEntry::of_pending(key, pending, now, status));
         }
     }
     for (key, position) in results {

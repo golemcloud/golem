@@ -1508,7 +1508,10 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     )
                                 })?;
                                 let status = state.last_known_status.load();
-                                if !status.entity_replay_progress.open.contains_key(&start)
+                                // The bodies of a never-live agent only replay, so none of them
+                                // can receive a new request.
+                                if status.never_live
+                                    || !status.entity_replay_progress.open.contains_key(&start)
                                     || status.cancel_requests.contains_key(&scope)
                                 {
                                     return Ok(());
@@ -2726,7 +2729,8 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         commit_level: CommitLevel,
         committed: Option<CommitReceipt>,
     ) -> Result<bool, OplogRefusal> {
-        self.commit_and_update_state_with_wallet(commit_level, committed, None)
+        // Keep the status fold and rebuild future out of each job in the actor's poll frame.
+        Box::pin(self.commit_and_update_state_with_wallet(commit_level, committed, None))
             .await
             .map(|outcome| outcome.changed)
     }
@@ -3732,6 +3736,7 @@ mod tests {
 
     fn result_at(terminal: OplogIndex) -> golem_common::model::InvocationResultPosition {
         golem_common::model::InvocationResultPosition {
+            stderr: Default::default(),
             terminal,
             request: None,
             end: golem_common::model::InvocationEnd::Completed,

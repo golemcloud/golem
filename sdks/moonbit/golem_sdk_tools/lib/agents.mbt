@@ -342,6 +342,13 @@ fn extract_agent_snapshotting(
 }
 
 ///|
+let max_uint64 : UInt64 = 18446744073709551615
+
+///|
+/// The longest pause that a `UInt64` holds in nanoseconds.
+let max_idle_admission_pause_seconds : UInt64 = max_uint64 / 1_000_000_000
+
+///|
 /// Extracts the pause in seconds from the labeled prop `idle_admission_pause="<duration>"` of a
 /// `#derive.agent` attribute.
 fn extract_idle_admission_pause(
@@ -354,7 +361,13 @@ fn extract_idle_admission_pause(
     }
     for prop in props {
       if prop is Labeled("idle_admission_pause", String(s)) {
-        return Some(parse_duration_seconds(s))
+        let seconds = parse_duration_seconds(s)
+        if seconds > max_idle_admission_pause_seconds {
+          raise AgentParseError(
+            "Invalid idle_admission_pause '\{s}': the longest pause is \{max_idle_admission_pause_seconds} seconds",
+          )
+        }
+        return Some(seconds)
       }
     }
   }
@@ -444,6 +457,9 @@ pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
     let multiplier = duration_unit_to_seconds(unit_str) catch {
       e => raise AgentParseError(@debug.to_string(e))
     }
+    if num > (max_uint64 - total) / multiplier {
+      raise AgentParseError("Invalid duration '\{trimmed}': too long")
+    }
     total = total + num * multiplier
     i = i + 2
   }
@@ -502,7 +518,8 @@ fn split_whitespace(s : String) -> Array[String] {
 }
 
 ///|
-/// Parses a decimal string as a UInt64. Returns None if the string is empty or contains non-digits.
+/// Parses a decimal string as a UInt64. Returns None if the string is empty or contains
+/// non-digits, or if the number does not fit.
 fn parse_uint64(s : String) -> UInt64? {
   if s.length() == 0 {
     return None
@@ -510,7 +527,11 @@ fn parse_uint64(s : String) -> UInt64? {
   let mut result : UInt64 = 0
   for ch in s {
     if ch >= '0' && ch <= '9' {
-      result = result * 10 + (ch.to_int() - '0'.to_int()).to_uint64()
+      let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      if result > (max_uint64 - digit) / 10 {
+        return None
+      }
+      result = result * 10 + digit
     } else {
       return None
     }

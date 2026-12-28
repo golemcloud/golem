@@ -26,7 +26,7 @@ use crate::services::oplog::{
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::services::stream_session_index::{
-    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, METADATA_FIELD, Metadata,
+    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, ConsumerPosition, METADATA_FIELD, Metadata,
 };
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::keyvalue::fault_injecting::{
@@ -1412,12 +1412,22 @@ async fn service_with_oplog() -> (
     Arc<InMemoryKeyValueStorage>,
     Arc<PrimaryOplogService>,
 ) {
+    service_with_commit_limit(1).await
+}
+
+async fn service_with_commit_limit(
+    limit: u64,
+) -> (
+    DefaultWorkerService,
+    Arc<InMemoryKeyValueStorage>,
+    Arc<PrimaryOplogService>,
+) {
     let kv = Arc::new(InMemoryKeyValueStorage::new());
     let oplog = Arc::new(
         PrimaryOplogService::new(
             Arc::new(InMemoryIndexedStorage::new()),
             Arc::new(InMemoryBlobStorage::new()),
-            1,
+            limit,
             1,
             100,
             32,
@@ -4184,7 +4194,11 @@ async fn consumer_page_refolds_when_coverage_is_absent_or_unreadable() {
                 .set_raw(
                     namespace.clone(),
                     page_field,
-                    &serialize(&vec![introduced]).unwrap(),
+                    &serialize(&vec![ConsumerPosition {
+                        index: introduced,
+                        guest_last_ordinal: None,
+                    }])
+                    .unwrap(),
                 )
                 .await
                 .unwrap();
@@ -4337,7 +4351,13 @@ async fn a_covered_consumer_page_over_its_bound_is_an_error_and_not_refolded() {
         hex::encode(serialize(&key).unwrap()),
         hex::encode(serialize(&reader).unwrap()),
     );
-    let oversized = vec![introduced; CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1];
+    let oversized = vec![
+        ConsumerPosition {
+            index: introduced,
+            guest_last_ordinal: None
+        };
+        CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1
+    ];
     kv.with_entity("test", "seed", "journal")
         .set_raw(namespace, &page_field, &serialize(&oversized).unwrap())
         .await
@@ -6783,6 +6803,175 @@ fn test_invocation_id(value: String) -> InvocationId {
     InvocationId(Uuid::new_v5(&Uuid::NAMESPACE_OID, value.as_bytes()))
 }
 
+#[test]
+async fn queued_attachment_keeps_the_exact_pending_request_across_index_publications() {
+    let (service, _kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("queued-attachment");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = test_invocation_id("queued".into());
+    let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let index = &service.stream_session_index;
+    let mode = AgentMode::Durable;
+    let fingerprint = test_fingerprint();
+    let (position, request) = index
+        .lookup_pending(&id, mode, fingerprint, pending, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(position, pending);
+    assert_eq!(request.invocation_id, key);
+
+    let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+        unreachable!()
+    };
+    let attached = append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+            format_version: 1,
+            session_key: key,
+            acceptance: prepared.acceptance(),
+            attachment_id: prepared.attempt.attachment_id,
+            attempt_id: prepared.attempt.attempt_id,
+            epoch: 1,
+            pending_invocation_oplog_index: pending,
+        }),
+    )
+    .await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = index
+        .lookup_persisted(&id, mode, fingerprint, attached, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.lifecycle_error, None);
+    assert_eq!(status.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(status.initial_request.as_deref(), Some(&request));
+    assert!(
+        index
+            .lookup_pending(&id, mode, fingerprint, attached, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+async fn buffered_attachment_joins_a_pending_request_on_either_side_of_commit() {
+    for commit_pending in [false, true] {
+        let (_service, _, oplog_service) = service_with_commit_limit(100).await;
+        let id = owned_agent("buffered-attachment");
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = InvocationId::new();
+        let session = session_key(&id, &key);
+        let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+        if commit_pending {
+            oplog.commit(CommitLevel::Always).await.unwrap();
+        }
+        assert!(
+            oplog
+                .raw_durable_stream_session_status(&session)
+                .await
+                .status
+                .unwrap()
+                .is_none()
+        );
+        let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+            unreachable!()
+        };
+        let attached = append_session(
+            oplog.as_ref(),
+            attached_record(
+                session.clone(),
+                prepared.attempt.attachment_id,
+                prepared.attempt.attempt_id,
+                1,
+                pending,
+            ),
+        )
+        .await;
+        assert!(oplog.stream_tail().await.committed < attached);
+        let raw = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.validated_initial_pending_invocation, Some(pending));
+        assert_eq!(raw.initial_request.as_ref().unwrap().invocation_id, key);
+        assert_eq!(raw.attachment_attached, Some(true));
+        append_session(oplog.as_ref(), StreamSessionRecord::Prepared(prepared)).await;
+        let prepared = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.initial_request, raw.initial_request);
+        assert_eq!(prepared.lifecycle_error, None);
+    }
+}
+
+#[test]
+async fn a_consumed_request_cannot_authorize_a_later_attachment() {
+    for (prepare_first, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (service, _, oplog_service) = service_with_commit_limit(100).await;
+        let id = owned_agent("consumed-request");
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = InvocationId::new();
+        let session = session_key(&id, &key);
+        let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+            unreachable!()
+        };
+        let attachment = prepared.attempt.attachment_id;
+        let attempt = prepared.attempt.attempt_id;
+        if prepare_first {
+            append_session(oplog.as_ref(), StreamSessionRecord::Prepared(prepared)).await;
+        }
+        let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let initial = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap();
+        assert_eq!(initial.is_some(), prepare_first);
+        let consumed = if cancel {
+            OplogEntry::cancel_pending_invocation(key, None, None)
+        } else {
+            let mut start = crate::services::oplog::retention::test_oplog::invocation_started();
+            let OplogEntry::AgentInvocationStarted { invocation_id, .. } = &mut start else {
+                unreachable!()
+            };
+            *invocation_id = key;
+            start
+        };
+        oplog.add(consumed).await.unwrap();
+        let attached = append_session(
+            oplog.as_ref(),
+            attached_record(session.clone(), attachment, attempt, 1, pending),
+        )
+        .await;
+        let raw = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert!(raw.lifecycle_error.is_some());
+        assert!(raw.initial_request.is_none());
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let stored = service
+            .stream_session_index
+            .lookup_persisted(&id, AgentMode::Durable, test_fingerprint(), attached, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.lifecycle_error.is_some());
+        assert!(stored.initial_request.is_none());
+    }
+}
+
 /// A pending invocation that a later catch-up folds applies to the session status that an earlier
 /// catch-up stored in the index.
 #[test]
@@ -6847,6 +7036,16 @@ async fn a_later_pending_invocation_applies_to_the_stored_session_status() {
         .unwrap();
     assert_eq!(actual.first_prepared, Some(first));
     assert_eq!(actual.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(actual.initial_request.as_ref().unwrap().invocation_id, key);
+    let earlier = service
+        .stream_session_index
+        .lookup_persisted_offsets(&id, AgentMode::Durable, test_fingerprint(), first, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(earlier.first_prepared, Some(first));
+    assert_eq!(earlier.validated_initial_pending_invocation, None);
+    assert!(earlier.initial_request.is_none());
 }
 
 /// A catch-up whose projection read of the index storage gets no answer returns that read error

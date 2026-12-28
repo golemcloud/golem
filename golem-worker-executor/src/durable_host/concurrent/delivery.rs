@@ -246,47 +246,6 @@ fn receipt_for_pending_append(append: OrderedAppend) -> MarkerReceipt {
     MarkerReceipt::pending(receipt)
 }
 
-#[cfg(test)]
-mod marker_receipt_tests {
-    use super::*;
-    use test_r::test;
-
-    #[test]
-    async fn marker_receipt_preserves_success_and_error_results() {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut receipt = MarkerReceipt::pending(receiver);
-        sender.send(Ok(())).unwrap();
-        await_marker_receipt(&mut receipt).await.unwrap();
-
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut receipt = MarkerReceipt::pending(receiver);
-        sender
-            .send(Err(WorkerExecutorError::runtime("marker failed")))
-            .unwrap();
-        assert!(
-            await_marker_receipt(&mut receipt)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("marker failed")
-        );
-    }
-
-    #[test]
-    async fn marker_receipt_preserves_closed_sender_error() {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        drop(sender);
-        let mut receipt = MarkerReceipt::pending(receiver);
-        assert!(
-            await_marker_receipt(&mut receipt)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("completion-marker recorder dropped a command without replying")
-        );
-    }
-}
-
 pub(super) fn task_for_marker_receipt(
     mut receipt: MarkerReceipt,
 ) -> tokio::task::JoinHandle<Result<(), WorkerExecutorError>> {
@@ -987,6 +946,7 @@ impl CompletionDelivery {
         start_idx: OplogIndex,
     ) -> Result<Self, WorkerExecutorError> {
         let replay_state = ReplayState::new_for_owner(
+            None,
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
                 agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -1225,5 +1185,46 @@ impl Drop for MarkerAwaitGuard {
                 self.live_call_permit.take(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod marker_receipt_tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    async fn marker_receipt_preserves_success_and_error_results() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut receipt = MarkerReceipt::pending(receiver);
+        sender.send(Ok(())).unwrap();
+        await_marker_receipt(&mut receipt).await.unwrap();
+
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut receipt = MarkerReceipt::pending(receiver);
+        sender
+            .send(Err(WorkerExecutorError::runtime("marker failed")))
+            .unwrap();
+        assert!(
+            await_marker_receipt(&mut receipt)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("marker failed")
+        );
+    }
+
+    #[test]
+    async fn marker_receipt_preserves_closed_sender_error() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        drop(sender);
+        let mut receipt = MarkerReceipt::pending(receiver);
+        assert!(
+            await_marker_receipt(&mut receipt)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("completion-marker recorder dropped a command without replying")
+        );
     }
 }

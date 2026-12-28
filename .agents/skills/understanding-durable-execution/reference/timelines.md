@@ -21,7 +21,7 @@ continues.
 Replay: claim `Start#11` by identity (`StartClaim`), resolve `End#12` through
 `ReplayStarts` under the cursor lock, classify as `Delivered`, release `v` to the guest at the boundary
 recorded by `#13` (`CompletionDelivery::AtMarker`). No live action runs.
-Owners: `concurrent/call.rs::run`, `concurrent/delivery.rs`, `replay_state/cursor.rs`.
+Owners: `concurrent/call/`, `concurrent/delivery.rs`, `replay_state/cursor/retained.rs`.
 
 ## 2. Crash after `End`, before guest observation
 
@@ -112,7 +112,7 @@ replay-to-live transition before live disposal under the original `Start`.
 ## 5. One invocation, end to end
 
 ```
-#20 PendingAgentInvocation { invocation_id: I, payload } (h)   enqueue_worker_invocation_with_effect,
+#20 PendingAgentInvocation { invocation_id: I, payload } (h)   enqueue_worker_invocation_admitted,
                                                      committed before the caller sees "accepted"
 #21 AgentInvocationStarted { invocation_id: I, ... } invocation loop picked it up
 #22..#40 durable calls of the invocation
@@ -535,8 +535,7 @@ root via `observational_owner` / `parent_start_index`.
 ```
 
 Completed root (`End { start_index: 70 }` present): replay returns the recorded root result and the
-body does **not** run; every nested entry is consumed as a replay-inert subtree (`cursor.rs`
-`custom_subtrees`).
+body does **not** run; every nested entry is consumed as a replay-inert subtree (`cursor/retained.rs::register_replay_inert_subtree_root`).
 
 Incomplete root (as above): the block goes live under the *original* root `Start` #70 and the
 **whole body runs again**. The nested calls that had already completed are re-recorded as new

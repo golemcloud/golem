@@ -1707,6 +1707,22 @@ test "parse_agents reads the idle admission pause in seconds" {
   assert_true(
     message.contains("applies only to an agent with enabled snapshotting"),
   )
+  // The pause is emitted in nanoseconds, so it must fit in a UInt64 of them.
+  let pause = (value : String) => {
+    source("snapshotting=\"every_n(5)\", idle_admission_pause=\"\{value}\"")
+  }
+  let longest = parse_agents(pause("18446744073 seconds"))
+  debug_inspect(longest[0].idle_admission_pause, content="Some(18446744073)")
+  for
+    too_long in [
+      "18446744074 seconds", "18446744074", "213503982334602 days", "18446744073709551617 seconds",
+      "18446744073709551615 seconds 1 minute",
+    ] {
+    let result = capture_agent_parse_error(fn() raise AgentParseError {
+      ignore(parse_agents(pause(too_long)))
+    })
+    assert_true(result is Err(AgentParseError(_)))
+  }
 }
 
 ///|
