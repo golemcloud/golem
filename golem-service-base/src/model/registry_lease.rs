@@ -100,8 +100,9 @@ impl RegistryFreshness {
             .is_some_and(|expires_at| Instant::now() < expires_at)
     }
 
-    /// Moves on every closure. A caller that notes the generation before a decision and finds
-    /// it unchanged afterwards knows that no closure happened in between.
+    /// Moves on every closure, the expiry of a lease included. A caller that notes the generation
+    /// before a decision and finds it unchanged afterwards knows that no closure happened in
+    /// between.
     pub fn generation(&self) -> u64 {
         self.state.borrow().generation
     }
@@ -124,12 +125,19 @@ impl RegistryFreshness {
     }
 
     pub(crate) fn grant(&self, expires_at: Instant) {
+        let now = Instant::now();
         self.state.send_modify(|state| {
-            state.expires_at = Some(
-                state
-                    .expires_at
-                    .map_or(expires_at, |current| current.max(expires_at)),
-            );
+            state.expires_at = Some(match state.expires_at {
+                // The lease expired before the deadline task closed the gate. The gate was
+                // closed in between, so the generation moves for that closure here, and the
+                // deadline task skips the replaced expiry.
+                Some(current) if current <= now => {
+                    state.generation += 1;
+                    expires_at
+                }
+                Some(current) => current.max(expires_at),
+                None => expires_at,
+            });
         });
     }
 
@@ -252,5 +260,93 @@ mod tests {
                 assert!(task.is_finished());
                 assert_eq!(freshness.generation(), generation + 1);
             });
+    }
+
+    const LEASE: Duration = Duration::from_millis(250);
+    /// When the renewal that extends the first lease went out.
+    const RENEWAL_SENT: Duration = Duration::from_millis(175);
+
+    fn paused(test: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    #[test]
+    fn a_grant_after_an_expiry_that_the_deadline_task_did_not_close_moves_the_generation_once() {
+        paused(async {
+            let freshness = std::sync::Arc::new(RegistryFreshness::new());
+            let start = Instant::now();
+            freshness.grant(start + LEASE);
+            let before = freshness.generation();
+
+            // No deadline task runs between the expiry and the grant.
+            tokio::time::advance(Duration::from_millis(300)).await;
+            assert!(!freshness.is_current());
+            freshness.grant(start + RENEWAL_SENT + LEASE);
+            assert!(freshness.is_current());
+            assert_eq!(
+                freshness.generation(),
+                before + 1,
+                "the gap between the expiry and the grant is a closure"
+            );
+
+            // The deadline task then closes only the new lease.
+            let task = tokio::spawn({
+                let freshness = freshness.clone();
+                async move { freshness.close_on_expiry().await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(freshness.is_current());
+            assert_eq!(freshness.generation(), before + 1);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+            assert!(task.is_finished());
+            assert_eq!(freshness.generation(), before + 2);
+        });
+    }
+
+    #[test]
+    fn a_grant_after_the_deadline_task_closed_the_expiry_adds_no_closure() {
+        paused(async {
+            let freshness = std::sync::Arc::new(RegistryFreshness::new());
+            let start = Instant::now();
+            freshness.grant(start + LEASE);
+            let before = freshness.generation();
+            let task = tokio::spawn({
+                let freshness = freshness.clone();
+                async move { freshness.close_on_expiry().await }
+            });
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(task.is_finished());
+            assert_eq!(freshness.generation(), before + 1);
+            freshness.grant(start + RENEWAL_SENT + LEASE);
+            assert!(freshness.is_current());
+            assert_eq!(freshness.generation(), before + 1);
+        });
+    }
+
+    #[test]
+    fn a_grant_before_the_expiry_keeps_the_generation() {
+        paused(async {
+            let freshness = std::sync::Arc::new(RegistryFreshness::new());
+            let start = Instant::now();
+            freshness.grant(start + LEASE);
+            let before = freshness.generation();
+            let _task = tokio::spawn({
+                let freshness = freshness.clone();
+                async move { freshness.close_on_expiry().await }
+            });
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            freshness.grant(start + RENEWAL_SENT + LEASE);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(freshness.is_current());
+            assert_eq!(freshness.generation(), before);
+        });
     }
 }
