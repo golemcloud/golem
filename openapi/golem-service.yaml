@@ -26383,6 +26383,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          nullable: true
+          type: string
+          format: uuid
       required:
       - environmentId
       - resourceName

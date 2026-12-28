@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use golem_service_base::db::postgres::PostgresPool;
-use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
 use golem_service_support::metrics::db::record_db_serialized_size;
 use include_dir::include_dir;
@@ -443,6 +443,104 @@ impl KeyValueStorage for PostgresKeyValueStorage {
             })
             .await
             .map_err(KeyValueStorageError::from)
+    }
+
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        let source = stage.namespace().sql_name();
+        let dest = stage.destination().sql_name();
+        let mut tx = self
+            .pool
+            .with_rw("stream_session_index", "refold_publish")
+            .begin()
+            .await?;
+        // Lock the expiry rows before the data, as in compare_and_mutate_many. A retry after
+        // publication or a sweep finds no source expiry and must not touch the destination.
+        let present = tx
+            .execute(
+                sqlx::query(
+                    "UPDATE kv_namespace_expiry SET expires_at = expires_at WHERE namespace = $1;",
+                )
+                .bind(&source),
+            )
+            .await?
+            .rows_affected()
+            == 1;
+        if present {
+            let publish = if let Some(publication) = publication {
+                tx.execute(
+                    sqlx::query(
+                        "INSERT INTO kv_namespace_expiry (namespace, expires_at)
+                         SELECT $1, expires_at FROM kv_namespace_expiry WHERE namespace = $2
+                         ON CONFLICT (namespace) DO UPDATE SET expires_at = kv_namespace_expiry.expires_at;",
+                    )
+                    .bind(&dest)
+                    .bind(&source),
+                )
+                .await?;
+                let current = tx
+                    .fetch_optional_as::<DBValue, _>(
+                        sqlx::query_as(
+                            "SELECT value FROM kv_storage WHERE namespace = $1 AND key = $2;",
+                        )
+                        .bind(&dest)
+                        .bind(publication.marker),
+                    )
+                    .await?;
+                current.map(DBValue::into_bytes).as_deref() == publication.expected
+                    && tx
+                        .fetch_optional(
+                            sqlx::query(
+                                "SELECT 1 FROM kv_storage WHERE namespace = $1 AND key = $2 FOR UPDATE;",
+                            )
+                            .bind(&source)
+                            .bind(publication.marker),
+                        )
+                        .await?
+                        .is_some()
+            } else {
+                false
+            };
+            let discard = if publish { &dest } else { &source };
+            tx.execute(sqlx::query("DELETE FROM kv_storage WHERE namespace = $1;").bind(discard))
+                .await?;
+            if publish {
+                tx.execute(
+                    sqlx::query("UPDATE kv_storage SET namespace = $1 WHERE namespace = $2;")
+                        .bind(&dest)
+                        .bind(&source),
+                )
+                .await?;
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE kv_namespace_expiry SET expires_at =
+                         (SELECT expires_at FROM kv_namespace_expiry WHERE namespace = $2)
+                         WHERE namespace = $1;",
+                    )
+                    .bind(&dest)
+                    .bind(&source),
+                )
+                .await?;
+            } else if publication.is_some() {
+                tx.execute(
+                    sqlx::query(
+                        "DELETE FROM kv_namespace_expiry WHERE namespace = $1
+                         AND NOT EXISTS (SELECT 1 FROM kv_storage WHERE namespace = $1);",
+                    )
+                    .bind(&dest),
+                )
+                .await?;
+            }
+            tx.execute(
+                sqlx::query("DELETE FROM kv_namespace_expiry WHERE namespace = $1;").bind(&source),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn set_if_not_exists(

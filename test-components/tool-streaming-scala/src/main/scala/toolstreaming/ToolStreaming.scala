@@ -1,6 +1,6 @@
 package toolstreaming
 
-import golem.{BaseAgent, Datetime, InvocationId, UInt}
+import golem.{BaseAgent, Datetime, InvocationContext, InvocationId, UInt}
 import golem.runtime.annotations.*
 import golem.runtime.rpc.{AgentRpcError, AgentRpcException}
 import golem.runtime.tool.client.ToolRpcClient
@@ -24,7 +24,8 @@ trait ScalaStreamingTool {
   def stream(
       mode: String,
       stdin: ToolInputStream,
-      stdout: ToolOutputStream
+      stdout: ToolOutputStream,
+      context: InvocationContext
   ): Future[Long]
 
   def output(mode: String, stdout: ToolOutputStream): Future[String]
@@ -81,7 +82,8 @@ final class ScalaStreamingToolImpl extends ScalaStreamingTool {
   override def stream(
       mode: String,
       stdin: ToolInputStream,
-      stdout: ToolOutputStream
+      stdout: ToolOutputStream,
+      context: InvocationContext
   ): Future[Long] = {
     def copied =
       stdin.stream
@@ -97,7 +99,7 @@ final class ScalaStreamingToolImpl extends ScalaStreamingTool {
     val marker =
       if (mode == "marker-echo") stdout.write("scala-marker:".getBytes("UTF-8")).flatMap(requireWrite)
       else Future.successful(())
-    marker.flatMap(_ => copied)
+    context.signal.race(marker.flatMap(_ => copied))
   }
 }
 

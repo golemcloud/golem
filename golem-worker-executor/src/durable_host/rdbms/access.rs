@@ -20,7 +20,7 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, Cancellable, CompletionDelivery,
-    DeferredCallReplayOutcome, DurableCallSession,
+    DeferredCallReplayOutcome, DurableCallSession, PermissionTargets,
 };
 use crate::durable_host::durability::InternalRetryResult;
 use crate::services::HasWorker;
@@ -33,6 +33,7 @@ use golem_common::model::card::PermissionTarget;
 use golem_common::model::oplog::{DurableFunctionType, HostPayloadPair};
 use golem_common::model::retry_policy::RetryProperties;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, HasSelf};
 
@@ -58,7 +59,10 @@ pub struct RdbmsCall<Pair: HostPayloadPair> {
     pub request: Pair::Req,
     pub function_type: DurableFunctionType,
     pub options: AccessClaimOptions,
-    pub admission: Option<Admission>,
+    /// Runs in the operation's start, and only for a new operation. The start belongs to a task
+    /// that the guest cannot cancel, so the oplog records an operation that the guest drops while
+    /// its admission waits, and replay finds it.
+    pub admission: Option<BoxFuture<'static, Admission>>,
     pub denied: fn(&Pair::Req, &str) -> Pair::Resp,
     pub repair: Repair<Pair::Resp>,
 }
@@ -120,8 +124,21 @@ where
             repair,
         } = self;
         let decision = admission.map(|admission| {
-            let (check, decision) = AccessPermissionCheck::new(admission.targets);
-            options.permission_check = Some(check.map_denial(admission.describe_denial));
+            let describe_denial = Arc::new(Mutex::new(None));
+            let described = describe_denial.clone();
+            let targets = PermissionTargets::deferred(async move {
+                let admission = admission.await;
+                *describe_denial.lock().unwrap() = Some(admission.describe_denial);
+                Ok(admission.targets)
+            });
+            let (check, decision) = AccessPermissionCheck::with_targets(targets);
+            options.permission_check =
+                Some(
+                    check.map_denial(move |denial| match described.lock().unwrap().take() {
+                        Some(describe) => describe(denial),
+                        None => denial,
+                    }),
+                );
             decision
         });
         let mut call = DurableCallSession::<Pair, Cancellable>::start_access_with_options(

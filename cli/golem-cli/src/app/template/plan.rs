@@ -100,6 +100,12 @@ pub fn plan_manifest_updates(
             None => root_manifest.to_path_buf(),
         };
         if destination != root_manifest && !application.is_editable_manifest(&destination) {
+            if section == "tools"
+                && let Some(name) = name
+                && declares_same_tool_release(&destination, name, &entries[name])?
+            {
+                continue;
+            }
             bail!(
                 "Cannot update {}: its source is not editable in the selected application. Add templates in the package's source application instead.",
                 destination.display()
@@ -174,6 +180,23 @@ pub fn plan_manifest_updates(
         }
     }
     Ok(updates)
+}
+
+/// Whether the manifest at `source` declares the tool `name` with the same release and settings.
+/// Such a declaration of a development package already covers the one from the template.
+fn declares_same_tool_release(
+    source: &Path,
+    name: &str,
+    declaration: &YamlValue,
+) -> anyhow::Result<bool> {
+    if declaration.get("release").is_none() || !source.exists() {
+        return Ok(false);
+    }
+    let manifest: YamlValue = serde_yaml::from_str(&fs::read_to_string(source)?)?;
+    Ok(manifest
+        .get("tools")
+        .and_then(|tools| tools.get(name))
+        .is_some_and(|existing| existing == declaration))
 }
 
 fn split_nested_declarations(document: String) -> anyhow::Result<Vec<String>> {
@@ -1313,7 +1336,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let producer_source = root.join("common/golem.yaml");
-        let producer_manifest = "app: producer\nenvironments:\n  local: {server: local}\ncomponents:\n  app:foreign: {componentWasm: foreign.wasm}\n";
+        let producer_manifest = "app: producer\nenvironments:\n  local: {server: local}\ncomponents:\n  app:foreign: {componentWasm: foreign.wasm}\ntools:\n  shell: {release: {account: owner@example.com, name: shell, version: 1.0.0}}\n";
         write(&producer_source, producer_manifest);
         let mut producer = ApplicationWithSource::from_yaml_file(&producer_source).unwrap();
         producer.application.app = None;
@@ -1555,6 +1578,29 @@ mod tests {
                     manifest
                 )
                 .is_err()
+            );
+        }
+        let plan_shell = |settings: &str| {
+            super::plan_manifest_updates(
+                Some(&application),
+                &root_manifest,
+                None,
+                root,
+                &format!(
+                    "tools:\n  shell: {{release: {{account: owner@example.com, name: shell, {settings}}}\n"
+                ),
+            )
+        };
+        assert!(plan_shell("version: 1.0.0}").unwrap().is_empty());
+        for different in [
+            "version: 2.0.0}",
+            "version: 1.0.0}, filesystemAccess: allowed",
+        ] {
+            assert!(
+                plan_shell(different)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not editable")
             );
         }
         assert!(!installed_source.exists());

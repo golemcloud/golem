@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::HasOplogService;
+use crate::services::oplog::TEST_READ;
 use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc};
 use golem_common::model::oplog::{
     AwaitedRpcBinding, AwaitedRpcSource, AwaitedRpcState, DroppedRpcCancelDisposition,
@@ -747,7 +748,7 @@ async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable
         published.awaited_rpc
     );
     assert!(matches!(
-        fixture.deps.oplog_service().read_exact(
+        fixture.deps.oplog_service().read_exact(TEST_READ,
             &source.owner, AgentMode::Durable, cancelled, 1,
         ).await.unwrap().get(&cancelled),
         Some(OplogEntry::Cancelled { start_index, awaited_rpc_binding: Some(binding), .. })
