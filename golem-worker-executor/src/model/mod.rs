@@ -980,15 +980,11 @@ impl InvocationContext {
         self.span_traces.get(span_id).cloned()
     }
 
-    pub fn finish_span(&mut self, span_id: &SpanId) -> Result<Option<SpanId>, String> {
-        let span = self.span(span_id)?;
-        let parent_id = span
-            .parent()
-            .as_ref()
-            .map(|parent| parent.span_id().clone());
-        self.spans.remove(span_id);
+    /// Removes the span `span_id` and returns it. `None` when the context does not have it.
+    pub fn finish_span(&mut self, span_id: &SpanId) -> Option<Arc<InvocationContextSpan>> {
+        let span = self.spans.remove(span_id)?;
         self.span_traces.remove(span_id);
-        Ok(parent_id)
+        Some(span)
     }
 
     pub fn add_link(&self, span_id: &SpanId, target_span_id: &SpanId) -> Result<(), String> {

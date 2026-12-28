@@ -667,9 +667,9 @@ impl InvocationExecutionState {
     /// nearest open ancestor becomes the current one, or the root when none is open.
     pub fn end_span(&mut self, span_id: &SpanId) {
         let context = &mut self.invocation_context;
-        let parent = context.get(span_id).ok().and_then(|span| span.parent());
-        let _ = context.finish_span(span_id);
+        let ended = context.finish_span(span_id);
         if &self.current_span_id == span_id {
+            let parent = ended.and_then(|span| span.parent());
             self.current_span_id = std::iter::successors(parent, |span| span.parent())
                 .find(|span| context.get(span.span_id()).is_ok())
                 .map_or_else(
