@@ -36,7 +36,7 @@ struct Sandbox {
     _storage: tempfile::TempDir,
 }
 
-/// One invocation of the tool `shell`, with its root directory.
+/// One invocation of a tool, with its root directory.
 struct Invocation<'a> {
     filesystem: &'a SandboxFilesystem,
     view: Arc<ToolView>,
@@ -100,7 +100,11 @@ impl Sandbox {
     }
 
     fn invocation(&self, sees_agent_files: bool) -> Invocation<'_> {
-        let view = self.filesystem.tool_view("shell", sees_agent_files);
+        self.invocation_of("shell", sees_agent_files)
+    }
+
+    fn invocation_of(&self, tool: &str, sees_agent_files: bool) -> Invocation<'_> {
+        let view = self.filesystem.tool_view(tool, sees_agent_files);
         Invocation {
             filesystem: &self.filesystem,
             root: self.filesystem.tool_view_root(Arc::clone(&view)).unwrap(),
@@ -108,6 +112,7 @@ impl Sandbox {
         }
     }
 
+    /// An invocation of the tool `shell`.
     fn tool(&self) -> Invocation<'_> {
         self.invocation(true)
     }
@@ -588,6 +593,66 @@ async fn listings_show_the_private_directory_in_place_of_the_hidden_one() {
     assert_eq!(tool.list("tmp").await, ["other", "shell/"]);
     assert_eq!(tool.list("workspace").await, ["shell"]);
     assert_eq!(tool.list("etc").await, ["shell/"]);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_hard_link_of_a_hidden_file_stays_visible() {
+    let sandbox = Sandbox::new().await;
+    sandbox.agent_writes("tmp/shell", "agent");
+    std::fs::hard_link(
+        sandbox.agent_path("tmp/shell"),
+        sandbox.agent_path("tmp/linked"),
+    )
+    .unwrap();
+    let tool = sandbox.tool();
+    assert_eq!(tool.list("tmp").await, ["linked", "shell/"]);
+    assert_eq!(tool.read("tmp/linked").await.unwrap(), "agent");
+}
+
+/// Some filesystems find an entry by a name that no listing gives, such as `SHELL~1`.
+#[test]
+fn an_alias_of_a_hidden_file_is_not_a_hard_link_of_it() {
+    let linked = ["shell", "linked"].as_slice();
+    for (links, name, is_other_entry) in [
+        (linked, "linked", true),
+        (linked, "LINKED", true),
+        (linked, "SHELL", false),
+        (&["shell"], "SHELL~1", false),
+        // The alias can belong to each of the entries.
+        (linked, "SHELL~1", false),
+        // Another file is at the name now.
+        (&[], "linked", false),
+    ] {
+        let links: Vec<_> = links.iter().map(OsString::from).collect();
+        assert_eq!(
+            find_two_entries(&links, OsStr::new(name), OsStr::new("shell")),
+            is_other_entry,
+            "{name} in {links:?}"
+        );
+    }
+}
+
+/// The name of a tool can be longer than a filesystem permits for a file.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_tool_with_the_longest_name_has_private_directories() {
+    let name = "a".repeat(256);
+    let sandbox = Sandbox::new().await;
+    sandbox.agent_writes("tmp/other", "agent");
+    let tool = sandbox.invocation_of(&name, true);
+    let file = format!("tmp/{name}/file");
+    tool.write(&file, "private").await.unwrap();
+    assert_eq!(tool.read(&file).await.unwrap(), "private");
+    assert_eq!(tool.list("tmp").await, [format!("{name}/"), "other".into()]);
+    assert_eq!(tool.list(&format!("etc/{name}")).await, [""; 0]);
+    assert_eq!(sandbox.invocations_on_disk(), 1);
+    sandbox
+        .filesystem
+        .remove_private_directories(Arc::clone(&tool.view))
+        .await
+        .unwrap();
+    assert_eq!(sandbox.invocations_on_disk(), 0);
 }
 
 #[test]

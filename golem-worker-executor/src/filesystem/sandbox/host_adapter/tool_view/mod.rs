@@ -385,13 +385,13 @@ impl ToolView {
         Ok(admit_root(&self.root)?.directory())
     }
 
-    /// The path of a private directory in the root of the sandbox.
+    /// The path of a private directory in the root of the sandbox. It does not hold the name of the
+    /// tool, which can be longer than the filesystem permits for a name.
     fn private_path(&self, private: PrivateDirectory) -> PathBuf {
         [
             OsStr::new(INVOCATIONS_DIRECTORY),
             OsStr::new(&self.serial.to_string()),
             OsStr::new(private.parent_name()),
-            &self.tool,
         ]
         .iter()
         .collect()
@@ -475,17 +475,19 @@ impl ToolView {
         }
         let folds_equal = folds_equal(name, shown);
         if let Some(directory) = directory {
-            match (
-                entry_identity(directory, name)?,
-                entry_identity(directory, shown)?,
-            ) {
-                // A directory has one name, so another spelling that finds it is an alias. A file
-                // can have hard links.
-                (Some((left, is_directory)), Some((right, _))) => {
-                    return Ok(left == right && (is_directory || folds_equal));
+            match entry_identity(directory, shown)? {
+                // A directory has one name, so another spelling that finds it is an alias, for
+                // example a short name of Windows. A file can also have hard links.
+                Some((entry, is_directory)) => {
+                    let finds_entry =
+                        entry_identity(directory, name)?.is_some_and(|(found, _)| found == entry);
+                    return Ok(finds_entry
+                        && (is_directory || !are_hard_links(directory, &entry, name, shown)?));
                 }
-                (None, None) => {}
-                _ => return Ok(false),
+                None if !folds_equal || entry_identity(directory, name)?.is_some() => {
+                    return Ok(false);
+                }
+                None => {}
             }
         }
         if !folds_equal || !self.sees_agent_files {
@@ -518,14 +520,65 @@ fn folds_equal(left: &OsStr, right: &OsStr) -> bool {
     folded(left) == folded(right)
 }
 
-/// The object at `name`, and whether it is a directory.
+/// Whether `left` and `right`, which both find `file` in `directory`, are two entries of it.
+fn are_hard_links(
+    directory: &cap_std::fs::Dir,
+    file: &NativeFileIdentity,
+    left: &OsStr,
+    right: &OsStr,
+) -> Result<bool> {
+    let mut links = Vec::new();
+    for entry in directory.entries()? {
+        let name = entry?.file_name();
+        if entry_identity(directory, &name)?.is_some_and(|(found, _)| found == *file) {
+            links.push(name);
+        }
+    }
+    Ok(find_two_entries(&links, left, right))
+}
+
+/// Whether `left` and `right` find two of `links`, the entries of one file in a listing. A listing
+/// gives each entry once and gives no aliases. When it does not tell which entry a name finds, the
+/// names count as one, so that the view hides too much and not too little.
+fn find_two_entries(links: &[OsString], left: &OsStr, right: &OsStr) -> bool {
+    match (entry_found_by(links, left), entry_found_by(links, right)) {
+        (Some(left), Some(right)) => left != right,
+        _ => false,
+    }
+}
+
+/// The one of `links`, the entries of one file, that `name` finds, or `None` when that is unknown.
+fn entry_found_by<'a>(links: &'a [OsString], name: &OsStr) -> Option<&'a OsString> {
+    let only = |mut found: Vec<&'a OsString>| (found.len() == 1).then(|| found.remove(0));
+    links.iter().find(|link| *link == name).or_else(|| {
+        let folded: Vec<_> = links
+            .iter()
+            .filter(|link| folds_equal(link, name))
+            .collect();
+        only(if folded.is_empty() {
+            links.iter().collect()
+        } else {
+            folded
+        })
+    })
+}
+
+/// The object at `name`, and whether it is a directory. No entry has a name that is longer than the
+/// filesystem permits.
 fn entry_identity(
     directory: &cap_std::fs::Dir,
     name: &OsStr,
 ) -> Result<Option<(NativeFileIdentity, bool)>> {
     match directory.symlink_metadata(name) {
         Ok(metadata) => Ok(Some((native_file_identity(&metadata)?, metadata.is_dir()))),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::InvalidFilename
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -599,8 +652,11 @@ impl ViewDirectory {
     fn child(&self, name: &OsStr) -> Result<Child> {
         let view = &self.view;
         let directory = self.directory.as_deref();
-        // The names tell first, because finding out what an unknown directory holds costs more.
-        if (matches!(self.place, Place::Parent(_)) || folds_equal(name, &view.tool))
+        // The entry tells first, because finding out what an unknown directory holds costs more.
+        if self.private().is_none()
+            && (matches!(self.place, Place::Parent(_))
+                || folds_equal(name, &view.tool)
+                || view.is_same_entry(directory, name, &view.tool)?)
             && let Some(private) = self.holds()?
             && view.is_same_entry(directory, name, &view.tool)?
         {
