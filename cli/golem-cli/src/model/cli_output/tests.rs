@@ -2548,6 +2548,74 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
     }
 }
 
+/// A quota-token value always carries `transferId`, as `null` or as a UUID. The schema accepts
+/// both, and rejects the value when the key is missing.
+#[test]
+fn cli_output_schema_requires_the_transfer_id_of_a_quota_token() {
+    use crate::model::agent::oplog::AgentOplogEntryView;
+    use golem_common::model::oplog::public_oplog_entry::EndParams;
+    use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryAttribution};
+    use golem_common::model::{OplogIndex, Timestamp};
+    use golem_common::schema::{
+        QuotaTokenSpec, QuotaTokenValuePayload, SchemaGraph, SchemaType, SchemaValue,
+        TypedSchemaValue,
+    };
+
+    let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
+    let transfer_id = uuid::Uuid::from_u128(5);
+    for (transfer, expected) in [(None, json!(null)), (Some(transfer_id), json!(transfer_id))] {
+        let response = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::quota_token(QuotaTokenSpec {
+                resource_name: Some("api-calls".to_string()),
+            })),
+            SchemaValue::QuotaToken(QuotaTokenValuePayload {
+                environment_id: uuid::Uuid::from_u128(2).into(),
+                resource_name: "api-calls".to_string(),
+                expected_use: 3,
+                last_credit: 10,
+                last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+                transfer_id: transfer,
+            }),
+        );
+        let output = to_structured_output_value(AgentOplogEntryView {
+            index: 4,
+            attribution: PublicOplogEntryAttribution::agent(),
+            entry: PublicOplogEntry::End(EndParams {
+                timestamp: Timestamp::from(0),
+                start_index: OplogIndex::from_u64(3),
+                response: Some(response),
+                forced_commit: false,
+                span_finished: None,
+                span_attributes: None,
+            })
+            .into(),
+        })
+        .expect("agent.oplog should serialize");
+
+        assert!(
+            validator.is_valid(&output),
+            "schema rejected a quota token with transferId {expected}: {:?}",
+            validator
+                .iter_errors(&output)
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        );
+        let value = &output["entry"]["response"]["value"];
+        assert_eq!(value["kind"], json!("quota-token"));
+        assert_eq!(value["value"]["transferId"], expected);
+
+        let mut missing = output.clone();
+        missing["entry"]["response"]["value"]["value"]
+            .as_object_mut()
+            .expect("the quota token should be a JSON object")
+            .remove("transferId");
+        assert!(
+            !validator.is_valid(&missing),
+            "schema must reject a quota token without transferId: {missing}"
+        );
+    }
+}
+
 #[test]
 fn cli_output_schema_validates_schema_native_component_and_agent_outputs() {
     let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;

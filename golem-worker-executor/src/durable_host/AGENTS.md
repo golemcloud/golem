@@ -21,6 +21,11 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   through `begin_durable_function` / `end_durable_function` (`durability/`) and a
   `DurableCallSession` (`concurrent/call/`). A trap leaves `Start` incomplete
   (`abandon_for_trap`); never write `Cancelled` for a trap.
+- **Start before the first `await`.** A guest can drop an accessor import at any `await`. Do not
+  wait in the import's own future before `start_access*`, because the oplog then depends on host
+  scheduling. Put a lookup for the permission check in `PermissionTargets::deferred`, or run the
+  whole import in a retained Store task. `reserve_invocation_id_before_await` keeps the identity of
+  the call; it does not protect its `Start`.
 - **Claim** during replay by identity (`StartClaim`, optional request-payload match). Scan-ahead
   claiming exists only to route concurrent completions to the right awaiter; a `Start` that does
   not exist in history is a divergence error, not something to skip past. Actual protocol
@@ -242,6 +247,9 @@ Native SQLx transaction cursors retain the physical connection until exhaustion 
   a fresh blocked wait and share the Store's one-event-per-block gate with accessor completions,
   live and replay alike. Replay first claims every earlier retained Start of the consuming
   invocation, including host-internal descendants; import issuance alone does not release a read.
+  The exception is an import that is still open at the read and that starts with
+  `HostInternalCalls::ClaimedAfterResolution`: it claims its host-internal calls only after it
+  resolves, so the read does not wait for them.
   Host-side takes do not use this gate. Packed bytes record only the consumed portion. A crash before
   consumption leaves no record and recovery re-reads the source by offset. Host projections keep
   take-time journaling. A zero-progress native read cancellation retains the producer's receive
@@ -380,7 +388,10 @@ the return, and the anchor closes at its `AgentInvocationSettled` or at the repl
 the Store settles it live. The invocation's `Start`/`End` entries may follow its terminal, so
 abandoned-`Start` checks and the closed-anchor rule run when the anchor closes, never at the
 terminal. The walk to the recorded `AgentInvocationSettled` runs inside the Store's event loop
-(`SettlementWalk`), so other work of the agent whose entries lie before it keeps running.
+(`SettlementWalk`), so other work of the agent whose entries lie before it keeps running. The walk
+waits at an entry of other work, such as the resumed work of a closed invocation, until that work
+consumes it. When the agent is idle and the entry is still at the head, the walk reports a
+divergence.
 
 The return also ends the invocation's lent authority. The export call's return signal marks the
 invocation's `ExportReturned` inside `task.return`, and the Store's `CallingHost` hook applies the

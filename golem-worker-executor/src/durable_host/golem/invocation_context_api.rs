@@ -299,7 +299,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     .await?;
             }
             ResolvedCall::Replay(replay) => {
-                started = replay.recorded_span_started(self).await?.ok_or_else(|| {
+                started = replay.recorded_span_started().ok_or_else(|| {
                     anyhow!("guest span creation Start has no span_started transition")
                 })?;
                 handle = replay;

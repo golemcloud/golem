@@ -82,10 +82,12 @@ pub mod invocation;
 mod invocation_loop;
 pub mod invocations;
 mod lifecycle;
+pub use lifecycle::RevertRead;
 #[cfg(test)]
 mod lifecycle_tests;
 mod monthly_limits;
 mod outcome;
+pub use outcome::OutcomeRead;
 pub mod owner_lane;
 pub(crate) mod owner_wallet;
 pub mod read_only_cache;
@@ -1478,6 +1480,7 @@ enum InvocationResult {
     Cancelled,
     Lazy {
         oplog_idx: OplogIndex,
+        stderr: VecDeque<(OplogIndex, OplogIndex)>,
         /// The give-up entry of a background failure after the result at `oplog_idx`.
         background_failure: Option<OplogIndex>,
     },
@@ -1662,7 +1665,7 @@ enum StopResult {
 #[cfg(test)]
 mod resource_release_tests;
 
-pub use acceptance::{AcceptedInvocation, InvocationAcceptance};
+pub use acceptance::{AcceptedInvocation, CreationRecordRead, InvocationAcceptance};
 pub use acquisition::merge_agent_env_with_default_env;
 pub use ingress::OwnerSend;
 pub(crate) use ingress::{
@@ -1679,7 +1682,7 @@ use runtime::shared_linear_memory_error;
 pub use state_actor::{SendOutcome, SendRefusal};
 use streaming::sessions::{
     durable_stream_attempt_error_outcome, persisted_stream_descriptor_matches,
-    stream_attempt_matches, stream_slot_session_matches, validate_stream_session_record,
+    stream_attempt_matches, stream_slot_session_matches,
 };
 pub(crate) use streaming::sessions::{
     same_origin_queued_request, same_origin_stream_invocation, stream_session_record_key,

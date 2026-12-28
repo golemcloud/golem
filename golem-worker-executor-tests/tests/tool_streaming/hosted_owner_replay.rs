@@ -866,12 +866,25 @@ async fn reach_unread_checkpoint(
         .await?;
     let after = checkpoints.reach("unread-after-cancel").await?;
     wait_for_promise_checkpoint_to_await(executor, &worker.agent_id, &after).await?;
-    let entries = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
-    let entity_start = entries
-        .first_index_of(|entry| is_start_of(entry, ENTITY_INVOKE_FN))
-        .expect("tool entity Start");
+    // The caller dropped its call, so its checkpoint does not wait for the body's `End`.
+    let (entries, entity_start) = spin_until(
+        SETTLE_TIMEOUT,
+        "the cancelled tool body to reach its End",
+        || async {
+            let entries = executor.committed_oplog(worker).await?;
+            let entity_start = entries
+                .first_index_of(|entry| is_start_of(entry, ENTITY_INVOKE_FN))
+                .expect("tool entity Start");
+            Ok(if entries.call(entity_start).terminal_count() > 0 {
+                Ok((entries, entity_start))
+            } else {
+                Err("the body has no terminal".to_string())
+            })
+        },
+    )
+    .await?;
     let cancelled = assert_cooperatively_cancelled_tool_body(&entries, entity_start);
-    assert!(accepted.is_none_or(|accepted| accepted < cancelled) && cancelled < after.oplog_index);
+    assert!(accepted.is_none_or(|accepted| accepted < cancelled));
     if !acknowledged && !markerless_crash {
         assert!(
             !entries.iter().any(|entry| {

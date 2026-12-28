@@ -32,6 +32,10 @@ use golem_common::model::oplog::{HostRequest, OplogEntry};
 use golem_common::model::{AgentFingerprint, InvocationId, InvocationOperation, OwnedAgentId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 
+/// Reads the `Start` of a tool invocation whose creation record the status fold holds, to compare
+/// the identity of the entity.
+pub struct CreationRecordRead(());
+
 /// A new invocation at its acceptance.
 pub struct InvocationAcceptance<'a> {
     /// The agent that runs the invocation.
@@ -140,7 +144,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let Some(record) = status.tool_creation_records.get(&start_index).cloned() else {
             return Ok(None);
         };
-        let entry = match self.oplog.read(start_index).await {
+        let entry = match self
+            .oplog
+            .read(&CreationRecordRead(()).into(), start_index)
+            .await
+        {
             Ok(entry) => entry,
             Err(unreadable) if matches!(unreadable.error, OplogReadError::Expired { .. }) => {
                 return Ok(None);

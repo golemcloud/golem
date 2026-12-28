@@ -111,7 +111,13 @@ pub(crate) async fn existing_fork(
         return Ok(ExistingFork::Absent);
     }
     let initial = service
-        .read_source(target, mode, OplogIndex::INITIAL, 1)
+        .read_source(
+            &super::ForkRead(()).into(),
+            target,
+            mode,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await?;
     let Some(OplogEntry::Create { parameters, .. }) = initial.get(&OplogIndex::INITIAL) else {
         return Err(conflict());
@@ -124,7 +130,9 @@ pub(crate) async fn existing_fork(
     {
         return Ok(other);
     }
-    let entries = service.read_source(target, mode, cut.next(), 1).await?;
+    let entries = service
+        .read_source(&super::ForkRead(()).into(), target, mode, cut.next(), 1)
+        .await?;
     let Some(OplogEntry::StreamSession { record, .. }) = entries.get(&cut.next()) else {
         return Ok(other);
     };
@@ -161,7 +169,13 @@ pub(crate) async fn live_instance(
             return Ok::<_, UnreadableOplog>(None);
         }
         service
-            .read_source(target, mode, OplogIndex::INITIAL, 1)
+            .read_source(
+                &super::ForkRead(()).into(),
+                target,
+                mode,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await
             .map(Some)
     }
@@ -188,7 +202,13 @@ pub(crate) async fn target_never_live(
     target: &OwnedAgentId,
 ) -> Result<bool, WorkerExecutorError> {
     let initial = service
-        .read_source(target, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_source(
+            &super::ForkRead(()).into(),
+            target,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     match initial.get(&OplogIndex::INITIAL) {

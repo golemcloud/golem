@@ -133,22 +133,26 @@ fn leaf_paired() -> BoxedStrategy<(SchemaType, SchemaValue)> {
                 category: None,
             }),
         )),
-        "[a-z][a-z0-9-]{0,4}".prop_map(|r: String| {
-            let resource = if r.is_empty() { "r".to_string() } else { r };
-            (
-                SchemaType::quota_token(QuotaTokenSpec {
-                    resource_name: Some(resource.clone()),
-                }),
-                SchemaValue::QuotaToken(QuotaTokenValuePayload {
-                    environment_id: golem_schema::model::EnvironmentId::new(uuid::Uuid::nil()),
-                    resource_name: resource,
-                    expected_use: 1,
-                    last_credit: 0,
-                    last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
-                    transfer_id: None,
-                }),
-            )
-        }),
+        (
+            "[a-z][a-z0-9-]{0,4}",
+            proptest::option::of(any::<u128>().prop_map(uuid::Uuid::from_u128))
+        )
+            .prop_map(|(r, transfer_id): (String, Option<uuid::Uuid>)| {
+                let resource = if r.is_empty() { "r".to_string() } else { r };
+                (
+                    SchemaType::quota_token(QuotaTokenSpec {
+                        resource_name: Some(resource.clone()),
+                    }),
+                    SchemaValue::QuotaToken(QuotaTokenValuePayload {
+                        environment_id: golem_schema::model::EnvironmentId::new(uuid::Uuid::nil()),
+                        resource_name: resource,
+                        expected_use: 1,
+                        last_credit: 0,
+                        last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+                        transfer_id,
+                    }),
+                )
+            }),
     ]
     .boxed()
 }

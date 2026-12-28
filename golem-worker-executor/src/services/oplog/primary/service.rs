@@ -737,6 +737,7 @@ impl OplogService for PrimaryOplogService {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -745,13 +746,16 @@ impl OplogService for PrimaryOplogService {
         if n == 0 {
             return Ok(BTreeMap::new());
         }
-        let entries = self.read_source(owned_agent_id, agent_mode, idx, n).await?;
+        let entries = self
+            .read_source(permit, owned_agent_id, agent_mode, idx, n)
+            .await?;
         exact_from_source(OplogReadSource::Primary, idx, n, entries)
             .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
     }
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,

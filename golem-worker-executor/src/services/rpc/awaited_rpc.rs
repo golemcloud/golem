@@ -24,6 +24,8 @@ use golem_common::model::oplog::{
 use golem_common::model::{ShardEpoch, ShardId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 
+pub struct ObservationRead(());
+
 /// The output in the committed `Observed` entry at `index` of the target's own oplog. The
 /// status folds the index, as it folds the index of an invocation result, and the output is
 /// read on demand.
@@ -31,7 +33,9 @@ pub async fn read_observation(
     oplog: &dyn Oplog,
     index: OplogIndex,
 ) -> Result<Box<AgentInvocationOutput>, WorkerExecutorError> {
-    let OplogEntry::AwaitedRpc { record, .. } = oplog.read(index).await? else {
+    let OplogEntry::AwaitedRpc { record, .. } =
+        oplog.read(&ObservationRead(()).into(), index).await?
+    else {
         return Err(WorkerExecutorError::runtime(format!(
             "oplog entry {index} is not an awaited RPC record"
         )));

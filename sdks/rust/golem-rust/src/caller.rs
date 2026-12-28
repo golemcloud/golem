@@ -782,25 +782,25 @@ pub struct CancelProbe<'a, T>(pub &'a T);
 
 #[doc(hidden)]
 pub trait CancelledResult {
-    fn is_cancelled_result(self) -> bool;
+    fn is_cancelled_result(&self) -> bool;
 }
 
-impl<T, E: IsCancelled> CancelledResult for &&&CancelProbe<'_, Result<T, E>> {
-    fn is_cancelled_result(self) -> bool {
+impl<T, E: IsCancelled> CancelledResult for &&CancelProbe<'_, Result<T, E>> {
+    fn is_cancelled_result(&self) -> bool {
         matches!(self.0, Err(error) if error.is_cancelled())
     }
 }
 
-impl<T, E: From<Cancelled>> CancelledResult for &&CancelProbe<'_, Result<T, E>> {
+impl<T, E: From<Cancelled>> CancelledResult for &CancelProbe<'_, Result<T, E>> {
     #[inline]
-    fn is_cancelled_result(self) -> bool {
+    fn is_cancelled_result(&self) -> bool {
         let () = MissingIsCancelled::<E>::REJECTED;
         false
     }
 }
 
-impl<T> CancelledResult for &CancelProbe<'_, T> {
-    fn is_cancelled_result(self) -> bool {
+impl<T> CancelledResult for CancelProbe<'_, T> {
+    fn is_cancelled_result(&self) -> bool {
         false
     }
 }
