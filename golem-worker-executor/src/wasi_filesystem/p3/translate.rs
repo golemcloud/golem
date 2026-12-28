@@ -28,10 +28,17 @@ fn p3_agent_storage_error(error: FilesystemStorageError) -> FilesystemError {
         .into();
     }
     match error.io_error() {
-        Some(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            types::ErrorCode::CrossDevice.into()
+        // The sandbox gives these kinds without an errno too, and `ErrorCode::from` needs one.
+        Some(error) => match error.kind() {
+            std::io::ErrorKind::CrossesDevices => types::ErrorCode::CrossDevice,
+            std::io::ErrorKind::NotADirectory => types::ErrorCode::NotDirectory,
+            std::io::ErrorKind::IsADirectory => types::ErrorCode::IsDirectory,
+            std::io::ErrorKind::InvalidFilename if error.raw_os_error().is_none() => {
+                types::ErrorCode::NameTooLong
+            }
+            _ => types::ErrorCode::from(error),
         }
-        Some(error) => types::ErrorCode::from(error).into(),
+        .into(),
         None => FilesystemError::trap(wasmtime::Error::msg(error.to_string())),
     }
 }

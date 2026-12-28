@@ -409,11 +409,13 @@ async fn refused_file_operations_of_a_tool_leave_the_agent_usable(
                 "write /etc/file-probe/file x; mkdir /mnt/file-probe/below; \
                  write /tmp/file-probe/file x; rename /tmp/file-probe/file /moved; \
                  rename /tmp/file-probe /moved; symlink ../../secret /tmp/file-probe/link; \
-                 read /tmp/file-probe/link; read /secret; read /tmp/file-probe/file"
+                 read /tmp/file-probe/link; read /secret; read /tmp/file-probe/file; \
+                 read /secret/below; write /tmp/file-probe x"
             )
             .await?,
         "error:ReadOnlyFilesystem;error:ReadOnlyFilesystem;ok;error:CrossesDevices;\
-         error:ResourceBusy;ok;error:PermissionDenied;agent;x"
+         error:ResourceBusy;ok;error:PermissionDenied;agent;x;\
+         error:NotADirectory;error:IsADirectory"
     );
     assert_eq!(
         probe.in_agent("write /after agent; list /").await?,
