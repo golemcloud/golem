@@ -21,6 +21,8 @@ use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::ExitStatus;
+use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::process::Command;
 
@@ -36,6 +38,9 @@ const DEFAULT_CASES: &str = "1.*,2.*,3.*,4.*,5.*,6.*,7.*";
 /// of 16 MiB with 1009, because its encoded item is above the limit of a durable stream (9.1.6 and
 /// 9.2.6).
 const EXCLUDED_CASES: [&str; 4] = ["12.*", "13.*", "9.1.6", "9.2.6"];
+
+/// How long the removal of the container may delay the end of the test.
+const REMOVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ACCEPTED_BEHAVIORS: [&str; 3] = ["OK", "NON-STRICT", "INFORMATIONAL"];
 
@@ -61,12 +66,30 @@ async fn docker(args: &[&str]) -> Result<String, String> {
 /// times out.
 struct Container(String);
 
+impl Container {
+    fn remove(&self) -> std::io::Result<ExitStatus> {
+        let mut removal = std::process::Command::new("docker")
+            .args(["rm", "--force", "--volumes", &self.0])
+            .spawn()?;
+        let deadline = Instant::now() + REMOVAL_TIMEOUT;
+        loop {
+            if let Some(status) = removal.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                removal.kill()?;
+                removal.wait()?;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 impl Drop for Container {
     fn drop(&mut self) {
-        let removed = std::process::Command::new("docker")
-            .args(["rm", "--force", "--volumes", &self.0])
-            .output();
-        if !removed.as_ref().is_ok_and(|output| output.status.success()) {
+        let removed = self.remove();
+        if !removed.as_ref().is_ok_and(ExitStatus::success) {
             eprintln!("failed to remove container {}: {removed:?}", self.0);
         }
     }
