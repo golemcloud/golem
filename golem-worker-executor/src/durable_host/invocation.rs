@@ -764,8 +764,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             && matches!(self.state.store_replay_state, StoreReplayState::Primary)
             && !self.has_open_custom_durability_state(self.invocation_key())
             && !self.state.replay_state.has_unclaimed_retained_starts()
-            && self.state.dropped_call_event_backlog.is_empty()
-            && self.state.dropped_call_events.1.is_empty()
+            && self.state.dropped_call_events.is_empty()
             && self
                 .producer_disposal_tasks
                 .as_ref()

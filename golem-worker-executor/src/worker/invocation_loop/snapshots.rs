@@ -554,7 +554,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         };
         if let Some(blocker) = blocker {
             let decline = crate::durable_host::runtime_image::codec::Decline(blocker.to_string());
-            return (declined_runtime_image(&decline), None);
+            return (self.declined_runtime_image(&decline), None);
         }
         let started = std::time::Instant::now();
         let taken = self.take_periodic_snapshot(true).await;
@@ -608,7 +608,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         };
         let in_flight = match suspended::InFlight::of(store.data_mut().durable_ctx_mut()) {
             Ok(in_flight) => in_flight,
-            Err(decline) => return Err(declined_runtime_image(&decline)),
+            Err(decline) => return Err(self.declined_runtime_image(&decline)),
         };
         let attribution = store.data().durable_ctx().attribution.clone();
         let started = std::time::Instant::now();
@@ -718,8 +718,22 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 );
                 Ok(pending)
             }
-            Err(decline) => Err(declined_runtime_image(&decline)),
+            Err(decline) => Err(self.declined_runtime_image(&decline)),
         }
+    }
+
+    /// Counts and logs a declined capture. The agent takes no snapshot this interval.
+    fn declined_runtime_image(
+        &self,
+        decline: &crate::durable_host::runtime_image::codec::Decline,
+    ) -> CommandOutcome {
+        crate::metrics::workers::record_runtime_image_capture("declined");
+        tracing::info!(
+            agent_id = %self.owned_agent_id.agent_id,
+            reason = %decline,
+            "Declined the runtime image capture; no snapshot this interval"
+        );
+        CommandOutcome::Continue
     }
 
     /// Makes the image whose record was written at `index` the base of the next link.
@@ -1061,15 +1075,6 @@ pub(super) fn periodic_failure_outcome(failure: &PeriodicFailure) -> CommandOutc
             Some(_) | None => CommandOutcome::BreakInnerLoop(RetryDecision::Immediate),
         },
     }
-}
-
-/// Counts and logs a declined capture. The agent takes no snapshot this interval.
-fn declined_runtime_image(
-    decline: &crate::durable_host::runtime_image::codec::Decline,
-) -> CommandOutcome {
-    crate::metrics::workers::record_runtime_image_capture("declined");
-    tracing::info!(reason = %decline, "Declined the runtime image capture; no snapshot this interval");
-    CommandOutcome::Continue
 }
 
 /// The invocation loop as the host of a periodic snapshot.

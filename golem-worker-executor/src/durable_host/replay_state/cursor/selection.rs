@@ -224,9 +224,7 @@ pub(in crate::durable_host::replay_state) fn is_entity_invocation_start(
 
 /// Whether `entry` is the `Start` of a custom durable invocation: a numbered call `Start` of a
 /// guest-named function. Scopes share the naming but record no request.
-pub(in crate::durable_host::replay_state) fn is_custom_invocation_start(
-    entry: &OplogEntry,
-) -> bool {
+pub(in crate::durable_host) fn is_custom_invocation_start(entry: &OplogEntry) -> bool {
     matches!(
         entry,
         OplogEntry::Start {

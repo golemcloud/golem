@@ -19,6 +19,7 @@ use crate::durable_host::tail_work::TailActivity;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::model::entity::OwnerRuntime;
+use std::collections::BTreeSet;
 
 pub type CancellationReceipt = Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>;
 
@@ -270,7 +271,7 @@ impl DroppedCall {
 
 /// Deferred work emitted from `Drop` impls that cannot touch the worker store themselves.
 ///
-/// Each worker owns a `dropped_call_events` channel (see `PrivateDurableWorkerState`); `Drop`
+/// Each worker owns a [`DropEventQueue`] (see `PrivateDurableWorkerState`); `Drop`
 /// impls ([`DurableCallSession`], [`AccessTerminalGuard`], resource wrappers) enqueue these events, and
 /// they are drained from the next safe worker-access window: [`drain_queued_dropped_call_events`]
 /// at the start of every `&mut ctx` durable call and [`drain_dropped_call_events_access`] on the
@@ -347,6 +348,91 @@ pub enum DropEvent {
         disposal: Box<crate::durable_host::tool::durability::ProducerDisposal>,
         trap_context: DurableCallTrapContext,
     },
+}
+
+/// The deferred work of an agent, in the order in which it was enqueued.
+pub(in crate::durable_host) struct DropEventQueue {
+    sender: UnboundedSender<DropEvent>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
+    /// The events that a look at the queue took from the receiver. They come first.
+    backlog: VecDeque<DropEvent>,
+}
+
+impl DropEventQueue {
+    pub fn new() -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            sender,
+            receiver,
+            backlog: VecDeque::new(),
+        }
+    }
+
+    pub fn sender(&self) -> UnboundedSender<DropEvent> {
+        self.sender.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backlog.is_empty() && self.receiver.is_empty()
+    }
+
+    pub fn take_all(&mut self) -> Vec<DropEvent> {
+        let mut events: Vec<_> = self.backlog.drain(..).collect();
+        while let Ok(event) = self.receiver.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    pub fn take_next(&mut self) -> Option<DropEvent> {
+        self.backlog
+            .pop_front()
+            .or_else(|| self.receiver.try_recv().ok())
+    }
+
+    /// The queued events, which stay in the queue.
+    pub fn queued(&mut self) -> impl Iterator<Item = &DropEvent> {
+        while let Ok(event) = self.receiver.try_recv() {
+            self.backlog.push_back(event);
+        }
+        self.backlog.iter()
+    }
+
+    /// Whether the guest dropped a durable stream whose source the agent has yet to cancel. Only
+    /// the queue knows of it.
+    pub fn has_dropped_input(&mut self) -> bool {
+        self.queued()
+            .any(|event| matches!(event, DropEvent::CancelDroppedDurableInput { .. }))
+    }
+
+    /// Whether the guest dropped the begin of a custom durable invocation whose entries are still
+    /// being recorded, or could not be recorded. The next drain raises such a failure, and only the
+    /// queue knows of it. A begin whose entries are recorded leaves only the cleanup of host state
+    /// that a start does not have. It may stay in the queue for as long as a wait that began before
+    /// the drop.
+    pub fn has_unsettled_custom_begin(&mut self) -> bool {
+        self.queued().any(|event| {
+            matches!(
+                event,
+                DropEvent::SettleCustomInvocationBegin {
+                    lifecycle,
+                    terminal: Some(_),
+                    ..
+                } if !lifecycle.is_recorded()
+            )
+        })
+    }
+
+    /// The `Start` of each call that the guest dropped and that the agent has yet to cancel.
+    pub fn dropped_calls(&mut self) -> BTreeSet<OplogIndex> {
+        self.queued()
+            .filter_map(|event| match event {
+                DropEvent::UnfinishedCancellable { call }
+                | DropEvent::UnfinishedNotCancellable { call } => Some(call.start_idx()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 pub(super) struct AccessDropEventDrainGuard {
@@ -439,7 +525,7 @@ pub async fn drain_queued_dropped_call_events<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> Result<usize, TerminalCallError> {
     let mut recorded = 0;
-    while let Some(event) = ctx.state.take_next_dropped_call_event() {
+    while let Some(event) = ctx.state.dropped_call_events.take_next() {
         let sink = ctx
             .state
             .dropped_call_event_sender()
@@ -751,7 +837,7 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                 .state
                 .dropped_call_event_sender()
                 .expect("dropped-call event sender is always available");
-            let events = ctx.state.take_dropped_call_events();
+            let events = ctx.state.dropped_call_events.take_all();
             (
                 ctx.state.oplog.clone(),
                 AccessDropEventDrainGuard::new(sink, events),

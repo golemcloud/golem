@@ -170,6 +170,8 @@ pub struct CustomBeginLifecycle {
     initiation: std::sync::Mutex<Option<CustomChildInitiation>>,
     cleanup_sink: UnboundedSender<DropEvent>,
     settled: AtomicBool,
+    /// Whether the coordinator ended without an error.
+    recorded: AtomicBool,
 }
 
 impl Debug for CustomBeginLifecycle {
@@ -194,11 +196,32 @@ impl CustomBeginLifecycle {
             initiation: std::sync::Mutex::new(initiation),
             cleanup_sink,
             settled: AtomicBool::new(false),
+            recorded: AtomicBool::new(false),
         })
     }
 
-    fn set_coordinator(&self, coordinator: CustomBeginCoordinator) {
+    /// Runs `coordinator`, which records the entries of the begin.
+    fn spawn_coordinator(
+        self: &Arc<Self>,
+        coordinator: impl Future<Output = Result<Option<OplogIndex>, WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) {
+        let lifecycle = self.clone();
+        let coordinator = tokio::spawn(async move {
+            let result = coordinator.await;
+            if result.is_ok() {
+                lifecycle.recorded.store(true, Ordering::Release);
+            }
+            result
+        });
         *self.coordinator.lock().unwrap() = Some(coordinator);
+    }
+
+    /// Whether the entries of the begin are recorded, so that its settlement cannot fail. It stays
+    /// false when the recording failed: only the settlement tells the agent of that.
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.recorded.load(Ordering::Acquire)
     }
 
     async fn complete_start(&self, result: Result<OplogIndex, WorkerExecutorError>) {
@@ -1195,7 +1218,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                 .map_err(WorkerExecutorError::from)
         });
         let cancellation_worker = accessor.with(|mut access| access.get().public_state.worker());
-        let coordinator = tokio::spawn(async move {
+        lifecycle.spawn_coordinator(async move {
             let _recording = recording;
             let start_result = start
                 .await
@@ -1226,7 +1249,6 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                 _ => Ok(None),
             }
         });
-        lifecycle.set_coordinator(coordinator);
         let terminal_guard = CustomBeginTerminalGuard {
             lifecycle: Some(lifecycle.clone()),
         };

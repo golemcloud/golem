@@ -11,9 +11,10 @@ pub(super) use commit::is_auto_skippable_hint;
 pub use metadata::recovery_metadata_ranges;
 use reads::is_active_stream_observation;
 use retained::{custom_subtree_entry_is_drainable, host_internal_calls_are_replay_inert};
+pub(in crate::durable_host) use selection::is_custom_invocation_start;
 pub(super) use selection::{
-    head_owner, is_custom_invocation_start, is_entity_invocation_start, scope_entry_owner,
-    start_parent, terminal_kind, terminal_start_index,
+    head_owner, is_entity_invocation_start, scope_entry_owner, start_parent, terminal_kind,
+    terminal_start_index,
 };
 #[cfg(test)]
 pub(super) use selection::{missing_start_waits_for, nearest_active_body};

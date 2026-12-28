@@ -4029,6 +4029,17 @@ attempt when the oplog has a new entry, and then the agent may suspend with or w
 until the oplog has another one. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
 open invocation (`codec::InvocationImage`), and the record names their entries in `open_entries`.
 
+A `Start` without a terminal is not always a call in flight. The guest drops a custom durable
+invocation without a terminal when its body loses a race, and a crash leaves the calls of a body
+without one. `CallTrees::find` does not count a custom durable invocation that the guest no longer
+holds (`active_custom_invocations`), nor the calls whose owner is such an invocation or one that
+ended. The record does not name them, so replay skips them with the rest of the prefix. A call of a
+dropped body still postpones the image while its host work runs: that work is a future in the Store
+that the capture does not know. It also postpones the image while its cancellation waits in the
+queue of dropped calls (`DropEventQueue`). A begin that the guest dropped postpones the image until
+its entries are recorded, and for as long as it is queued when the recording failed, because only the
+queue knows of that failure. An open custom durable invocation postpones every image.
+
 A start from such a record uncovers the open entries in the skipped prefix, so the cursor reads
 them, and only them, before it reads the entries after the record (`runtime_image/open_entries.rs`).
 The restore puts the guest tasks back, and each waiting call claims its retained `Start` as a full
