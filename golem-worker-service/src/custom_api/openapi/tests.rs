@@ -1201,7 +1201,7 @@ fn sse_route_describes_its_event_stream_and_resume_header() {
     let responses = operation["responses"].as_object().unwrap();
     assert_eq!(
         responses.keys().collect::<Vec<_>>(),
-        ["200", "204", "400", "404", "429", "default"]
+        ["200", "204", "400", "404", "429", "503", "default"]
     );
     assert_eq!(
         responses["200"]["content"],

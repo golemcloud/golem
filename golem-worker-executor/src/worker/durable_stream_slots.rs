@@ -143,8 +143,8 @@ pub struct ReadStreamSlotResult {
     /// The outcome of the session's invocation, once it ended. A recorded success is `Ok`,
     /// also when background work failed after it, because the result stands.
     pub outcome: Option<Result<(), WorkerExecutorError>>,
-    /// The fields of the result record that contain no stream, when the read awaited the outcome
-    /// and the invocation completed.
+    /// The fields of the result record that contain no stream, when the read awaited the outcome,
+    /// the invocation completed and the read returns no items.
     pub value_parts: Option<TypedSchemaValue>,
 }
 
@@ -1701,10 +1701,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 response.terminal = read.terminal;
             }
         }
-        if request.await_outcome && response.closed && response.up_to_date {
-            // Items and a failure are returned at once.
+        // Items are returned at once and without the value parts: each can be as large as a response
+        // may be. The read after the last item gets the value parts.
+        if request.await_outcome
+            && response.closed
+            && response.up_to_date
+            && response.items.is_empty()
+        {
+            // A failure is returned at once.
             if response.outcome.is_none()
-                && response.items.is_empty()
                 && !matches!(response.terminal, Some(StreamTerminal::Failed(_)))
             {
                 response.outcome = self

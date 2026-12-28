@@ -1093,7 +1093,8 @@ message ReadStreamSlotSuccess {
   // Present only once the session's invocation ended.
   StreamSlotInvocationOutcome outcome = 21;
   // The fields of the method's result record that contain no stream, for a read with
-  // await_outcome that returns a completed outcome. Absent when the result has no such field.
+  // await_outcome that returns a completed outcome and no items. Absent when the result has no such
+  // field.
   golem.schema.TypedSchemaValue value_parts = 22;
 }
 

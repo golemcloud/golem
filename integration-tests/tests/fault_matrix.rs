@@ -1095,8 +1095,9 @@ mod rows {
         Ok(())
     }
 
-    /// One attempt of an `EventSource` to read an `sse` route to its end, from the last event ID
-    /// that it saw. Stops early once it has `limit` records.
+    /// One attempt of a client that keeps the last event ID to read an `sse` route to its end. The
+    /// client retries every refusal, which an `EventSource` does not. Stops early once it has
+    /// `limit` records.
     async fn read_events(
         context: &HttpTestContext,
         path: &str,

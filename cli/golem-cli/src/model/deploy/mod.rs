@@ -35,7 +35,8 @@ use golem_client::model::{AgentSecretDto, Deployment, RetryPolicyDto};
 use golem_common::base_model::json::NormalizedJsonValue;
 use golem_common::model::AgentId;
 use golem_common::model::agent::{
-    AgentConfigSource, HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment,
+    AgentConfigSource, HttpEndpointDetails, HttpMethod, HttpMountDetails, HttpRouteMode,
+    PathSegment,
 };
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
 use golem_common::model::application::ApplicationName;
@@ -1174,10 +1175,10 @@ fn display_method(
     } else {
         format!("{}({}) -> {}", method.name, input, output)
     };
-    let route_mode = if method.uses_streams(graph) {
-        "DurableStreams"
+    let default_mode = if method.uses_streams(graph) {
+        HttpRouteMode::DurableStreams
     } else {
-        "Rest"
+        HttpRouteMode::Plain
     };
 
     DeploymentDisplayMethod {
@@ -1187,7 +1188,7 @@ fn display_method(
         http: method
             .http_endpoint
             .iter()
-            .map(|endpoint| display_http_endpoint(endpoint, route_mode))
+            .map(|endpoint| display_http_endpoint(endpoint, default_mode))
             .collect(),
     }
 }
@@ -1207,8 +1208,14 @@ fn display_http_mount(http_mount: &HttpMountDetails) -> DeploymentDisplayHttpMou
 
 fn display_http_endpoint(
     endpoint: &HttpEndpointDetails,
-    route_mode: &str,
+    default_mode: HttpRouteMode,
 ) -> DeploymentDisplayHttpEndpoint {
+    let route_mode = match endpoint.mode.unwrap_or(default_mode) {
+        HttpRouteMode::DurableStreams => "DurableStreams",
+        HttpRouteMode::Plain => "Rest",
+        HttpRouteMode::Sse => "Sse",
+        HttpRouteMode::WebSocket => "WebSocket",
+    };
     DeploymentDisplayHttpEndpoint {
         method: render_http_method(&endpoint.http_method).to_string(),
         path: render_path(&endpoint.path_suffix),

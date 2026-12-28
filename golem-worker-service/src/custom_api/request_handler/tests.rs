@@ -4052,7 +4052,11 @@ fn sse_batch() -> golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSl
 }
 
 /// Starts an invocation on the `sse` route and returns the IDs of its start and its end event.
-async fn sse_event_ids(handler: &RequestHandler, harness: &InvocationHarness) -> [String; 2] {
+async fn sse_event_ids(
+    handler: &RequestHandler,
+    harness: &InvocationHarness,
+    url: &str,
+) -> [String; 2] {
     harness.durable_stream_creations.lock().unwrap().push_back(
         golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess {
             invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
@@ -4061,12 +4065,16 @@ async fn sse_event_ids(handler: &RequestHandler, harness: &InvocationHarness) ->
     );
     harness.script_durable_stream_reads(vec![Some(sse_batch())]);
     let response = handler
-        .handle_request(durable_stream_request(http::Method::GET, "/events").finish())
+        .handle_request(durable_stream_request(http::Method::GET, url).finish())
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.headers().contains_key("golem-invocation-id"));
     let (_, headers, body) = answer(response).await;
+    assert!(headers.contains(&(
+        "access-control-expose-headers".into(),
+        "Golem-Invocation-Id, Golem-Environment-Id, Retry-After".into()
+    )));
     assert!(headers.contains(&("content-type".into(), "text/event-stream".into())));
     let body = String::from_utf8(body).unwrap();
     let ids = body
@@ -4092,7 +4100,7 @@ async fn a_denied_sse_request_answers_as_an_unknown_invocation() {
     use golem_common::model::authority::CatalogOperation;
 
     let (starter, harness) = request_handler_and_harness();
-    let [start_id, end_id] = sse_event_ids(&starter, &harness).await;
+    let [start_id, end_id] = sse_event_ids(&starter, &harness, "/events").await;
 
     // The executor does not know the invocation of a valid ID.
     harness.script_durable_stream_reads(vec![None]);
@@ -4170,9 +4178,61 @@ async fn a_denied_sse_request_answers_as_an_unknown_invocation() {
 }
 
 #[test]
+async fn an_sse_resume_ignores_a_changed_binding_of_the_start_arguments() {
+    use crate::custom_api::poem_endpoint::CustomApiPoemEndpoint;
+    use crate::custom_api::route_resolver::tests::test_resolver;
+    use golem_service_base::custom_api::{MethodParameter, PathSegmentType, QueryOrHeaderType};
+    let deployed = |query_parameter_name: &str| {
+        let harness = invocation_harness();
+        let mut routes = durable_stream_routes().routes;
+        for route in &mut routes {
+            if let RouteBehaviour::CallAgent(call) = &mut route.behavior
+                && call.route_mode == AgentRouteMode::Sse
+            {
+                call.method_input = compiled_input(InputSchema::parameters([
+                    golem_common::schema::NamedField::user_supplied("count", SchemaType::u32()),
+                ]));
+                call.method_parameters = vec![MethodParameter::Query {
+                    query_parameter_name: query_parameter_name.into(),
+                    parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::U32),
+                }];
+            }
+        }
+        let handler = request_handler_with_worker(
+            test_resolver(routes),
+            Arc::new(InitialAgentFilesService::new(Arc::new(
+                golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
+            ))),
+            harness.worker_service.clone(),
+        );
+        (handler, harness)
+    };
+    let url = "/events?count=3";
+    let (first, first_harness) = deployed("count");
+    let [start_id, _] = sse_event_ids(&first, &first_harness, url).await;
+
+    let (second, harness) = deployed("limit");
+    harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
+    let resumed = second
+        .handle_request(sse_resume(url, &start_id))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let (_, _, body) = answer(resumed).await;
+    assert!(String::from_utf8(body).unwrap().contains("event: end\n"));
+
+    // The same URL without an event ID is a start, which reads the arguments.
+    let started = CustomApiPoemEndpoint::new(Arc::new(second))
+        .execute(durable_stream_request(http::Method::GET, url).finish())
+        .await;
+    assert_eq!(started.status(), StatusCode::BAD_REQUEST);
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
 async fn an_sse_event_id_resumes_only_its_own_invocation() {
     let (handler, harness) = request_handler_and_harness();
-    let [start_id, _] = sse_event_ids(&handler, &harness).await;
+    let [start_id, _] = sse_event_ids(&handler, &harness, "/events").await;
     harness.script_durable_stream_reads(vec![None]);
     let unknown = answer(
         handler

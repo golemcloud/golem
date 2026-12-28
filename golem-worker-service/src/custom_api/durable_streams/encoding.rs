@@ -24,7 +24,7 @@ use golem_common::model::OplogIndex;
 use golem_common::model::durable_stream::StreamOffset;
 use golem_common::schema::SchemaValue;
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
-use golem_schema::schema::render::to_json_value;
+use golem_schema::schema::render::{RenderError, to_json_value};
 use golem_service_base::custom_api::{DurableStreamRepresentation, DurableStreamSlot};
 use http::{HeaderName, HeaderValue, StatusCode};
 use prost::Message;
@@ -189,11 +189,17 @@ fn render_items(
         }
         return Ok(bytes);
     }
-    serde_json::to_vec(&json_items(r)?).map_err(|e| anyhow::anyhow!(e).into())
+    let items = json_items(r)?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(anyhow::Error::msg)?;
+    serde_json::to_vec(&items).map_err(|e| anyhow::anyhow!(e).into())
 }
 
-/// The public JSON of each item of a JSON slot.
-fn json_items(r: &ReadStreamSlotSuccess) -> Result<Vec<serde_json::Value>, RequestHandlerError> {
+/// The public JSON of each item of a JSON slot. A valid item can have none, such as a NaN.
+fn json_items(
+    r: &ReadStreamSlotSuccess,
+) -> Result<Vec<Result<serde_json::Value, RenderError>>, RequestHandlerError> {
     let graph = r
         .element_schema
         .clone()
@@ -207,7 +213,7 @@ fn json_items(r: &ReadStreamSlotSuccess) -> Result<Vec<serde_json::Value>, Reque
         };
         let proto = ProtoSchemaValue::decode(bytes.as_slice()).map_err(anyhow::Error::from)?;
         let value: SchemaValue = proto.try_into().map_err(anyhow::Error::msg)?;
-        values.push(to_json_value(&graph, &graph.root, &value).map_err(anyhow::Error::msg)?);
+        values.push(to_json_value(&graph, &graph.root, &value));
     }
     Ok(values)
 }
@@ -255,6 +261,9 @@ pub(super) fn sse_batch(
 /// with the invocation's outcome and, as `result`, the fields of the method's result record that
 /// contain no stream. A batch without an event is a comment that keeps the connection alive.
 ///
+/// An item or a result that has no public JSON also ends the stream with `failure`, after the
+/// items before it, because every later read of it would fail in the same way.
+///
 /// `event_id` gives the event ID of the reader's position after an item, and whether the reader
 /// then has the whole stream. Returns the frames, and whether they end the stream.
 pub(super) fn sse_events(
@@ -264,8 +273,18 @@ pub(super) fn sse_events(
     let mut body = String::new();
     if !r.items.is_empty() {
         for (item, json) in r.items.iter().zip(json_items(r)?) {
-            let id = event_id(&item.offset, false)?;
-            push_event(&mut body, None, &id, Some(&json.to_string()));
+            match json {
+                Ok(json) => {
+                    let id = event_id(&item.offset, false)?;
+                    push_event(&mut body, None, &id, Some(&json.to_string()));
+                }
+                Err(error) => {
+                    let id = event_id(&item.offset, true)?;
+                    let failure = failure_json(no_public_json("a stream item", error))?;
+                    push_event(&mut body, Some("failure"), &id, Some(&failure.to_string()));
+                    return Ok((body.into_bytes(), true));
+                }
+            }
         }
     }
     let end = if r.closed && r.up_to_date {
@@ -306,13 +325,13 @@ fn push_event(body: &mut String, name: Option<&str>, id: &str, data: Option<&str
 }
 
 /// The name and the data of the event that ends an `sse` stream whose items were all read.
-/// `None` while the invocation of a stream that did not fail still runs.
+/// `None` while the invocation of a stream that did not fail still runs, and for a batch with items
+/// of a completed one, because only the read after the last item returns the result.
 fn end_event(
     r: &ReadStreamSlotSuccess,
 ) -> Result<Option<(&'static str, serde_json::Value)>, RequestHandlerError> {
     use golem_api_grpc::proto::golem::workerexecutor::v1::stream_slot_invocation_outcome::Outcome;
     use golem_common::model::durable_stream::{StreamError, StreamTerminal};
-    use golem_common::model::invocation_session_public::PublicStreamOutcome;
     use golem_common::schema::TypedSchemaValue;
     use golem_service_base::error::worker_executor::WorkerExecutorError;
 
@@ -336,12 +355,20 @@ fn end_event(
                 error => StreamError::Trapped(invocation_failure_text(error)),
             }
         }
+        (Some(StreamTerminal::Finished), Some(Outcome::Completed(_))) if !r.items.is_empty() => {
+            return Ok(None);
+        }
         (Some(StreamTerminal::Finished), Some(Outcome::Completed(_))) => {
             let mut end = serde_json::json!({"outcome": {"kind": "completed"}});
             if let Some(parts) = r.value_parts.clone() {
                 let parts = TypedSchemaValue::try_from(parts).map_err(anyhow::Error::msg)?;
-                end["result"] = to_json_value(parts.graph(), parts.root_type(), parts.value())
-                    .map_err(anyhow::Error::msg)?;
+                match to_json_value(parts.graph(), parts.root_type(), parts.value()) {
+                    Ok(result) => end["result"] = result,
+                    Err(error) => {
+                        let failure = failure_json(no_public_json("the result", error))?;
+                        return Ok(Some(("failure", failure)));
+                    }
+                }
             }
             return Ok(Some(("end", end)));
         }
@@ -354,13 +381,30 @@ fn end_event(
             StreamError::Interrupted("the output stream has no recorded end".into())
         }
     };
+    Ok(Some(("failure", failure_json(error)?)))
+}
+
+fn no_public_json(
+    what: &str,
+    error: RenderError,
+) -> golem_common::model::durable_stream::StreamError {
+    golem_common::model::durable_stream::StreamError::Interrupted(format!(
+        "{what} has no JSON representation: {error}"
+    ))
+}
+
+/// The public `stream-error` JSON of `error`.
+fn failure_json(
+    error: golem_common::model::durable_stream::StreamError,
+) -> Result<serde_json::Value, RequestHandlerError> {
+    use golem_common::model::durable_stream::StreamTerminal;
+    use golem_common::model::invocation_session_public::PublicStreamOutcome;
     match PublicStreamOutcome::try_from(StreamTerminal::Failed(error))
         .map_err(anyhow::Error::msg)?
     {
-        PublicStreamOutcome::Failed { error } => Ok(Some((
-            "failure",
-            serde_json::to_value(error).map_err(anyhow::Error::from)?,
-        ))),
+        PublicStreamOutcome::Failed { error } => {
+            Ok(serde_json::to_value(error).map_err(anyhow::Error::from)?)
+        }
         PublicStreamOutcome::Finished | PublicStreamOutcome::ConsumerCancelled { .. } => {
             unreachable!("a failed terminal has a failed public outcome")
         }
@@ -881,9 +925,8 @@ mod tests {
             test_event_id,
         )
         .unwrap();
-        let events = read_events(body);
-        assert_eq!((events.len(), last), (2, true));
-        assert_eq!(events[1].0.as_deref(), Some("end"));
+        // The read after the last item returns the result, so this batch does not end the stream.
+        assert_eq!((read_events(body).len(), last), (1, false));
 
         // The stream is closed and its invocation still runs.
         let (body, last) = sse_events(
@@ -897,6 +940,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!((body.as_slice(), last), (b":\n\n".as_slice(), false));
+    }
+
+    #[test]
+    fn sse_value_without_json_ends_the_stream_with_a_failure() {
+        use golem_common::model::durable_stream::StreamTerminal;
+        use golem_common::schema::TypedSchemaValue;
+        let score = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+                name: "score".into(),
+                body: SchemaType::f64(),
+                metadata: Default::default(),
+            }])),
+            SchemaValue::Record {
+                fields: vec![SchemaValue::F64(f64::NAN)],
+            },
+        );
+        let (name, data) = last_event(ReadStreamSlotSuccess {
+            terminal: Some(StreamTerminal::Finished.try_into().unwrap()),
+            outcome: completed_outcome(),
+            value_parts: Some(score.try_into().unwrap()),
+            ..Default::default()
+        });
+        assert_eq!(name.as_deref(), Some("failure"));
+        assert_eq!(data["kind"], "interrupted");
+
+        // The items before the one without JSON arrive, and none after it.
+        let mut items = string_items(&["", "", ""]);
+        items.element_schema = Some(SchemaGraph::anonymous(SchemaType::f64()).into());
+        for (item, value) in items.items.iter_mut().zip([1.5, f64::NAN, 2.5]) {
+            let value = schema_value_to_proto_with_streams(SchemaValue::F64(value), |stream| {
+                stream.take_host_endpoint::<u64>()
+            });
+            item.content = Some(stream_slot_item::Content::Value(
+                value.unwrap().encode_to_vec(),
+            ));
+        }
+        let (body, last) = sse_events(&items, test_event_id).unwrap();
+        assert!(last);
+        let events = read_events(body);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], (None, Some("[1]".into()), Some("1.5".into())));
+        assert_eq!(events[1].0.as_deref(), Some("failure"));
+        assert_eq!(events[1].1.as_deref(), Some("[2]-end"));
     }
 
     #[test]

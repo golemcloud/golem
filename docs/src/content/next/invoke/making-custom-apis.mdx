@@ -910,11 +910,13 @@ An `sse` endpoint serves the method's output stream to a browser's `EventSource`
 | The first event | None. Its ID lets a client that loses the connection before the first item find the invocation again. |
 | One unnamed event for each item | The item as JSON. |
 | `event: end` | Sent after the last item when the invocation completed. `{"outcome":{"kind":"completed"},"result":{...}}`, where `result` holds the fields of the result record other than the stream, and is absent when there are none. |
-| `event: failure` | Sent instead of `end` when the stream or the invocation failed. A `kind` of `failed`, `trapped`, `cancelled`, `abandoned`, `interrupted` or `resource-exhausted`, with the declared `value` or a `message`. |
+| `event: failure` | Sent instead of `end` when the stream or the invocation failed, or when an item or the result has no JSON form, such as a NaN. A `kind` of `failed`, `trapped`, `cancelled`, `abandoned`, `interrupted` or `resource-exhausted`, with the declared `value` or a `message`. |
 
 Every event has an ID. A `GET` with that ID in `Last-Event-ID`, which `EventSource` sends when it reconnects, continues after that event and never starts another invocation. A `GET` with the ID of the `end` or `failure` event returns `204 No Content`, which makes `EventSource` stop reconnecting. The IDs are opaque and signed. An ID that the route did not issue, or whose invocation the caller cannot read, returns `404 Not Found`.
 
 Each `GET` without `Last-Event-ID` starts a new invocation, so a page that reloads and wants the earlier output must keep the last event ID, and send it with a client that can set the header. A slow stream carries comment lines that keep the connection open.
+
+A `GET` can also get `429 Too Many Requests` when too many readers are open, or `503 Service Unavailable`. Both are temporary, and `Retry-After` gives the delay in seconds. An `EventSource` closes on any status other than `200` and does not reconnect by itself, also when it was resuming. To continue after such a refusal, read the stream with `fetch`: keep the ID of the last event, wait for the `Retry-After` delay, and send the ID in `Last-Event-ID`. Cross-origin scripts can read `Retry-After`.
 
 ### Durable Streams routes
 

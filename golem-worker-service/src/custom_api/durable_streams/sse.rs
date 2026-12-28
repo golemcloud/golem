@@ -56,7 +56,6 @@ impl DurableStreamsHandler {
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        validate_query_parameters(request, behaviour, &[])?;
         let mut event_ids = request.headers().get_all(LAST_EVENT_ID).iter();
         match (event_ids.next(), event_ids.next()) {
             (None, _) => self.start_events(request, route, behaviour).await,
@@ -81,6 +80,9 @@ impl DurableStreamsHandler {
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
+        // Only a start reads the method's arguments. A resume keeps the URL of its start, which a
+        // later deployment of the route can bind in another way.
+        validate_query_parameters(request, behaviour, &[])?;
         let session = new_durable_stream_session_id();
         let target = self
             .session_target(

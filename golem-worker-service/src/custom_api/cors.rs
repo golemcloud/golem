@@ -336,6 +336,11 @@ pub fn apply_cors_outgoing_middleware(
             _ => {}
         }
     }
+    if let super::RichRouteBehaviour::CallAgent(behaviour) = &resolved_route.route.behavior
+        && behaviour.route_mode == golem_service_base::custom_api::AgentRouteMode::Sse
+    {
+        exposed.push("Retry-After");
+    }
     if !exposed.is_empty() {
         response.headers_mut().insert(
             http::header::ACCESS_CONTROL_EXPOSE_HEADERS,

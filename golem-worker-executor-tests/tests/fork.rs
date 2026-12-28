@@ -43,7 +43,7 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, ScanCursor,
     Timestamp,
 };
-use golem_common::schema::{FromSchema, SchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -1650,6 +1650,88 @@ async fn concurrent_export_forks_of_one_offset_admit_exactly_one(
             .count(),
         1,
         "{results:?}"
+    );
+    Ok(())
+}
+
+/// The items and the other result fields can each be as large as a response may be, so no read
+/// returns both, also when the invocation has already completed.
+#[test]
+#[timeout("120s")]
+async fn an_outcome_read_returns_the_value_parts_after_the_last_item(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "outcome-read"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let mut start = executor
+        .invocation(&component, "sse_report")
+        .on_agent(&agent)
+        .idempotency_key(&IdempotencyKey::new(slot.session.clone()))
+        .input(data_value!(3u32, 0u64))?
+        .build()?;
+    start.auth_ctx = Some(AuthCtx::System.into());
+    let created = create_session(
+        &executor,
+        CreateStreamSessionRequest {
+            invocation: Some(start),
+            ..slot.create(&executor, &component, None)?
+        },
+    )
+    .await?;
+    let read_from = |from_offset: Vec<u8>| ReadStreamSlotRequest {
+        slot: "items".into(),
+        expected_method: "sse_report".into(),
+        invocation_key: created.invocation_key,
+        from_offset,
+        max_items: 100,
+        wait_millis: 1_000,
+        await_outcome: true,
+        ..slot.read(StreamSlotReadAdmission::Continuation)
+    };
+
+    within(READY_TIMEOUT, "the invocation to complete", async {
+        let mut offset = Vec::new();
+        loop {
+            let read = read_success(&executor, read_from(offset)).await?;
+            if read.outcome.is_some() {
+                return anyhow::Ok(());
+            }
+            offset = read.next_offset;
+        }
+    })
+    .await??;
+
+    let page = read_success(&executor, read_from(Vec::new())).await?;
+    assert_eq!(page.items.len(), 3);
+    assert!(page.closed && page.up_to_date && page.outcome.is_some());
+    assert_eq!(page.value_parts, None);
+
+    let end = read_success(&executor, read_from(page.next_offset)).await?;
+    assert_eq!(end.items, vec![]);
+    let parts = TypedSchemaValue::try_from(end.value_parts.expect("the result has other fields"))
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        parts.value(),
+        &SchemaValue::Record {
+            fields: vec![SchemaValue::String("reporter".into()), SchemaValue::U32(3)],
+        }
     );
     Ok(())
 }

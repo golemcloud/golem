@@ -137,9 +137,11 @@ pub fn get_route_response_schema(
                 },
             );
             responses.insert(404, ResponseBodyOpenApiSchema::NoBody);
-            responses
-                .insert(429, ResponseBodyOpenApiSchema::NoBody)
-                .header("Retry-After", string_schema(), true);
+            for status in [429, 503] {
+                responses
+                    .insert(status, ResponseBodyOpenApiSchema::NoBody)
+                    .header("Retry-After", string_schema(), true);
+            }
         }
         RichRouteBehaviour::CallAgent(_) => {
             let response = route_schema.call_agent.as_ref().map(|ca| &ca.response);
