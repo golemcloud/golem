@@ -40,17 +40,32 @@ myapp/
     └── lib.rs
 ```
 
-The generated Rust source uses the current `golem-rust` macros:
+The generated Rust source uses the current `golem-rust` macros. Its actor is not serial, so its methods take `&self` and keep the count in a `Cell`:
 
 ```rust
 use golem_rust::{agent_definition, agent_implementation, endpoint};
+use std::cell::Cell;
 
-#[agent_definition(serial = true, mount = "/counters/{name}")]
+#[agent_definition(mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
     #[endpoint(post = "/increment")]
-    fn increment(&mut self) -> u32;
+    fn increment(&self) -> u32;
+
+    #[endpoint(get = "/value")]
+    fn value(&self) -> u32;
+
+    #[endpoint(post = "/add")]
+    fn add(&self, by: u32) -> u32;
+
+    #[endpoint(post = "/reset")]
+    fn reset(&self);
+}
+
+struct CounterImpl {
+    _name: String,
+    count: Cell<u32>,
 }
 ```
 
