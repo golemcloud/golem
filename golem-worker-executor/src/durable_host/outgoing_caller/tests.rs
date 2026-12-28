@@ -205,7 +205,7 @@ impl Store {
         let key = InvocationKey::Invocation(InvocationId(Uuid::new_v4()));
         self.invocations.begin(key);
         self.invocations.set_in_flight(key, true);
-        self.invocations.loop_entry_mut().caller = Some(caller.clone());
+        self.invocations.loop_entry_mut().call.caller = Some(caller.clone());
         key
     }
 

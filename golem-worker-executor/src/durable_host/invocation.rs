@@ -1379,7 +1379,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// read-only one runs.
     fn invocation_strictness_and_method(&self) -> (InvocationStrictness, Option<&String>) {
         let state = self.state.invocation_state();
-        (state.strictness, state.read_only_method_name.as_ref())
+        (
+            state.call.strictness,
+            state.call.read_only_method_name.as_ref(),
+        )
     }
 
     /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
@@ -1931,22 +1934,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 
     fn enter_read_only_mode(&mut self, method_name: String) {
         let state = self.state.loop_invocation_state_mut();
-        if state.strictness == InvocationStrictness::ReadOnly {
+        if state.call.strictness == InvocationStrictness::ReadOnly {
             warn!(
                 "enter_read_only_mode called while already in read-only mode (current method: {:?}, new method: {})",
-                state.read_only_method_name, method_name
+                state.call.read_only_method_name, method_name
             );
         }
-        state.strictness = InvocationStrictness::ReadOnly;
-        state.read_only_method_name = Some(method_name);
+        state.call.strictness = InvocationStrictness::ReadOnly;
+        state.call.read_only_method_name = Some(method_name);
     }
 
     fn exit_read_only_mode(&mut self) {
         let state = self.state.loop_invocation_state_mut();
-        match state.strictness {
+        match state.call.strictness {
             InvocationStrictness::ReadOnly => {
-                state.strictness = InvocationStrictness::Normal;
-                state.read_only_method_name = None;
+                state.call.strictness = InvocationStrictness::Normal;
+                state.call.read_only_method_name = None;
             }
             InvocationStrictness::Normal => {
                 warn!(

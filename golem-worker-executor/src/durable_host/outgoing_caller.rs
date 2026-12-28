@@ -59,13 +59,14 @@ pub(in crate::durable_host) fn running_code_caller(
     if invocations.is_open(key) {
         return invocations
             .get(Some(key))
+            .call
             .caller
             .clone()
             .ok_or(MissingCaller(key));
     }
     let settled = attributed.and_then(|key| invocations.closed(key));
     Ok(settled
-        .and_then(|settled| settled.caller.clone())
+        .and_then(|settled| settled.call.caller.clone())
         .unwrap_or_else(|| Caller::entry(agent())))
 }
 

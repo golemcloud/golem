@@ -3164,7 +3164,8 @@ retry point, trace context and trace header setting. The record is a full
 - The replay anchor and the replayed terminal, which only the loop uses.
 
 A streaming call ends before its invocation closes, and the end takes the caller, the ID, the
-ancestry and the strictness from the entry. `end_call` keeps them for the record. The record lives
+ancestry and the strictness from the entry. They are one `CallIdentity`, which `end_call` keeps as a
+unit for the record. The record lives
 while the invocation has a task group or attributed host work, such as a store task or a host stream
 (`InvocationAttribution::working_invocations`). The folded copy in the `AgentLevel` entry stays: it
 is the loop's state until the next invocation begins, and that one starts from it.

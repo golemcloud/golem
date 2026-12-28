@@ -495,26 +495,12 @@ impl InvocationAuthority {
 pub struct InvocationExecutionState {
     /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
     pub start_index: Option<OplogIndex>,
-    /// The caller of the invocation's call, from the start of the call until the invocation
-    /// finishes. The executor reads it through `invocation_caller`.
-    pub caller: Option<Caller>,
-    /// The tool that the running middleware layer wraps: the last layer of its call's plan.
-    /// The layer's own calls carry its identity. It goes with the caller.
-    pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
-    /// The call-tree ancestry of the running export call. It goes with the caller.
-    pub ancestors: golem_common::base_model::InvocationAncestors,
-    /// The ID of the running export call, when it is an invocation with an invocation ID.
-    pub invocation_id: Option<OwnedInvocationId>,
+    /// The identity and the restriction of the running export call.
+    pub call: CallIdentity,
     /// The spans of the invocation's invocation context.
     pub invocation_context: InvocationContext,
     /// The span that host calls of the invocation open their spans under.
     pub current_span_id: SpanId,
-    /// Whether the invocation is restricted to read-only side effects. When `ReadOnly`,
-    /// outgoing HTTP and RPC host calls are trapped before any oplog entry is written.
-    pub strictness: InvocationStrictness,
-    /// The agent method invoked under read-only strictness, reported in
-    /// `AgentError::ReadOnlyViolation`.
-    pub read_only_method_name: Option<String>,
     /// Whether the invocation is an oplog-processor batch. The operator admits oplog-processor
     /// plugin calls when the plugin is installed, outside the per-agent permission-card model,
     /// so the batch's host calls skip the agent's permission checks. Set only while the
@@ -569,21 +555,45 @@ pub struct InvocationExecutionState {
     /// Whether outgoing HTTP requests of the invocation carry its trace context headers. Every
     /// invocation starts with the headers on.
     pub forward_trace_context_headers: bool,
-    /// What the end of the export call took from the entry while the entry stays open.
-    ended_call: Option<Box<EndedCall>>,
+    /// The identity of the export call that ended while the entry stays open. The loop's work
+    /// after the call does not run as the call; the invocation's record gets the identity back at
+    /// the close, for the tasks that the call left.
+    ended_call: Option<Box<CallIdentity>>,
 }
 
-/// The identity and the restriction of an export call that ended. The entry no longer has them,
-/// so that the loop's work after the call does not run as the call; the invocation's record gets
-/// them back at the close, for the tasks that the call left.
+/// The identity and the restriction of an export call. The end of the call saves them as a unit
+/// for the tasks that the call left.
 #[derive(Clone)]
-struct EndedCall {
-    caller: Option<Caller>,
-    middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
-    ancestors: golem_common::base_model::InvocationAncestors,
-    invocation_id: Option<OwnedInvocationId>,
-    strictness: InvocationStrictness,
-    read_only_method_name: Option<String>,
+pub struct CallIdentity {
+    /// The caller of the invocation's call, from the start of the call until the invocation
+    /// finishes. The executor reads it through `invocation_caller`.
+    pub caller: Option<Caller>,
+    /// The tool that the running middleware layer wraps: the last layer of its call's plan.
+    /// The layer's own calls carry its identity. It goes with the caller.
+    pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    /// The call-tree ancestry of the export call. It goes with the caller.
+    pub ancestors: golem_common::base_model::InvocationAncestors,
+    /// The ID of the export call, when it is an invocation with an invocation ID.
+    pub invocation_id: Option<OwnedInvocationId>,
+    /// Whether the invocation is restricted to read-only side effects. When `ReadOnly`,
+    /// outgoing HTTP and RPC host calls are trapped before any oplog entry is written.
+    pub strictness: InvocationStrictness,
+    /// The agent method invoked under read-only strictness, reported in
+    /// `AgentError::ReadOnlyViolation`.
+    pub read_only_method_name: Option<String>,
+}
+
+impl Default for CallIdentity {
+    fn default() -> Self {
+        Self {
+            caller: None,
+            middleware_wrapped_tool: None,
+            ancestors: golem_common::base_model::InvocationAncestors::default(),
+            invocation_id: None,
+            strictness: InvocationStrictness::Normal,
+            read_only_method_name: None,
+        }
+    }
 }
 
 impl InvocationExecutionState {
@@ -629,14 +639,7 @@ impl InvocationExecutionState {
     /// Ends the export call of the invocation: takes its caller, with the wrapped tool and the
     /// ancestry, and keeps what the invocation's record needs at the close.
     pub fn end_call(&mut self) {
-        self.ended_call = Some(Box::new(EndedCall {
-            caller: self.caller.clone(),
-            middleware_wrapped_tool: self.middleware_wrapped_tool.clone(),
-            ancestors: self.ancestors.clone(),
-            invocation_id: self.invocation_id.clone(),
-            strictness: self.strictness,
-            read_only_method_name: self.read_only_method_name.clone(),
-        }));
+        self.ended_call = Some(Box::new(self.call.clone()));
         self.set_caller(None);
     }
 
@@ -659,13 +662,8 @@ impl InvocationExecutionState {
             ..self.clone()
         };
         record.authorize_by_operator(false);
-        if let Some(call) = self.ended_call.as_deref().cloned() {
-            record.caller = call.caller;
-            record.middleware_wrapped_tool = call.middleware_wrapped_tool;
-            record.ancestors = call.ancestors;
-            record.invocation_id = call.invocation_id;
-            record.strictness = call.strictness;
-            record.read_only_method_name = call.read_only_method_name;
+        if let Some(call) = self.ended_call.as_deref() {
+            record.call = call.clone();
         }
         record
     }
@@ -701,10 +699,10 @@ impl InvocationExecutionState {
     /// entry becomes at its close never lists the invocation's ancestors.
     pub fn set_caller(&mut self, caller: Option<Caller>) {
         if caller.is_none() {
-            self.middleware_wrapped_tool = None;
-            self.ancestors = golem_common::base_model::InvocationAncestors::default();
+            self.call.middleware_wrapped_tool = None;
+            self.call.ancestors = golem_common::base_model::InvocationAncestors::default();
         }
-        self.caller = caller;
+        self.call.caller = caller;
     }
 
     /// The ancestry that a call made by the running export call carries to its target: the
@@ -714,13 +712,13 @@ impl InvocationExecutionState {
         &self,
         agent: golem_common::model::AgentId,
     ) -> golem_common::base_model::InvocationAncestors {
-        let own = match &self.invocation_id {
+        let own = match &self.call.invocation_id {
             Some(invocation_id) => {
                 golem_common::base_model::AncestorInvocation::Invocation(invocation_id.id())
             }
             None => golem_common::base_model::AncestorInvocation::AgentWork,
         };
-        self.ancestors.extended_with(agent, own)
+        self.call.ancestors.extended_with(agent, own)
     }
 }
 
@@ -730,14 +728,9 @@ impl Default for InvocationExecutionState {
         let current_span_id = invocation_context.root.span_id().clone();
         Self {
             start_index: None,
-            caller: None,
-            middleware_wrapped_tool: None,
-            ancestors: golem_common::base_model::InvocationAncestors::default(),
-            invocation_id: None,
+            call: CallIdentity::default(),
             invocation_context,
             current_span_id,
-            strictness: InvocationStrictness::Normal,
-            read_only_method_name: None,
             operator_authorized: false,
             processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
@@ -861,8 +854,8 @@ impl Invocations {
         } else {
             entry.tail_work = TailWorkTracker::default();
             entry.authorize_by_operator(false);
-            entry.strictness = InvocationStrictness::Normal;
-            entry.read_only_method_name = None;
+            entry.call.strictness = InvocationStrictness::Normal;
+            entry.call.read_only_method_name = None;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -962,7 +955,7 @@ impl Invocations {
         self.entries.iter().any(|(open, entry)| {
             *open != InvocationKey::AgentLevel
                 && *open != key
-                && entry.strictness != InvocationStrictness::ReadOnly
+                && entry.call.strictness != InvocationStrictness::ReadOnly
         })
     }
 
@@ -1317,10 +1310,13 @@ mod tests {
             &IdempotencyKey::from("running"),
         );
         let mut state = InvocationExecutionState {
-            ancestors: [(upstream, upstream_call), (agent, earlier)]
-                .into_iter()
-                .collect(),
-            invocation_id: Some(running.clone()),
+            call: CallIdentity {
+                ancestors: [(upstream, upstream_call), (agent, earlier)]
+                    .into_iter()
+                    .collect(),
+                invocation_id: Some(running.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -1334,7 +1330,7 @@ mod tests {
         assert_eq!(state.outgoing_ancestors(agent), expected);
 
         // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
-        state.invocation_id = None;
+        state.call.invocation_id = None;
         let expected: InvocationAncestors = [
             (upstream, upstream_call),
             (agent, earlier),
@@ -1362,25 +1358,26 @@ mod tests {
         invocations.begin(first);
         let entry = invocations.loop_entry_mut();
         entry.set_caller(Some(Caller::anonymous()));
-        entry.ancestors = ancestors.clone();
+        entry.call.ancestors = ancestors.clone();
 
         // Background work of the invocation, attributed to it while it drains, reads the map.
-        assert_eq!(invocations.get(Some(first)).ancestors, ancestors);
+        assert_eq!(invocations.get(Some(first)).call.ancestors, ancestors);
 
         invocations.loop_entry_mut().set_caller(None);
-        assert!(invocations.get(Some(first)).ancestors.is_empty());
+        assert!(invocations.get(Some(first)).call.ancestors.is_empty());
         invocations.close(first);
 
         assert!(
             invocations
                 .get(Some(InvocationKey::AgentLevel))
+                .call
                 .ancestors
                 .is_empty(),
             "agent-level work must not list the closed invocation's ancestors"
         );
         invocations.begin(second);
         assert!(
-            invocations.get(Some(second)).ancestors.is_empty(),
+            invocations.get(Some(second)).call.ancestors.is_empty(),
             "a new invocation starts without the previous invocation's ancestors"
         );
     }
@@ -1434,27 +1431,27 @@ mod tests {
             invocations.begin(alice);
             let entry = invocations.loop_entry_mut();
             entry.set_caller(Some(Caller::anonymous()));
-            entry.strictness = InvocationStrictness::ReadOnly;
-            entry.read_only_method_name = Some("total".to_string());
+            entry.call.strictness = InvocationStrictness::ReadOnly;
+            entry.call.read_only_method_name = Some("total".to_string());
 
             if closes_before_the_end {
                 invocations.close(alice);
             }
             let entry = invocations.own_mut(Some(alice)).unwrap();
             entry.end_call();
-            entry.strictness = InvocationStrictness::Normal;
-            entry.read_only_method_name = None;
+            entry.call.strictness = InvocationStrictness::Normal;
+            entry.call.read_only_method_name = None;
             if !closes_before_the_end {
                 invocations.close(alice);
             }
 
             let late = invocations.get(Some(alice));
-            assert_eq!(late.caller, Some(Caller::anonymous()));
-            assert_eq!(late.strictness, InvocationStrictness::ReadOnly);
-            assert_eq!(late.read_only_method_name.as_deref(), Some("total"));
-            assert_eq!(invocations.get(None).caller, None);
+            assert_eq!(late.call.caller, Some(Caller::anonymous()));
+            assert_eq!(late.call.strictness, InvocationStrictness::ReadOnly);
+            assert_eq!(late.call.read_only_method_name.as_deref(), Some("total"));
+            assert_eq!(invocations.get(None).call.caller, None);
             assert_eq!(
-                invocations.get(None).strictness,
+                invocations.get(None).call.strictness,
                 InvocationStrictness::Normal
             );
         }
@@ -1664,22 +1661,22 @@ mod tests {
 
         invocations.begin(read_only);
         let entry = invocations.loop_entry_mut();
-        entry.strictness = InvocationStrictness::ReadOnly;
-        entry.read_only_method_name = Some("total".to_string());
+        entry.call.strictness = InvocationStrictness::ReadOnly;
+        entry.call.read_only_method_name = Some("total".to_string());
         invocations.close(read_only);
 
         // Reopening the closed invocation keeps its strictness.
         invocations.begin(read_only);
         assert_eq!(
-            invocations.get(None).strictness,
+            invocations.get(None).call.strictness,
             InvocationStrictness::ReadOnly
         );
         invocations.close(read_only);
 
         invocations.begin(writer);
         let entry = invocations.get(None);
-        assert_eq!(entry.strictness, InvocationStrictness::Normal);
-        assert_eq!(entry.read_only_method_name, None);
+        assert_eq!(entry.call.strictness, InvocationStrictness::Normal);
+        assert_eq!(entry.call.read_only_method_name, None);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
@@ -1762,18 +1759,18 @@ mod tests {
         invocations.begin(reader);
         let entry = invocations.loop_entry_mut();
         entry.start_index = Some(OplogIndex::from_u64(5));
-        entry.strictness = InvocationStrictness::ReadOnly;
-        entry.read_only_method_name = Some("total".to_string());
+        entry.call.strictness = InvocationStrictness::ReadOnly;
+        entry.call.read_only_method_name = Some("total".to_string());
         entry.scope_card_mint_ordinal = 2;
         invocations.close(reader);
         // The end of the call leaves read-only mode in the loop's entry.
-        invocations.loop_entry_mut().strictness = InvocationStrictness::Normal;
+        invocations.loop_entry_mut().call.strictness = InvocationStrictness::Normal;
 
         invocations.begin(writer);
         invocations.loop_entry_mut().scope_card_mint_ordinal = 7;
         let closed = invocations.closed(reader).expect("the reader closed");
-        assert_eq!(closed.strictness, InvocationStrictness::ReadOnly);
-        assert_eq!(closed.read_only_method_name.as_deref(), Some("total"));
+        assert_eq!(closed.call.strictness, InvocationStrictness::ReadOnly);
+        assert_eq!(closed.call.read_only_method_name.as_deref(), Some("total"));
         assert!(invocations.closed(writer).is_none());
 
         let mut take = |key| invocations.take_scope_card_mint_ordinal(Some(key));

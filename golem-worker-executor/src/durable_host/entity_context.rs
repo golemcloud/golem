@@ -120,6 +120,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     self.set_invocation_caller(Some(caller));
                     self.state
                         .loop_invocation_state_mut()
+                        .call
                         .middleware_wrapped_tool = middleware_wrapped_tool.map(Box::new);
                 }
                 Ok(())
@@ -171,7 +172,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Installs the call-tree ancestry of the running export call. It goes with the caller:
     /// clearing the caller clears it, so agent-level work never inherits an invocation's map.
     pub(crate) fn set_invocation_ancestors(&mut self, ancestors: InvocationAncestors) {
-        self.state.loop_invocation_state_mut().ancestors = ancestors;
+        self.state.loop_invocation_state_mut().call.ancestors = ancestors;
     }
 
     /// Ends the export call of the invocation `key`: removes its caller, with the tool that a
@@ -205,7 +206,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .flatten()
             .map(|key| self.public_state.worker().public_invocation_id(key))
             .transpose()?;
-        self.state.loop_invocation_state_mut().invocation_id = invocation_id;
+        self.state.loop_invocation_state_mut().call.invocation_id = invocation_id;
         Ok(())
     }
 
@@ -237,7 +238,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn current_invocation_id(&self) -> Option<golem_common::model::OwnedInvocationId> {
         match &self.entity_invocation_scope {
             Some(scope) => scope.enclosing_invocation_id().cloned(),
-            None => self.state.invocation_state().invocation_id.clone(),
+            None => self.state.invocation_state().call.invocation_id.clone(),
         }
     }
 
@@ -262,7 +263,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn installed_invocation_caller(&self) -> Option<Caller> {
         let invocations = &self.state.invocations;
-        invocations.get(Some(invocations.loop_key())).caller.clone()
+        invocations
+            .get(Some(invocations.loop_key()))
+            .call
+            .caller
+            .clone()
     }
 
     /// This agent as a principal.
@@ -306,6 +311,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             OwnerRuntime::Entity(AgentEntity::ToolMiddleware(_)) => self
                 .state
                 .invocation_state()
+                .call
                 .middleware_wrapped_tool
                 .as_ref()
                 .map(|binding| (binding.tool_name.clone(), binding.shell)),
