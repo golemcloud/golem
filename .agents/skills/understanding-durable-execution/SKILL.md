@@ -3135,9 +3135,10 @@ export's return, or ends its call, it focuses that invocation (`focus_invocation
 `get_current_idempotency_key` returns the invocation that the running code belongs to: the one it
 is attributed to, or the loop's invocation for unattributed work, which is the loop's own code
 (`Invocations::key`). Agent-level work reads the agent-level entry. No attributed work ever reads
-the entry of another invocation. Host work that the event loop polls outside any task, such as the
-consumption observer of a native stream read, is unattributed: it runs as the invocation the loop
-runs. `own_mut` gives no entry to
+the entry of another invocation. Host work that the event loop polls outside any task is
+unattributed, and runs as the invocation the loop runs, only when it captured no attribution. The
+consumption observers of durable input streams run outside the reading task under the attribution
+that the read captured, so they record for the reader's invocation. `own_mut` gives no entry to
 unattributed work or to a replaced invocation, for state only the invocation's own work may write.
 The entry also holds the invocation's open replay anchor, the terminal replay consumed at its
 export's return, whether it recorded its result at the return, and the ordinals of its guest
@@ -3170,8 +3171,10 @@ is the loop's state until the next invocation begins, and that one starts from i
 
 A guest resource such as an RPC client can outlive the invocation that created it, and another
 invocation can use it. Its span is therefore kept for the Store (`resource_spans`) until the
-resource is dropped. The task that ends such a span can belong to another invocation than its
-creator, so the end reaches every open and settled invocation (`Invocations::end_span`): one whose
+resource is dropped. The record of a settled invocation leaves these spans out, except those that its
+current span descends from, so the records of many parked invocations do not each hold all of them;
+a use of the resource adds its span again (`Invocations::use_resource_span`).
+The task that ends such a span can belong to another invocation than its creator, so the end reaches every open and settled invocation (`Invocations::end_span`): one whose
 current span it was continues under the nearest open ancestor. The end of an invocation removes
 its inherited spans from its own context only, because their owner can be another invocation of the
 same agent. `OwnerLane` accepts an ended agent invocation as the parent of an entity call
@@ -3268,7 +3271,7 @@ it with `ReentrantCall`; any agent refuses one whose tree lists an invocation he
 import (`ResidentWork::hold`, by `upsert` while the created agent's constructor runs); an agent
 that is not serial refuses one only while a listed invocation occupies it and the request would
 wait. An invocation occupies the agent while it runs or settles, and after its settlement while its
-background work has a host call, a timer or a host transfer in progress (`ResidentWork::begin_host_call`);
+background work has a host call, a timer or a host transfer in progress (`ResidentWork::begin_host_call`; a pending `cancel-requested` read is passive and does not count);
 listed agent work occupies it while it runs (`AgentWorkWindow`). Other immediate method
 and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
 invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
@@ -3367,8 +3370,12 @@ never aborts guest code or a host call in flight.
   the run that polls it (`DriverState::run_start`). The marker is a delivery boundary like
   `CompletionDelivered`; a marker whose invocation is no longer open is inert. Closing the
   invocation's entry closes the delivery under the lock that reserves the marker, so no marker
-  follows the settlement, and a request no guest code waits for records no marker. The delivery is
-  passive: it holds back neither settlement nor idle. A pending `cancel-requested` read lets the
+  follows the settlement, and a request no guest code waits for records no marker. The wait is
+  passive: a pending read holds back neither settlement nor idle, because its host transfer is
+  passive (`RuntimeStore::next_transfer_waits_for_cancel`). Only a request that must still reach a
+  waiting guest holds back the settlement at idle
+  (`CancelDelivery::must_deliver_before_settlement`): a committed one, or in replay a recorded
+  marker. A pending `cancel-requested` read lets the
   agent suspend, as a promise wait does, and its producer stops the instance when the agent commits
   to suspend (`RuntimeStore::suspended`), because it can be the only wait of the guest. For the same reason the delivery of a request to a
   replaying Store takes that Store live at the replay tail and does not wait for another host call
