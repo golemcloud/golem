@@ -19,7 +19,7 @@ use crate::app::{TestContext, cmd, flag};
 use golem_cli::{fs, versions};
 use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::process::Command;
@@ -54,6 +54,21 @@ async fn docker(args: &[&str]) -> Result<String, String> {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         ))
+    }
+}
+
+/// A container that is removed with its anonymous volumes when the test ends, also when it fails or
+/// times out.
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let removed = std::process::Command::new("docker")
+            .args(["rm", "--force", "--volumes", &self.0])
+            .output();
+        if !removed.as_ref().is_ok_and(|output| output.status.success()) {
+            eprintln!("failed to remove container {}: {removed:?}", self.0);
+        }
     }
 }
 
@@ -151,41 +166,62 @@ async fn run_fuzzing_client(
         .to_string(),
     )
     .unwrap();
-    let container = docker(&[
-        "create",
-        "--network",
-        "host",
-        AUTOBAHN_IMAGE,
-        "wstest",
-        "--mode",
-        "fuzzingclient",
-        "--spec",
-        "/fuzzingclient.json",
+    let container = Container(
+        docker(&[
+            "create",
+            "--network",
+            "host",
+            AUTOBAHN_IMAGE,
+            "wstest",
+            "--mode",
+            "fuzzingclient",
+            "--spec",
+            "/fuzzingclient.json",
+        ])
+        .await?,
+    );
+    // Copies work with every Docker context, and leave no files of another user behind.
+    docker(&[
+        "cp",
+        config.to_str().unwrap(),
+        &format!("{}:/fuzzingclient.json", container.0),
     ])
     .await?;
-    // Copies work with every Docker context, and leave no files of another user behind.
-    let reports = async {
-        docker(&[
-            "cp",
-            config.to_str().unwrap(),
-            &format!("{container}:/fuzzingclient.json"),
-        ])
-        .await?;
-        docker(&["start", "--attach", &container]).await?;
-        docker(&[
-            "cp",
-            &format!("{container}:/reports"),
-            directory.to_str().unwrap(),
-        ])
-        .await
-    }
-    .await;
-    docker(&["rm", "--force", &container]).await?;
-    reports?;
+    let output = docker(&["start", "--attach", &container.0]).await?;
+    docker(&[
+        "cp",
+        &format!("{}:/reports", container.0),
+        directory.to_str().unwrap(),
+    ])
+    .await?;
     let index: Value =
         serde_json::from_str(&fs::read_to_string(directory.join("reports/index.json")).unwrap())
             .unwrap();
-    Ok(serde_json::from_value(index["golem"].clone()).unwrap())
+    let results: BTreeMap<String, Value> =
+        serde_json::from_value(index["golem"].clone()).unwrap_or_default();
+    // The client stops at the first connection that fails, and still reports success.
+    let selected = selected_cases(&output);
+    if selected.is_empty() || !selected.iter().eq(results.keys()) {
+        return Err(format!(
+            "Autobahn selected {} cases and reported {}:\n{output}",
+            selected.len(),
+            results.len()
+        ));
+    }
+    Ok(results)
+}
+
+/// The cases that the client printed as `Cases = ['1.1.1', '1.1.2']` after it applied the
+/// exclusions.
+fn selected_cases(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix("Cases = [")?.strip_suffix(']'))
+        .unwrap_or_default()
+        .split(", ")
+        .map(|case| case.trim_matches('\'').to_string())
+        .filter(|case| !case.is_empty())
+        .collect()
 }
 
 #[test]
@@ -211,13 +247,6 @@ async fn autobahn_accepts_an_echo_route(_tracing: &Tracing) {
         .await
         .unwrap();
 
-    for pattern in &cases {
-        let prefix = pattern.trim_end_matches('*');
-        assert!(
-            results.keys().any(|case| case.starts_with(prefix)),
-            "no case matches {pattern}"
-        );
-    }
     let accepted = |result: &Value, field: &str| {
         result[field]
             .as_str()
