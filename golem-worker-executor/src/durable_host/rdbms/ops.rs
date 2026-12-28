@@ -23,6 +23,8 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, CompletionDelivery, DurableContext, access_invocation_id,
 };
 use crate::services::rdbms::{DbResultStream, DbTransaction, Rdbms};
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use golem_common::model::oplog::DeniablePair;
 use std::future::Future;
 
@@ -126,20 +128,17 @@ where
         })
     }
 
-    async fn admission(&self) -> Option<access::Admission> {
-        match &self.params {
-            Ok(params) => Some(
-                sql_admission::<T>(
-                    self.owner.clone(),
-                    &self.pool_key,
-                    &self.database_identity,
-                    &self.statement,
-                    params,
-                )
-                .await,
-            ),
-            Err(_) => None,
-        }
+    fn admission(&self) -> Option<BoxFuture<'static, access::Admission>> {
+        self.params.as_ref().ok().map(|params| {
+            sql_admission::<T>(
+                self.owner.clone(),
+                self.pool_key.clone(),
+                self.database_identity.clone(),
+                self.statement.clone(),
+                params.clone(),
+            )
+            .boxed()
+        })
     }
 
     fn request(&self) -> Option<RdbmsRequest<T>> {
@@ -174,7 +173,7 @@ where
         let request = HostRequestGolemRdbmsRequest {
             request: self.request().map(Into::into),
         };
-        let admission = self.admission().await;
+        let admission = self.admission();
         let Self {
             initialized,
             options,
@@ -340,7 +339,7 @@ where
 {
     let statement =
         ConnectionStatement::read(accessor, &entry, "query-stream", statement, params, true)?;
-    let admission = statement.admission().await;
+    let admission = statement.admission();
     let request = statement.request();
     let ConnectionStatement {
         initialized,
@@ -800,12 +799,12 @@ where
         };
         let admission = sql_admission::<T>(
             self.owner.clone(),
-            &self.pool_key,
-            &self.database_identity,
-            &self.statement,
-            self.params.as_deref().unwrap_or_default(),
+            self.pool_key.clone(),
+            self.database_identity.clone(),
+            self.statement.clone(),
+            self.params.as_ref().cloned().unwrap_or_default(),
         )
-        .await;
+        .boxed();
         let Self {
             transaction,
             options,
@@ -940,19 +939,16 @@ where
             begin_index: transaction.begin_index,
         })
     })?;
-    let admission = match &statement.params {
-        Ok(params) => Some(
-            sql_admission::<T>(
-                statement.owner.clone(),
-                &statement.pool_key,
-                &statement.database_identity,
-                &statement.statement,
-                params,
-            )
-            .await,
-        ),
-        Err(_) => None,
-    };
+    let admission = statement.params.as_ref().ok().map(|params| {
+        sql_admission::<T>(
+            statement.owner.clone(),
+            statement.pool_key.clone(),
+            statement.database_identity.clone(),
+            statement.statement.clone(),
+            params.clone(),
+        )
+        .boxed()
+    });
     let request = statement.request();
     let TransactionStatement {
         transaction: captured,
@@ -1066,7 +1062,8 @@ where
                 ctx.state.owned_agent_id.agent_id,
             ))
         })?;
-    let admission = transaction_admission::<T>(owner, &pool_key, &database_identity).await;
+    let admission =
+        transaction_admission::<T>(owner, pool_key.clone(), database_identity.clone()).boxed();
     let completed = RdbmsCall::<T::ConnBeginTransaction> {
         request: HostRequestNoInput {},
         function_type: DurableFunctionType::ReadLocal,

@@ -34,12 +34,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof> = request
-            .awaited_rpc_proof
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(WorkerExecutorError::invalid_request)?;
-        if awaited_rpc_proof.is_some()
+        if request.awaited_rpc_proof.is_some()
             && (request.mode() != golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await
                 || request.external_tool.is_some()
                 || request.target_agent_id().is_none()
@@ -299,6 +294,18 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     scope_card,
                 };
                 let rpc_origin = super::request::capture_rpc_origin(request)?;
+                // The input of the invocation is the payload of the proof's binding.
+                let awaited_rpc_proof = request
+                    .awaited_rpc_proof
+                    .clone()
+                    .map(|proof| {
+                        golem_common::model::oplog::AwaitedRpcProof::try_from_dispatch_wire(
+                            proof,
+                            invocation.clone().into_parts().1.into_stored().1,
+                        )
+                    })
+                    .transpose()
+                    .map_err(WorkerExecutorError::invalid_request)?;
                 let invocation_admission = worker
                     .begin_invocation_admission(
                         &invocation,

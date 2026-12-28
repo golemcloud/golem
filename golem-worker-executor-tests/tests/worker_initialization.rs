@@ -42,7 +42,7 @@ use golem_service_base::storage::blob::agent_path_segment;
 use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::model::LookupResult;
 use golem_worker_executor::services::agent_types::local_type_id;
-use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::services::oplog::{OplogOps, TEST_READ};
 use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::services::{
     HasActiveAgents, HasEnvironmentStateService, HasOplog, HasOplogService, HasRpc,
@@ -2438,6 +2438,7 @@ async fn late_initialization_storage_failure_is_shared_then_retried(
     let entries = retry
         .oplog()
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             retry.oplog().current_oplog_index().await.as_u64(),
         )
@@ -2648,6 +2649,7 @@ async fn partial_creation_reloads_identity_and_original_initialization(
         let oplog = worker.oplog();
         let entries = oplog
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 oplog.current_oplog_index().await.as_u64(),
             )
@@ -2770,6 +2772,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
         let entries = worker
             .oplog()
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
@@ -2941,6 +2944,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     let oplog = worker.oplog();
     let entries = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )
@@ -3030,6 +3034,7 @@ async fn session_records(
     let oplog = worker.oplog();
     let entries = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )
@@ -3398,6 +3403,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
     let persisted = worker
         .oplog_service()
         .read_exact(
+            TEST_READ,
             &OwnedAgentId::new(metadata.environment_id, &metadata.agent_id),
             AgentMode::Durable,
             finished_index,
@@ -3833,7 +3839,7 @@ async fn failure_handler_status_read_follows_concurrent_revert(
             .await?;
             let error_index = worker.oplog().current_oplog_index().await;
             assert!(matches!(
-                worker.oplog().read(error_index).await.unwrap(),
+                worker.oplog().read(TEST_READ, error_index).await.unwrap(),
                 OplogEntry::Error { .. }
             ));
             let revert_index = worker

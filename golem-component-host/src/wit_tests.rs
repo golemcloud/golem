@@ -929,8 +929,8 @@ fn tool_wit_uses_directional_started_stream_contract() {
     for required in [
         "use golem:core/types@2.0.0.{typed-schema-value, component-id, rpc-error};",
         "use streams.{byte-stream-failure, byte-stream-item, byte-stream-close-cause, stream-write-error};",
-        "create-stdin: func() -> tuple<\n    own<tool-stdin-writer>,\n    own<tool-stdin>,\n    own<tool-stdin-closed>\n  >;",
-        "create-output: func() -> tuple<own<tool-output>, stream<byte-stream-item>>;",
+        "create-stdin: async func() -> tuple<\n    own<tool-stdin-writer>,\n    own<tool-stdin>,\n    own<tool-stdin-closed>\n  >;",
+        "create-output: async func() -> tuple<own<tool-output>, stream<byte-stream-item>>;",
         "write: async func(bytes: list<u8>) -> result<_, stream-write-error>;",
         "invoke-and-await: async func(",
         "stdin:        option<own<tool-stdin>>",

@@ -5,6 +5,7 @@ use golem_common::model::Timestamp;
 use golem_common::model::oplog::OplogEntry;
 use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::HasOplog;
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor::workerctx::default::Context as WorkerContext;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -197,7 +198,7 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
     let original_tip = worker.oplog().current_oplog_index().await;
     let original = worker
         .oplog()
-        .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, original_tip.as_u64())
         .await?;
     let original_raw = executor.stored_oplog(&id.agent_id).await;
     let (_, _, payload) = completed_invocation_payload(&original, &stored_key)?;
@@ -360,7 +361,7 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
     assert_eq!(
         worker
             .oplog()
-            .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, original_tip.as_u64())
             .await?,
         original
     );

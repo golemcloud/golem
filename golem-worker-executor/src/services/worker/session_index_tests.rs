@@ -26,7 +26,7 @@ use crate::services::oplog::{
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::services::stream_session_index::{
-    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, METADATA_FIELD, Metadata,
+    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, ConsumerPosition, METADATA_FIELD, Metadata,
 };
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::keyvalue::fault_injecting::{
@@ -772,14 +772,7 @@ async fn the_consumer_probe_reads_the_journal_from_the_retained_start() {
     oplog.commit(CommitLevel::Always).await.unwrap();
     let horizon = oplog.current_oplog_index().await;
     drop(oplog);
-    store_retention_fixture(
-        kv.as_ref(),
-        &consumer,
-        AgentMode::Durable,
-        invocation.callee_fingerprint,
-        retained_start,
-    )
-    .await;
+    store_retention_fixture(kv.as_ref(), &consumer, AgentMode::Durable, retained_start).await;
     service
         .write_cached_status(
             &consumer,
@@ -954,14 +947,7 @@ async fn the_consumer_probe_refuses_a_reader_introduced_below_the_retained_start
     assert_eq!(full.len(), 1);
     assert_eq!(full[0].reader_id, reader_id);
 
-    store_retention_fixture(
-        kv.as_ref(),
-        &consumer,
-        AgentMode::Durable,
-        invocation.callee_fingerprint,
-        retained_start,
-    )
-    .await;
+    store_retention_fixture(kv.as_ref(), &consumer, AgentMode::Durable, retained_start).await;
     let expired = probe.journal_inspection(&attachment).await;
     assert!(
         matches!(
@@ -1189,15 +1175,6 @@ struct ScriptedCoverage(std::sync::Mutex<std::collections::VecDeque<OplogIndex>>
 #[async_trait]
 impl WorkerService for ScriptedCoverage {
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
-        unimplemented!()
-    }
-
-    async fn protect_awaited_rpc_history(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
-        _fingerprint: AgentFingerprint,
-    ) -> Result<(), WorkerExecutorError> {
         unimplemented!()
     }
 
@@ -1435,12 +1412,22 @@ async fn service_with_oplog() -> (
     Arc<InMemoryKeyValueStorage>,
     Arc<PrimaryOplogService>,
 ) {
+    service_with_commit_limit(1).await
+}
+
+async fn service_with_commit_limit(
+    limit: u64,
+) -> (
+    DefaultWorkerService,
+    Arc<InMemoryKeyValueStorage>,
+    Arc<PrimaryOplogService>,
+) {
     let kv = Arc::new(InMemoryKeyValueStorage::new());
     let oplog = Arc::new(
         PrimaryOplogService::new(
             Arc::new(InMemoryIndexedStorage::new()),
             Arc::new(InMemoryBlobStorage::new()),
-            1,
+            limit,
             1,
             100,
             32,
@@ -1681,386 +1668,6 @@ async fn append_memory_hint(oplog: &dyn Oplog) -> OplogIndex {
         .add(OplogEntry::grow_memory(0))
         .await
         .expect("oplog write")
-}
-
-#[test]
-async fn retained_evidence_rejects_uncommitted_reverted_and_wrong_incarnation_entries() {
-    use crate::worker::status::read_retained_oplog_evidence;
-    use golem_common::model::regions::OplogRegion;
-
-    let (service, _, oplog_service) = service_with_oplog().await;
-    let owner = owned_agent("proof-source");
-    let fingerprint = test_fingerprint();
-    let oplog = create_oplog(oplog_service.as_ref(), &owner).await;
-    let retained = append_memory_hint(oplog.as_ref()).await;
-    oplog.commit(CommitLevel::Always).await.unwrap();
-    let dropped = append_memory_hint(oplog.as_ref()).await;
-    assert_eq!(
-        oplog_service
-            .try_get_last_index(&owner, AgentMode::Durable)
-            .await
-            .unwrap(),
-        retained
-    );
-    assert!(
-        read_retained_oplog_evidence(&service, &owner, fingerprint, &[dropped])
-            .await
-            .unwrap()
-            .is_none()
-    );
-    oplog.commit(CommitLevel::Always).await.unwrap();
-    assert!(
-        read_retained_oplog_evidence(&service, &owner, fingerprint, &[retained, dropped])
-            .await
-            .unwrap()
-            .is_some_and(|evidence| evidence.len() == 2)
-    );
-
-    oplog
-        .add(OplogEntry::revert(
-            OplogRegion {
-                start: dropped,
-                end: dropped,
-            },
-            golem_common::model::component::ComponentRevision::INITIAL,
-            Box::new(golem_common::model::caller::Caller::anonymous()),
-        ))
-        .await
-        .unwrap();
-    oplog.commit(CommitLevel::Always).await.unwrap();
-    assert!(
-        read_retained_oplog_evidence(&service, &owner, fingerprint, &[dropped])
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        read_retained_oplog_evidence(&service, &owner, fingerprint, &[retained])
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        read_retained_oplog_evidence(
-            &service,
-            &owner,
-            AgentFingerprint(uuid::Uuid::new_v4()),
-            &[retained]
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
-}
-
-#[test]
-async fn retained_evidence_rejects_expired_entries_but_reads_the_retained_suffix() {
-    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
-    use crate::worker::status::read_retained_oplog_evidence;
-    use golem_common::model::regions::OplogRegion;
-
-    let (_, kv, primary) = service_with_oplog().await;
-    let oplog_service: Arc<dyn OplogService> =
-        Arc::new(RetentionOplogService::new(primary, kv.clone()));
-    let service = DefaultWorkerService::new(
-        kv.clone(),
-        Arc::new(ShardServiceDefault::new()),
-        oplog_service.clone(),
-        Arc::new(UnusedComponentService),
-        Arc::new(GolemConfig::default()),
-    );
-    let mode = AgentMode::Durable;
-    let fingerprint = test_fingerprint();
-    let owner = owned_agent("retained-proof-source");
-    let oplog = create_oplog(oplog_service.as_ref(), &owner).await;
-    let retained = append_memory_hint(oplog.as_ref()).await;
-    let dropped = append_memory_hint(oplog.as_ref()).await;
-    oplog
-        .add(OplogEntry::revert(
-            OplogRegion {
-                start: dropped,
-                end: dropped,
-            },
-            golem_common::model::component::ComponentRevision::INITIAL,
-            Box::new(golem_common::model::caller::Caller::anonymous()),
-        ))
-        .await
-        .unwrap();
-    oplog.commit(CommitLevel::Always).await.unwrap();
-    advance_oplog_retention(kv.as_ref(), oplog_service.as_ref(), &owner, mode, retained)
-        .await
-        .unwrap();
-
-    let evidence = read_retained_oplog_evidence(&service, &owner, fingerprint, &[retained])
-        .await
-        .unwrap()
-        .expect("the selected entry and its later revert markers are retained");
-    assert!(matches!(
-        evidence.get(&retained),
-        Some(OplogEntry::GrowMemory { .. })
-    ));
-    for index in [OplogIndex::INITIAL, dropped] {
-        assert!(
-            read_retained_oplog_evidence(&service, &owner, fingerprint, &[index])
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    let create_only = owned_agent("expired-proof-create");
-    let _oplog = create_oplog(oplog_service.as_ref(), &create_only).await;
-    advance_oplog_retention(
-        kv.as_ref(),
-        oplog_service.as_ref(),
-        &create_only,
-        mode,
-        OplogIndex::INITIAL.next(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        read_retained_oplog_evidence(&service, &create_only, fingerprint, &[OplogIndex::INITIAL])
-            .await
-            .unwrap()
-            .is_none(),
-        "a readable Create below the boundary is identity, not retained evidence"
-    );
-}
-
-#[test]
-#[test_r::timeout("30s")]
-async fn retained_evidence_rejects_retention_advance_during_region_scan() {
-    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
-    use crate::services::oplog::tests::ReadCountingIndexedStorage;
-    use crate::worker::status::{StatusError, read_retained_oplog_evidence};
-
-    for pause_at in [1, 1025] {
-        let storage = Arc::new(ReadCountingIndexedStorage::new());
-        let kv = Arc::new(InMemoryKeyValueStorage::new());
-        let primary = Arc::new(
-            PrimaryOplogService::new(
-                storage.clone(),
-                Arc::new(InMemoryBlobStorage::new()),
-                10000,
-                10000,
-                100,
-                32,
-                RetryConfig::default(),
-            )
-            .await,
-        );
-        let oplog_service: Arc<dyn OplogService> =
-            Arc::new(RetentionOplogService::new(primary, kv.clone()));
-        let service = DefaultWorkerService::new(
-            kv.clone(),
-            Arc::new(ShardServiceDefault::new()),
-            oplog_service.clone(),
-            Arc::new(UnusedComponentService),
-            Arc::new(GolemConfig::default()),
-        );
-        let owner = owned_agent("retention-race-proof");
-        let oplog = create_oplog(oplog_service.as_ref(), &owner).await;
-        for _ in 0..1025 {
-            append_memory_hint(oplog.as_ref()).await;
-        }
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        let (reached, release) = storage.pause_read_at(pause_at);
-        let read_owner = owner.clone();
-        let reader = tokio::spawn(async move {
-            read_retained_oplog_evidence(
-                &service,
-                &read_owner,
-                test_fingerprint(),
-                &[OplogIndex::INITIAL],
-            )
-            .await
-        });
-        reached.await.unwrap();
-        advance_oplog_retention(
-            kv.as_ref(),
-            oplog_service.as_ref(),
-            &owner,
-            AgentMode::Durable,
-            OplogIndex::INITIAL.next(),
-        )
-        .await
-        .unwrap();
-        release.send(()).unwrap();
-        match reader.await.unwrap() {
-            Ok(None) => {}
-            Err(StatusError::Unreadable(error))
-                if matches!(
-                    error.error,
-                    crate::services::oplog::OplogReadError::Expired { .. }
-                ) => {}
-            result => panic!("expired evidence after the read at {pause_at}: {result:?}"),
-        }
-    }
-}
-
-#[test]
-#[test_r::timeout("30s")]
-async fn retained_evidence_rejects_recreation_but_keeps_its_captured_horizon() {
-    use crate::services::oplog::tests::ReadCountingIndexedStorage;
-    use crate::worker::status::read_retained_oplog_evidence;
-    use golem_common::model::regions::OplogRegion;
-
-    for recreate in [false, true] {
-        let storage = Arc::new(ReadCountingIndexedStorage::new());
-        let primary = Arc::new(
-            PrimaryOplogService::new(
-                storage.clone(),
-                Arc::new(InMemoryBlobStorage::new()),
-                10000,
-                10000,
-                100,
-                32,
-                RetryConfig::default(),
-            )
-            .await,
-        );
-        let service = DefaultWorkerService::new(
-            Arc::new(InMemoryKeyValueStorage::new()),
-            Arc::new(ShardServiceDefault::new()),
-            primary.clone(),
-            Arc::new(UnusedComponentService),
-            Arc::new(GolemConfig::default()),
-        );
-        let owner = owned_agent("concurrent-proof-source");
-        let oplog = create_oplog(primary.as_ref(), &owner).await;
-        let selected = append_memory_hint(oplog.as_ref()).await;
-        for _ in 0..1024 {
-            append_memory_hint(oplog.as_ref()).await;
-        }
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        // The region scan starts at the requested index; this pauses its second chunk.
-        let (reached, release) = storage.pause_read_at(selected.as_u64() + 1024);
-        let read_owner = owner.clone();
-        let reader = tokio::spawn(async move {
-            let evidence = read_retained_oplog_evidence(
-                &service,
-                &read_owner,
-                test_fingerprint(),
-                &[selected],
-            )
-            .await;
-            (service, evidence)
-        });
-        reached.await.unwrap();
-        if recreate {
-            primary
-                .delete(
-                    &mut primary.lock_lifecycle(&owner.agent_id).await,
-                    &owner,
-                    AgentMode::Durable,
-                    test_fingerprint(),
-                    None,
-                )
-                .await
-                .unwrap();
-            drop(oplog);
-            let replacement_service = PrimaryOplogService::new(
-                storage.clone(),
-                Arc::new(InMemoryBlobStorage::new()),
-                10000,
-                10000,
-                100,
-                32,
-                RetryConfig::default(),
-            )
-            .await;
-            let replacement = create_oplog_with_fingerprint(
-                &replacement_service,
-                &owner,
-                AgentFingerprint(Uuid::new_v4()),
-            )
-            .await;
-            assert_eq!(append_memory_hint(replacement.as_ref()).await, selected);
-            replacement.commit(CommitLevel::Always).await.unwrap();
-        } else {
-            let tail = primary
-                .try_get_last_index(&owner, AgentMode::Durable)
-                .await
-                .unwrap();
-            oplog
-                .add(OplogEntry::revert(
-                    OplogRegion {
-                        start: selected,
-                        end: tail,
-                    },
-                    golem_common::model::component::ComponentRevision::INITIAL,
-                    Box::new(golem_common::model::caller::Caller::anonymous()),
-                ))
-                .await
-                .unwrap();
-            oplog.commit(CommitLevel::Always).await.unwrap();
-        }
-        release.send(()).unwrap();
-        let (service, evidence) = reader.await.unwrap();
-        assert_eq!(evidence.unwrap().is_none(), recreate);
-        assert!(
-            read_retained_oplog_evidence(&service, &owner, test_fingerprint(), &[selected])
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-}
-
-/// A revert only drops entries before itself, so evidence at the tail of a long history is
-/// checked against the history after it, not against the whole retained history.
-#[test]
-#[test_r::timeout("30s")]
-async fn retained_evidence_reads_only_the_history_after_the_requested_index() {
-    use crate::services::oplog::tests::ReadCountingIndexedStorage;
-    use crate::worker::status::read_retained_oplog_evidence;
-
-    let storage = Arc::new(ReadCountingIndexedStorage::new());
-    let primary = Arc::new(
-        PrimaryOplogService::new(
-            storage.clone(),
-            Arc::new(InMemoryBlobStorage::new()),
-            10000,
-            10000,
-            100,
-            32,
-            RetryConfig::default(),
-        )
-        .await,
-    );
-    let service = DefaultWorkerService::new(
-        Arc::new(InMemoryKeyValueStorage::new()),
-        Arc::new(ShardServiceDefault::new()),
-        primary.clone(),
-        Arc::new(UnusedComponentService),
-        Arc::new(GolemConfig::default()),
-    );
-    let owner = owned_agent("long-history-proof-source");
-    let oplog = create_oplog(primary.as_ref(), &owner).await;
-    let early = append_memory_hint(oplog.as_ref()).await;
-    for _ in 0..4096 {
-        append_memory_hint(oplog.as_ref()).await;
-    }
-    let late = append_memory_hint(oplog.as_ref()).await;
-    oplog.commit(CommitLevel::Always).await.unwrap();
-
-    let mut reads = Vec::new();
-    for index in [early, late] {
-        storage.reset();
-        assert!(
-            read_retained_oplog_evidence(&service, &owner, test_fingerprint(), &[index])
-                .await
-                .unwrap()
-                .is_some()
-        );
-        reads.push(storage.reads());
-    }
-
-    assert!(
-        reads[1] < reads[0],
-        "evidence at the tail must not read the history before it: {reads:?}"
-    );
 }
 
 #[test]
@@ -4587,7 +4194,11 @@ async fn consumer_page_refolds_when_coverage_is_absent_or_unreadable() {
                 .set_raw(
                     namespace.clone(),
                     page_field,
-                    &serialize(&vec![introduced]).unwrap(),
+                    &serialize(&vec![ConsumerPosition {
+                        index: introduced,
+                        guest_last_ordinal: None,
+                    }])
+                    .unwrap(),
                 )
                 .await
                 .unwrap();
@@ -4740,7 +4351,13 @@ async fn a_covered_consumer_page_over_its_bound_is_an_error_and_not_refolded() {
         hex::encode(serialize(&key).unwrap()),
         hex::encode(serialize(&reader).unwrap()),
     );
-    let oversized = vec![introduced; CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1];
+    let oversized = vec![
+        ConsumerPosition {
+            index: introduced,
+            guest_last_ordinal: None
+        };
+        CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1
+    ];
     kv.with_entity("test", "seed", "journal")
         .set_raw(namespace, &page_field, &serialize(&oversized).unwrap())
         .await
@@ -7186,6 +6803,175 @@ fn test_invocation_id(value: String) -> InvocationId {
     InvocationId(Uuid::new_v5(&Uuid::NAMESPACE_OID, value.as_bytes()))
 }
 
+#[test]
+async fn queued_attachment_keeps_the_exact_pending_request_across_index_publications() {
+    let (service, _kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("queued-attachment");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = test_invocation_id("queued".into());
+    let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let index = &service.stream_session_index;
+    let mode = AgentMode::Durable;
+    let fingerprint = test_fingerprint();
+    let (position, request) = index
+        .lookup_pending(&id, mode, fingerprint, pending, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(position, pending);
+    assert_eq!(request.invocation_id, key);
+
+    let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+        unreachable!()
+    };
+    let attached = append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+            format_version: 1,
+            session_key: key,
+            acceptance: prepared.acceptance(),
+            attachment_id: prepared.attempt.attachment_id,
+            attempt_id: prepared.attempt.attempt_id,
+            epoch: 1,
+            pending_invocation_oplog_index: pending,
+        }),
+    )
+    .await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = index
+        .lookup_persisted(&id, mode, fingerprint, attached, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.lifecycle_error, None);
+    assert_eq!(status.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(status.initial_request.as_deref(), Some(&request));
+    assert!(
+        index
+            .lookup_pending(&id, mode, fingerprint, attached, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+async fn buffered_attachment_joins_a_pending_request_on_either_side_of_commit() {
+    for commit_pending in [false, true] {
+        let (_service, _, oplog_service) = service_with_commit_limit(100).await;
+        let id = owned_agent("buffered-attachment");
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = InvocationId::new();
+        let session = session_key(&id, &key);
+        let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+        if commit_pending {
+            oplog.commit(CommitLevel::Always).await.unwrap();
+        }
+        assert!(
+            oplog
+                .raw_durable_stream_session_status(&session)
+                .await
+                .status
+                .unwrap()
+                .is_none()
+        );
+        let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+            unreachable!()
+        };
+        let attached = append_session(
+            oplog.as_ref(),
+            attached_record(
+                session.clone(),
+                prepared.attempt.attachment_id,
+                prepared.attempt.attempt_id,
+                1,
+                pending,
+            ),
+        )
+        .await;
+        assert!(oplog.stream_tail().await.committed < attached);
+        let raw = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.validated_initial_pending_invocation, Some(pending));
+        assert_eq!(raw.initial_request.as_ref().unwrap().invocation_id, key);
+        assert_eq!(raw.attachment_attached, Some(true));
+        append_session(oplog.as_ref(), StreamSessionRecord::Prepared(prepared)).await;
+        let prepared = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.initial_request, raw.initial_request);
+        assert_eq!(prepared.lifecycle_error, None);
+    }
+}
+
+#[test]
+async fn a_consumed_request_cannot_authorize_a_later_attachment() {
+    for (prepare_first, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (service, _, oplog_service) = service_with_commit_limit(100).await;
+        let id = owned_agent("consumed-request");
+        let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+        let key = InvocationId::new();
+        let session = session_key(&id, &key);
+        let StreamSessionRecord::Prepared(prepared) = prepared_record(&id, &key) else {
+            unreachable!()
+        };
+        let attachment = prepared.attempt.attachment_id;
+        let attempt = prepared.attempt.attempt_id;
+        if prepare_first {
+            append_session(oplog.as_ref(), StreamSessionRecord::Prepared(prepared)).await;
+        }
+        let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let initial = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap();
+        assert_eq!(initial.is_some(), prepare_first);
+        let consumed = if cancel {
+            OplogEntry::cancel_pending_invocation(key, None, None)
+        } else {
+            let mut start = crate::services::oplog::retention::test_oplog::invocation_started();
+            let OplogEntry::AgentInvocationStarted { invocation_id, .. } = &mut start else {
+                unreachable!()
+            };
+            *invocation_id = key;
+            start
+        };
+        oplog.add(consumed).await.unwrap();
+        let attached = append_session(
+            oplog.as_ref(),
+            attached_record(session.clone(), attachment, attempt, 1, pending),
+        )
+        .await;
+        let raw = oplog
+            .raw_durable_stream_session_status(&session)
+            .await
+            .status
+            .unwrap()
+            .unwrap();
+        assert!(raw.lifecycle_error.is_some());
+        assert!(raw.initial_request.is_none());
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let stored = service
+            .stream_session_index
+            .lookup_persisted(&id, AgentMode::Durable, test_fingerprint(), attached, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.lifecycle_error.is_some());
+        assert!(stored.initial_request.is_none());
+    }
+}
+
 /// A pending invocation that a later catch-up folds applies to the session status that an earlier
 /// catch-up stored in the index.
 #[test]
@@ -7250,6 +7036,16 @@ async fn a_later_pending_invocation_applies_to_the_stored_session_status() {
         .unwrap();
     assert_eq!(actual.first_prepared, Some(first));
     assert_eq!(actual.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(actual.initial_request.as_ref().unwrap().invocation_id, key);
+    let earlier = service
+        .stream_session_index
+        .lookup_persisted_offsets(&id, AgentMode::Durable, test_fingerprint(), first, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(earlier.first_prepared, Some(first));
+    assert_eq!(earlier.validated_initial_pending_invocation, None);
+    assert!(earlier.initial_request.is_none());
 }
 
 /// A catch-up whose projection read of the index storage gets no answer returns that read error
@@ -7378,14 +7174,7 @@ async fn a_catch_up_over_a_retained_oplog_keeps_the_original_offsets() {
         .expect("oplog write");
     let horizon = oplog.current_oplog_index().await;
     drop(oplog);
-    store_retention_fixture(
-        kv.as_ref(),
-        &id,
-        AgentMode::Durable,
-        test_fingerprint(),
-        retained_start,
-    )
-    .await;
+    store_retention_fixture(kv.as_ref(), &id, AgentMode::Durable, retained_start).await;
     // The bounded index holds another session, so the lookups read the physical index.
     let mut bounded = DurableStreamSessionIndex::default();
     bounded.insert(test_invocation_id("recent".into()), completed(1, 1));

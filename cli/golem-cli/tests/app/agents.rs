@@ -4422,7 +4422,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     let public_id = receipt["invocationId"]
         .as_str()
         .expect("scalar receipt invocation ID");
-    assert_eq!(public_id, format!("raw-output.{invocation_id}"));
+    assert_eq!(public_id, format!("tool:raw-output.{invocation_id}"));
     let direct = ctx.cli(["invocation", "get", public_id]).await;
     assert!(direct.success_or_dump());
 
@@ -4448,7 +4448,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     assert_eq!(
         trigger_id,
         format!(
-            "raw-output.{}",
+            "tool:raw-output.{}",
             trigger_receipt["response"]["idempotencyKey"]
                 .as_str()
                 .unwrap()
@@ -4486,7 +4486,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     let found: serde_json::Value = serde_json::from_slice(lookup.stdout()).unwrap();
     assert_eq!(
         found["summary"]["invocationId"],
-        format!("raw-output.{invocation_id}")
+        format!("tool:raw-output.{invocation_id}")
     );
     let second = ctx
         .cli([
@@ -4780,11 +4780,11 @@ async fn test_go_agent_guest_bridge_e2e() {
             var agent = consumer.Agent.Implement(func(consumer.ID) *state {{ return &state{{}} }})
 
             func init() {{
-            	agent.Handle(consumer.IncrementProvider, func(_ *golem.Context[state], in consumer.IncrementProviderIn) string {{
+            	agent.Handle(consumer.IncrementProvider, func(ctx *golem.Context[state], in consumer.IncrementProviderIn) string {{
             		counter := golem.Must(provider.UpsertCounterAgent(provider.CounterAgentID{{Name: in.ProviderName}}))
             		stepped := golem.Must(provider.CreateCounterAgent(provider.CounterAgentID{{Name: in.ProviderName + "-stepped"}},
             			golem.Keyed(), provider.WithCounterAgentConfig(provider.CounterAgentConfig{{Step: golem.Some[uint32](5)}})))
-            		return fmt.Sprintf("ok:%d:%d", golem.Must(counter.Increment()), golem.Must(stepped.Increment()))
+            		return fmt.Sprintf("ok:%d:%d", golem.Must(counter.Increment(ctx)), golem.Must(stepped.Increment(ctx)))
             	}})
             }}
         "#},

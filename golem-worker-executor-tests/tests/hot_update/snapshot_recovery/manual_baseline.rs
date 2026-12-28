@@ -12,10 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// The start reads the update entry for its filesystem baseline, and context initialization
-/// reads the snapshot boundary, before recovery loads it.
-const MANUAL_SNAPSHOT_READS_BEFORE_LOAD: usize = 2;
-
 /// How the manual-update snapshot is made unreadable on restart.
 enum ManualSnapshotLoadFailure {
     /// The oplog entry at the snapshot index is not the update that wrote it.
@@ -82,11 +78,7 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
 
     let expected_error = match failure {
         ManualSnapshotLoadFailure::InvalidEntry => {
-            executor.return_non_snapshot_after_oplog_reads(
-                &worker_id.agent_id,
-                snapshot_index,
-                MANUAL_SNAPSHOT_READS_BEFORE_LOAD,
-            );
+            executor.omit_snapshot_once(&worker_id.agent_id, snapshot_index);
             "Expected Snapshot entry"
         }
         ManualSnapshotLoadFailure::PayloadDownload => {

@@ -1133,10 +1133,8 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
     );
     let mut proof_retry = fork.clone();
     proof_retry.awaited_rpc_proof = Some(golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
-        source_environment_id: request.environment_id,
-        source_agent_id: super::request::start_agent_id(&request),
-        source_fingerprint: Some(uuid::Uuid::from_u128(91).into()),
-        start_index: 7,
+        call: vec![91; 8],
+        payload: Vec::new(),
         binding_index: 13,
         source_epoch: 29,
     });
