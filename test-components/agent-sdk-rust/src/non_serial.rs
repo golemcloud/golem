@@ -1,5 +1,6 @@
 use golem_rust::agentic::{AgentStream, Cancelled, InvocationContext, Principal, spawn_local};
 use golem_rust::durability::{Durability, DurableFunctionType};
+use golem_rust::golem_agentic::golem::agent::host::{Datetime, WasmRpc};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::quota::QuotaToken;
 use golem_rust::retry::{
@@ -401,7 +402,9 @@ pub trait SharedTally {
     /// the host says that its invocation is asked to cancel, and whether the cancel future
     /// completes within 200 milliseconds. `identify` keeps in the probe reports what the host
     /// attributes to it, and `http-untraced` turns the trace context headers off and then does
-    /// `http`. Then it completes the channels of the methods that wait for woken work, adds 1 and
+    /// `http`. `schedule-kept` schedules a call for 2100 through the RPC client that
+    /// `keep_client_and_wake` keeps, and keeps in the probe reports whether the target accepted it.
+    /// Then it completes the channels of the methods that wait for woken work, adds 1 and
     /// commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
 
@@ -412,6 +415,11 @@ pub trait SharedTally {
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
     /// many it completed.
     fn wake_waiters(&self) -> u64;
+
+    /// Creates an RPC client of `SharedTally(target)`, keeps it in the agent and wakes the waiters
+    /// as `wake_waiters` does. Returns how many it woke only after a woken work of `leave_worker`
+    /// did its action.
+    async fn keep_client_and_wake(&self, target: String) -> u64;
 
     /// Writes the line `waking line` to stdout, wakes the waiters as `wake_waiters` does, and
     /// returns how many it woke only after a woken `print` work of `leave_worker` wrote its line,
@@ -586,6 +594,7 @@ struct SharedTallyImpl {
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
     probe_reports: Rc<RefCell<Vec<String>>>,
+    kept_client: Rc<RefCell<Option<Rc<WasmRpc>>>>,
     shared_quota_token: RefCell<Option<Rc<QuotaToken>>>,
     oplog_reader: RefCell<Option<Rc<golem_rust::bindings::golem::api::oplog::GetOplog>>>,
 }
@@ -662,6 +671,7 @@ impl SharedTally for SharedTallyImpl {
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
             probe_reports: Rc::default(),
+            kept_client: Rc::default(),
             shared_quota_token: RefCell::default(),
             oplog_reader: RefCell::default(),
         }
@@ -732,7 +742,6 @@ impl SharedTally for SharedTallyImpl {
                             .collect())
                     }
                     "rpc-upsert" | "rpc-upsert-new" | "rpc-get-by-id" | "rpc-bind-self" => {
-                        use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
                         let rpc = match lookup.as_str() {
                             "rpc-upsert" | "rpc-upsert-new" => {
                                 let name = if lookup == "rpc-upsert-new" {
@@ -2826,6 +2835,7 @@ impl SharedTally for SharedTallyImpl {
         let additions = self.additions.clone();
         let woken_work_waiters = self.woken_work_waiters.clone();
         let probe_reports = self.probe_reports.clone();
+        let kept_client = self.kept_client.clone();
         spawn_local(async move {
             let _ = woken.await;
             match action.as_str() {
@@ -2858,6 +2868,26 @@ impl SharedTally for SharedTallyImpl {
                     post_and_read(url, b"woken").await
                 }
                 "identify" => probe_reports.borrow_mut().push(observed_attribution()),
+                "schedule-kept" => {
+                    let client = kept_client.borrow().clone().expect("a kept client");
+                    let accepted = client
+                        .schedule(
+                            Datetime {
+                                seconds: 4_102_444_800,
+                                nanoseconds: 0,
+                            },
+                            "total".to_string(),
+                            golem_rust::encode_schema_value(&golem_rust::SchemaValue::Record {
+                                fields: Vec::new(),
+                            })
+                            .expect("method input"),
+                        )
+                        .await
+                        .is_ok();
+                    probe_reports
+                        .borrow_mut()
+                        .push(format!("scheduled={accepted}"));
+                }
                 "print" => println!("woken line"),
                 "print-later" => {
                     golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000_000_000).await;
@@ -2896,6 +2926,18 @@ impl SharedTally for SharedTallyImpl {
             let _ = waiter.send(());
         }
         count
+    }
+
+    async fn keep_client_and_wake(&self, target: String) -> u64 {
+        let input = golem_rust::encode_schema_value(&golem_rust::SchemaValue::Record {
+            fields: vec![golem_rust::SchemaValue::String(target)],
+        })
+        .expect("constructor input");
+        let client = WasmRpc::upsert("SharedTally".into(), input)
+            .await
+            .expect("upsert binding");
+        *self.kept_client.borrow_mut() = Some(Rc::new(client));
+        self.wake_and_await_woken_work().await
     }
 
     async fn wake_until_woken_line(&self) -> u64 {

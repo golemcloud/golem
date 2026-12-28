@@ -1086,12 +1086,15 @@ impl InvocationContext {
         ))
     }
 
-    /// Clones every element of the stack belonging to the given current span id, and sets
-    /// the inherited flag to true on them, without changing the spans in this invocation context.
-    pub fn clone_as_inherited_stack(&self, current_span_id: &SpanId) -> InvocationContextStack {
+    /// Clones every element of the stack of the span `current`, and sets the inherited flag to true
+    /// on them, without changing the original spans. This invocation context does not need to have
+    /// `current`: the span of a guest resource can belong to another invocation.
+    pub fn clone_as_inherited_stack(
+        &self,
+        mut current: Arc<InvocationContextSpan>,
+    ) -> InvocationContextStack {
         let mut clones = HashMap::new();
         let mut result = Vec::new();
-        let mut current = self.span(current_span_id).unwrap().clone();
         loop {
             let clone = current.as_inherited();
             clones.insert(clone.span_id().clone(), clone.clone());
@@ -2000,7 +2003,7 @@ mod tests {
         let stack = example_stack_1();
         let (ctx, current_id) = InvocationContext::from_stack(stack).unwrap();
 
-        let inherited_stack = ctx.clone_as_inherited_stack(&current_id);
+        let inherited_stack = ctx.clone_as_inherited_stack(ctx.get(&current_id).unwrap());
         let original_stack = ctx.get_stack(&current_id).unwrap();
 
         assert_eq!(inherited_stack.spans.len().get(), 4);

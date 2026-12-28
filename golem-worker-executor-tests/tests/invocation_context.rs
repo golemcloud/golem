@@ -1230,6 +1230,58 @@ async fn a_span_that_a_task_of_a_settled_invocation_drops_ends_for_its_creator(
     check_a_shared_span_ends_for_its_creator(last_unique_id, deps, host_api_tests, false).await
 }
 
+/// Bob's invocation creates an RPC client, keeps it in the agent and wakes a task of Alice's settled
+/// invocation, which schedules a call through it. The client's span is not in the context of
+/// Alice's invocation, and the target accepts the call. A restart replays the same.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_task_of_a_settled_invocation_schedules_through_a_client_of_another_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", "schedule-kept");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "leave_worker",
+            data_value!("schedule-kept", ""),
+        )
+        .await?;
+    await_settled(&executor, &worker, "leave_worker").await?;
+
+    let woken: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "keep_client_and_wake",
+            data_value!("schedule-kept-target"),
+        )
+        .await?;
+    assert_eq!(woken, 1);
+    let reports: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(reports, ["scheduled=true"]);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, ["scheduled=true"]);
+    Ok(())
+}
+
 /// An invocation calls its own agent in a span, so the nested invocation inherits that span. The end
 /// of the nested invocation leaves the span to its owner: it stays current and usable until the
 /// owner ends it.

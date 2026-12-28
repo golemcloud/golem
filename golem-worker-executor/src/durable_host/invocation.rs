@@ -2205,10 +2205,14 @@ impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
     }
 
     fn clone_as_inherited_stack(&self, current_span_id: &SpanId) -> InvocationContextStack {
+        let current = self
+            .state
+            .span(current_span_id)
+            .expect("the span is open in the calling invocation or belongs to an open resource");
         self.state
             .invocation_state()
             .invocation_context
-            .clone_as_inherited_stack(current_span_id)
+            .clone_as_inherited_stack(current)
             .limit_depth(self.state.config.limits.max_invocation_context_stack_depth)
     }
 }
