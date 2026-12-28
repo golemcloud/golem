@@ -401,9 +401,9 @@ async fn a_denied_standalone_tool_read_writes_one_record(
 ) -> anyhow::Result<()> {
     let call = StandaloneToolCall::start(deps).await?;
     let staging = AuditStaging::connect(deps).await?;
-    let environment_id = call.env.id;
-    let get = format!("invocations/{}", call.invocation_id);
-    let delete = format!("agents/{}", call.owner);
+    let environment_id = call.env().id;
+    let get = format!("invocations/{}", call.invocation_id());
+    let delete = format!("agents/{}", call.owner());
 
     let (denied, denied_records) = records_of(&staging, environment_id, || {
         call.rest(&call.other.token, Method::GET, &get)
@@ -445,7 +445,7 @@ async fn a_denied_standalone_tool_read_writes_one_record(
     let target = &denied.parts[0].target;
     assert_eq!(
         (target.kind.as_str(), target.id.clone()),
-        ("invocation", call.invocation_id.id().to_string())
+        ("invocation", call.invocation_id().id().to_string())
     );
     let owner = target.owner.as_deref().expect("an invocation has an owner");
     assert_eq!(

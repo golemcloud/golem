@@ -476,7 +476,7 @@ async fn standalone_tool_invocations_answer_only_their_starter(
     let call = StandaloneToolCall::start(deps).await?;
     let starter = &call.starter.token;
     let other = &call.other.token;
-    let id = call.invocation_id.to_string();
+    let id = call.invocation_id().to_string();
     let missing_id = format!("tool:{TOOL_NAME}.{}", Uuid::new_v4());
 
     // Another caller's get and cancel by invocation ID → the answer of a missing invocation.
@@ -501,8 +501,8 @@ async fn standalone_tool_invocations_answer_only_their_starter(
 
     // Requests that name the owner by agent ID → the answer of a missing owner for another
     // caller, and NOT_AN_AGENT for the starter.
-    let owner = call.owner.to_string();
-    let missing_owner = call.missing_owner.to_string();
+    let owner = call.owner().to_string();
+    let missing_owner = call.missing_owner().to_string();
     let promise = json!({ "oplogIdx": 7, "fingerprint": Uuid::new_v4(), "data": [] });
     for (route, method, suffix, request) in [
         ("delete", Method::DELETE, "", None),
@@ -549,9 +549,9 @@ async fn standalone_tool_invocations_answer_only_their_starter(
         delegation_surface: None,
         authenticated_by: None,
     });
-    let owner_target = OwnedAgentId::new(call.env.id, &call.owner);
+    let owner_target = OwnedAgentId::new(call.env().id, &call.owner());
     for (who, auth) in [("starter", starter_auth), ("system", AuthCtx::System)] {
-        let start = InvocationStartBuilder::new(&call.caller_component, "no-stream", auth)
+        let start = InvocationStartBuilder::new(call.caller_component(), "no-stream", auth)
             .on_agent(&owner_target)
             .build()?;
         let outcome = call.starter.open_session(start).await?.collect().await?;
@@ -577,17 +577,17 @@ async fn standalone_tool_invocations_answer_only_their_starter(
         .map_err(|error| anyhow!("{error:?}"))?,
         graph,
     };
-    let mut socket = PublicInvocationSocket::connect(deps, call.env.id, Some(starter)).await?;
+    let mut socket = PublicInvocationSocket::connect(deps, call.env().id, Some(starter)).await?;
     socket
         .send(&PublicClientMessage::ToolStart {
             attempt_id: Uuid::new_v4(),
-            application: call.env.application_name.to_string(),
-            environment: call.env.name.to_string(),
+            application: call.env().application_name.to_string(),
+            environment: call.env().name.to_string(),
             idempotency_key: Uuid::new_v4().to_string(),
             tool_name: TOOL_NAME.to_string(),
             command_path: vec!["no-stream".to_string()],
             target: PublicNativeToolTarget::Agent {
-                agent_id: call.owner,
+                agent_id: call.owner(),
             },
             input: Box::new(input),
             stdin: false,

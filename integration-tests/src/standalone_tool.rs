@@ -51,18 +51,38 @@ pub struct StandaloneToolCall {
     /// An account with a share that lets it view the environment and view and invoke its
     /// components, agents and tool.
     pub other: TestUserContext<EnvBasedTestDependencies>,
-    pub env: Environment,
-    /// The component whose agent type the tool binds.
-    pub caller_component: ComponentDto,
-    pub invocation_id: OwnedInvocationId,
-    /// The agent ID of the invocation's owner, derived from the tool's type ID as the worker
-    /// service derives it.
-    pub owner: AgentId,
-    /// The agent ID of an owner of the same tool that does not exist.
-    pub missing_owner: AgentId,
+    env: Environment,
+    caller_component: ComponentDto,
+    invocation_id: OwnedInvocationId,
+    owner: AgentId,
+    missing_owner: AgentId,
 }
 
 impl StandaloneToolCall {
+    pub fn env(&self) -> &Environment {
+        &self.env
+    }
+
+    /// The component whose agent type the tool binds.
+    pub fn caller_component(&self) -> &ComponentDto {
+        &self.caller_component
+    }
+
+    pub fn invocation_id(&self) -> &OwnedInvocationId {
+        &self.invocation_id
+    }
+
+    /// The agent ID of the invocation's owner, derived from the tool's type ID as the worker
+    /// service derives it.
+    pub fn owner(&self) -> AgentId {
+        self.owner
+    }
+
+    /// The agent ID of an owner of the same tool that does not exist.
+    pub fn missing_owner(&self) -> AgentId {
+        self.missing_owner
+    }
+
     pub async fn start(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
         let starter = deps.user().await?;
         let other = deps.user().await?;

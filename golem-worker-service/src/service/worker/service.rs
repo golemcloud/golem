@@ -25,7 +25,7 @@ use crate::invocation_session_token::{
     SessionAgentIdentity, SessionInvocationTarget, SessionTokenPayload,
 };
 use crate::service::agent_resolution_cache::AgentResolutionCache;
-use crate::service::agent_types::AgentTypeResolver;
+use crate::service::agent_types::{AgentTypeResolver, TaggedAddress};
 use crate::service::auth::{AuthService, AuthServiceError};
 use crate::service::component::ComponentService;
 use crate::service::limit::LimitService;
@@ -1600,22 +1600,16 @@ impl WorkerService {
                 | RegistryServiceError::CouldNotAuthenticate(_) => denied(),
                 other => other.into(),
             })?;
-        let Some(tagged) = self
+        let tagged = match self
             .agent_types
             .tagged(agent_id.environment_id, agent_id.agent_id)
             .await?
-        else {
+        {
+            TaggedAddress::NoType => return Ok(()),
             // A missing owner of a standalone tool invocation has no starter, so every caller
             // gets the denial that an existing owner gives a caller other than its starter.
-            if agent_id.agent_id.type_id().is_some()
-                && !self
-                    .agent_types
-                    .is_agent_address(agent_id.environment_id, agent_id.agent_id)
-                    .await?
-            {
-                return Err(denied());
-            }
-            return Ok(());
+            TaggedAddress::OtherType => return Err(denied()),
+            TaggedAddress::AgentType(tagged) => tagged,
         };
         let Some(implementer) = tagged.implemented_by else {
             return Ok(());
