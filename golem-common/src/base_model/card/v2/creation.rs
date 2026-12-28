@@ -218,16 +218,21 @@ pub trait CreationRecordStore: Send + Sync {
     /// [`CreationStoreError::DuplicateIssuance`].
     async fn insert(&self, record: &CreationRecord) -> Result<(), CreationStoreError>;
 
-    /// The record of the issuance, or `None` when the entity has no such issuance. A stored
-    /// record that names another entity or issuance is [`CreationStoreError::InvalidRecord`].
+    /// The record of the issuance, or `None` when the entity has no such issuance. A store
+    /// whose key leaves out the owner fingerprint, such as the invocation store keyed by
+    /// `EntityInvocationId`, can find a valid record of another lifetime of the owner, with the
+    /// same entity and start index. That record is not of this entity, so `get` gives `None`
+    /// for it. Any other stored record that names another entity or issuance is
+    /// [`CreationStoreError::InvalidRecord`].
     async fn get(
         &self,
         entity: &EntityRef,
         issuance: u32,
     ) -> Result<Option<CreationRecord>, CreationStoreError>;
 
-    /// Every record of the entity, the revoked ones included. A stored record that names another
-    /// entity is [`CreationStoreError::InvalidRecord`].
+    /// Every record of the entity, the revoked ones included. A record of another lifetime of
+    /// the owner is left out, as in `get`. Any other stored record that names another entity is
+    /// [`CreationStoreError::InvalidRecord`].
     async fn for_entity(
         &self,
         entity: &EntityRef,
