@@ -1480,6 +1480,214 @@ async fn an_agent_that_waits_only_for_a_cancel_request_suspends_and_resumes_for_
     Ok(())
 }
 
+/// An agent of the hop fixture whose invocation leaves a task that waits for its cancel request.
+struct WatchingAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    key: ParsedAgentKey,
+    id: OwnedAgentId,
+}
+
+impl WatchingAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        agent_sdk_rust: &PrecompiledComponent,
+        agent_type: &str,
+    ) -> anyhow::Result<Self> {
+        let executor = start(deps, context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let key = agent_key!(agent_type, format!("{}-watcher", context.redis_prefix()));
+        let id = executor.start_agent(&component.id, key.clone()).await?;
+        Ok(Self {
+            executor,
+            component,
+            key,
+            id,
+        })
+    }
+
+    async fn restart(
+        self,
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+    ) -> anyhow::Result<Self> {
+        drop(self.executor);
+        Ok(Self {
+            executor: start(deps, context).await?,
+            ..self
+        })
+    }
+
+    async fn create_release(&self) -> anyhow::Result<PromiseId> {
+        self.executor
+            .invoke_and_await_agent(&self.component, &self.key, "create_release", data_value!())
+            .await?
+            .into_typed()
+    }
+
+    /// Starts the invocation that leaves the waiting task, and returns its ID.
+    async fn leave_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> anyhow::Result<InvocationId> {
+        let request = IdempotencyKey::fresh();
+        let method = "leave_cancel_watcher";
+        self.executor
+            .invoke_agent_with_key(
+                &self.component,
+                &self.key,
+                &request,
+                method,
+                data_value!(before, beside),
+            )
+            .await?;
+        let invocation = self
+            .executor
+            .external_invocation_key(&self.id.agent_id, &request, method)
+            .await?;
+        wait_until_started(&self.executor, &self.id, &invocation).await?;
+        Ok(invocation)
+    }
+
+    async fn outcomes(&self) -> anyhow::Result<Vec<String>> {
+        tokio::time::timeout(
+            OUTCOME_TIMEOUT,
+            self.executor.invoke_and_await_agent(
+                &self.component,
+                &self.key,
+                "outcomes",
+                data_value!(),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("the next invocation did not run"))??
+        .into_typed()
+    }
+
+    /// Checks that the request reached the task once, before the invocation settled.
+    async fn assert_delivered_before_settlement(&self, invocation: &InvocationId) {
+        let oplog = self.executor.stored_oplog(&self.id.agent_id).await;
+        let deliveries = oplog
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                matches!(entry, OplogEntry::InvocationCancelDelivered { invocation_id, .. }
+                    if invocation_id == invocation)
+            })
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        let settled = oplog
+            .iter()
+            .position(|entry| is_settlement_of(entry, invocation))
+            .expect("the invocation settled");
+        assert_eq!(deliveries.len(), 1);
+        assert!(deliveries[0] < settled);
+    }
+}
+
+/// The wait for a cancel request is passive: the invocation settles beside it, the agent runs its
+/// next invocation, and replay does the same.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_task_that_waits_only_for_a_cancel_request_does_not_hold_back_the_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for agent_type in ["SerialHop", "SharedHop"] {
+        let context = TestContext::new(last_unique_id);
+        let agent = WatchingAgent::start(deps, &context, agent_sdk_rust, agent_type).await?;
+        let invocation = agent.leave_watcher(None, None).await?;
+        wait_for_settled(&agent.executor, &agent.id, &invocation).await?;
+        assert_eq!(agent.outcomes().await?, Vec::<String>::new());
+
+        let agent = agent.restart(deps, &context).await?;
+        assert_eq!(agent.outcomes().await?, Vec::<String>::new());
+        assert!(
+            !agent
+                .executor
+                .cancel_invocation(&agent.id, &invocation)
+                .await?
+        );
+    }
+    Ok(())
+}
+
+/// Background work that waits for a promise keeps the invocation open after its result, so a
+/// cancel request still reaches the work.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_cancel_request_after_the_result_reaches_the_background_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for agent_type in ["SerialHop", "SharedHop"] {
+        let context = TestContext::new(last_unique_id);
+        let agent = WatchingAgent::start(deps, &context, agent_sdk_rust, agent_type).await?;
+        let beside = agent.create_release().await?;
+        let invocation = agent.leave_watcher(None, Some(beside)).await?;
+        wait_for_finished(&agent.executor, &agent.id, &invocation).await?;
+        assert!(
+            agent
+                .executor
+                .cancel_invocation(&agent.id, &invocation)
+                .await?
+        );
+        wait_for_settled(&agent.executor, &agent.id, &invocation).await?;
+        agent.assert_delivered_before_settlement(&invocation).await;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+
+        let agent = agent.restart(deps, &context).await?;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+    }
+    Ok(())
+}
+
+/// The request is committed before the task begins to wait for it, and the task then waits for
+/// nothing else. The request must reach the task before the invocation settles, live and in
+/// replay.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_committed_cancel_request_reaches_a_passive_wait_before_the_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for agent_type in ["SerialHop", "SharedHop"] {
+        let context = TestContext::new(last_unique_id);
+        let agent = WatchingAgent::start(deps, &context, agent_sdk_rust, agent_type).await?;
+        let before = agent.create_release().await?;
+        let invocation = agent.leave_watcher(Some(before.clone()), None).await?;
+        assert!(
+            agent
+                .executor
+                .cancel_invocation(&agent.id, &invocation)
+                .await?
+        );
+        agent
+            .executor
+            .complete_promise(&context.default_environment_id, &before, vec![1])
+            .await?;
+        wait_for_settled(&agent.executor, &agent.id, &invocation).await?;
+        agent.assert_delivered_before_settlement(&invocation).await;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+
+        let agent = agent.restart(deps, &context).await?;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+        agent.assert_delivered_before_settlement(&invocation).await;
+    }
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]

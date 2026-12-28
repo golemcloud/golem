@@ -156,13 +156,14 @@ struct RuntimeActivity {
     activity: ActivityId,
     kind: RuntimeActivityKind,
     root: bool,
-    /// A host transfer started inside [`RuntimeStore::relays`]: it moves a value between ends
-    /// that the guest owns, so only a guest action lets it progress.
-    relay: bool,
+    /// A host transfer that is no work in progress: a relay ([`RuntimeStore::relays`]), which
+    /// only a guest action lets progress, or a wait for a cancel request
+    /// ([`RuntimeStore::next_transfer_waits_for_cancel`]).
+    passive: bool,
     /// An import that its guest caller lowered synchronously and that did not complete at once:
     /// the caller waits until it returns.
     holds_caller: bool,
-    /// Marks the invocation of an import, or of a host transfer that is not a relay, as having a
+    /// Marks the invocation of an import, or of a host transfer that is not passive, as having a
     /// host call in progress.
     _pending_host_call: Option<super::invocation_loop::MarkedInvocation>,
 }
@@ -269,6 +270,9 @@ struct StoreState {
     delegated: HashSet<ActivityId>,
     /// The open [`Relays`] scopes of the Store.
     relaying: usize,
+    /// Whether the transfer that the Store starts next waits for a cancel request; see
+    /// [`RuntimeStore::next_transfer_waits_for_cancel`].
+    cancel_wait_starts: bool,
     /// The [`CancelDeliveryHold`]s of the Store: committed cancel requests that wait for a guest
     /// block to reach the guest.
     cancel_deliveries: usize,
@@ -308,7 +312,7 @@ impl OwnerSuspension {
                 .all(|activity| match activity.kind {
                     RuntimeActivityKind::Root => true,
                     RuntimeActivityKind::Background => !activity.root,
-                    RuntimeActivityKind::Transfer => activity.relay,
+                    RuntimeActivityKind::Transfer => activity.passive,
                     RuntimeActivityKind::Import
                     | RuntimeActivityKind::StoreRetainingFiber
                     | RuntimeActivityKind::GuestCall
@@ -1300,8 +1304,9 @@ impl RuntimeStore {
     }
 
     /// Completes at the first blocked poll of this Store's run that finds the owner idle (D8)
-    /// and `quiet` true: no export of the Store runs; no import, host transfer, queued guest
-    /// call, worker function or Store-retaining fiber of the Store is active; and no other
+    /// and `quiet` true: no export of the Store runs; no import, host transfer that is not
+    /// passive, queued guest call, worker function or Store-retaining fiber of the Store is
+    /// active; and no other
     /// Store, external activity or delegated activity of the owner is open. A guest task still
     /// alive then waits only on in-guest state. Store tasks
     /// ([`RuntimeActivityKind::Background`]) are not part of this check: `quiet` covers them,
@@ -1646,8 +1651,17 @@ impl RuntimeStore {
         }
     }
 
+    /// Says that the host transfer which this Store starts next waits for a cancel request. The
+    /// wait is passive: it is not live background work of the invocation, and it does not keep the
+    /// owner busy ([`Self::idle`], D8). A request that must still reach the guest holds back the
+    /// settlement on its own (`CancelDelivery::must_deliver_before_settlement`). Call this only
+    /// from the poll that makes the transfer start, with no other transfer between.
+    pub fn next_transfer_waits_for_cancel(&self) {
+        self.update_store(|store| store.cancel_wait_starts = true);
+    }
+
     /// Marks the invocation that starts an activity of `kind` when the activity keeps the owner
-    /// busy on the invocation's behalf (D8): an import, or a transfer that is not a relay.
+    /// busy on the invocation's behalf (D8): an import, or a transfer that is not passive.
     fn mark_host_call(
         &self,
         kind: RuntimeActivityKind,
@@ -1661,7 +1675,7 @@ impl RuntimeStore {
                 .unwrap()
                 .stores
                 .get(&self.store_id)
-                .is_some_and(|store| store.relaying == 0),
+                .is_some_and(|store| store.relaying == 0 && !store.cancel_wait_starts),
             RuntimeActivityKind::Root
             | RuntimeActivityKind::Background
             | RuntimeActivityKind::StoreRetainingFiber
@@ -2205,13 +2219,15 @@ impl RuntimeObserver for RuntimeStore {
                 let Some(store) = state.stores.get_mut(&self.store_id) else {
                     return;
                 };
+                let passive = kind == RuntimeActivityKind::Transfer
+                    && (std::mem::take(&mut store.cancel_wait_starts) || store.relaying > 0);
                 if let Some(old) = store.activities.insert(
                     activity,
                     RuntimeActivity {
                         activity: id,
                         kind,
                         root: false,
-                        relay: kind == RuntimeActivityKind::Transfer && store.relaying > 0,
+                        passive,
                         holds_caller: false,
                         _pending_host_call: pending_host_call,
                     },

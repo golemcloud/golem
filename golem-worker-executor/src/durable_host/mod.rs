@@ -20,7 +20,7 @@ pub(crate) mod authorization;
 pub mod blobstore;
 mod call_coordinator;
 mod calls;
-mod cancel_delivery;
+pub(crate) mod cancel_delivery;
 mod construction;
 mod entity_context;
 mod error_history;

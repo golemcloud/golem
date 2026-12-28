@@ -215,6 +215,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.invocations.loop_key()
     }
 
+    /// The delivery of the cancel request of the invocation `key`, while its entry is open.
+    pub(crate) fn cancel_delivery_of(
+        &self,
+        key: attribution::InvocationKey,
+    ) -> Option<Arc<cancel_delivery::CancelDelivery>> {
+        self.state
+            .invocations
+            .get(Some(key))
+            .cancel_delivery()
+            .cloned()
+    }
+
     /// The invocation that the running host code is attributed to; see [`attribution`].
     pub(crate) fn attributed_invocation(&self) -> Option<attribution::InvocationKey> {
         self.attribution.resolve()

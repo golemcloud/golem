@@ -2216,6 +2216,9 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             Some((index, invocation.0.call.key, own.clone()))
         })
         .collect::<Vec<_>>();
+    let oldest_cancel_delivery = draining
+        .first()
+        .and_then(|(_, key, _)| store.data().durable_ctx().cancel_delivery_of(*key));
     // The last invocation of the busy period waits for the agent's idle; with another
     // invocation running, it ends at once, without a run.
     let awaiting_idle = invocations
@@ -2253,6 +2256,7 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     let waits = BusyWaits {
         waits,
         draining,
+        oldest_cancel_delivery,
         walks,
         awaiting_idle,
     };
@@ -2299,6 +2303,9 @@ pub(crate) struct BusyWaits<'a> {
         crate::durable_host::InvocationKey,
         crate::durable_host::tail_work::TailWorkTracker,
     )>,
+    /// The cancel delivery of the oldest of `draining`, the one that settles at the agent's idle.
+    pub(crate) oldest_cancel_delivery:
+        Option<Arc<crate::durable_host::cancel_delivery::CancelDelivery>>,
     /// The settlement walks among `waits`.
     pub(crate) walks: Vec<(usize, SettlementWalk)>,
     /// The last invocation of the busy period, when it waits for the agent's idle.
@@ -2318,6 +2325,7 @@ impl BusyWaits<'_> {
         let Self {
             mut waits,
             draining,
+            oldest_cancel_delivery,
             walks,
             awaiting_idle,
         } = self;
@@ -2331,7 +2339,12 @@ impl BusyWaits<'_> {
             (
                 oldest,
                 Box::pin(runtime.idle_or(
-                    move || tracker.counts().total() == 0,
+                    move || {
+                        tracker.counts().total() == 0
+                            && !oldest_cancel_delivery
+                                .as_ref()
+                                .is_some_and(|delivery| delivery.must_deliver_before_settlement())
+                    },
                     move || {
                         draining.iter().any(|(_, key, own)| {
                             !attribution.has_task_group(*key) && own.counts().invocation() == 0
@@ -3402,8 +3415,8 @@ async fn run_guest_call_until_return<Ctx: WorkerCtx, R>(
 /// subtask of one, is left and none of its tail work is active. Agent-level work, and the work
 /// of an earlier invocation that resumes now, do not hold it: they hold only idle
 /// ([`run_until_idle`]). A guest task that waits only on in-guest state, such as a waiter that
-/// nothing wakes, keeps its task group, so its invocation settles at idle. A Store without a
-/// runtime observer drains every guest task instead.
+/// nothing wakes, keeps its task group, so its invocation settles at idle, unless a cancel request
+/// must still reach the task. A Store without a runtime observer drains every guest task instead.
 async fn run_until_settled<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
 ) -> Result<(), GuestCallSettlementError> {
@@ -3419,6 +3432,10 @@ async fn run_until_settled<Ctx: WorkerCtx>(
     let own = tracker.clone();
     let attribution = store.data().durable_ctx().attribution.clone();
     let invocation_key = store.data().durable_ctx().invocation_key();
+    let cancel_delivery = store
+        .data()
+        .durable_ctx()
+        .cancel_delivery_of(invocation_key);
     let finalization = store.data().durable_ctx().entity_body_finalization.clone();
     run_event_loop_until(
         store,
@@ -3426,7 +3443,12 @@ async fn run_until_settled<Ctx: WorkerCtx>(
             finalization.begin();
             runtime
                 .idle_or(
-                    move || tracker.counts().total() == 0,
+                    move || {
+                        tracker.counts().total() == 0
+                            && !cancel_delivery
+                                .as_ref()
+                                .is_some_and(|delivery| delivery.must_deliver_before_settlement())
+                    },
                     move || {
                         !attribution.has_task_group(invocation_key)
                             && own.counts().invocation() == 0

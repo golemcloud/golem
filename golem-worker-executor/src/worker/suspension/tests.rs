@@ -414,6 +414,46 @@ fn only_a_transfer_started_inside_the_relay_scope_leaves_the_owner_idle() {
     );
 }
 
+/// A wait for a cancel request is passive: it neither occupies the agent nor keeps it busy. The
+/// next transfer of the same invocation is live work again.
+#[test]
+fn only_the_transfer_that_waits_for_a_cancel_request_is_passive() {
+    use crate::durable_host::InvocationKey;
+    use golem_common::base_model::AncestorInvocation;
+    use golem_common::model::{InvocationId, RunningInvocations};
+
+    // Starts `transfers` transfers, the first one for a cancel wait, and says whether they occupy
+    // the agent and whether the owner is idle.
+    let occupied_and_idle = |transfers: usize| {
+        let settled = InvocationId::new();
+        let ancestors = [AncestorInvocation::Invocation(settled)].into();
+        let resident = crate::worker::ResidentWork::default();
+        let attribution = InvocationAttribution::default();
+        let runtime = RuntimeStore::with_guest_imports(
+            OwnerSuspension::new(),
+            Default::default(),
+            attribution.clone(),
+            resident.clone(),
+        );
+        runtime.next_transfer_waits_for_cancel();
+        attribution.with_scope(Some(InvocationKey::Invocation(settled)), || {
+            for activity in runtime_ids(transfers) {
+                runtime.observe(RuntimeObservation::ActivityStarted {
+                    activity,
+                    kind: RuntimeActivityKind::Transfer,
+                });
+            }
+        });
+        (
+            resident.occupied_by(&ancestors, &RunningInvocations::default()),
+            idle_after_a_blocked_poll(&runtime, &[RuntimeActivityKind::Root], &[]),
+        )
+    };
+
+    assert_eq!(occupied_and_idle(1), (false, true));
+    assert_eq!(occupied_and_idle(2), (true, false));
+}
+
 #[test]
 fn a_running_export_keeps_the_owner_busy() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());

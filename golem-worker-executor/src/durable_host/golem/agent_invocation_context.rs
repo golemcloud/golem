@@ -165,18 +165,29 @@ impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
             self.suspended = None;
             return Poll::Ready(Err(wasmtime::Error::from_anyhow(kind.into())));
         }
+        let activity = store.runtime_activity();
         if self.wait.is_none()
-            && let Some(activity) = store.runtime_activity()
+            && let Some(activity) = activity
         {
             self.wait = self
                 .runtime
                 .as_ref()
                 .and_then(|runtime| runtime.promise(activity));
         }
-        let Some((_, delivered)) = self.delivered.as_mut() else {
+        let delivered = self
+            .delivered
+            .as_mut()
+            .map_or(Poll::Pending, |(_, delivered)| delivered.as_mut().poll(cx));
+        let Poll::Ready(result) = delivered else {
+            // The guest's read polls outside any activity. Wasmtime starts the transfer that
+            // continues a pending read right after this poll.
+            if activity.is_none()
+                && let Some(runtime) = &self.runtime
+            {
+                runtime.next_transfer_waits_for_cancel();
+            }
             return Poll::Pending;
         };
-        let result = std::task::ready!(delivered.as_mut().poll(cx));
         self.wait = None;
         self.delivered = None;
         Poll::Ready(result.map(Some).map_err(wasmtime::Error::from))

@@ -74,7 +74,9 @@ rewinding a cursor.
   otherwise it is appended and never counts against the pending bound. A listed invocation
   occupies the agent while it runs or settles here, and after its settlement while its background
   work has a host call, a timer or a host transfer in progress (`ResidentWork::begin_host_call`,
-  from the Store's runtime observer). Work that waits only on in-guest state does not occupy it.
+  from the Store's runtime observer). Work that waits only on in-guest state, or
+  only for its own cancel request, does not occupy it
+  (`RuntimeStore::next_transfer_waits_for_cancel`).
   A host call that replay repeats does not occupy it either: the marks are hidden from the
   installation of a replay generation until the primary cursor publishes live, which shows the
   calls that go on live and wakes the waits as a new call does. A never-live owner never shows

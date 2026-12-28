@@ -223,7 +223,9 @@ began, which gets a request like a started invocation.
   reserves `InvocationCancelDelivered` and resolves the future in the same poll; replay resolves it
   at the recorded marker. The marker is a delivery boundary, like `CompletionDelivered`. Closing
   the invocation's entry closes the delivery under the marker's lock, so no marker follows the
-  settlement. The delivery is passive: it never holds back settlement or idle. An undelivered
+  settlement. The wait for a request is passive: a pending `cancel-requested` read never holds back
+  settlement or idle. A committed request that a guest task waits for reaches the task before the
+  invocation settles at idle (`CancelDelivery::must_deliver_before_settlement`). An undelivered
   request holds back automatic suspension (`CancelDeliveryHold`) and resumes a suspended agent.
   After a restart the delivery takes the Store live at the replay tail itself, because the guest
   can wait only for the request and make no other host call.

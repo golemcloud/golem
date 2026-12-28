@@ -395,9 +395,9 @@ impl ResidentWork {
 
     /// Marks `invocation` as having a host call, a timer or a host transfer in progress until the
     /// returned guard drops. For a settled invocation, that is its live background work. Work
-    /// that waits only on in-guest state has no mark. While the owner replays, the mark is hidden
-    /// ([`Self::begin_replay`]). The caller must hold no lock that a wake of
-    /// [`Self::next_host_call`] takes.
+    /// that waits only on in-guest state or for its cancel request has no mark. While the owner
+    /// replays, the mark is hidden ([`Self::begin_replay`]). The caller must hold no lock that a
+    /// wake of [`Self::next_host_call`] takes.
     pub fn begin_host_call(&self, invocation: InvocationId) -> MarkedInvocation {
         self.pending_host_calls.mark(invocation)
     }

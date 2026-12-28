@@ -994,6 +994,21 @@ impl ReplayState {
             })
     }
 
+    /// Whether the recorded history holds the `AgentInvocationSettled` of `invocation_id`.
+    pub(crate) fn settles_in_history(
+        &self,
+        invocation_id: golem_common::model::InvocationId,
+    ) -> bool {
+        self.cursor
+            .invocation_boundaries
+            .lock()
+            .unwrap()
+            .values()
+            .any(|boundary| {
+                boundary.kind == BoundaryKind::Settled && boundary.invocation_id == invocation_id
+            })
+    }
+
     pub(crate) fn transaction_marker(
         &self,
         owner: OplogIndex,

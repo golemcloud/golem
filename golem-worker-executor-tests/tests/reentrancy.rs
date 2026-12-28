@@ -1325,6 +1325,27 @@ impl ParkedAncestor {
         agent_sdk_rust: &PrecompiledComponent,
         call_back_with: impl Fn(&HopAgent) -> Hop,
     ) -> anyhow::Result<Self> {
+        Self::start_with_work(
+            last_unique_id,
+            deps,
+            agent_sdk_rust,
+            call_back_with,
+            "wait_when_woken",
+            |work, paths| data_value!(work, paths),
+        )
+        .await
+    }
+
+    /// Starts the ancestor with `method`, whose parameters `params` makes from the promise that
+    /// ends the background work and the paths of the calls back.
+    async fn start_with_work(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        agent_sdk_rust: &PrecompiledComponent,
+        call_back_with: impl Fn(&HopAgent) -> Hop,
+        method: &str,
+        params: impl FnOnce(PromiseId, Vec<Vec<Hop>>) -> TypedSchemaValue,
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let awaits = ObservedAwaits::default();
         let overrides = awaits.overrides(|config| {
@@ -1347,23 +1368,23 @@ impl ParkedAncestor {
             &executor,
             &component,
             &a,
-            "wait_when_woken",
-            data_value!(
+            method,
+            params(
                 work.clone(),
                 vec![
                     vec![
                         Hop::to(&b).before(&call_back).detached(),
-                        call_back_with(&a)
+                        call_back_with(&a),
                     ],
                     vec![
                         Hop::to(&c).before(&second_call_back).detached(),
-                        Hop::to(&a).awaited()
-                    ]
-                ]
+                        Hop::to(&a).awaited(),
+                    ],
+                ],
             ),
         )
         .await?;
-        await_settled(&executor, &a.id, "wait_when_woken").await?;
+        await_settled(&executor, &a.id, method).await?;
         Ok(Self {
             executor,
             component,
@@ -1539,6 +1560,54 @@ async fn a_call_from_the_tree_of_parked_background_work_waits_for_its_turn(
         Hop::to(a).awaited()
     })
     .await?;
+    let slot = create_release(&parked.executor, &parked.component, &parked.a).await?;
+    parked
+        .queue_call_back(
+            "route",
+            data_value!(
+                Some(slot.clone()),
+                Vec::<Hop>::new(),
+                2u64,
+                Option::<PromiseId>::None
+            ),
+            1,
+        )
+        .await?;
+
+    parked.complete(&slot).await?;
+    assert_eq!(parked.outcome_on_b().await?, vec!["ok:3"]);
+    Ok(())
+}
+
+/// The woken background work of B's ancestor waits only for its own cancel request, which is
+/// passive. It does not occupy A, so B's call waits for the slot as it does beside parked work.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_from_the_tree_of_work_that_waits_for_its_cancel_request_waits_for_its_turn(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let parked = ParkedAncestor::start_with_work(
+        last_unique_id,
+        deps,
+        agent_sdk_rust,
+        |a| Hop::to(a).awaited(),
+        "watch_cancel_when_woken",
+        |_, paths| data_value!(paths),
+    )
+    .await?;
+    let woken: String = invoke(
+        &parked.executor,
+        &parked.component,
+        &parked.a,
+        "wake_and_wait",
+        data_value!(Option::<PromiseId>::None),
+    )
+    .await?;
+    assert_eq!(woken, "woken work ended");
     let slot = create_release(&parked.executor, &parked.component, &parked.a).await?;
     parked
         .queue_call_back(
