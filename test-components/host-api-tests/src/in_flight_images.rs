@@ -18,6 +18,9 @@ use golem_rust::golem_schema::CardId;
 use golem_rust::schema::wit::direct;
 use golem_rust::schema::{FromSchema, StreamError};
 use golem_rust::wasip3::http::{client, types};
+use golem_rust::wasip3::sockets::types::{
+    ErrorCode as SocketError, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, TcpSocket,
+};
 use golem_rust::wasip3::wit_bindgen::{FutureReader, StreamReader, StreamResult};
 use golem_rust::wasip3::{wit_future, wit_stream};
 use golem_rust::websocket::{WebSocketError, WebSocketReconstructionPolicy};
@@ -699,6 +702,20 @@ pub trait SerialWaiter {
     /// after a timer of `millis` each, and goes on with `requests_around_timer`. Then receives once
     /// more, and waits for a last timer.
     async fn drop_receives(&mut self, url: String, millis: u64) -> String;
+    /// Connects to `port` and reads at most `first` bytes. Waits for a timer of `millis`, and reads
+    /// until the stream ends. Gives both parts, and after the same timer the result of the stream.
+    async fn receive_tcp(&mut self, port: u16, first: u32, millis: u64) -> String;
+    /// Connects to `port` and writes `first`. Waits for a timer of `millis`, writes `bytes` bytes and
+    /// closes the stream. Gives how many of these bytes were accepted, and the result of the stream.
+    async fn send_tcp(&mut self, port: u16, millis: u64, bytes: u32) -> String;
+    /// Connects to `port` and reads at most `first` bytes. Then writes `bytes` bytes to the same
+    /// connection and closes that stream, and reads until the other one ends. Gives the first bytes, how
+    /// many of its own were accepted, the result of the send, and the rest with the result of the receive.
+    async fn exchange_tcp(&mut self, port: u16, first: u32, bytes: u32) -> String;
+    /// Connects to `port`, and keeps the stream that it receives.
+    async fn keep_tcp(&mut self, port: u16);
+    /// Waits for a timer of `millis`, and reads the kept stream as `receive_tcp` does.
+    async fn receive_kept_tcp(&mut self, millis: u64) -> String;
     /// Adds 5 to the value of the row 1 of `table` in the Postgres database at `address`, and gives
     /// how many rows changed.
     async fn update_row(&mut self, address: String, table: String) -> String;
@@ -738,6 +755,44 @@ pub trait SerialWaiter {
     fn finished(&self) -> Vec<String>;
     /// The IDs of the scope cards that `derive_around_timer` derived.
     fn derived_cards(&self) -> Vec<CardId>;
+}
+
+type TcpResult = FutureReader<Result<(), SocketError>>;
+
+async fn connect_tcp(port: u16) -> TcpSocket {
+    let socket = TcpSocket::create(IpAddressFamily::Ipv4).unwrap();
+    let address = Ipv4SocketAddress {
+        address: (127, 0, 0, 1),
+        port,
+    };
+    socket
+        .connect(IpSocketAddress::Ipv4(address))
+        .await
+        .unwrap();
+    socket
+}
+
+/// The bytes of a TCP stream until its end, and its result after a timer of `millis`.
+async fn rest_of_tcp(mut stream: StreamReader<u8>, result: TcpResult, millis: u64) -> String {
+    let mut rest = Vec::new();
+    loop {
+        let (status, bytes) = stream.read(Vec::with_capacity(16)).await;
+        rest.extend(bytes);
+        if !matches!(status, StreamResult::Complete(_)) {
+            break;
+        }
+    }
+    let rest = String::from_utf8(rest).unwrap();
+    nap(millis).await;
+    format!("{rest:?} {}", tcp_result(result).await)
+}
+
+async fn tcp_result(result: TcpResult) -> String {
+    match result.await {
+        Ok(()) => "closed".to_string(),
+        Err(SocketError::ConnectionBroken) => "connection-broken".to_string(),
+        Err(error) => format!("{error:?}"),
+    }
 }
 
 /// Runs `body` as the custom durable operation `name`.
@@ -818,6 +873,7 @@ async fn count_scope_cards() -> u32 {
 struct SerialWaiterImpl {
     finished: Rc<RefCell<Vec<String>>>,
     derived_cards: Vec<CardId>,
+    tcp: Option<(StreamReader<u8>, TcpResult)>,
 }
 
 impl SerialWaiterImpl {
@@ -833,6 +889,7 @@ impl SerialWaiter for SerialWaiterImpl {
         Self {
             finished: Rc::default(),
             derived_cards: Vec::new(),
+            tcp: None,
         }
     }
 
@@ -1453,6 +1510,63 @@ impl SerialWaiter for SerialWaiterImpl {
             "{:x} {first} {second} {third} {answers} {last}",
             checksum(&heap)
         ))
+    }
+
+    async fn receive_tcp(&mut self, port: u16, first: u32, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let socket = connect_tcp(port).await;
+        let (mut stream, result) = socket.receive();
+        let (_, bytes) = stream.read(Vec::with_capacity(first as usize)).await;
+        let first = String::from_utf8(bytes).unwrap();
+        nap(millis).await;
+        let rest = rest_of_tcp(stream, result, millis).await;
+        self.finish(format!("{:x} {first:?} {rest}", checksum(&heap)))
+    }
+
+    async fn send_tcp(&mut self, port: u16, millis: u64, bytes: u32) -> String {
+        let heap = computed_heap(1);
+        let socket = connect_tcp(port).await;
+        let (mut writer, reader) = wit_stream::new::<u8>();
+        let result = socket.send(reader);
+        let rest = writer.write_all(b"first".to_vec()).await;
+        assert!(rest.is_empty(), "the peer takes the first bytes");
+        nap(millis).await;
+        let rest = writer.write_all(vec![b'x'; bytes as usize]).await;
+        drop(writer);
+        let accepted = bytes as usize - rest.len();
+        let result = tcp_result(result).await;
+        self.finish(format!("{:x} {accepted} {result}", checksum(&heap)))
+    }
+
+    async fn exchange_tcp(&mut self, port: u16, first: u32, bytes: u32) -> String {
+        let heap = computed_heap(1);
+        let socket = connect_tcp(port).await;
+        let (mut stream, received) = socket.receive();
+        let (mut writer, reader) = wit_stream::new::<u8>();
+        let sent = socket.send(reader);
+        let (_, first) = stream.read(Vec::with_capacity(first as usize)).await;
+        let first = String::from_utf8(first).unwrap();
+        let unsent = writer.write_all(vec![b'x'; bytes as usize]).await;
+        drop(writer);
+        let accepted = bytes as usize - unsent.len();
+        let sent = tcp_result(sent).await;
+        let rest = rest_of_tcp(stream, received, 0).await;
+        self.finish(format!(
+            "{:x} {first:?} {accepted} {sent} {rest}",
+            checksum(&heap)
+        ))
+    }
+
+    async fn keep_tcp(&mut self, port: u16) {
+        self.tcp = Some(connect_tcp(port).await.receive());
+    }
+
+    async fn receive_kept_tcp(&mut self, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let (stream, result) = self.tcp.take().unwrap();
+        nap(millis).await;
+        let rest = rest_of_tcp(stream, result, millis).await;
+        self.finish(format!("{:x} {rest}", checksum(&heap)))
     }
 
     async fn update_row(&mut self, address: String, table: String) -> String {

@@ -26,6 +26,7 @@
 //!
 //! An image holds a list of Stores ([`StoreImage`]). It has exactly one, the agent's own.
 
+use crate::durable_host::TcpSocketStreamDirection;
 use crate::durable_host::golem::recipe::SpanChainRecord;
 use crate::durable_host::p3::http::ResendRecord;
 use desert_rust::{
@@ -48,7 +49,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 10;
+pub const FORMAT_VERSION: u32 = 11;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -588,6 +589,25 @@ pub enum HostPart {
     OutputStream(u32),
     /// Takes the outcome of that stream.
     OutputOutcome(u32),
+    /// Produces or takes the bytes of the TCP stream at this position in
+    /// [`StoreImage::tcp_streams`].
+    TcpStream(u32),
+    /// Produces the result of that stream.
+    TcpResult(u32),
+}
+
+/// A `send` or `receive` stream of a TCP socket that the guest holds, or whose result future it
+/// still holds.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct TcpStreamImage {
+    /// The `AgentInvocationStarted` of the invocation that made the call.
+    pub invocation: OplogIndex,
+    /// The `Start` of the `send` or `receive` call, and the identity it recorded.
+    pub start: OplogIndex,
+    pub id: DurableInvocationId,
+    pub direction: TcpSocketStreamDirection,
+    /// The rest of the last received chunk, which the guest has not read.
+    pub buffered: Vec<u8>,
 }
 
 /// A stream in the result of an invocation, which the guest writes after the export returned.
@@ -824,6 +844,8 @@ pub struct StoreImage {
     /// The streams in the results of the invocations that returned
     /// ([`InvocationReturn::Streaming`]).
     pub outputs: Vec<StreamOutputImage>,
+    /// The TCP streams that the guest holds an end of.
+    pub tcp_streams: Vec<TcpStreamImage>,
 }
 
 /// Twice the serialized length of `value`, which bounds the memory of its maps, lists and strings.
@@ -836,7 +858,9 @@ fn twice_serialized<T: BinarySerializer>(value: &T) -> Result<usize, EncodeError
 impl StoreImage {
     /// The bytes of the streams that a restore copies out of the image.
     pub fn unread_bytes(&self) -> usize {
-        self.bodies.iter().map(|body| body.buffered.len()).sum()
+        let bodies = self.bodies.iter().map(|body| body.buffered.len());
+        let streams = self.tcp_streams.iter().map(|stream| stream.buffered.len());
+        bodies.chain(streams).sum()
     }
 
     /// The bytes that the buffers of the Store hold, by their capacity. The parts of the work in
@@ -885,6 +909,7 @@ impl StoreImage {
             + twice_serialized(&self.transmissions)?
             + twice_serialized(&self.inputs)?
             + twice_serialized(&self.outputs)?
+            + twice_serialized(&self.tcp_streams)?
             - self.unread_bytes();
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())

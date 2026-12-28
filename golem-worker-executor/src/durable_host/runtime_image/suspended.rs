@@ -39,7 +39,6 @@ use super::codec::{
     TransmitType, WaitableSet,
 };
 use super::open_entries;
-use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InvocationKey;
 use crate::durable_host::concurrent::LeftIncomplete;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
@@ -53,6 +52,7 @@ use crate::durable_host::rdbms::run_again::{self, RecordedOperation, reads_resul
 use crate::durable_host::replay_state::is_custom_invocation_start;
 use crate::durable_host::rpc::WasmRpcEntry;
 use crate::durable_host::websocket::client::WebSocketConnectionEntry;
+use crate::durable_host::{DurableWorkerCtx, TcpSocketStreamDirection};
 use crate::preview2::golem::agent::host::{HostInvocationWithStore, HostWasmRpcWithStore};
 use crate::preview2::golem::websocket::client::HostWebsocketConnectionWithStore;
 use crate::preview2::golem_api_1_x::host::HostGetPromiseResultWithStore;
@@ -219,6 +219,7 @@ fn check_entries(
         transmissions,
         inputs,
         outputs,
+        tcp_streams,
         ..
     } = image;
     // Each start in the entries, with the result of its invocation.
@@ -274,6 +275,7 @@ fn check_entries(
         .map(|call| call.start)
         .chain(bodies.iter().map(|body| body.start))
         .chain(transmissions.iter().filter_map(|open| open.start))
+        .chain(tcp_streams.iter().map(|stream| stream.start))
         .collect::<Vec<_>>();
     roots.sort_unstable();
     let recorded = entries.iter().filter_map(|(index, entry)| match entry {
@@ -296,6 +298,27 @@ fn check_entries(
             return Err(format!(
                 "the HTTP response body at {} is not the recorded one",
                 body.start
+            ));
+        }
+    }
+    for stream in tcp_streams {
+        let function = match stream.direction {
+            TcpSocketStreamDirection::Send => HostFunctionName::P3SocketsTypesTcpSocketSend,
+            TcpSocketStreamDirection::Receive => HostFunctionName::P3SocketsTypesTcpSocketReceive,
+        };
+        let is_recorded = matches!(
+            entries.get(&stream.start),
+            Some(OplogEntry::Start { invocation_id, function_name, .. })
+                if *invocation_id == Some(stream.id) && *function_name == function
+        );
+        if !is_recorded
+            || !invocations
+                .iter()
+                .any(|open| open.start == stream.invocation)
+        {
+            return Err(format!(
+                "the TCP stream at {} is not the recorded one",
+                stream.start
             ));
         }
     }
@@ -1045,21 +1068,10 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         .map(|calls| calls.into_iter().unzip())
         .ok_or_else(|| Decline("a host call in flight has no durable identity".to_string()))?;
     let ends = &ctx.state.host_ends;
-    // The guest holds the transmission future that such a raw one decides, which `record` checks,
-    // or nobody waits for its result.
-    if !locals
-        .host_pairs
-        .iter()
-        .all(|id| *id == http::RAW_TRANSMISSION_ID)
-    {
-        return Err(Decline(
-            "the host holds both ends of a stream or future".to_string(),
-        ));
-    }
     let http = http::record(
         ctx,
         &guest.host_ends,
-        &locals.host_ends,
+        locals,
         entries,
         &in_flight
             .outputs
@@ -1274,6 +1286,7 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     store.transmissions = http.transmissions;
     store.inputs = http.inputs;
     store.outputs = outputs;
+    store.tcp_streams = http.tcp_streams;
     Ok(())
 }
 

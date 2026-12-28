@@ -1150,8 +1150,8 @@ struct TransactionProtocol {
 }
 
 /// Direction of a P3 TCP one-shot stream acquisition (`send` vs `receive`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TcpSocketStreamDirection {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, desert_rust::BinaryCodec)]
+pub enum TcpSocketStreamDirection {
     Send,
     Receive,
 }

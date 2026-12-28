@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use super::{CallTrees, FeedingCall, check_entries};
+use crate::durable_host::TcpSocketStreamDirection;
 use crate::durable_host::concurrent::{
     Cancellable, DropEventQueue, LeaveIncompleteOnDrop, LeftIncomplete, live_unfinished_handle,
 };
 use crate::durable_host::runtime_image::codec::{
     GuestTaskImage, GuestTasks, InvocationImage, InvocationReturn, StoreImage, StreamOutputImage,
+    TcpStreamImage,
 };
 use crate::durable_host::runtime_image::open_entries::tests::invocation_with_id;
 use golem_common::model::durable_stream::SessionStreamRole;
@@ -550,6 +552,7 @@ fn image_of_writer(returned: InvocationReturn, task_returned: bool, writer: u64)
             ended: false,
             outcome_given: false,
         }],
+        tcp_streams: vec![],
     }
 }
 
@@ -589,5 +592,35 @@ fn a_returned_invocation_that_writes_streams_has_no_result_in_the_open_entries()
     ] {
         let error = check_entries(&image, &entries).unwrap_err();
         assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn a_tcp_stream_of_an_image_is_the_recorded_call() {
+    let image = |direction, ordinal| StoreImage {
+        outputs: vec![],
+        tcp_streams: vec![TcpStreamImage {
+            invocation: index(ANCHOR),
+            start: index(4),
+            id: id(ordinal),
+            direction,
+            buffered: vec![],
+        }],
+        ..image_of_writer(InvocationReturn::Running, false, ANCHOR)
+    };
+    let entries = BTreeMap::from([
+        (index(ANCHOR), invocation_with_id(1)),
+        (
+            index(4),
+            call(HostFunctionName::P3SocketsTypesTcpSocketReceive, 1),
+        ),
+    ]);
+    check_entries(&image(TcpSocketStreamDirection::Receive, 1), &entries).unwrap();
+    for other in [
+        image(TcpSocketStreamDirection::Send, 1),
+        image(TcpSocketStreamDirection::Receive, 2),
+    ] {
+        let error = check_entries(&other, &entries).unwrap_err();
+        assert!(error.contains("is not the recorded one"), "{error}");
     }
 }
