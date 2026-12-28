@@ -64,7 +64,7 @@ impl DurableStreamsHandler {
                     .to_str()
                     .ok()
                     .and_then(|event_id| self.cursor_keys.verify_route_cursor(event_id).ok())
-                    .filter(|cursor| cursor.route == route_template(route));
+                    .filter(|cursor| cursor.route == route_template(&route.route.path));
                 match cursor {
                     Some(cursor) => self.resume_events(request, route, behaviour, cursor).await,
                     None => Ok(response(StatusCode::NOT_FOUND)),
@@ -103,7 +103,7 @@ impl DurableStreamsHandler {
             return Ok(denied);
         }
         let mut cursor = RouteCursor {
-            route: route_template(route),
+            route: route_template(&route.route.path),
             deployment_revision: route.route.deployment_revision.get(),
             route_id: route.route.route_id as u64,
             session,
@@ -266,14 +266,12 @@ impl DurableStreamsHandler {
 }
 
 /// The path of the route without the names of its variables, which a later deployment can change
-/// while the URL of a started stream still selects the route.
-fn route_template(route: &ResolvedRouteEntry) -> String {
-    route
-        .route
-        .path
-        .iter()
+/// while the URL of a started stream still selects the route. Literals are percent-encoded, so that
+/// a literal with braces differs from a variable.
+fn route_template(path: &[PathSegment]) -> String {
+    path.iter()
         .map(|segment| match segment {
-            PathSegment::Literal { value } => format!("/{value}"),
+            PathSegment::Literal { value } => format!("/{}", urlencoding::encode(value)),
             PathSegment::Variable { .. } => "/{}".to_string(),
             PathSegment::CatchAll { .. } => "/{*}".to_string(),
         })
@@ -339,4 +337,42 @@ fn output_slot(behaviour: &CallAgentBehaviour) -> Result<&str, RequestHandlerErr
         }
     }
     Err(anyhow::anyhow!("sse route has no output stream").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn a_route_template_distinguishes_segment_kinds_but_not_variable_names() {
+        let literal = |value: &str| PathSegment::Literal {
+            value: value.into(),
+        };
+        let variable = |name: &str| PathSegment::Variable {
+            display_name: name.into(),
+        };
+        let catch_all = |name: &str| PathSegment::CatchAll {
+            display_name: name.into(),
+        };
+        let template = |segment| route_template(&[literal("events"), segment]);
+
+        assert_eq!(template(variable("count")), template(variable("limit")));
+        assert_eq!(template(catch_all("path")), template(catch_all("rest")));
+
+        let different = [
+            variable("id"),
+            catch_all("id"),
+            literal("id"),
+            literal("{}"),
+            literal("{*}"),
+            literal("{id}"),
+            literal("%7B%7D"),
+            literal("%7B%2A%7D"),
+        ]
+        .map(template);
+        for (index, one) in different.iter().enumerate() {
+            assert!(!different[..index].contains(one), "{one}");
+        }
+    }
 }

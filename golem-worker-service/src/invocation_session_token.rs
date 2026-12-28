@@ -285,7 +285,7 @@ pub struct CursorTokenPayload {
 /// every resume whether the request's caller may read the invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteCursor {
-    /// The path template of the route, without the names of its variables.
+    /// The path template of the route, with encoded literals and without the names of its variables.
     pub route: String,
     /// The deployment revision and the ID that the route had when it started the invocation.
     pub deployment_revision: u64,

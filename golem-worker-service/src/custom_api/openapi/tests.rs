@@ -1204,7 +1204,10 @@ fn sse_route_describes_its_event_stream_and_resume_header() {
         ["200", "204", "400", "404", "429", "503", "default"]
     );
     assert_eq!(responses["429"]["headers"]["Retry-After"]["required"], true);
-    assert_ne!(responses["503"]["headers"]["Retry-After"]["required"], true);
+    assert_eq!(
+        responses["503"]["headers"]["Retry-After"]["required"],
+        false
+    );
     assert_eq!(
         responses["200"]["content"],
         json!({"text/event-stream": {"schema": {"type": "string"}}})
