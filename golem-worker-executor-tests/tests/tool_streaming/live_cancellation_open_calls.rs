@@ -861,7 +861,21 @@ impl ParkedEcho {
     /// Checks that the task's call is its own call: it got its own input and its own stream
     /// session. A real restart replays both calls.
     async fn assert_calls_are_distinct_and_replay(self) -> anyhow::Result<()> {
-        let echoes: Vec<String> = self.invoke("late_echoes", data_value!()).await?;
+        // The end of the call in the oplog comes before the task saves the result.
+        let echoes = poll_until(
+            SETTLE_TIMEOUT,
+            OPEN_CALL_POLL_INTERVAL,
+            "the task to save the result of its tool call".to_string(),
+            || async {
+                let echoes: Vec<String> = self.invoke("late_echoes", data_value!()).await?;
+                Ok(if echoes.is_empty() {
+                    Err("no result is saved".to_string())
+                } else {
+                    Ok(echoes)
+                })
+            },
+        )
+        .await?;
         assert_eq!(echoes, ["late"]);
         let Self {
             fixture,

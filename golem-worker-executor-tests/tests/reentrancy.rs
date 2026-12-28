@@ -1397,6 +1397,32 @@ impl ParkedAncestor {
         Ok(())
     }
 
+    /// Fills A with an invocation that wakes the background work and waits for it, then waits until
+    /// the oplog holds the open promise wait of that work.
+    async fn wake_work_and_fill(&self) -> anyhow::Result<()> {
+        self.fill("wake_and_wait", data_value!(Option::<PromiseId>::None))
+            .await?;
+        eventually(
+            "the woken work waits for its promise",
+            || async {
+                // The `Start` of the wait is buffered, and the replay needs it.
+                self.executor.commit_oplog(&self.a.id.agent_id).await?;
+                let oplog = self
+                    .executor
+                    .get_oplog(&self.a.id, OplogIndex::INITIAL)
+                    .await?;
+                Ok(oplog
+                    .starts_of(PROMISE_WAIT_FN)
+                    .iter()
+                    .filter(|start| oplog.call(start.oplog_index).terminal_count() == 0)
+                    .count())
+            },
+            |waiting| *waiting == 1,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Fills A with an invocation of `method`, then lets B call A until A holds that call pending.
     async fn queue_call_back(
         &self,
@@ -1648,27 +1674,7 @@ async fn an_await_begun_during_a_replay_is_refused_when_the_incomplete_work_goes
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let parked = ParkedAncestor::start(last_unique_id, deps, agent_sdk_rust, Hop::to).await?;
-    parked
-        .fill("wake_and_wait", data_value!(Option::<PromiseId>::None))
-        .await?;
-    eventually(
-        "the woken work waits for its promise",
-        || async {
-            // The `Start` of the wait is buffered, and the replay needs it.
-            parked.executor.commit_oplog(&parked.a.id.agent_id).await?;
-            let oplog = parked
-                .executor
-                .get_oplog(&parked.a.id, OplogIndex::INITIAL)
-                .await?;
-            Ok(oplog
-                .starts_of(PROMISE_WAIT_FN)
-                .iter()
-                .filter(|start| oplog.call(start.oplog_index).terminal_count() == 0)
-                .count())
-        },
-        |waiting| *waiting == 1,
-    )
-    .await?;
+    parked.wake_work_and_fill().await?;
 
     let release_replay = parked.crash_and_hold_replay().await?;
     parked.complete(&parked.call_back).await?;
@@ -1679,6 +1685,36 @@ async fn an_await_begun_during_a_replay_is_refused_when_the_incomplete_work_goes
     assert_eq!(parked.outcome_on_b().await?, vec!["err:reentrant-call"]);
     parked.complete(&parked.work).await?;
     parked.assert_a_runs_the_call_back_once().await
+}
+
+/// Like `an_await_begun_during_a_replay_is_refused_when_the_incomplete_work_goes_on`, with an awaited
+/// call: A accepts it during the replay, and ends it without running it once A runs live again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_queued_during_a_replay_is_ended_when_the_incomplete_work_goes_on(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let parked = ParkedAncestor::start(last_unique_id, deps, agent_sdk_rust, |a| {
+        Hop::to(a).awaited()
+    })
+    .await?;
+    parked.wake_work_and_fill().await?;
+
+    let release_replay = parked.crash_and_hold_replay().await?;
+    parked.complete(&parked.call_back).await?;
+    parked.await_pending_routes(1).await?;
+    assert!(parked.b_still_waits().await?);
+    let _ = release_replay.send(());
+
+    assert_eq!(parked.outcome_on_b().await?, vec!["err:reentrant-call"]);
+    parked.complete(&parked.work).await?;
+    await_settled(&parked.executor, &parked.a.id, "wake_and_wait").await?;
+    assert_eq!(started(&parked.executor, &parked.a, "route").await?, 0);
+    Ok(())
 }
 
 /// An operator interrupts and resumes A while B awaits its pending call. The await goes on in the

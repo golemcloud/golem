@@ -238,12 +238,20 @@ pub trait SharedSpan {
 
     /// The checks that `share_span` returned.
     fn span_checks(&self) -> Vec<(String, bool)>;
+
+    /// Starts a span and calls this agent twice in it, then uses and ends the span. Returns the
+    /// named checks.
+    async fn call_self_in_span(&self) -> Vec<(String, bool)>;
+
+    /// The IDs of the current span and its ancestors.
+    fn span_stack(&self) -> Vec<String>;
 }
 
 type Checks = Rc<RefCell<Vec<(String, bool)>>>;
 
 #[derive(Default)]
 struct SharedSpanImpl {
+    name: String,
     pass: RefCell<Option<futures::channel::oneshot::Sender<Span>>>,
     ended: RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
     checks: Checks,
@@ -255,8 +263,11 @@ fn record(checks: &Checks, check: &str, holds: bool) {
 
 #[agent_implementation]
 impl SharedSpan for SharedSpanImpl {
-    fn new(_name: String) -> Self {
-        Self::default()
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
     }
 
     fn leave_span_ender(&self, finish: bool) {
@@ -318,5 +329,47 @@ impl SharedSpan for SharedSpanImpl {
 
     fn span_checks(&self) -> Vec<(String, bool)> {
         self.checks.borrow().clone()
+    }
+
+    async fn call_self_in_span(&self) -> Vec<(String, bool)> {
+        let _outer = start_span("outer");
+        let outer_id = current_context().span_id();
+        let owned = start_span("owned");
+        let owned_id = current_context().span_id();
+        let checks = Checks::default();
+        // The agent has ended the first nested invocation when it runs the second one.
+        for _ in 0..2 {
+            let mut client = SharedSpanClient::upsert(self.name.clone()).await;
+            let nested = client.span_stack().await;
+            record(
+                &checks,
+                "the nested invocation inherits the span",
+                nested.contains(&owned_id),
+            );
+        }
+        record(
+            &checks,
+            "the span stays current",
+            current_context().span_id() == owned_id,
+        );
+        owned.set_attribute("user", &AttributeValue::String("owner".to_string()));
+        record(
+            &checks,
+            "the span takes an attribute",
+            current_context().get_attribute("user", false).is_some(),
+        );
+        owned.finish();
+        record(
+            &checks,
+            "the outer span is current after the end of the span",
+            current_context().span_id() == outer_id,
+        );
+        checks.take()
+    }
+
+    fn span_stack(&self) -> Vec<String> {
+        std::iter::successors(Some(current_context()), |context| context.parent())
+            .map(|context| context.span_id())
+            .collect()
     }
 }

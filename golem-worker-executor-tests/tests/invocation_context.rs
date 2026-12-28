@@ -1229,3 +1229,40 @@ async fn a_span_that_a_task_of_a_settled_invocation_drops_ends_for_its_creator(
 ) -> anyhow::Result<()> {
     check_a_shared_span_ends_for_its_creator(last_unique_id, deps, host_api_tests, false).await
 }
+
+/// An invocation calls its own agent in a span, so the nested invocation inherits that span. The end
+/// of the nested invocation leaves the span to its owner: it stays current and usable until the
+/// owner ends it.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_nested_invocation_leaves_the_span_that_it_inherited_to_its_owner(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedSpan", "inherited-span");
+    executor.start_agent(&component.id, agent.clone()).await?;
+
+    let checks: Vec<(String, bool)> = executor
+        .invoke_and_await_typed(&component, &agent, "call_self_in_span", data_value!())
+        .await?;
+    let expected = [
+        "the nested invocation inherits the span",
+        "the nested invocation inherits the span",
+        "the span stays current",
+        "the span takes an attribute",
+        "the outer span is current after the end of the span",
+    ]
+    .map(|check| (check.to_string(), true))
+    .to_vec();
+    assert_eq!(checks, expected);
+    Ok(())
+}
