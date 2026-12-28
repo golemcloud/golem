@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::TEST_READ;
 use uuid::Uuid;
 
 use golem_common::model::InvocationId;
@@ -352,7 +353,7 @@ async fn observer_open_after_primary_growth(archived: u64) {
     for (index, entry) in entries[..captured as usize].iter().enumerate() {
         assert_eq!(
             &observer
-                .read(OplogIndex::from_u64(index as u64 + 1))
+                .read(TEST_READ, OplogIndex::from_u64(index as u64 + 1))
                 .await
                 .unwrap(),
             entry

@@ -251,6 +251,7 @@ impl PrimaryOplogState {
             entry.entity_parent_start_index()
         );
         self.durable_stream_sessions.apply_entry(next_index, &entry);
+        self.tracked_calls.append(next_index, &entry);
         self.buffer.push_back(entry);
         self.last_oplog_idx = next_index;
         if !is_hint {

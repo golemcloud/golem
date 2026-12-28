@@ -177,24 +177,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
         self.state_actor.try_status().await
     }
-    pub(crate) async fn read_export_fork_candidate(
-        &self,
-        index: OplogIndex,
-    ) -> Result<golem_common::model::durable_stream::StreamExportForkCandidate, WorkerExecutorError>
-    {
-        if let OplogEntry::StreamSession { record, .. } = self.oplog.read(index).await?
-            && let StreamSessionRecord::ExportForkAdmitted(record) = self
-                .oplog
-                .download_payload(record)
-                .await
-                .map_err(WorkerExecutorError::runtime)?
-        {
-            return Ok(record.candidate);
-        }
-        Err(WorkerExecutorError::runtime(
-            "Fork admission index does not reference an admission record",
-        ))
-    }
     pub(crate) async fn reserve_export_fork(
         self: &Arc<Self>,
         target: AgentId,

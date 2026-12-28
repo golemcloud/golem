@@ -39,6 +39,7 @@ fn method(name: &str) -> Option<InvocationOperation> {
 
 fn result(terminal: u64, end: InvocationEnd) -> InvocationResultPosition {
     InvocationResultPosition {
+        stderr: Default::default(),
         terminal: index(terminal),
         request: Some(index(1)),
         end,
@@ -412,6 +413,7 @@ fn a_withdrawn_duplicate_of_an_older_cancellation_keeps_that_cancellation() {
     let original = result(3, InvocationEnd::Withdrawn);
     super::keep_latest(&mut results, cancelled, original.clone());
     let duplicate_withdrawal = InvocationResultPosition {
+        stderr: Default::default(),
         terminal: index(9),
         request: Some(index(8)),
         end: InvocationEnd::Withdrawn,
@@ -433,6 +435,7 @@ fn listed(
     InvocationListEntry {
         key: key(key_value),
         request_index: None,
+        active_request: None,
         operation,
         state,
         accepted_at: Some(Timestamp::from(1)),

@@ -241,6 +241,13 @@ impl CancelDelivery {
             self.scope.entity_parent_start_index,
         ) {
             self.take_barrier(marker).await?;
+            // Cancellation can let the guest return and drop the Store tasks restoring its
+            // accepted writes. Writes accepted after delivery can depend on the signal itself.
+            if let Some(body) = self.scope.entity_parent_start_index {
+                self.replay_state
+                    .await_tool_attachment_reconstruction_before(body, Some(marker))
+                    .await?;
+            }
             self.runtime.hold_cancel_delivery().guest_block().await;
             self.phase.send_if_modified(|phase| {
                 let open = *phase == Phase::Open;
