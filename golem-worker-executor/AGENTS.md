@@ -216,7 +216,9 @@ began, which gets a request like a started invocation.
   after a terminal that no settlement follows, changes nothing.
 - **Registry.** `worker/cancel_requests.rs` holds the committed requests for every Store of the
   worker. Add a key only after its entry is committed, so guest code never observes a request that
-  the oplog does not hold. Seed it once from the loaded status.
+  the oplog does not hold. Seed it once from the loaded status. It drops a request at the
+  settlement of its invocation, so the late work of a settled invocation reads
+  `ReplayState::cancel_requested_before_settlement` instead, which follows the oplog order.
 - **Delivery.** Guest code observes a request only through `is-cancel-requested` (a durable
   `ReadLocal` read) and the `cancel-requested` future. The producer of that future drives the
   delivery (`durable_host/cancel_delivery.rs`): live, at a guest block that no import holds, it

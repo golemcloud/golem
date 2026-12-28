@@ -3359,7 +3359,11 @@ never aborts guest code or a host call in flight.
 - *Registry.* `worker/cancel_requests.rs` holds the committed requests for every Store of every
   resident generation. A key enters only after its entry is committed, so guest code never sees a
   request the oplog lacks. It is seeded once from the loaded status, so a request that arrives
-  while a Store replays is neither lost nor seen twice.
+  while a Store replays is neither lost nor seen twice. It drops a request at the settlement of its
+  invocation. A task that a settled invocation left reads
+  `ReplayState::cancel_requested_before_settlement`: the append fold of the oplog
+  (`replay_state/owners.rs`) keeps each request that precedes the settlement of its invocation, live
+  and in the recovery scan, and skips deleted regions.
 - *Delivery.* Guest code sees a request only through `golem:agent/invocation-context`:
   `is-cancel-requested` (a durable `ReadLocal` read, `GolemAgentIsCancelRequested`) and the
   `cancel-requested` future. The future's producer drives the delivery
