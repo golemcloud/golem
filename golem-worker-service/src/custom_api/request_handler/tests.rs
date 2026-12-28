@@ -4177,56 +4177,95 @@ async fn a_denied_sse_request_answers_as_an_unknown_invocation() {
     assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
 }
 
-#[test]
-async fn an_sse_resume_ignores_a_changed_binding_of_the_start_arguments() {
-    use crate::custom_api::poem_endpoint::CustomApiPoemEndpoint;
-    use crate::custom_api::route_resolver::tests::test_resolver;
-    use golem_service_base::custom_api::{MethodParameter, PathSegmentType, QueryOrHeaderType};
-    let deployed = |query_parameter_name: &str| {
-        let harness = invocation_harness();
-        let mut routes = durable_stream_routes().routes;
-        for route in &mut routes {
-            if let RouteBehaviour::CallAgent(call) = &mut route.behavior
-                && call.route_mode == AgentRouteMode::Sse
-            {
-                call.method_input = compiled_input(InputSchema::parameters([
-                    golem_common::schema::NamedField::user_supplied("count", SchemaType::u32()),
-                ]));
-                call.method_parameters = vec![MethodParameter::Query {
-                    query_parameter_name: query_parameter_name.into(),
-                    parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::U32),
-                }];
-            }
+/// A deployment whose `sse` routes take the argument `count` as `parameter`, on their path followed
+/// by `suffix`.
+fn deployed_sse_routes(
+    suffix: Option<PathSegment>,
+    parameter: golem_service_base::custom_api::MethodParameter,
+) -> (RequestHandler, InvocationHarness) {
+    let harness = invocation_harness();
+    let mut routes = durable_stream_routes().routes;
+    for route in &mut routes {
+        if let RouteBehaviour::CallAgent(call) = &mut route.behavior
+            && call.route_mode == AgentRouteMode::Sse
+        {
+            route.path.extend(suffix.clone());
+            call.method_input = compiled_input(InputSchema::parameters([
+                golem_common::schema::NamedField::user_supplied("count", SchemaType::u32()),
+            ]));
+            call.method_parameters = vec![parameter.clone()];
         }
-        let handler = request_handler_with_worker(
-            test_resolver(routes),
-            Arc::new(InitialAgentFilesService::new(Arc::new(
-                golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
-            ))),
-            harness.worker_service.clone(),
-        );
-        (handler, harness)
-    };
-    let url = "/events?count=3";
-    let (first, first_harness) = deployed("count");
-    let [start_id, _] = sse_event_ids(&first, &first_harness, url).await;
+    }
+    let handler = request_handler_with_worker(
+        crate::custom_api::route_resolver::tests::test_resolver(routes),
+        Arc::new(InitialAgentFilesService::new(Arc::new(
+            golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
+        ))),
+        harness.worker_service.clone(),
+    );
+    (handler, harness)
+}
 
-    let (second, harness) = deployed("limit");
+/// Starts a stream at `url` on `first`, and resumes it at the same URL on `second`.
+async fn assert_sse_resumes_after_redeploy(
+    url: &str,
+    first: (RequestHandler, InvocationHarness),
+    second: &(RequestHandler, InvocationHarness),
+) {
+    let [start_id, _] = sse_event_ids(&first.0, &first.1, url).await;
+    let (handler, harness) = second;
     harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
-    let resumed = second
+    let resumed = handler
         .handle_request(sse_resume(url, &start_id))
         .await
         .unwrap();
     assert_eq!(resumed.status(), StatusCode::OK);
     let (_, _, body) = answer(resumed).await;
     assert!(String::from_utf8(body).unwrap().contains("event: end\n"));
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_sse_resume_ignores_a_renamed_query_binding() {
+    use crate::custom_api::poem_endpoint::CustomApiPoemEndpoint;
+    use golem_service_base::custom_api::{MethodParameter, PathSegmentType, QueryOrHeaderType};
+    let deployed = |name: &str| {
+        deployed_sse_routes(
+            None,
+            MethodParameter::Query {
+                query_parameter_name: name.into(),
+                parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::U32),
+            },
+        )
+    };
+    let url = "/events?count=3";
+    let second = deployed("limit");
+    assert_sse_resumes_after_redeploy(url, deployed("count"), &second).await;
 
     // The same URL without an event ID is a start, which reads the arguments.
-    let started = CustomApiPoemEndpoint::new(Arc::new(second))
+    let (handler, harness) = second;
+    let started = CustomApiPoemEndpoint::new(Arc::new(handler))
         .execute(durable_stream_request(http::Method::GET, url).finish())
         .await;
     assert_eq!(started.status(), StatusCode::BAD_REQUEST);
     assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_sse_resume_ignores_a_renamed_path_variable() {
+    use golem_service_base::custom_api::{MethodParameter, PathSegmentType};
+    let deployed = |name: &str| {
+        deployed_sse_routes(
+            Some(PathSegment::Variable {
+                display_name: name.into(),
+            }),
+            MethodParameter::Path {
+                path_segment_index: 0.into(),
+                parameter_type: PathSegmentType::U32,
+            },
+        )
+    };
+    assert_sse_resumes_after_redeploy("/events/3", deployed("count"), &deployed("limit")).await;
 }
 
 #[test]

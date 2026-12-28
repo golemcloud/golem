@@ -137,11 +137,13 @@ pub fn get_route_response_schema(
                 },
             );
             responses.insert(404, ResponseBodyOpenApiSchema::NoBody);
-            for status in [429, 503] {
-                responses
-                    .insert(status, ResponseBodyOpenApiSchema::NoBody)
-                    .header("Retry-After", string_schema(), true);
-            }
+            responses
+                .insert(429, ResponseBodyOpenApiSchema::NoBody)
+                .header("Retry-After", string_schema(), true);
+            // A route that is unavailable as a whole gives no delay.
+            responses
+                .insert(503, ResponseBodyOpenApiSchema::NoBody)
+                .header("Retry-After", string_schema(), false);
         }
         RichRouteBehaviour::CallAgent(_) => {
             let response = route_schema.call_agent.as_ref().map(|ca| &ca.response);

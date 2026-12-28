@@ -41,7 +41,7 @@ use golem_common::model::durable_stream::durable_stream_route_scope;
 use golem_common::model::invocation_session_public::new_durable_stream_session_id;
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId};
 use golem_common::schema::{OutputSchema, SchemaType};
-use golem_service_base::custom_api::CallAgentBehaviour;
+use golem_service_base::custom_api::{CallAgentBehaviour, PathSegment};
 use golem_service_base::model::auth::AuthCtx;
 use http::{HeaderName, HeaderValue, StatusCode};
 use uuid::Uuid;
@@ -265,12 +265,18 @@ impl DurableStreamsHandler {
     }
 }
 
+/// The path of the route without the names of its variables, which a later deployment can change
+/// while the URL of a started stream still selects the route.
 fn route_template(route: &ResolvedRouteEntry) -> String {
     route
         .route
         .path
         .iter()
-        .map(|segment| format!("/{segment}"))
+        .map(|segment| match segment {
+            PathSegment::Literal { value } => format!("/{value}"),
+            PathSegment::Variable { .. } => "/{}".to_string(),
+            PathSegment::CatchAll { .. } => "/{*}".to_string(),
+        })
         .collect()
 }
 

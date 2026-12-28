@@ -285,7 +285,7 @@ pub struct CursorTokenPayload {
 /// every resume whether the request's caller may read the invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteCursor {
-    /// The path template of the route.
+    /// The path template of the route, without the names of its variables.
     pub route: String,
     /// The deployment revision and the ID that the route had when it started the invocation.
     pub deployment_revision: u64,
@@ -1034,7 +1034,7 @@ mod tests {
 
     fn route_cursor() -> RouteCursor {
         RouteCursor {
-            route: "/chat/{id}/events".to_string(),
+            route: "/chat/{}/events".to_string(),
             deployment_revision: 3,
             route_id: 9,
             session: "8c4c5a0e-8d3c-4f5e-9a55-0f0f0f0f0f0f".to_string(),
