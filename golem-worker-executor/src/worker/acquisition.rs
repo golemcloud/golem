@@ -1173,7 +1173,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
             "worker_read_only_cache",
         );
-        let tool_results = tool_result_cache::ToolResultCache::new(read_only_cache_cfg);
+        let tool_results = tool_result_cache::ToolResultCache::new(read_only_cache_cfg.clone());
 
         let current_component = Arc::new(arc_swap::ArcSwapOption::from(initial_component.clone()));
 

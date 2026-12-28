@@ -189,7 +189,11 @@ A command that is annotated as read-only can also declare a time-to-live (TTL). 
 
 The stored result answers a call only when these are the same: the function and its middleware, the command and its input, the caller, the caller's permissions and the environment variables of the call. Golem drops the result when the TTL passes, when a file of the actor changes, when a permission card of the actor is installed, revoked or expires, and when the actor restarts. The permission check still runs on each call, so a caller that lost its permission is refused although a result is stored.
 
-Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, calls with a scope card, or inputs and results that contain streams, secrets, quota tokens or permission cards. A command that writes a file is never reused, not even when it is declared read-only. Golem does not check other effects, so declare a TTL only when a result of that age is correct. A TTL on a command that is not read-only is a declaration error. Without a TTL, each call runs.
+Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, calls with a scope card, or inputs and results that contain streams, secrets, quota tokens or permission cards. A command that writes a file is never reused, not even when it is declared read-only. Golem does not check other effects, so declare a TTL only when a result of that age is correct.
+
+A new value of a secret, or its deletion, does not drop a stored result. A command that reads a secret can thus return a result made with the old value until the TTL passes. Do not declare a TTL on such a command if a rotation or deletion must take effect at once.
+
+A TTL on a command that is not read-only is a declaration error. Without a TTL, each call runs.
 
 A reused result is still a recorded call: it has its own entry in the oplog, and a replay returns the same result.
 
@@ -353,7 +357,7 @@ export const safeFiles = files.middleware({
 
 Effect exports typed and universal middleware from `@golemcloud/effect-golem/middleware`. Rust, Scala, MoonBit, and Go expose the same runtime middleware contract through their SDK authoring forms. Binding and traversal are separate: registering middleware in a component does not attach it to any call.
 
-Middleware runs on each call, so audits, approvals and rate limits also see the calls that Golem answers with a [reused result](#reuse-the-results-of-a-read-only-command). Middleware that nobody depends on for such an effect can allow a reused result to skip it: `skipOnCacheHit: true` in TypeScript and Effect, `skip_on_cache_hit = true` in Rust and MoonBit, `skipOnCacheHit = true` in Scala, and `SkipOnCacheHit: true` in Go. Golem then stores the result of the middleware too. It does so only if each call that the middleware made to the next layer had a reusable result, and the stored result expires with the first of them. A reused result skips a middleware only if every middleware between it and the function also allows it.
+Middleware runs on each call, so audits, approvals and rate limits also see the calls that Golem answers with a [reused result](#reuse-the-results-of-a-read-only-command). Middleware that nobody depends on for such an effect can allow a reused result to skip it: `skipOnCacheHit: true` in TypeScript and Effect, `skip_on_cache_hit = true` in Rust and MoonBit, `skipOnCacheHit = true` in Scala, and `SkipOnCacheHit: true` in Go. Golem then stores the result of the middleware too, and a new value of a secret that the middleware reads does not drop it. It does so only if each call that the middleware made to the next layer had a reusable result, and the stored result expires with the first of them. A reused result skips a middleware only if every middleware between it and the function also allows it.
 
 An adapter presents its own annotations. A command that it does not present as read-only runs the adapter on each call, and a shorter TTL on the presented command shortens the life of the adapter's result.
 

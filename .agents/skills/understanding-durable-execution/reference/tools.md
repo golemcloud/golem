@@ -555,7 +555,12 @@ every time. Only a successful result is stored.
   owner's wallet. A finished agent method does not drop a tool result, but a changed file does.
   `settled_tree` returns nothing while a call that can change the tree runs, and the wallet returns
   nothing while the card event connection is lost. The body then runs and its result is not stored.
-  Every reconstruction makes a new filesystem generation, so no entry outlives its Store history.
+  Every reconstruction makes a new filesystem generation, so no entry is reused after it. A secret
+  that a body reads is not part of the freshness; the documentation tells authors to omit the TTL when
+  a rotation must take effect at once.
+- **Memory.** The first stored result creates the cache. Each stored result, and a sweep every
+  `cache_eviction_interval`, remove the entries that expired or have another freshness; the sweep also
+  removes those not used for `max_entry_age`.
 - **Lookup** is in `execute_accepted_tool_call_inner`, after authorization and after `Start`, just
   before the body would start. Thus a refused caller never reaches it, and a cancel that already won
   the operation keeps its cancelled terminal. A hit records an `End` with `body_execution: Skipped`

@@ -20,13 +20,21 @@
 //! ([`ToolResultFreshness`]). A finished agent method does not drop an entry: a tool sees the
 //! agent's files, not its memory. A new filesystem generation, which every reconstruction of the
 //! agent makes, leaves all entries unreachable.
+//!
+//! The cache exists only after a first result is stored, so an agent without such tools pays
+//! nothing for it. Each stored result, and a periodic sweep, drop the entries that no later call
+//! can reuse, because results can be large and TTLs are often much shorter than the maximum age.
 
 use crate::services::agent_filesystem::SettledTree;
+use crate::services::golem_config::ReadOnlyCacheConfig;
 use crate::worker::owner_wallet::{AuthorityScopeInputs, OwnerWallet};
 use crate::worker::read_only_cache::ResultCacheKey;
 use crate::worker::*;
 use golem_common::model::oplog::payload::types::SerializableToolStructuredResult;
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
+use std::sync::OnceLock;
 use tokio::time::Instant;
+use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
 /// The state that a tool body can read without the host seeing it in the call: the files of the
 /// agent, and the permissions of the owner's wallet, on which the body runs.
@@ -55,45 +63,58 @@ impl ToolResultCacheEntry {
     }
 }
 
-pub(crate) struct ToolResultCache(
-    golem_service_support::cache::Cache<
-        ToolResultCacheKey,
-        (),
-        Arc<ToolResultCacheEntry>,
-        WorkerExecutorError,
-    >,
-);
+type StoredResults = Cache<ToolResultCacheKey, (), Arc<ToolResultCacheEntry>, WorkerExecutorError>;
+
+pub(crate) struct ToolResultCache {
+    config: ReadOnlyCacheConfig,
+    started: OnceLock<StartedCache>,
+}
+
+struct StartedCache {
+    results: StoredResults,
+    _sweep: AbortOnDropJoinHandle<()>,
+}
 
 impl ToolResultCache {
-    pub(crate) fn new(config: &crate::services::golem_config::ReadOnlyCacheConfig) -> Self {
-        Self(golem_service_support::cache::Cache::new(
-            Some(config.cache_capacity),
-            golem_service_support::cache::FullCacheEvictionMode::LeastRecentlyUsed(1),
-            golem_service_support::cache::BackgroundEvictionMode::OlderThan {
-                ttl: config.max_entry_age,
-                period: config.cache_eviction_interval,
-            },
-            "worker_tool_result_cache",
-        ))
+    pub(crate) fn new(config: ReadOnlyCacheConfig) -> Self {
+        Self {
+            config,
+            started: OnceLock::new(),
+        }
     }
 
     pub(crate) async fn get(&self, key: &ToolResultCacheKey) -> Option<Arc<ToolResultCacheEntry>> {
-        self.0
-            .remove_if_cached(key, |entry| entry.is_expired())
-            .await;
-        self.0
+        self.started
+            .get()?
+            .results
             .try_get(key)
             .await
             .filter(|entry| !entry.is_expired())
     }
 
-    pub(crate) async fn insert(&self, key: ToolResultCacheKey, entry: ToolResultCacheEntry) {
+    /// `current_freshness` tells the sweep which results can still be reused. It gives `None` when
+    /// no file tree is settled: the agent is unloaded, or a call that can change a file runs. The
+    /// sweep then drops every result, which only costs another run.
+    async fn insert<F>(
+        &self,
+        key: ToolResultCacheKey,
+        entry: ToolResultCacheEntry,
+        current_freshness: impl Fn() -> F + Send + 'static,
+    ) where
+        F: Future<Output = Option<ToolResultFreshness>> + Send,
+    {
         if entry.is_expired() {
             return;
         }
+        let results = &self
+            .started
+            .get_or_init(|| self.start(current_freshness))
+            .results;
+        // The freshness of a slow store can already be old. It then drops newer results too, which
+        // only costs another run.
+        remove_unusable(results, results.iter().await, Some(key.freshness)).await;
         // A concurrent miss of the same call can have stored its result first. Both are valid.
-        let _ = self
-            .0
+        let _ = results
             .get_or_insert(
                 &key,
                 || (),
@@ -101,11 +122,82 @@ impl ToolResultCache {
             )
             .await;
     }
+
+    fn start<F>(&self, current_freshness: impl Fn() -> F + Send + 'static) -> StartedCache
+    where
+        F: Future<Output = Option<ToolResultFreshness>> + Send,
+    {
+        let results = StoredResults::new(
+            Some(self.config.cache_capacity),
+            FullCacheEvictionMode::LeastRecentlyUsed(1),
+            BackgroundEvictionMode::None,
+            "worker_tool_result_cache",
+        );
+        let swept = results.clone();
+        let ReadOnlyCacheConfig {
+            max_entry_age,
+            cache_eviction_interval,
+            ..
+        } = self.config;
+        let sweep = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(cache_eviction_interval).await;
+                // The entries are listed first, so the freshness is never older than an entry.
+                let stored = swept.iter().await;
+                if stored.is_empty() {
+                    continue;
+                }
+                let current = current_freshness().await;
+                remove_unusable(&swept, stored, current).await;
+                for (key, _) in swept.entries_older_than(max_entry_age).await {
+                    swept
+                        .remove_if_cached_older_than(&key, max_entry_age, |_| true)
+                        .await;
+                }
+            }
+        });
+        StartedCache {
+            results,
+            _sweep: sweep.into(),
+        }
+    }
+}
+
+/// Removes the entries of `stored` that expired or that do not have the `current` freshness.
+async fn remove_unusable(
+    results: &StoredResults,
+    stored: Vec<(ToolResultCacheKey, Arc<ToolResultCacheEntry>)>,
+    current: Option<ToolResultFreshness>,
+) {
+    for (key, _) in stored {
+        let stale = Some(key.freshness) != current;
+        results
+            .remove_if_cached(&key, |entry| stale || entry.is_expired())
+            .await;
+    }
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn tool_results(&self) -> &ToolResultCache {
         &self.tool_results
+    }
+
+    pub(crate) async fn store_tool_result(
+        self: &Arc<Self>,
+        key: ToolResultCacheKey,
+        entry: ToolResultCacheEntry,
+    ) {
+        let worker = Arc::downgrade(self);
+        self.tool_results
+            .insert(key, entry, move || {
+                let worker = worker.clone();
+                async move {
+                    let worker = worker.upgrade()?;
+                    let wallet = worker.owner_execution.wallet().await.ok()?;
+                    worker.freshness_with_wallet(wallet.snapshot().generation)
+                }
+            })
+            .await;
     }
 
     /// The state that tool results depend on now, after pending and expired cards are applied to
@@ -139,6 +231,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             Err(_) => return None,
         };
+        self.freshness_with_wallet(snapshot.wallet.generation)
+    }
+
+    fn freshness_with_wallet(&self, wallet_generation: u64) -> Option<ToolResultFreshness> {
         let files = self
             .owner_runtime_resources
             .filesystem_generation_handle()
@@ -146,7 +242,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .settled_tree()?;
         Some(ToolResultFreshness {
             files,
-            wallet_generation: snapshot.wallet.generation,
+            wallet_generation,
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

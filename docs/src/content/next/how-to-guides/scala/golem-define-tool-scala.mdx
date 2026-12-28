@@ -43,6 +43,8 @@ change to the actor's files or permission cards drops the result, and so does a 
   results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
 - Middleware that wraps the function still runs on each call, unless it declares that a reused result
   may skip it.
+- A new value of a secret, or its deletion, does not drop a stored result. Do not declare a TTL on a
+  command that reads a secret if a rotation or deletion must take effect at once.
 - Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
 
 ## Prompt hints and environment defaults

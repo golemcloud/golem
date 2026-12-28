@@ -69,6 +69,7 @@ const PROBE: &str = "cache-probe";
 const OWNER_TYPE: &str = "ToolCacheCaller";
 /// Longer than the TTL of `read-briefly`.
 const BRIEF_TTL_PASSED: Duration = Duration::from_millis(1100);
+const SHORT_SWEEP_INTERVAL: Duration = Duration::from_millis(200);
 
 struct CacheFixture {
     runtime: RustProviderFixture,
@@ -412,6 +413,44 @@ async fn a_result_is_not_reused_after_its_ttl(
 
     assert_ne!(later[0], first[0]);
     assert_eq!(later[1], first[1], "the longer TTL has not passed");
+    Ok(())
+}
+
+/// The sweep must see the same files and wallet as a call does, or it would empty the cache.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_sweep_keeps_a_result_that_can_still_be_reused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let runtime = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.read_only_cache.cache_eviction_interval = SHORT_SWEEP_INTERVAL;
+        }),
+    )
+    .await?;
+    let fixture = CacheFixture::with_layers(deps, runtime, &[]).await?;
+    fixture.run(["write:note=one"]).await?;
+    let card = registry_test_card();
+    fixture
+        .runtime
+        .executor
+        .queue_card_install(&fixture.owner.agent_id, card)
+        .await?;
+
+    let first = fixture.hosted_read("note").await?;
+    tokio::time::sleep(SHORT_SWEEP_INTERVAL * 5).await;
+    let after_sweeps = fixture.hosted_read("note").await?;
+
+    assert_eq!(after_sweeps, first);
     Ok(())
 }
 

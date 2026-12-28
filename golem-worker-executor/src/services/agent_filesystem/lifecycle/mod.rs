@@ -738,6 +738,7 @@ pub(crate) struct TreeMark {
 /// The tree of one generation while no call that can change it runs. Two equal values say that the
 /// tree did not change from the first to the second.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct SettledTree {
     generation: u64,
     changes: u64,

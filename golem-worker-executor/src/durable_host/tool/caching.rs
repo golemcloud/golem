@@ -227,8 +227,7 @@ impl ToolCallCaching {
             return;
         }
         worker
-            .tool_results()
-            .insert(
+            .store_tool_result(
                 ToolResultCacheKey {
                     result: call.key.clone(),
                     freshness,
