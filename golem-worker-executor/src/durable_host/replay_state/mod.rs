@@ -463,6 +463,9 @@ type CancelDeliveries =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedBoundary {
     kind: BoundaryKind,
+    /// Whether the invocation settles at this entry: at its `AgentInvocationSettled`, or at a
+    /// terminal that awaits no settlement.
+    settles: bool,
     invocation_id: golem_common::model::InvocationId,
 }
 

@@ -366,6 +366,10 @@ pub trait SharedTally {
     /// `1..=n` and closes the stream, then adds `n`.
     fn count_to(&self, release: Option<PromiseId>, n: u64) -> AgentStream<u64>;
 
+    /// Runs `count_to(None, n)` beside a task that waits for the cancel request of this
+    /// invocation and for nothing else.
+    fn count_beside_cancel_watcher(&self, n: u64) -> AgentStream<u64>;
+
     fn total(&self) -> u64;
 
     /// The total, as a read-only method whose result the executor may cache.
@@ -2765,6 +2769,13 @@ impl SharedTally for SharedTallyImpl {
         output
     }
 
+    fn count_beside_cancel_watcher(&self, n: u64) -> AgentStream<u64> {
+        spawn_local(async {
+            invocation_context::cancel_requested().await;
+        });
+        self.count_to(None, n)
+    }
+
     fn total(&self) -> u64 {
         self.total.get()
     }
@@ -3323,6 +3334,10 @@ pub trait SharedTallyStreamCaller {
     /// Calls `count_to` on `SharedTally(tally)` and collects the stream it returns.
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64>;
 
+    /// Calls `count_beside_cancel_watcher` on `SharedTally(tally)` and collects the stream it
+    /// returns.
+    async fn collect_count_beside_cancel_watcher(&self, tally: String, n: u64) -> Vec<u64>;
+
     /// Returns a stream at once. Its producer, which runs after this method returned, calls
     /// `caller_summary` on `InvocationContextProbe(probe)`, writes what the probe saw and closes
     /// the stream.
@@ -3375,6 +3390,16 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
         SharedTallyClient::upsert(tally)
             .await
             .count_to(release, n)
+            .await
+            .collect()
+            .await
+            .expect("the output stream is read to its end")
+    }
+
+    async fn collect_count_beside_cancel_watcher(&self, tally: String, n: u64) -> Vec<u64> {
+        SharedTallyClient::upsert(tally)
+            .await
+            .count_beside_cancel_watcher(n)
             .await
             .collect()
             .await

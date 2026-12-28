@@ -683,16 +683,22 @@ impl ReplayState {
                             marker_idx,
                             RecordedBoundary {
                                 kind: BoundaryKind::Started,
+                                settles: false,
                                 invocation_id,
                             },
                         );
                         None
                     }
-                    OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
+                    OplogEntry::AgentInvocationFinished {
+                        invocation_id,
+                        awaits_settlement,
+                        ..
+                    } => {
                         invocation_boundaries.insert(
                             marker_idx,
                             RecordedBoundary {
                                 kind: BoundaryKind::Finished,
+                                settles: !awaits_settlement,
                                 invocation_id,
                             },
                         );
@@ -701,12 +707,14 @@ impl ReplayState {
                     OplogEntry::AgentInvocationFailed {
                         entity_parent_start_index: None,
                         invocation_id,
+                        awaits_settlement,
                         ..
                     } => {
                         invocation_boundaries.insert(
                             marker_idx,
                             RecordedBoundary {
                                 kind: BoundaryKind::LocalFailure,
+                                settles: !awaits_settlement,
                                 invocation_id,
                             },
                         );
@@ -717,6 +725,7 @@ impl ReplayState {
                             marker_idx,
                             RecordedBoundary {
                                 kind: BoundaryKind::Settled,
+                                settles: true,
                                 invocation_id,
                             },
                         );
@@ -994,7 +1003,8 @@ impl ReplayState {
             })
     }
 
-    /// Whether the recorded history holds the `AgentInvocationSettled` of `invocation_id`.
+    /// Whether the recorded history settles `invocation_id`: it holds its `AgentInvocationSettled`,
+    /// or its terminal that awaits no settlement.
     pub(crate) fn settles_in_history(
         &self,
         invocation_id: golem_common::model::InvocationId,
@@ -1004,9 +1014,7 @@ impl ReplayState {
             .lock()
             .unwrap()
             .values()
-            .any(|boundary| {
-                boundary.kind == BoundaryKind::Settled && boundary.invocation_id == invocation_id
-            })
+            .any(|boundary| boundary.settles && boundary.invocation_id == invocation_id)
     }
 
     pub(crate) fn transaction_marker(

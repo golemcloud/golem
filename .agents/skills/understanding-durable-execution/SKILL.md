@@ -3376,7 +3376,8 @@ never aborts guest code or a host call in flight.
   passive (`RuntimeStore::next_transfer_waits_for_cancel`). Only a request that must still reach a
   waiting guest holds back the settlement at idle
   (`CancelDelivery::must_deliver_before_settlement`): a committed one, or in replay a recorded
-  marker. A pending `cancel-requested` read lets the
+  marker. A committed request holds nothing back when the recorded history settles the invocation
+  without a marker (`ReplayState::settles_in_history`). A pending `cancel-requested` read lets the
   agent suspend, as a promise wait does, and its producer stops the instance when the agent commits
   to suspend (`RuntimeStore::suspended`), because it can be the only wait of the guest. For the same reason the delivery of a request to a
   replaying Store takes that Store live at the replay tail and does not wait for another host call

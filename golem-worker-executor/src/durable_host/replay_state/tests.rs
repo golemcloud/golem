@@ -21310,3 +21310,35 @@ async fn two_cancel_delivery_markers_for_one_store_are_oplog_corruption() {
         "unexpected error: {error}"
     );
 }
+
+/// A result recorded at the export's return awaits its settlement, so a cancel request can still
+/// reach the background work after it. Any other terminal settles the invocation.
+#[test]
+async fn a_terminal_settles_its_invocation_unless_it_awaits_the_settlement() {
+    let finished = |awaits| {
+        let mut entry = invocation_finished();
+        if let OplogEntry::AgentInvocationFinished {
+            awaits_settlement, ..
+        } = &mut entry
+        {
+            *awaits_settlement = awaits;
+        }
+        entry
+    };
+    let settled = invocation_settled_for(replayed_invocation_id());
+    for (history, settles) in [
+        (vec![], false),
+        (vec![finished(false)], true),
+        (vec![finished(true)], false),
+        (vec![finished(true), settled], true),
+    ] {
+        let mut entries = vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+        ];
+        entries.extend(history);
+        let rs = replay_state_over(entries).await;
+        assert_eq!(rs.settles_in_history(replayed_invocation_id()), settles);
+        assert!(!rs.settles_in_history(other_invocation_id()));
+    }
+}

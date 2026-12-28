@@ -1619,6 +1619,124 @@ async fn a_task_that_waits_only_for_a_cancel_request_does_not_hold_back_the_sett
     Ok(())
 }
 
+/// A method that returns a stream settles at its terminal. A cancel request that commits after the
+/// method's own work ended and before the terminal reaches no guest code, and the resident agent
+/// still holds it when the Store is rebuilt. Replay then must end the method at its recorded
+/// terminal, although a task of it waits for the request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_cancel_request_beside_the_terminal_of_a_stream_method_does_not_hold_back_replay(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let name = context.redis_prefix();
+    let tally = agent_key!("SharedTally", name.clone());
+    let id = executor.start_agent(&component.id, tally.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_agent(&component, &tally, "create_release", data_value!())
+        .await?
+        .into_typed()?;
+
+    let mut terminal = executor
+        .gate_next_invocation_finished_append(&id.agent_id)
+        .await;
+    let collected = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let caller = agent_key!("SharedTallyStreamCaller", name.clone());
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &caller,
+                    "collect_count_beside_cancel_watcher",
+                    data_value!(name, 2u64),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(OUTCOME_TIMEOUT, terminal.entered()).await?;
+    let invocation = started_invocation(&executor, &id, "count_beside_cancel_watcher")
+        .await?
+        .expect("the stream method started");
+    assert!(executor.cancel_invocation(&id, &invocation).await?);
+    terminal.release();
+    assert_eq!(
+        tokio::time::timeout(OUTCOME_TIMEOUT, collected)
+            .await???
+            .into_typed::<Vec<u64>>()?,
+        vec![1, 2]
+    );
+    wait_for_finished(&executor, &id, &invocation).await?;
+
+    let oplog = executor.stored_oplog(&id.agent_id).await;
+    let requested = oplog
+        .iter()
+        .position(|entry| {
+            matches!(entry, OplogEntry::InvocationCancelRequested { invocation_id, .. }
+                if *invocation_id == invocation)
+        })
+        .expect("the request is recorded");
+    let finished = oplog
+        .iter()
+        .position(|entry| {
+            matches!(entry, OplogEntry::AgentInvocationFinished {
+                invocation_id, awaits_settlement: false, ..
+            } if *invocation_id == invocation)
+        })
+        .expect("the method settles at its terminal");
+    assert!(requested < finished);
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::InvocationCancelDelivered { .. }))
+    );
+
+    // A crash rebuilds the Store only while an invocation runs.
+    let adding = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &tally,
+                    "add_when_released",
+                    data_value!(Some(release), 5u64),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while started_invocation(&executor, &id, "add_when_released")
+            .await?
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    executor.simulated_crash(&id).await?;
+    executor
+        .complete_promise(&context.default_environment_id, &release, vec![1])
+        .await?;
+    let total = tokio::time::timeout(OUTCOME_TIMEOUT, adding)
+        .await
+        .map_err(|_| anyhow!("replay did not end the stream method"))???;
+    assert_eq!(total.into_typed::<u64>()?, 7);
+    Ok(())
+}
+
 /// Background work that waits for a promise keeps the invocation open after its result, so a
 /// cancel request still reaches the work.
 #[test]
