@@ -5461,3 +5461,101 @@ fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
         }
     }
 }
+
+#[test]
+fn an_invocation_shows_a_parent_invocation_only_when_it_has_one() {
+    use golem_common::base_model::{OwnedInvocationId, ParentInvocation};
+    use golem_common::model::oplog::*;
+    let parent_agent = agent_id("parent(\"MARKER\")");
+    let parent_uuid = secret_uuid(40);
+    let parent = PublicParentInvocation::from(&ParentInvocation::Invocation(
+        OwnedInvocationId::new(parent_agent, InvocationId(parent_uuid)),
+    ));
+    let invocations = |parent_invocation: Option<PublicParentInvocation>| {
+        [
+            PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
+                invocation_id: InvocationId(secret_uuid(20)),
+                constructor_parameters: marker_value(),
+                trace_id: trace(),
+                trace_states: vec![],
+                invocation_context: vec![],
+                caller: marker_user_caller(),
+                parent_invocation: parent_invocation.clone(),
+            }),
+            PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
+                invocation_id: InvocationId(secret_uuid(20)),
+                method_name: "do-it".into(),
+                function_input: marker_value(),
+                trace_id: trace(),
+                trace_states: vec![],
+                invocation_context: vec![],
+                caller: marker_user_caller(),
+                parent_invocation: parent_invocation.clone(),
+            }),
+            PublicAgentInvocation::ExternalTool(ExternalToolInvocationParameters {
+                invocation_id: InvocationId(secret_uuid(20)),
+                tool_name: "MARKER".into(),
+                command_path: vec!["MARKER".into()],
+                input: marker_value(),
+                trace_id: trace(),
+                trace_states: vec![],
+                invocation_context: vec![],
+                caller: marker_account_caller(),
+                parent_invocation,
+            }),
+        ]
+    };
+    let render = |invocation: PublicAgentInvocation| {
+        let entry = with_entry(
+            2,
+            PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors: Default::default(),
+                timestamp: Timestamp::from(TS),
+                invocation_id: InvocationId(secret_uuid(20)),
+                invocation,
+                wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
+                    wallet_token: golem_common::model::card::WalletVersionToken {
+                        wallet_id_hash: [0; 32],
+                        generation: 0,
+                    },
+                    scope_card_id: None,
+                },
+            }),
+        );
+        let out = rendered(KeepFlags::default(), &entry, None);
+        let payload = as_case(field(&out.entry, "invocation"))
+            .payload
+            .clone()
+            .unwrap();
+        (json(&out.entry), *payload)
+    };
+    let has_parent_field = |payload: &ReportNode| {
+        let ReportNode::Record(record) = payload else {
+            panic!("not a record: {payload:?}");
+        };
+        record
+            .fields
+            .iter()
+            .any(|field| field.name.as_deref() == Some("parentInvocation"))
+    };
+
+    for invocation in invocations(None) {
+        let (report, payload) = render(invocation);
+        assert!(!has_parent_field(&payload), "{report}");
+    }
+    for invocation in invocations(Some(parent.clone())) {
+        let (report, payload) = render(invocation);
+        assert!(
+            matches!(
+                record_field(&payload, "parentInvocation"),
+                ReportNode::Str(s) if s.token.is_some() && s.value.is_none()
+            ),
+            "{report}"
+        );
+        assert_no_marker(&report, "MARKER");
+        assert!(!report.contains(&parent_uuid.to_string()), "{report}");
+        for text in agent_id_texts(&parent_agent) {
+            assert!(!report.contains(&text), "{report}");
+        }
+    }
+}

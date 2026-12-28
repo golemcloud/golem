@@ -809,7 +809,10 @@ impl Walker<'_, '_> {
                         .add("traceStates", self.tok(trace_states))
                         .add("invocationContext", self.tok(invocation_context))
                         .add("caller", self.caller(caller))
-                        .add("parentInvocation", self.tok(parent_invocation))
+                        .opt(
+                            "parentInvocation",
+                            parent_invocation.as_ref().map(|parent| self.tok(parent)),
+                        )
                         .build(),
                 )
             }
@@ -833,7 +836,10 @@ impl Walker<'_, '_> {
                         .add("traceStates", self.tok(trace_states))
                         .add("invocationContext", self.tok(invocation_context))
                         .add("caller", self.caller(caller))
-                        .add("parentInvocation", self.tok(parent_invocation))
+                        .opt(
+                            "parentInvocation",
+                            parent_invocation.as_ref().map(|parent| self.tok(parent)),
+                        )
                         .build(),
                 )
             }
@@ -859,7 +865,10 @@ impl Walker<'_, '_> {
                         .add("traceStates", self.tok(trace_states))
                         .add("invocationContext", self.tok(invocation_context))
                         .add("caller", self.caller(caller))
-                        .add("parentInvocation", self.tok(parent_invocation))
+                        .opt(
+                            "parentInvocation",
+                            parent_invocation.as_ref().map(|parent| self.tok(parent)),
+                        )
                         .build(),
                 )
             }
