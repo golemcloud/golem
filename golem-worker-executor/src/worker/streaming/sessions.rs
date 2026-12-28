@@ -20,7 +20,7 @@ use golem_common::model::durable_stream::{
 };
 use golem_common::serialization::DecodeError;
 
-use crate::services::oplog::{OplogReadError, OplogReadSource};
+use crate::services::oplog::{OplogReadError, OplogReadSource, StreamFact};
 
 use crate::worker::*;
 
@@ -667,15 +667,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     callee_fingerprint: self.initial_worker_metadata.fingerprint,
                     idempotency_key: *idempotency_key,
                 };
-                let proof = StreamSession::has_committed_finished_for(
-                    self.oplog.as_ref(),
-                    self.durable_stream_consumer_journal().as_ref(),
-                    &session_key,
-                    &StreamRegistrationInvocation::Local(*idempotency_key),
-                )
-                .await;
+                // A failed producer can no longer serve reads. Check the committed projection.
+                let proof = self
+                    .worker_service()
+                    .lookup_durable_stream_control_metadata(
+                        &self.owned_agent_id,
+                        self.agent_mode(),
+                        self.initial_worker_metadata.fingerprint,
+                        &session_key,
+                    )
+                    .await;
                 match proof {
-                    Ok(true) => Ok(()),
+                    Ok(metadata)
+                        if metadata.finished_reference()
+                            == Some(&StreamRegistrationInvocation::Local(*idempotency_key)) =>
+                    {
+                        Ok(())
+                    }
                     Err(fence @ SessionError::Fenced(_)) => {
                         Err(fence.into_worker_executor_error(WorkerExecutorError::runtime))
                     }
@@ -1386,18 +1394,6 @@ pub(crate) fn stream_session_record_reference(
         .map(|_| session.clone())
 }
 
-pub(in crate::worker) fn validate_stream_session_record(
-    record: &StreamSessionRecord,
-) -> Result<(), WorkerExecutorError> {
-    if record.has_supported_format() {
-        Ok(())
-    } else {
-        Err(WorkerExecutorError::runtime(
-            "unsupported or malformed durable Stream Session record version",
-        ))
-    }
-}
-
 /// The control metadata of the stream session `session_key` of `owner`, and the resume offset of
 /// `attempt`: the indexed metadata, folded on with the oplog after it. The fold reads `oplog` from
 /// its retained start at the earliest.
@@ -1410,6 +1406,7 @@ pub(crate) async fn fold_stream_session_suffix(
     session_key: &golem_common::base_model::durable_stream::StreamSessionKey,
     attempt: Option<AttemptId>,
 ) -> Result<(SessionControlMetadata, Option<OplogIndex>), WorkerExecutorError> {
+    let tail = oplog.stream_tail().await;
     let mut metadata = service
         .lookup_durable_stream_control_metadata(owner, mode, fingerprint, session_key)
         .await
@@ -1421,111 +1418,101 @@ pub(crate) async fn fold_stream_session_suffix(
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?,
         None => None,
     };
-    let current = oplog.current_oplog_index().await;
-    let retention = oplog.retention();
-    'suffix: while let Some(chunk) =
-        retention.chunk(metadata.covered_through().next(), current, 1024)
-    {
-        let entries = oplog.read_exact(chunk.start, chunk.count).await?;
-        for (index, entry) in entries {
-            if let OplogEntry::AgentInvocationReturned {
-                invocation_id,
-                result,
-                ..
-            } = &entry
-                && *invocation_id == session_key.idempotency_key
-                && StreamRegistrationInvocation::Local(*invocation_id).qualify(
-                    owner.environment_id,
-                    &owner.agent_id,
-                    fingerprint,
-                ) == *session_key
-            {
-                let result = oplog
-                    .download_payload_classified(result.clone())
+    let current = tail.through;
+    let mut facts = tail.after(oplog, metadata.covered_through());
+    while let Some((index, entry)) = facts.next().await? {
+        if index <= metadata.covered_through() {
+            continue;
+        }
+        if let StreamFact::Returned(invocation_id, result) = &entry
+            && *invocation_id == session_key.idempotency_key
+            && StreamRegistrationInvocation::Local(*invocation_id).qualify(
+                owner.environment_id,
+                &owner.agent_id,
+                fingerprint,
+            ) == *session_key
+        {
+            let result = oplog
+                .download_payload_classified(result.clone())
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::of_payload(
+                        &owner.agent_id,
+                        "invocation return payload",
+                        index,
+                        error,
+                    )
+                })?;
+            metadata.apply_invocation_returned(index, &result.stream_bindings);
+        } else if let StreamFact::Finished(invocation_id) = &entry
+            && *invocation_id == session_key.idempotency_key
+            && StreamRegistrationInvocation::Local(*invocation_id).qualify(
+                owner.environment_id,
+                &owner.agent_id,
+                fingerprint,
+            ) == *session_key
+        {
+            metadata.apply_invocation_returned(index, &[]);
+        } else if let StreamFact::Session(record) = entry {
+            let record = oplog
+                .download_payload_classified(record)
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::of_payload(
+                        &owner.agent_id,
+                        "stream session payload",
+                        index,
+                        error,
+                    )
+                })?;
+            if matches!(record, StreamSessionRecord::ForkCut(_)) {
+                metadata = service
+                    .lookup_durable_stream_control_metadata(owner, mode, fingerprint, session_key)
                     .await
                     .map_err(|error| {
-                        UnreadableOplog::of_payload(
-                            &owner.agent_id,
-                            "invocation return payload",
-                            index,
-                            error,
-                        )
+                        error.into_worker_executor_error(WorkerExecutorError::runtime)
                     })?;
-                metadata.apply_invocation_returned(index, &result.stream_bindings);
-            } else if let OplogEntry::AgentInvocationFinished { invocation_id, .. } = &entry
-                && *invocation_id == session_key.idempotency_key
-                && StreamRegistrationInvocation::Local(*invocation_id).qualify(
-                    owner.environment_id,
-                    &owner.agent_id,
-                    fingerprint,
-                ) == *session_key
-            {
-                metadata.apply_invocation_returned(index, &[]);
-            } else if let OplogEntry::StreamSession { record, .. } = entry {
-                let record = oplog
-                    .download_payload_classified(record)
-                    .await
-                    .map_err(|error| {
-                        UnreadableOplog::of_payload(
-                            &owner.agent_id,
-                            "stream session payload",
-                            index,
-                            error,
-                        )
-                    })?;
-                if matches!(record, StreamSessionRecord::ForkCut(_)) {
-                    metadata = service
-                        .lookup_durable_stream_control_metadata(
+                if metadata.covered_through() < index {
+                    return Err(WorkerExecutorError::runtime(
+                        "fork marker is not committed to the session index",
+                    ));
+                }
+                resume_offset = match attempt {
+                    Some(attempt) => service
+                        .lookup_durable_stream_resume_offset(
                             owner,
                             mode,
                             fingerprint,
                             session_key,
+                            attempt,
                         )
                         .await
                         .map_err(|error| {
                             error.into_worker_executor_error(WorkerExecutorError::runtime)
-                        })?;
-                    if metadata.covered_through() < index {
-                        return Err(WorkerExecutorError::runtime(
-                            "fork marker is not committed to the session index",
-                        ));
-                    }
-                    resume_offset = match attempt {
-                        Some(attempt) => service
-                            .lookup_durable_stream_resume_offset(
-                                owner,
-                                mode,
-                                fingerprint,
-                                session_key,
-                                attempt,
-                            )
-                            .await
-                            .map_err(|error| {
-                                error.into_worker_executor_error(WorkerExecutorError::runtime)
-                            })?,
-                        None => None,
-                    };
-                    continue 'suffix;
-                }
-                if let StreamSessionRecord::ResumeAttempt(record) = &record
-                    && record.session_key == session_key.idempotency_key
-                    && Some(record.attempt.attempt_id) == attempt
-                {
-                    resume_offset.get_or_insert(index);
-                }
-                metadata.apply(
-                    index,
-                    session_key,
-                    &record,
-                    owner.environment_id,
-                    &owner.agent_id,
-                    fingerprint,
-                );
-            } else {
-                metadata.advance_coverage(index);
+                        })?,
+                    None => None,
+                };
+                continue;
             }
+            if let StreamSessionRecord::ResumeAttempt(record) = &record
+                && record.session_key == session_key.idempotency_key
+                && Some(record.attempt.attempt_id) == attempt
+            {
+                resume_offset.get_or_insert(index);
+            }
+            metadata.apply(
+                index,
+                session_key,
+                &record,
+                owner.environment_id,
+                &owner.agent_id,
+                fingerprint,
+            );
+        } else {
+            metadata.advance_coverage(index);
         }
     }
+    metadata.advance_coverage(current.max(metadata.covered_through()));
     Ok((metadata, resume_offset))
 }
 

@@ -387,6 +387,7 @@ struct PreparedToolCall {
     permit: Option<LiveAuthorizationPermit>,
     operation: operation::ProvisionalOwnerToolOperation,
     plan: EntityInvocationPlanReference,
+    parent_position: Option<crate::durable_host::entity::ResolvedEntityInvocationPosition>,
 }
 
 enum ToolCallPreparation {

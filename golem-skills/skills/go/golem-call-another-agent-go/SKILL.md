@@ -159,15 +159,15 @@ client, err := weather.UpsertWeatherAgent(weather.WeatherAgentID{City: "London"}
 if err != nil {
 	return err.Error() // the weather component is not deployed
 }
-forecast, err := client.Forecast(3)                   // (Out, error)
-forecast = client.MustForecast(3)                     // panics on a failed call
+forecast, err := client.Forecast(ctx, 3)              // (Out, error)
+forecast = client.MustForecast(ctx, 3)                // panics on a failed call
 inv := client.MustTriggerForecast(3)                  // *golem.Invocation[Out], once accepted
 again := client.ForecastInvocation(inv.ID())          // rebuild a handle from its ID
 ```
 
 - `Upsert<Agent>(id)` addresses the keyed actor of the constructor parameters and creates it when it does not exist. `Create<Agent>(id, opts...)` creates a new actor and `Get<Agent>ByID(agentID)` addresses an existing actor by its `golem.AgentID` (an unknown ID is a `*golem.RemoteCallError` of kind `golem.RemoteNotFound`). They return an error when the host cannot resolve the target, as the callee lives in another component that may not be deployed. `MustUpsert<Agent>`, `MustCreate<Agent>` and `MustGet<Agent>ByID` panic instead. An ephemeral callee has only the `Upsert<Agent>` forms.
 - `client.AgentID()` returns the `golem.AgentID` of the client's actor, as `(golem.AgentID, error)`; `MustAgentID()` panics on a failure.
-- Each method has the forms of a same-component `MethodDef`: `<M>` (`MethodDef.Call`: `(Out, error)`, only `error` without output), `Trigger<M>`, `Schedule<M>(at, …)`, each with a `Must` form, and `<M>Invocation(id)`, which rebuilds the handle that `Trigger<M>` or `Schedule<M>` returned. A failed call returns the SDK's own `*golem.RemoteCallError`, exactly as a same-component call does. Methods that take or return a stream have no trigger or schedule form.
+- Each method has the forms of a same-component `MethodDef`: `<M>` (`MethodDef.Call`, which takes `ctx`: `(Out, error)`, only `error` without output), `Trigger<M>`, `Schedule<M>(at, …)`, each with a `Must` form, and `<M>Invocation(id)`, which rebuilds the handle that `Trigger<M>` or `Schedule<M>` returned. A failed call returns the SDK's own `*golem.RemoteCallError`, exactly as a same-component call does. Methods that take or return a stream have no trigger or schedule form.
 - The `.local` module path can never be fetched from a module proxy, so a missing `replace` fails the build rather than silently resolving something else.
 - The client's types are the callee's, generated from its schema: records become structs, variants sealed interfaces with one type per case, enums integer constants with a `String()` method.
 - Methods that take or return streams are included, with each stream spelled `golem.AgentStream[T]` (see `golem-streaming-agent-go`).

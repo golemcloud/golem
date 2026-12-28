@@ -33,6 +33,8 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+pub struct RevertRead(());
+
 /// How long the scheduled resume of a revert waits before it retries the start that the revert
 /// runs at once.
 const REVERT_START_RETRY_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
@@ -778,7 +780,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let oplog_service = oplog_service.clone();
             async move {
                 oplog_service
-                    .read_exact(owned_agent_id, agent_mode, index, 1)
+                    .read_exact(&RevertRead(()).into(), owned_agent_id, agent_mode, index, 1)
                     .await?
                     .remove(&index)
                     .ok_or_else(|| {
@@ -1245,40 +1247,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             requester,
         })
         .await
-    }
-    /// Reads the `PendingUpdate` oplog entry referenced by `pending` and reconstructs the full
-    /// update description, including any snapshot payload reference. The status record only keeps
-    /// a lightweight reference, so callers that apply the update hydrate it on demand.
-    pub(in crate::worker) async fn hydrate_pending_update(
-        &self,
-        pending: &PendingUpdateRef,
-    ) -> Result<HydratedUpdate, WorkerExecutorError> {
-        let entry = self.oplog.read(pending.oplog_index).await?;
-        match entry {
-            OplogEntry::PendingUpdate { description, .. } => Ok(HydratedUpdate {
-                reference: pending.clone(),
-                description,
-            }),
-            other => Err(WorkerExecutorError::unknown(format!(
-                "Expected a PendingUpdate oplog entry at index {}, but found {other:?}",
-                pending.oplog_index
-            ))),
-        }
-    }
-    /// The requester of the automatic update admitted at `admission_index`: the `requester` of
-    /// the `PendingUpdate` there. The executor writes the strategy entry of that update with the
-    /// same requester.
-    pub(in crate::worker) async fn requester_of_admission(
-        &self,
-        admission_index: OplogIndex,
-    ) -> Result<Caller, WorkerExecutorError> {
-        match self.oplog.read(admission_index).await? {
-            OplogEntry::PendingUpdate { requester, .. } => Ok(*requester),
-            other => Err(WorkerExecutorError::unknown(format!(
-                "Expected the PendingUpdate that admitted an update at index {admission_index}, \
-                 but found {other:?}"
-            ))),
-        }
     }
     pub(crate) async fn persist_successful_update(
         self: &Arc<Self>,
@@ -1989,7 +1957,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // expired.
         let entries = self
             .oplog
-            .read_exact(OplogIndex::INITIAL, region_end.as_u64())
+            .read_exact(
+                &RevertRead(()).into(),
+                OplogIndex::INITIAL,
+                region_end.as_u64(),
+            )
             .await?;
         if let Some(number_of_invocations) = number_of_invocations {
             // An invocation that the revert left pending and that started after it is progress
@@ -2323,7 +2295,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         if let Some(snapshot) = &status.authoritative_snapshot {
-            self.preflight_snapshot_update_payload(snapshot.index)
+            self.preflight_snapshot_update_payload(status, snapshot.index)
                 .await?;
         }
         // The record of a pending baseline, when the start uses it: its update is the checked
@@ -2347,7 +2319,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .as_ref()
                     .map(|snapshot| snapshot.index)
         {
-            self.preflight_snapshot_update_payload(snapshot_index)
+            self.preflight_snapshot_update_payload(status, snapshot_index)
                 .await?;
         }
 
@@ -2372,32 +2344,44 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         Ok(Some(active_component))
     }
-    pub(in crate::worker) async fn preflight_snapshot_update_payload(
+    pub fn update_record<'a>(
         &self,
+        status: &'a AgentStatusRecord,
+        index: OplogIndex,
+    ) -> Result<&'a (UpdateDescription, Caller), WorkerExecutorError> {
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        status
+            .history
+            .updates
+            .get(&index)
+            .map(Arc::as_ref)
+            .ok_or_else(|| {
+                WorkerExecutorError::oplog_failed(
+                    self.agent_id(),
+                    format!("Missing pending update at index {index}"),
+                )
+            })
+    }
+
+    async fn preflight_snapshot_update_payload(
+        &self,
+        status: &AgentStatusRecord,
         snapshot_index: OplogIndex,
     ) -> Result<(), WorkerExecutorError> {
-        match self.oplog.read(snapshot_index).await? {
-            OplogEntry::PendingUpdate {
-                description: UpdateDescription::SnapshotBased { payload, .. },
-                ..
-            } => {
-                self.oplog
-                    .download_payload(payload)
-                    .await
-                    .map_err(WorkerExecutorError::runtime)?;
-            }
-            OplogEntry::Snapshot { data, .. } => {
-                self.oplog
-                    .download_payload(data)
-                    .await
-                    .map_err(WorkerExecutorError::runtime)?;
-            }
-            _ => {
-                return Err(WorkerExecutorError::runtime(format!(
+        let (payload, _) = self
+            .oplog
+            .retained_snapshot(&self.agent_id(), status, snapshot_index)?
+            .ok_or_else(|| {
+                WorkerExecutorError::runtime(format!(
                     "Expected snapshot payload at oplog index {snapshot_index}"
-                )));
-            }
-        }
+                ))
+            })?;
+        self.oplog
+            .download_payload(payload)
+            .await
+            .map_err(WorkerExecutorError::runtime)?;
         Ok(())
     }
 }

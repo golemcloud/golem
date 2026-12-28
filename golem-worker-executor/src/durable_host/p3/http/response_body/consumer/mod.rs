@@ -237,7 +237,6 @@ where
                         .map(|drain| drain.progress.clone());
                     let readiness = require_recording_before_response_demand(
                         recorded_request_body_replayability(
-                            accessor,
                             rebuild,
                             recording_recovery.clone(),
                             false,
@@ -616,7 +615,7 @@ where
                         .or_else(|| {
                             resend
                                 .as_ref()
-                                .and_then(|resend| resend.durable_body.as_ref())
+                                .and_then(|resend| resend.durable_body())
                                 .and_then(|body| body.recovery.error())
                         })
                     {
