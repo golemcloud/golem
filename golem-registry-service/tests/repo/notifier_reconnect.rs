@@ -65,12 +65,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
-struct CuttableProxy {
-    port: u16,
+pub(crate) struct CuttableProxy {
+    pub(crate) port: u16,
     hold: watch::Sender<bool>,
     cut: watch::Sender<u64>,
     open: Arc<AtomicUsize>,
@@ -78,7 +78,7 @@ struct CuttableProxy {
 }
 
 impl CuttableProxy {
-    async fn start(upstream_port: u16) -> Self {
+    pub(crate) async fn start(upstream_port: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (hold, hold_rx) = watch::channel(false);
@@ -129,18 +129,18 @@ impl CuttableProxy {
     }
 
     /// Closes every forwarded connection and holds new ones until [`Self::release`].
-    async fn cut_and_hold(&self) {
+    pub(crate) async fn cut_and_hold(&self) {
         self.hold.send_replace(true);
         self.cut.send_modify(|generation| *generation += 1);
         wait_until(Duration::from_secs(10), || self.open_connections() == 0).await;
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.hold.send_replace(false);
     }
 }
 
-async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+pub(crate) async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if condition() {
@@ -467,11 +467,12 @@ pub async fn test_notifier_resets_cache_after_journal_expiry(db: &PostgresDb) {
 }
 
 /// A subscriber's caches. It records each event that it starts to apply and each event that it
-/// applied. While `stalled` is set, it never finishes an event, as a subscriber whose cache
-/// update hangs.
+/// applied. While `stalled` is set, it finishes a card installation or tombstone only after a
+/// notification of `release`, as a subscriber whose cache update hangs.
 #[derive(Default)]
-struct RecordingCaches {
-    stalled: AtomicBool,
+pub(crate) struct RecordingCaches {
+    pub(crate) stalled: AtomicBool,
+    pub(crate) release: Notify,
     started: Mutex<Vec<RegistryInvalidationEvent>>,
     applied: Mutex<Vec<RegistryInvalidationEvent>>,
 }
@@ -480,8 +481,8 @@ struct RecordingCaches {
 impl RegistryInvalidationHandler for RecordingCaches {
     async fn on_event(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
         self.started.lock().unwrap().push(event.clone());
-        if self.stalled.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+        if self.stalled.load(Ordering::SeqCst) && named_card(&event).is_some() {
+            self.release.notified().await;
         }
         self.applied.lock().unwrap().push(event);
         Ok(())
@@ -492,27 +493,53 @@ impl RegistryInvalidationHandler for RecordingCaches {
     }
 }
 
-fn names_card(event: &RegistryInvalidationEvent, card: &v2::CardId) -> bool {
+fn named_card(event: &RegistryInvalidationEvent) -> Option<&v2::CardId> {
     match event {
         RegistryInvalidationEvent::WalletCardInstalled { card_id, .. }
-        | RegistryInvalidationEvent::CardTombstoned { card_id, .. } => card_id == card,
-        _ => false,
+        | RegistryInvalidationEvent::CardTombstoned { card_id, .. } => Some(card_id),
+        _ => None,
     }
 }
 
+fn names_card(event: &RegistryInvalidationEvent, card: &v2::CardId) -> bool {
+    named_card(event) == Some(card)
+}
+
 impl RecordingCaches {
-    fn started_tombstone_of(&self, card: &v2::CardId) -> bool {
+    pub(crate) fn started_tombstone_of(&self, card: &v2::CardId) -> bool {
         self.started.lock().unwrap().iter().any(|event| {
             matches!(event, RegistryInvalidationEvent::CardTombstoned { .. })
                 && names_card(event, card)
         })
     }
 
-    fn applied_install_of(&self, card: &v2::CardId) -> bool {
+    pub(crate) fn started_install_of(&self, card: &v2::CardId) -> bool {
+        self.started.lock().unwrap().iter().any(|event| {
+            matches!(event, RegistryInvalidationEvent::WalletCardInstalled { .. })
+                && names_card(event, card)
+        })
+    }
+
+    pub(crate) fn applied_install_of(&self, card: &v2::CardId) -> bool {
         self.applied.lock().unwrap().iter().any(|event| {
             matches!(event, RegistryInvalidationEvent::WalletCardInstalled { .. })
                 && names_card(event, card)
         })
+    }
+}
+
+/// A stored card that grants one read.
+pub(crate) fn stored_read_card() -> v2::Card {
+    v2::Card {
+        id: v2::CardId::Stored(Uuid::new_v4()),
+        ancestors: Vec::new(),
+        grants: vec!["kv(?env) @ * : read : *".parse().unwrap()],
+        except: Vec::new(),
+        conditions: Vec::new(),
+        bounds: Vec::new(),
+        token_permission: false,
+        confinement: None,
+        revoked_at: None,
     }
 }
 
@@ -600,17 +627,7 @@ async fn a_revoke_fences_a_stopped_subscriber(
         GolemIssuer::generate(),
         RegistryChangeFence::new(writer, &lease),
     );
-    let card = v2::Card {
-        id: v2::CardId::Stored(Uuid::new_v4()),
-        ancestors: Vec::new(),
-        grants: vec!["kv(?env) @ * : read : *".parse().unwrap()],
-        except: Vec::new(),
-        conditions: Vec::new(),
-        bounds: Vec::new(),
-        token_permission: false,
-        confinement: None,
-        revoked_at: None,
-    };
+    let card = stored_read_card();
     store.store(card.clone()).await.unwrap();
     store
         .install(
