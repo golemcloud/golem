@@ -441,14 +441,6 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     _store_alive_guard: StoreAliveGuard,
 }
 
-/// The span of a guest resource, with the trace it was started in.
-#[derive(Clone)]
-struct ResourceSpan {
-    span: Arc<InvocationContextSpan>,
-    trace_id: golem_common::model::invocation_context::TraceId,
-    trace_states: Vec<String>,
-}
-
 pub(crate) struct PrimaryInvocationBody {
     registration: crate::worker::owner_lane::OwnerInvocationRegistration,
 }
@@ -1168,9 +1160,6 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
-    /// The spans that a guest resource owns: RPC clients and spans of the context API. Any
-    /// invocation can use the resource, also when another one created it.
-    resource_spans: HashMap<SpanId, ResourceSpan>,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1938,36 +1927,19 @@ impl PrivateDurableWorkerState {
 
     /// Keeps the span that a new guest resource owns, for its use by other invocations.
     fn keep_resource_span(&mut self, span_id: &SpanId) {
-        let context = &self.invocation_state().invocation_context;
-        if let (Ok(span), Some((trace_id, trace_states))) =
-            (context.get(span_id), context.span_origin(span_id))
-        {
-            self.resource_spans.insert(
-                span_id.clone(),
-                ResourceSpan {
-                    span,
-                    trace_id,
-                    trace_states,
-                },
-            );
-        }
+        let attributed = self.attribution.resolve();
+        self.invocations.keep_resource_span(attributed, span_id);
     }
 
     /// Makes the span of a guest resource known to the invocation that uses the resource.
     fn use_resource_span(&mut self, span_id: &SpanId) {
-        let Some(kept) = self.resource_spans.get(span_id).cloned() else {
-            return;
-        };
-        let context = &mut self.invocation_state_mut().invocation_context;
-        if context.get(span_id).is_err() {
-            context.add_span_with_origin(kept.span, kept.trace_id, kept.trace_states);
-        }
+        let attributed = self.attribution.resolve();
+        self.invocations.use_resource_span(attributed, span_id);
     }
 
     /// Ends a span whose owner, a guest resource or a host operation, ended it. The invocation
     /// that ends it can be another one than its creator.
     fn end_owned_span(&mut self, span_id: &SpanId) {
-        self.resource_spans.remove(span_id);
         self.invocations.end_span(span_id);
     }
 

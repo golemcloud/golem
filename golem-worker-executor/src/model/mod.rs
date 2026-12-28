@@ -976,6 +976,40 @@ impl InvocationContext {
         self.spans.insert(span.span_id().clone(), span);
     }
 
+    /// A copy without the spans that `omitted` names. The root, and the span `current_span_id`
+    /// with its ancestors, always stay.
+    pub fn without_spans(
+        &self,
+        current_span_id: &SpanId,
+        omitted: impl Fn(&SpanId) -> bool,
+    ) -> Self {
+        let stack = std::iter::successors(self.spans.get(current_span_id).cloned(), |span| {
+            span.parent()
+        })
+        .map(|span| span.span_id().clone())
+        .collect::<HashSet<_>>();
+        let stays = |span_id: &SpanId| {
+            span_id == self.root.span_id() || stack.contains(span_id) || !omitted(span_id)
+        };
+        Self {
+            trace_id: self.trace_id.clone(),
+            spans: self
+                .spans
+                .iter()
+                .filter(|(span_id, _)| stays(span_id))
+                .map(|(span_id, span)| (span_id.clone(), span.clone()))
+                .collect(),
+            span_traces: self
+                .span_traces
+                .iter()
+                .filter(|(span_id, _)| stays(span_id))
+                .map(|(span_id, origin)| (span_id.clone(), origin.clone()))
+                .collect(),
+            root: self.root.clone(),
+            trace_states: self.trace_states.clone(),
+        }
+    }
+
     pub fn span_origin(&self, span_id: &SpanId) -> Option<(TraceId, Vec<String>)> {
         self.span_traces.get(span_id).cloned()
     }

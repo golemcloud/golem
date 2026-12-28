@@ -39,7 +39,7 @@ use golem_common::model::OwnedInvocationId;
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
-use golem_common::model::invocation_context::SpanId;
+use golem_common::model::invocation_context::{InvocationContextSpan, SpanId, TraceId};
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -641,9 +641,16 @@ impl InvocationExecutionState {
     }
 
     /// The record that the invocation's own work reads once the entry closed. The loop keeps the
-    /// replay state, and agent-level work owns the streams that settle later.
-    fn closed_record(&self) -> Self {
+    /// replay state, and agent-level work owns the streams that settle later. The context leaves
+    /// out the `resource_spans` that the current span does not descend from: the work that uses
+    /// such a resource adds its span again.
+    fn closed_record(&self, resource_spans: &HashMap<SpanId, ResourceSpan>) -> Self {
         let mut record = Self {
+            invocation_context: self
+                .invocation_context
+                .without_spans(&self.current_span_id, |span_id| {
+                    resource_spans.contains_key(span_id)
+                }),
             authority: InvocationAuthority::default(),
             open_replay_anchor: None,
             replayed_terminal: None,
@@ -754,6 +761,14 @@ impl Default for InvocationExecutionState {
     }
 }
 
+/// The span of a guest resource, with the trace it was started in.
+#[derive(Clone)]
+struct ResourceSpan {
+    span: Arc<InvocationContextSpan>,
+    trace_id: TraceId,
+    trace_states: Vec<String>,
+}
+
 pub struct Invocations {
     loop_key: InvocationKey,
     entries: HashMap<InvocationKey, InvocationExecutionState>,
@@ -763,6 +778,9 @@ pub struct Invocations {
     /// an invocation end with it, so no scope card is ever installed here, and one authority
     /// serves all closed invocations.
     closed_authority: InvocationAuthority,
+    /// The spans that a guest resource owns: RPC clients and spans of the context API. Any
+    /// invocation can use the resource, also when another one created it.
+    resource_spans: HashMap<SpanId, ResourceSpan>,
 }
 
 impl Default for Invocations {
@@ -772,6 +790,7 @@ impl Default for Invocations {
             entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
             closed: HashMap::new(),
             closed_authority: InvocationAuthority::default(),
+            resource_spans: HashMap::new(),
         }
     }
 }
@@ -870,7 +889,8 @@ impl Invocations {
             entry.tail_work.close();
             entry.in_flight = false;
             entry.close_cancel_delivery();
-            self.closed.insert(key, entry.closed_record());
+            self.closed
+                .insert(key, entry.closed_record(&self.resource_spans));
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -1014,9 +1034,39 @@ impl Invocations {
             .chain(std::iter::once(&mut self.closed_authority))
     }
 
+    /// Keeps the span that a new guest resource of `attributed` owns, for its use by other
+    /// invocations.
+    pub fn keep_resource_span(&mut self, attributed: Option<InvocationKey>, span_id: &SpanId) {
+        let context = &self.get(attributed).invocation_context;
+        if let (Ok(span), Some((trace_id, trace_states))) =
+            (context.get(span_id), context.span_origin(span_id))
+        {
+            self.resource_spans.insert(
+                span_id.clone(),
+                ResourceSpan {
+                    span,
+                    trace_id,
+                    trace_states,
+                },
+            );
+        }
+    }
+
+    /// Makes the span of a guest resource known to `attributed`, which uses the resource.
+    pub fn use_resource_span(&mut self, attributed: Option<InvocationKey>, span_id: &SpanId) {
+        let Some(kept) = self.resource_spans.get(span_id).cloned() else {
+            return;
+        };
+        let context = &mut self.get_mut(attributed).invocation_context;
+        if context.get(span_id).is_err() {
+            context.add_span_with_origin(kept.span, kept.trace_id, kept.trace_states);
+        }
+    }
+
     /// Ends the span `span_id` in the context of every invocation. The task that ends a span can
     /// belong to another invocation than the one that started it.
     pub fn end_span(&mut self, span_id: &SpanId) {
+        self.resource_spans.remove(span_id);
         for state in self.entries.values_mut().chain(self.closed.values_mut()) {
             state.end_span(span_id);
         }
@@ -1560,6 +1610,50 @@ mod tests {
             &state.current_span_id,
             state.invocation_context.root.span_id()
         );
+    }
+
+    /// Each settled invocation left a task and holds a span of its own. Its record keeps that
+    /// span, which is current, and none of the others; a task that uses another span gets it.
+    #[test]
+    fn a_closed_invocation_keeps_no_resource_span_of_another_one() {
+        let mut invocations = Invocations::default();
+        let held = [invocation(), invocation(), invocation()].map(|key| {
+            invocations.begin(key);
+            let state = invocations.get_mut(Some(key));
+            let (context, root) = InvocationContext::from_stack(
+                golem_common::model::invocation_context::InvocationContextStack::fresh(),
+            )
+            .unwrap();
+            state.invocation_context.switch_to(context);
+            let span = state.invocation_context.start_span(&root, None).unwrap();
+            state.current_span_id = span.span_id().clone();
+            invocations.keep_resource_span(Some(key), span.span_id());
+            invocations.close(key);
+            (key, root, span)
+        });
+
+        for (key, root, span) in &held {
+            let state = invocations.closed(*key).unwrap();
+            assert_eq!(&state.current_span_id, span.span_id());
+            assert!(state.invocation_context.get(root).is_ok());
+            for (_, _, other) in &held {
+                assert_eq!(
+                    state.invocation_context.get(other.span_id()).is_ok(),
+                    other.span_id() == span.span_id()
+                );
+            }
+        }
+
+        let [(first, first_root, first_span), _, (_, _, last_span)] = &held;
+        invocations.use_resource_span(Some(*first), last_span.span_id());
+        let context = &invocations.closed(*first).unwrap().invocation_context;
+        assert!(context.get(last_span.span_id()).is_ok());
+        let origin = context.span_origin(last_span.span_id()).unwrap();
+        assert_ne!(origin.0, context.trace_id);
+
+        invocations.end_span(first_span.span_id());
+        let state = invocations.closed(*first).unwrap();
+        assert_eq!(&state.current_span_id, first_root);
     }
 
     #[test]

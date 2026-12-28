@@ -610,7 +610,6 @@ impl PrivateDurableWorkerState {
                 }
                 invocations
             },
-            resource_spans: HashMap::new(),
             entity_logical_key_position: None,
             rpc,
             worker_proxy,
