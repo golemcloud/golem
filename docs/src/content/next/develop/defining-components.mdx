@@ -690,7 +690,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 An ephemeral actor takes no [snapshots](/next/develop/snapshotting). Do not set a snapshotting option on an ephemeral actor: the SDK refuses the definition with an error that names the actor, and `golem build` refuses the component.
 
 ### Serial and overlapping invocations
-By default every actor is **serial**: it runs one invocation at a time, and the next invocation starts only after the previous one and its background work have ended. In TypeScript and Rust, an actor definition with `serial: false` (`serial = false` in Rust) lets invocations overlap:
+MoonBit actors admit **overlapping invocations by default**. Use `#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission. The other SDKs default to **serial** admission. A serial actor starts the next invocation after the previous invocation and its background work end or reach a safe park point. In TypeScript and Rust, an actor definition with `serial: false` (`serial = false` in Rust) lets invocations overlap:
 
 ```typescript
 import { z } from 'zod';
@@ -734,7 +734,7 @@ struct SharedCounterImpl {
 }
 ```
 
-The invocations of such an actor share one actor value in one instance. In TypeScript, the methods share the state that `init` returns. The timers and promise callbacks that an invocation starts run as that invocation, also after it returned, and its `ctx.caller` stays its own caller. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, the methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial actors only.
+The invocations of such an actor share one actor value in one instance. In TypeScript, the methods share the state that `init` returns. The timers and promise callbacks that an invocation starts run as that invocation, also after it returned, and its `ctx.caller` stays its own caller. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, the methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. In MoonBit, use `@actors.Mutex` to protect shared state across waits. `ctx.spawn` starts invocation-owned background work that can continue after the result and spawn more work from the same component task. Its caller and cancellation signal stay with that invocation. A raised callback error fails the owning component task after cleanup. A spawn from a different component task raises `SpawnError` before it reads the caller or schedules work. Go, Effect and Scala define serial actors only.
 
 Invocations still do not run in parallel: one invocation runs until it waits (for a timer, a promise, an HTTP response, another actor, or a stream), and another invocation can start or continue only then. A new invocation starts where the running guest code blocks, so a loop that only yields or computes delays it. Golem records the order of these switches, so recovery replays the same order. Some behavior stays shared by the whole actor:
 

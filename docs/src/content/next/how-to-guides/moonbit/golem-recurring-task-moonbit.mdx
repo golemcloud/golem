@@ -6,10 +6,10 @@ A Golem actor can act as its own scheduler by calling `schedule_` on its own cli
 
 ## Basic Pattern
 
-The actor schedules its own method to run again after a delay. Import `"golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock` in `moon.pkg`. Scoped helpers, `schedule_` methods and all their callers are async. `schedule_<method>` returns an `@rpc.Invocation` handle once the target accepted the invocation; drop it when you do not need it (dropping does not cancel the invocation). The work helpers in these fragments must also be async if they perform async I/O:
+The actor schedules its own method to run again after a delay. These recipes use `#derive.agent(serial)` so a poll blocked on I/O prevents another poll from starting. Bare `#derive.agent` admits overlapping invocations. Import `"golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock` in `moon.pkg`. Scoped helpers, `schedule_` methods and all their callers are async. `schedule_<method>` returns an `@rpc.Invocation` handle once the target accepted the invocation; drop it when you do not need it (dropping does not cancel the invocation). The work helpers in these fragments must also be async if they perform async I/O:
 
 ```moonbit
-#derive.agent
+#derive.agent(serial)
 struct PollerAgent {
   name : String
 }
@@ -48,7 +48,7 @@ repeated start: another start creates a second scheduling chain.
 Increase the delay on repeated failures, reset on success:
 
 ```moonbit
-#derive.agent
+#derive.agent(serial)
 struct PollerAgent {
   name : String
   mut consecutive_failures : UInt
@@ -90,7 +90,7 @@ pub async fn PollerAgent::poll(self : Self) -> Unit {
 `schedule_<method>` returns an `@rpc.Invocation` handle whose `cancel()` withdraws the scheduled invocation before it starts. The handle is a host resource and is not snapshot-serializable, so store the text of its ID in state and rebuild the handle with the generated static `get_<method>_invocation` when cancelling:
 
 ```moonbit
-#derive.agent
+#derive.agent(serial)
 struct PollerAgent {
   name : String
   mut cancelled : Bool

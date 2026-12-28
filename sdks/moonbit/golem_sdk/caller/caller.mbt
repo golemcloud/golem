@@ -480,7 +480,7 @@ struct InvocationContext {
   mut ended : Bool
   read : () -> Caller
   cancel_signal : CancelSignal
-  background_group : @async_core.TaskGroup[Unit]?
+  owns_component_task : (() -> Bool)?
 }
 
 ///|
@@ -493,7 +493,11 @@ pub fn InvocationContext::current(
     ended: false,
     read: () => Caller::from_wit(@invocationContext.caller()),
     cancel_signal: { requested: false, },
-    background_group,
+    owns_component_task: if background_group is Some(_) {
+      @async_core.current_component_task_owner()
+    } else {
+      None
+    },
   }
 }
 
@@ -505,27 +509,34 @@ pub fn InvocationContext::from_caller(caller : Caller) -> InvocationContext {
     ended: false,
     read: () => caller,
     cancel_signal: { requested: false, },
-    background_group: None,
+    owns_component_task: None,
   }
+}
+
+///|
+/// Background work must start from the component task that owns the context.
+#derive(Debug)
+pub suberror SpawnError {
+  SpawnError(String)
 }
 
 ///|
 /// Start background work on this invocation's component task. The work may
 /// continue after the result, with the original caller and shared signal.
 /// After settlement it uses the agent's own authority, without a scope card
-/// from another invocation.
+/// from another invocation. A background task may spawn more work after the
+/// result. Calling from another component task raises `SpawnError` before any
+/// caller read or scheduling. Raised callback errors fail the owning component
+/// task after cleanup; cancellation remains a separate outcome.
 pub fn InvocationContext::spawn(
   self : InvocationContext,
   f : async () -> Unit,
-) -> Unit {
-  guard !self.ended else {
-    abort("cannot spawn work after the invocation result")
-  }
-  guard self.background_group is Some(group) else {
-    abort("this InvocationContext has no invocation task group")
+) -> Unit raise SpawnError {
+  guard self.owns_component_task is Some(owns) && owns() else {
+    raise SpawnError("spawn requires this InvocationContext's component task")
   }
   ignore(self.caller())
-  group.spawn_bg(f)
+  ignore(@async_core.spawn_cancellable_component_task(f, producer=false))
 }
 
 ///|

@@ -238,6 +238,8 @@ pub using @caller {type PrincipalKind}
 
 pub using @caller {type PrincipalRef}
 
+pub using @caller {type SpawnError}
+
 pub using @caller {type TokenProvenance}
 
 pub using @caller {type ToolPrincipal}

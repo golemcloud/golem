@@ -23,6 +23,11 @@ pub suberror PrincipalRefParseError {
   PrincipalRefParseError(String)
 }
 
+#derive(@debug.Debug)
+pub suberror SpawnError {
+  SpawnError(String)
+}
+
 // Types and methods
 #derive(Eq, @debug.Debug)
 pub(all) enum AccountAuthentication {
@@ -65,7 +70,7 @@ pub fn InvocationContext::current(background_group? : @async-core.TaskGroup[Unit
 pub fn InvocationContext::end(Self, returned_stream? : Bool) -> Unit
 pub fn InvocationContext::from_caller(Caller) -> Self
 pub fn InvocationContext::signal(Self) -> CancelSignal
-pub fn InvocationContext::spawn(Self, async () -> Unit) -> Unit
+pub fn InvocationContext::spawn(Self, async () -> Unit) -> Unit raise SpawnError
 
 pub(all) enum Principal {
   User(UserPrincipal)

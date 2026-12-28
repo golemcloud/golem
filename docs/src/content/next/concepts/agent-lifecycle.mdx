@@ -6,7 +6,7 @@ An application scales out when independent requests can run in parallel. A busy 
 
 ## Scaling
 
-A stateless function starts fresh for each invocation. Independent calls can run concurrently. For stateful work, choose a separate actor for each independent owner. Two accounts can update in parallel. By default, two updates to one account take turns. TypeScript and Rust also support [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations).
+A stateless function starts fresh for each invocation. Independent calls can run concurrently. For stateful work, choose a separate actor for each independent owner. Two accounts can update in parallel. With serial admission, two updates to one account take turns. MoonBit admits [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations) by default; use `#derive.agent(serial)` to make updates take turns. TypeScript and Rust can opt into overlapping invocations.
 
 Golem distributes actors across servers in shards. One server at a time runs a given actor. Adding servers gives you room for more actors but cannot split a single busy actor’s queue. See [Architecture](/next/operate/architecture).
 

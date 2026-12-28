@@ -131,6 +131,7 @@ pub using @caller {
   type Cancelled,
   type CancelSignal,
   type InvocationContext,
+  type SpawnError,
   type Principal,
   type PrincipalKind,
   type PrincipalRef,

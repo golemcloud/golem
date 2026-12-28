@@ -35,7 +35,7 @@ use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryW
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, TestDsl};
+use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogRules, OplogView};
 use golem_worker_executor_test_utils::{
@@ -247,6 +247,15 @@ async fn moonbit_default_agent_overlaps_invocations(
             })
         })
         .await?;
+    let rejected = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "reject_foreign_spawn", data_value!())
+        .await?
+        .into_typed::<bool>()?;
+    assert!(
+        rejected,
+        "a live context belongs to its original component task"
+    );
     let incremented = test
         .executor
         .invoke_and_await_agent(&test.component, &key, "increment", data_value!())
@@ -286,7 +295,7 @@ async fn moonbit_overlapping_invocations_survive_restart(
         .executor
         .start_agent(&test.component.id, key.clone())
         .await?;
-    let gate = test
+    let first_gate = test
         .executor
         .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
         .await?
@@ -296,6 +305,22 @@ async fn moonbit_overlapping_invocations_survive_restart(
     test.executor
         .invoke_agent_with_key(&test.component, &key, &first, "wait", data_value!())
         .await?;
+    test.executor
+        .wait_for_committed_oplog(
+            &id,
+            GATE_TIMEOUT,
+            "the first invocation captured its gate",
+            |oplog| oplog.iter().any(|entry| {
+                matches!(&entry.entry,
+                    PublicOplogEntry::Log(log) if log.context == "concurrency" && log.message == "waiting")
+            }),
+        )
+        .await?;
+    let second_gate = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
     test.executor
         .invoke_agent_with_key(&test.component, &key, &second, "wait", data_value!())
         .await?;
@@ -318,16 +343,16 @@ async fn moonbit_overlapping_invocations_survive_restart(
         .await?;
 
     let executor = test.executor.restart(Teardown::Drop).await?;
-    let promise = executor.promise_id(&id, OplogIndex::from_u64(gate)).await?;
-    executor
-        .complete_promise(
-            &test.component.environment_id,
-            &promise,
-            b"released".to_vec(),
-        )
-        .await?;
-    let mut values = Vec::new();
-    for invocation in [&first, &second] {
+    // Complete in the opposite order to admission. Each key must keep its own result.
+    for (invocation, gate, expected) in [(&second, second_gate, 1), (&first, first_gate, 2)] {
+        let promise = executor.promise_id(&id, OplogIndex::from_u64(gate)).await?;
+        executor
+            .complete_promise(
+                &test.component.environment_id,
+                &promise,
+                b"released".to_vec(),
+            )
+            .await?;
         let value = executor
             .invoke_and_await_agent_with_key(
                 &test.component,
@@ -338,12 +363,10 @@ async fn moonbit_overlapping_invocations_survive_restart(
             )
             .await?
             .into_typed::<i32>()?;
-        values.push(value);
+        assert_eq!(value, expected, "the result belongs to its invocation key");
     }
-    values.sort();
-    assert_eq!(values, vec![1, 2]);
-    for invocation in [&first, &second] {
-        executor
+    for (invocation, expected) in [(&first, 2), (&second, 1)] {
+        let value = executor
             .invoke_and_await_agent_with_key(
                 &test.component,
                 &key,
@@ -351,7 +374,9 @@ async fn moonbit_overlapping_invocations_survive_restart(
                 "wait",
                 data_value!(),
             )
-            .await?;
+            .await?
+            .into_typed::<i32>()?;
+        assert_eq!(value, expected, "observing the key preserves its result");
     }
     let next = executor
         .invoke_and_await_agent(&test.component, &key, "increment", data_value!())
@@ -366,6 +391,72 @@ async fn moonbit_overlapping_invocations_survive_restart(
     OplogRules::of(&oplog)
         .settled_history(|shape| shape)
         .check();
+    Ok(())
+}
+
+/// A checked callback error after the result must not be swallowed by the task group.
+#[test]
+#[timeout("2m")]
+async fn moonbit_raised_background_error_is_visible(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let key = agent_key!("MoonbitConcurrent", "background-error");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+    let gate = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    let invocation = IdempotencyKey::fresh();
+    let result = test
+        .executor
+        .invoke_and_await_agent_with_key(
+            &test.component,
+            &key,
+            &invocation,
+            "background_failure",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(result.background_failure(), None);
+    assert_eq!(result.into_typed::<i32>()?, 42);
+
+    let promise = test
+        .executor
+        .promise_id(&id, OplogIndex::from_u64(gate))
+        .await?;
+    test.executor
+        .complete_promise(&test.component.environment_id, &promise, b"raise".to_vec())
+        .await?;
+    test.executor
+        .wait_for_status(&id, AgentStatus::Failed, SETTLE_TIMEOUT)
+        .await?;
+    let result = test
+        .executor
+        .invoke_and_await_agent_with_key(
+            &test.component,
+            &key,
+            &invocation,
+            "background_failure",
+            data_value!(),
+        )
+        .await?;
+    assert!(
+        result.background_failure().is_some(),
+        "the callback error reaches the host"
+    );
+    assert_eq!(
+        result.into_typed::<i32>()?,
+        42,
+        "the recorded result stays available"
+    );
     Ok(())
 }
 

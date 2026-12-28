@@ -21,6 +21,10 @@ A method's `@agents.InvocationContext` can start background work with
 continue after its result, retaining its caller and sharing `ctx.signal()`.
 After the invocation settles, the task uses the agent's own authority without
 borrowing another invocation's scope card.
+The task may call `ctx.spawn` again after the result while its component task
+is active. A call from another component task raises `SpawnError` before reading
+the caller or starting work. Ordinary callback errors fail the owning component
+task after cleanup; cancellation does not become a background failure.
 Join work that must finish before the result in a local task group instead.
 
 ## WebAssembly backends

@@ -35,22 +35,26 @@ pub async fn MoonbitSerial::park(
     @permissions.drop_all(wallet)
     ignore(enter.complete(()))
     wake.get()
-    let after = @agents.InvocationContext::current().caller().original.to_string()
-    @logging.log(INFO, "task-attribution", after)
-    let wallet = @permissions.wallet()
-    @logging.log(
-      INFO,
-      "task-authority",
-      inspectable_scope_count(wallet).to_string(),
-    )
-    @permissions.drop_all(wallet)
-    ignore(finish.complete(()))
+    context.spawn(async fn() {
+      let after = @agents.InvocationContext::current().caller().original.to_string()
+      @logging.log(INFO, "task-attribution", after)
+      let wallet = @permissions.wallet()
+      @logging.log(
+        INFO,
+        "task-authority",
+        inspectable_scope_count(wallet).to_string(),
+      )
+      @permissions.drop_all(wallet)
+      ignore(finish.complete(()))
+    })
   })
   entered.get()
 }
 
 ///|
-async fn inspectable_scope_count(wallet : Array[@permissions.WalletCard]) -> Int {
+async fn inspectable_scope_count(
+  wallet : Array[@permissions.WalletCard],
+) -> Int32 {
   let mut count = 0
   for card in wallet {
     if card is Scope(scope) {
@@ -84,11 +88,12 @@ struct MoonbitConcurrent {
   name : String
   mut gate : @types.PromiseId?
   mut completed : Int32
+  mut waiting_context : @agents.InvocationContext?
 }
 
 ///|
 fn MoonbitConcurrent::new(name : String) -> MoonbitConcurrent {
-  { name, gate: None, completed: 0, }
+  { name, gate: None, completed: 0, waiting_context: None, }
 }
 
 ///|
@@ -100,8 +105,12 @@ pub async fn MoonbitConcurrent::create_gate(self : Self) -> UInt64 {
 }
 
 ///|
-pub async fn MoonbitConcurrent::wait(self : Self) -> Int32 {
+pub async fn MoonbitConcurrent::wait(
+  self : Self,
+  context : @agents.InvocationContext,
+) -> Int32 {
   guard self.gate is Some(gate) else { abort("no gate") }
+  self.waiting_context = Some(context)
   @logging.log(INFO, "concurrency", "waiting")
   ignore(@api.await_promise(gate))
   self.completed += 1
@@ -109,9 +118,40 @@ pub async fn MoonbitConcurrent::wait(self : Self) -> Int32 {
 }
 
 ///|
+pub fn MoonbitConcurrent::reject_foreign_spawn(self : Self) -> Bool {
+  guard self.waiting_context is Some(context) else {
+    abort("no waiting context")
+  }
+  try context.spawn(async fn() { self.completed += 100 }) catch {
+    @agents.SpawnError::SpawnError(_) => true
+  } noraise {
+    _ => false
+  }
+}
+
+///|
 pub fn MoonbitConcurrent::increment(self : Self) -> Int32 {
   self.completed += 1
   self.completed
+}
+
+///|
+suberror BackgroundFailure {
+  BackgroundFailure
+}
+
+///|
+/// A checked error after the result must become a visible background failure.
+pub async fn MoonbitConcurrent::background_failure(
+  self : Self,
+  context : @agents.InvocationContext,
+) -> Int32 {
+  guard self.gate is Some(gate) else { abort("no gate") }
+  context.spawn(async fn() {
+    ignore(@api.await_promise(gate))
+    raise BackgroundFailure
+  })
+  42
 }
 
 ///|

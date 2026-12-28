@@ -22,7 +22,7 @@ Start a counter at zero. Each call adds one and returns the result. Where you ke
 
 A web app can check each incoming request in a fresh function. When the request changes shared state, the function calls a method on the actor that owns it.
 
-**Keep the check and the change together.** With the default serial execution, if two callers try to spend the same balance, the actor checks the balance and deducts the amount in one method. The second call sees the updated balance.
+**Keep the check and the change together.** With serial admission, if two callers try to spend the same balance, the actor checks the balance and deducts the amount in one method. The second call sees the updated balance. MoonBit admits overlapping invocations by default. Use `#derive.agent(serial)` for this guarantee, or hold an await-safe mutex across the check and the change when either can wait.
 
 The actor can also call a function to do isolated work, such as processing a file. The function gets its own memory. You decide which files it can use. Neither building block requires an AI model.
 
