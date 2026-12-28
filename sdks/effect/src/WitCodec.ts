@@ -1199,10 +1199,16 @@ const walk = (
               }
             case "websocket-message":
               return {
-                type: t.variant([
-                  variantCase("text", t.string()),
-                  variantCase("binary", t.binary({})),
-                ]),
+                type: {
+                  ...t.variant([
+                    variantCase("text", t.string()),
+                    variantCase("binary", t.binary({})),
+                  ]),
+                  metadata: {
+                    ...emptyMetadata(),
+                    role: { tag: "other", val: "web-socket-message" },
+                  },
+                },
                 pair: {
                   toValue: (message: string | Uint8Array) =>
                     typeof message === "string"

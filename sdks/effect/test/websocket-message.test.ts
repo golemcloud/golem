@@ -28,6 +28,16 @@ describe("Websocket.Message", () => {
     }),
   )
 
+  it.effect("keeps the role of a message type that has other metadata", () =>
+    Effect.gen(function* () {
+      const { graph } = yield* toWitCodec(
+        Websocket.Message.pipe(WitTypes.metadata({ doc: "a chat message" })),
+      )
+      expect(graph.root.metadata.doc).toBe("a chat message")
+      expect(graph.root.metadata.role).toEqual({ tag: "other", val: "web-socket-message" })
+    }),
+  )
+
   it.effect("marks only the message type of a field, and keeps another custom role", () =>
     Effect.gen(function* () {
       const role = { tag: "other", val: "custom" } as const
