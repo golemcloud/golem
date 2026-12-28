@@ -39,15 +39,15 @@ final case class Example(title: String, body: String)
  * flags follow the MCP convention; when absent the surface treats them as
  * untrusted defaults (`destructive: true`, `openWorld: true`,
  * `readOnly: false`, `idempotent: false`). `cacheTtlNanos` is how long the host
- * may reuse a successful result for the same call; `None` means that every call
- * runs.
+ * may reuse a successful result for the same call, as an unsigned 64-bit
+ * number; `None` means that every call runs.
  */
 final case class CommandAnnotations(
   readOnly: Boolean,
   destructive: Boolean,
   idempotent: Boolean,
   openWorld: Boolean,
-  cacheTtlNanos: Option[Long] = None
+  cacheTtlNanos: Option[BigInt] = None
 )
 
 /** Resolution policy for a repeated key in a `repeatable-map` option. */

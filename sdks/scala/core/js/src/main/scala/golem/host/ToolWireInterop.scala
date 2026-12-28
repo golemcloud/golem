@@ -189,8 +189,7 @@ object ToolWireInterop {
       j.destructive,
       j.idempotent,
       j.openWorld,
-      // The wire value is a u64; a `Long` already holds 292 years.
-      j.cacheTtlNanos.toOption.map(nanos => BigInt(nanos.toString).min(BigInt(Long.MaxValue)).toLong)
+      j.cacheTtlNanos.toOption.map(nanos => BigInt(nanos.toString))
     )
 
   // ===========================================================================

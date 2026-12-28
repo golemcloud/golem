@@ -961,7 +961,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
         destructive = values.get("destructive").map(constBoolean(_, "destructive", ann.pos)).getOrElse(true),
         idempotent = values.get("idempotent").map(constBoolean(_, "idempotent", ann.pos)).getOrElse(false),
         openWorld = values.get("openWorld").map(constBoolean(_, "openWorld", ann.pos)).getOrElse(true),
-        cacheTtlNanos = cacheTtlNanos
+        cacheTtlNanos = cacheTtlNanos.map(BigInt(_))
       )
     }
 

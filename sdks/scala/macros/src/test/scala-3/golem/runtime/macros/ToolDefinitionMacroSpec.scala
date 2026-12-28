@@ -613,7 +613,7 @@ object ToolDefinitionMacroSpec extends ZIOSpecDefault {
             !ann.destructive,
             !ann.idempotent,
             ann.openWorld,
-            ann.cacheTtlNanos == Some(30000000000L)
+            ann.cacheTtlNanos == Some(BigInt(30000000000L))
           )
         },
         test("constraints in declaration order with resolved value-is literal") {

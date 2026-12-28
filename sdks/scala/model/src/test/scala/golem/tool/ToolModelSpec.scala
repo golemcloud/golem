@@ -233,7 +233,7 @@ object ToolModelSpec extends ZIOSpecDefault {
         )
       },
       test("command_cache_ttl_is_parsed_and_reaches_the_wire_tool") {
-        val ttl       = CommandAnnotations(true, false, true, false, Some(30000000000L))
+        val ttl       = CommandAnnotations(true, false, true, false, Some(BigInt(30000000000L)))
         val tool      = sampleTool()
         val annotated =
           tool.copy(commands =

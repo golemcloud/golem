@@ -193,29 +193,27 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
       assertTrue(roundtripped == richWit)
     },
     test("command cache ttl roundtrips through js as a bigint") {
-      val wit         = gol40RichTool.tryToTool.toOption.get
-      val j           = dyn(ToolWireInterop.toolToJs(wit))
-      val nodes       = j.commands.nodes.asInstanceOf[js.Array[js.Any]].map(dyn)
-      val statusAnn   = dyn(dyn(nodes(2).body).annotations)
-      val renderAnn   = dyn(dyn(nodes(1).body).annotations)
-      val tooLarge    = ToolWireInterop.toolToJs(wit)
-      val tooLargeAnn = dyn(
-        dyn(dyn(tooLarge).commands.nodes.asInstanceOf[js.Array[js.Any]](2)).body
+      val wit        = gol40RichTool.tryToTool.toOption.get
+      val j          = dyn(ToolWireInterop.toolToJs(wit))
+      val nodes      = j.commands.nodes.asInstanceOf[js.Array[js.Any]].map(dyn)
+      val statusAnn  = dyn(dyn(nodes(2).body).annotations)
+      val renderAnn  = dyn(dyn(nodes(1).body).annotations)
+      val largest    = ToolWireInterop.toolToJs(wit)
+      val largestAnn = dyn(
+        dyn(dyn(largest).commands.nodes.asInstanceOf[js.Array[js.Any]](2)).body
       ).annotations.asInstanceOf[js.Dynamic]
-      tooLargeAnn.updateDynamic("cacheTtlNanos")(js.BigInt("18446744073709551615"))
+      largestAnn.updateDynamic("cacheTtlNanos")(js.BigInt("18446744073709551615"))
       assertTrue(
         js.typeOf(statusAnn.cacheTtlNanos) == "bigint",
         statusAnn.cacheTtlNanos.asInstanceOf[js.BigInt].toString == "30000000000",
         js.isUndefined(renderAnn.cacheTtlNanos),
         ToolWireInterop.toolFromJs(j.asInstanceOf[golem.host.js.tool.JsTool]) == wit,
-        ToolWireInterop
-          .toolFromJs(tooLarge)
-          .commands
-          .nodes(2)
-          .body
-          .flatMap(_.annotations)
-          .flatMap(_.cacheTtlNanos)
-          .contains(Long.MaxValue)
+        dyn(
+          dyn(
+            dyn(ToolWireInterop.toolToJs(ToolWireInterop.toolFromJs(largest))).commands.nodes
+              .asInstanceOf[js.Array[js.Any]](2)
+          ).body
+        ).annotations.cacheTtlNanos.asInstanceOf[js.BigInt].toString == "18446744073709551615"
       )
     },
     test("GOL-40 rich metadata represents the complete contract and exposes its invalid identifier") {
@@ -261,7 +259,7 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         body.annotations.contains(
           CommandAnnotations(readOnly = false, destructive = false, idempotent = true, openWorld = false)
         ),
-        status.body.flatMap(_.annotations).flatMap(_.cacheTtlNanos) == Some(30000000000L),
+        status.body.flatMap(_.annotations).flatMap(_.cacheTtlNanos) == Some(BigInt(30000000000L)),
         expected.canonicalInputFields(1).map(_.name) == List(
           "region",
           "trace",

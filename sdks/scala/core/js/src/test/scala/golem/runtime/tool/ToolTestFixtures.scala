@@ -574,7 +574,7 @@ object ToolTestFixtures {
           destructive = false,
           idempotent = true,
           openWorld = false,
-          cacheTtlNanos = Some(30000000000L)
+          cacheTtlNanos = Some(BigInt(30000000000L))
         )
       )
     )
