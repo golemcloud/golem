@@ -26,6 +26,7 @@ use golem_service_base::model::AgentDeploymentDetails;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::environment::EnvironmentState;
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvironmentStateError {
@@ -158,9 +159,10 @@ impl EnvironmentStateService {
         &self,
         agent_secret_id: AgentSecretId,
         revision: AgentSecretRevision,
+        grant_generation: Uuid,
     ) -> Result<(), EnvironmentStateError> {
         self.oauth_secret_service
-            .report_unauthorized(agent_secret_id, revision)
+            .report_unauthorized(agent_secret_id, revision, grant_generation)
             .await
             .map_err(Into::into)
     }

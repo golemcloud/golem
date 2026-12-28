@@ -320,12 +320,73 @@ async fn refused_connection_is_not_an_unknown_result() {
     // This server accepts the TCP connection but never answers the TLS handshake.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/mcp", listener.local_addr().unwrap());
-    let http = HttpClient::with_connect_timeout(Duration::from_millis(200), None).unwrap();
+    let timeout = Duration::from_millis(200);
+    let http = HttpClient::with_new_connections(timeout, Arc::new(|_| true), None).unwrap();
     let mut sender = http.sender(Policy::new(&url));
     let client = Client::new(&url, None, Limits::default()).unwrap();
     assert_eq!(
         client.list_tools(&mut sender).await.unwrap_err(),
         TestError::Transport(TransportError::Unreachable)
+    );
+}
+
+#[test]
+#[timeout("10s")]
+async fn requests_that_must_not_be_lost_never_share_a_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let (accepted, mut connections) = mpsc::unbounded_channel();
+    let _server = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepted.send(()).unwrap();
+            let service = service_fn(|_: Request<hyper::body::Incoming>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("answer"))))
+            });
+            // Keeps the connection open for more requests.
+            tasks.spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service),
+            );
+        }
+    });
+    let http = HttpClient::with_new_connections(Duration::from_secs(5), Arc::new(|_| true), None);
+    let mut sender = http.unwrap().sender(Policy::new(&url));
+    for _ in 0..3 {
+        let request = Request::post(&url).body(Bytes::new()).unwrap();
+        let response = sender.send(request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap();
+        assert_eq!(body.to_bytes(), "answer");
+        connections.recv().await.unwrap();
+        // Time for a pool to take the connection back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(connections.try_recv().is_err());
+}
+
+#[test]
+#[timeout("10s")]
+async fn refused_address_gets_no_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let public_only: AddressCheck = Arc::new(|ip| !ip.is_loopback());
+    let http = HttpClient::with_new_connections(Duration::from_secs(5), public_only, None).unwrap();
+    // An address in the URL is not resolved, so it takes another path than a name.
+    for host in ["127.0.0.1", "127.1", "[::1]", "localhost"] {
+        let url = format!("http://{host}:{port}/token");
+        let mut sender = http.sender(Policy::new(&url));
+        let request = Request::post(&url).body(Bytes::new()).unwrap();
+        assert_eq!(
+            sender.send(request).await.err(),
+            Some(TestError::Transport(TransportError::Denied)),
+            "{host}"
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
     );
 }
 

@@ -224,11 +224,11 @@ impl<'a> Fixture<'a> {
         signalled(repo.fail_refresh(self.id, generation).await.unwrap())
     }
 
-    async fn report(&self, revision: i64) -> bool {
+    async fn report(&self, revision: i64, generation: Uuid) -> bool {
         signalled(
             self.deps
                 .oauth_secret_repo
-                .report_unauthorized(self.id, revision, SqlDateTime::now())
+                .report_unauthorized(self.id, revision, generation, SqlDateTime::now())
                 .await
                 .unwrap(),
         )
@@ -478,23 +478,36 @@ pub async fn refresh_claims_are_fenced_and_save_once(deps: &Deps) {
 pub async fn reports_expire_only_the_current_unexpired_revision(deps: &Deps) {
     let fixture = Fixture::granted(deps).await;
     let (first, _) = fixture.current_token().await;
+    let granted = fixture.state().await.generation;
     let claim = fixture.claim_current().await;
-    assert!(!fixture.report(first).await);
+    assert!(!fixture.report(first, granted).await);
+    assert!(!fixture.report(first, claim).await);
     assert!(fixture.publish(claim, "access-1", "refresh-1").await);
     let refreshed = fixture.state().await;
-    assert!(!fixture.report(first).await);
+    // A resend reads the older revision together with the current generation.
+    assert!(!fixture.report(first, refreshed.generation).await);
     assert_eq!(fixture.state().await, refreshed);
 
     let before = fixture.changes().await;
-    assert!(fixture.report(first + 1).await);
+    assert!(fixture.report(first + 1, refreshed.generation).await);
     assert_eq!(fixture.changes().await, before + 1);
     let expired = fixture.state().await;
     assert!(expired.access_expires_at.unwrap() <= Timestamp::now());
     assert_ne!(expired.generation, refreshed.generation);
-    assert!(!fixture.report(first + 1).await);
+    for generation in [refreshed.generation, expired.generation] {
+        assert!(!fixture.report(first + 1, generation).await);
+    }
     assert_eq!(fixture.state().await, expired);
-    assert_eq!(fixture.changes().await, before + 1);
+
+    // The refresh returns the same access token, so only the generation tells a late report on
+    // the token before the refresh from a report on the token after it.
+    let claim = fixture.claim_current().await;
+    assert!(fixture.publish(claim, "access-1", "refresh-2").await);
+    let renewed = fixture.state().await;
     assert_eq!(fixture.current_token().await.0, first + 1);
+    assert!(!fixture.report(first + 1, refreshed.generation).await);
+    assert_eq!(fixture.state().await, renewed);
+    assert!(fixture.report(first + 1, renewed.generation).await);
 }
 
 pub async fn ended_grants_fence_running_refreshes(deps: &Deps) {
@@ -511,7 +524,7 @@ pub async fn ended_grants_fence_running_refreshes(deps: &Deps) {
     let state = fixture.state().await;
     assert_eq!(state.status, OAuthSecretStatus::Disconnected);
     assert_eq!(state.usable_from_revision, None);
-    assert!(!fixture.report(first).await);
+    assert!(!fixture.report(first, state.generation).await);
     assert_eq!(fixture.state().await, state);
     assert_eq!(fixture.current_token().await, (first, "access-0".into()));
     assert!(fixture.consent("access-1", "refresh-1").await);
@@ -824,6 +837,13 @@ pub async fn service_manages_definitions(deps: &Deps) {
                 ..valid()
             }),
         ),
+        creation(
+            "github",
+            Some(OAuthDefinition {
+                scopes: vec!["read write".into()],
+                ..valid()
+            }),
+        ),
     ] {
         let error = service.create(environment, invalid, vec![], &auth).await;
         assert!(matches!(
@@ -893,16 +913,26 @@ pub async fn service_manages_definitions(deps: &Deps) {
     );
     assert_eq!(edited.oauth, granted.oauth);
 
+    let before = fixture.state().await;
     let insecure = OAuthDefinition {
         resource: "http://api.example.com".into(),
         ..valid()
     };
-    let error = service.update(created.id, redefinition(&edited, insecure), None, &auth);
-    assert!(matches!(
-        error.await,
-        Err(AgentSecretError::InvalidOAuthSecret(_))
-    ));
-    assert_eq!(fixture.state().await.status, OAuthSecretStatus::Granted);
+    let joined_scopes = OAuthDefinition {
+        scopes: vec!["read write".into()],
+        ..valid()
+    };
+    for invalid in [insecure, joined_scopes] {
+        let error = service.update(created.id, redefinition(&edited, invalid), None, &auth);
+        assert!(matches!(
+            error.await,
+            Err(AgentSecretError::InvalidOAuthSecret(_))
+        ));
+    }
+    assert_eq!(before.status, OAuthSecretStatus::Granted);
+    assert_eq!(fixture.state().await, before);
+    let current = service.get(created.id, &auth).await.unwrap();
+    assert_eq!(current.revision, edited.revision);
 
     let redefined = service
         .update(
@@ -1014,7 +1044,7 @@ pub async fn deleted_environment_keeps_the_grant(deps: &Deps) {
         .await
         .unwrap();
     assert!(fixture.claim(before.generation).await.is_none());
-    assert!(!fixture.report(first).await);
+    assert!(!fixture.report(first, before.generation).await);
     assert!(fixture.claim_consent().await.is_none());
     assert_eq!(fixture.state().await, before);
     assert_eq!(fixture.current_token().await.0, first);

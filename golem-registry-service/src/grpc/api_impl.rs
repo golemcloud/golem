@@ -1064,8 +1064,12 @@ impl RegistryServiceGrpcApi {
                 .into(),
         );
         let revision = AgentSecretRevision::try_from(request.revision)?;
+        let grant_generation = request
+            .grant_generation
+            .ok_or("missing grant_generation field")?
+            .into();
         self.environment_state_service
-            .report_agent_secret_unauthorized(agent_secret_id, revision)
+            .report_agent_secret_unauthorized(agent_secret_id, revision, grant_generation)
             .await?;
         Ok(EmptySuccessResponse {})
     }

@@ -4542,6 +4542,7 @@ dependencies = [
  "humantime-serde",
  "include_dir",
  "indoc",
+ "ipnet",
  "itertools 0.14.0",
  "jiff 1.0.3",
  "lazy_static",

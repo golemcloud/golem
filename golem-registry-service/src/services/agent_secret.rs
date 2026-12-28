@@ -205,6 +205,12 @@ fn validate_oauth_definition(definition: &OAuthDefinition) -> Result<(), AgentSe
             "resource must be an HTTPS URL without credentials or fragment".to_string(),
         ));
     }
+    if oauth::validate_scopes(&definition.scopes).is_err() {
+        return Err(AgentSecretError::InvalidOAuthSecret(
+            "each scope must be one OAuth scope token, without spaces, quotes or backslashes"
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 

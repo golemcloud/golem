@@ -21,6 +21,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_value::SchemaValue;
 use jiff::Timestamp;
+use uuid::Uuid;
 
 /// In-memory representation of an agent secret.
 ///
@@ -52,6 +53,11 @@ pub struct AgentSecret {
 pub struct AgentSecretOAuth {
     pub definition: OAuthDefinition,
     pub status: OAuthSecretStatus,
+    /// Changes when a consent completes and when a refresh starts, also when the refresh returns
+    /// the same access token. A caller may report an access token as unauthorized only if the
+    /// status was `Granted` when it read this generation: during a refresh, this is already the
+    /// generation of the next token.
+    pub grant_generation: Uuid,
     pub access_expires_at: Option<Timestamp>,
     /// Set only by a live read of the current revision that found no usable access token. The
     /// secret then has no value.
@@ -177,6 +183,7 @@ impl From<AgentSecretOAuth> for golem_api_grpc::proto::golem::registry::AgentSec
                 resource: value.definition.resource,
             }),
             status: status.into(),
+            grant_generation: Some(value.grant_generation.into()),
             access_expires_at: value.access_expires_at.map(|at| prost_types::Timestamp {
                 seconds: at.as_second(),
                 nanos: at.subsec_nanosecond(),
@@ -227,6 +234,10 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecretOAuth> for Agent
                 resource: definition.resource,
             },
             status,
+            grant_generation: value
+                .grant_generation
+                .ok_or("Missing OAuth grant generation")?
+                .into(),
             access_expires_at: value
                 .access_expires_at
                 .map(|at| {
@@ -295,6 +306,7 @@ mod tests {
                 resource: "https://api.example.com/v1".to_string(),
             },
             status,
+            grant_generation: Uuid::new_v4(),
             access_expires_at,
             refusal: None,
         }

@@ -1735,7 +1735,8 @@ impl From<OAuthSecretError> for ApiError {
         match value {
             OAuthSecretError::NotOAuth(_)
             | OAuthSecretError::ClientSecretUnavailable(_)
-            | OAuthSecretError::ClientSecretDestination(_) => {
+            | OAuthSecretError::ClientSecretDestination(_)
+            | OAuthSecretError::Transport(TransportError::Denied) => {
                 Self::bad_request(api::error_code::AGENT_SECRET_INVALID_OAUTH, error)
             }
             OAuthSecretError::InvalidCallback
@@ -2371,6 +2372,12 @@ mod tests {
         assert!(failed.is_expected());
         let internal = ApiError::from(OAuthSecretError::InternalError(anyhow::anyhow!("private")));
         assert!(!internal.is_expected());
+        match ApiError::from(OAuthSecretError::Transport(TransportError::Denied)) {
+            ApiError::BadRequest(body) => {
+                assert_eq!(body.code, api::error_code::AGENT_SECRET_INVALID_OAUTH)
+            }
+            other => panic!("expected a bad request, got {other:?}"),
+        }
     }
 
     #[test]

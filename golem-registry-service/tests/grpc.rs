@@ -1300,15 +1300,21 @@ async fn agent_secret_grpc_returns_oauth_refusals_as_data() {
     assert_eq!(granted.secret_value, access);
     let oauth = granted.oauth.unwrap();
     assert_eq!((oauth.access_expires_at, oauth.refusal), (None, None));
+    let generation = oauth.grant_generation;
 
-    // A report on an older revision does nothing.
+    // A report on an older revision or an older generation does nothing.
+    for (revision, generation) in [
+        (secret.revision, generation),
+        (granted.revision, uuid::Uuid::new_v4()),
+    ] {
+        client
+            .report_agent_secret_unauthorized(secret.id, revision, generation)
+            .await
+            .unwrap();
+        assert_eq!(read(current, live).await.secret_value, access);
+    }
     client
-        .report_agent_secret_unauthorized(secret.id, secret.revision)
-        .await
-        .unwrap();
-    assert_eq!(read(current, live).await.secret_value, access);
-    client
-        .report_agent_secret_unauthorized(secret.id, granted.revision)
+        .report_agent_secret_unauthorized(secret.id, granted.revision, generation)
         .await
         .unwrap();
     // The server never receives the refresh token, so each read tries again.

@@ -82,7 +82,7 @@ async fn authorization_server(tasks: &mut JoinSet<anyhow::Result<()>>) -> String
 async fn oauth_backed_secret_goes_through_consent_and_disconnect() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("registry.db");
-    let config = RegistryServiceConfig {
+    let mut config = RegistryServiceConfig {
         db: DbConfig::Sqlite(DbSqliteConfig {
             database: database.to_string_lossy().into_owned(),
             max_connections: 4,
@@ -93,6 +93,7 @@ async fn oauth_backed_secret_goes_through_consent_and_disconnect() {
         component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
         ..Default::default()
     };
+    config.oauth_secrets.allow_loopback = true;
     let mut tasks = JoinSet::new();
     let services = Services::new_without_component_builtins(&config, &mut tasks)
         .await

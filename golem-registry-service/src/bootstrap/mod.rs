@@ -588,6 +588,7 @@ impl Services {
             account_usage_service.clone(),
             registry_change_notifier.clone(),
             config.mcp_oauth,
+            &config.oauth_secrets,
         ));
 
         let retry_policy_service = Arc::new(RetryPolicyService::new(

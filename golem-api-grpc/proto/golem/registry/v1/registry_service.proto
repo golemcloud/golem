@@ -673,6 +673,8 @@ message GetAgentSecretRevisionSuccessResponse {
 message ReportAgentSecretUnauthorizedRequest {
   golem.common.UUID agent_secret_id = 1;
   uint64 revision = 2;
+  // from the read that supplied the access token, whose status must have been granted
+  golem.common.UUID grant_generation = 3;
 }
 
 message ReportAgentSecretUnauthorizedResponse {

@@ -667,6 +667,102 @@ async fn refresh_refused_before_it_is_sent_keeps_the_refresh_token() {
 }
 
 #[test]
+#[test_r::timeout("20s")]
+async fn refresh_token_is_kept_when_the_database_fails_once() {
+    let fixture = Fixture::expired().await;
+    let mut db = fixture.pool.with_rw("oauth-secret-test", "fault");
+    // `FAIL` keeps the inserted row, so only the first write that ends the claim fails.
+    for sql in [
+        "CREATE TABLE fault (hit INTEGER)",
+        "CREATE TRIGGER fault_once BEFORE UPDATE ON agent_secret_oauth
+         WHEN OLD.status = 'refreshing' AND NEW.status = 'granted'
+            AND NOT EXISTS (SELECT 1 FROM fault)
+         BEGIN
+            INSERT INTO fault VALUES (1);
+            SELECT RAISE(FAIL, 'write failed');
+         END",
+    ] {
+        db.execute(sqlx::query(sql)).await.unwrap();
+    }
+    let provider = server([tokens("access-1", "refresh-1")]);
+    provider.lock().await.refusal = Some(TransportError::Unreachable.into());
+    assert_eq!(
+        refusal(fixture.read(&provider).await),
+        OAuthSecretRefusal::TokenEndpoint
+    );
+    let (faults,): (i64,) = db
+        .fetch_one_as(sqlx::query_as("SELECT COUNT(*) FROM fault"))
+        .await
+        .unwrap();
+    assert_eq!(faults, 1);
+    assert_eq!(token(fixture.read(&provider).await).1, "access-1");
+    assert_eq!(form(&provider, 0).await["refresh_token"], "refresh-0");
+}
+
+#[test]
+#[test_r::timeout("20s")]
+async fn requests_to_internal_addresses_are_refused_before_they_are_sent() {
+    let fixture = Fixture::new().await;
+    for (name, host) in [
+        ("loopback", "127.0.0.1"),
+        ("name", "localhost"),
+        ("private", "10.0.0.1"),
+        ("metadata", "169.254.169.254"),
+        ("mapped", "[::ffff:10.0.0.1]"),
+    ] {
+        let internal = OAuthDefinition {
+            authorization_server: format!("https://{host}:1"),
+            ..definition()
+        };
+        let id = fixture.create(name, internal).await;
+        let started = fixture.service.authorize(id, REDIRECT, &fixture.operator);
+        assert!(
+            matches!(
+                started.await,
+                Err(OAuthSecretError::Transport(TransportError::Denied))
+            ),
+            "{host}"
+        );
+    }
+
+    // The saved token endpoint is checked again for each refresh.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let internal = format!("https://{}", listener.local_addr().unwrap());
+    let url = fixture.started().await;
+    let sql = "UPDATE agent_secret_oauth SET consent_secrets = $1";
+    let consent = crate::repo::model::oauth_secret::OAuthSecretConsent {
+        authorized_by: fixture.operator.actor_account_id().0,
+        server: serde_json::from_value(json!({
+            "issuer": internal,
+            "authorization_endpoint": format!("{internal}/authorize"),
+            "token_endpoint": format!("{internal}/token"),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"]
+        }))
+        .unwrap(),
+        scopes: vec!["read".into()],
+        redirect_url: REDIRECT.into(),
+        pkce_verifier: "verifier".repeat(8),
+    };
+    let mut db = fixture.pool.with_rw("oauth-secret-test", "consent");
+    let consent = serde_json::to_vec(&consent).unwrap();
+    db.execute(sqlx::query(sql).bind(consent)).await.unwrap();
+    let callback = OAuthCallback {
+        issuer: None,
+        ..callback(&url)
+    };
+    let provider = server([tokens("access-0", "refresh-0")]);
+    fixture.exchange(callback, &provider).await.unwrap();
+    fixture.expire().await;
+    let read = fixture.service.current(fixture.id).await.unwrap();
+    assert_eq!(refusal(read), OAuthSecretRefusal::TokenEndpoint);
+    assert_eq!(fixture.status().await, OAuthSecretStatus::Granted);
+    let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept());
+    assert!(connection.await.is_err());
+}
+
+#[test]
 async fn rejected_or_missing_refresh_token_needs_a_new_consent() {
     let fixture = Fixture::expired().await;
     let before = fixture.secret(fixture.id).await.revision;
@@ -1097,25 +1193,29 @@ async fn failed_discovery_keeps_a_working_grant_and_starts_no_consent() {
 
 #[test]
 #[test_r::timeout("20s")]
-async fn unauthorized_report_causes_one_refresh_of_the_reported_revision() {
+async fn unauthorized_report_causes_one_refresh_of_the_reported_token() {
     let fixture = Fixture::granted().await;
-    let service = &fixture.service;
-    let first = fixture.secret(fixture.id).await.revision;
-    service
-        .report_unauthorized(fixture.id, first)
-        .await
-        .unwrap();
+    let first = fixture.secret(fixture.id).await;
+    let report = async |secret: &AgentSecret| {
+        let generation = secret.oauth.as_ref().unwrap().grant_generation;
+        fixture
+            .service
+            .report_unauthorized(secret.id, secret.revision, generation)
+            .await
+            .unwrap();
+    };
+    report(&first).await;
     let reported = fixture.state().await;
     assert!(reported.access_expires_at.unwrap() <= Timestamp::now());
-    service
-        .report_unauthorized(fixture.id, first)
-        .await
-        .unwrap();
+    report(&first).await;
     assert_eq!(fixture.state().await, reported);
 
-    let provider = server([tokens("access-1", "refresh-1")]);
+    let provider = server([
+        tokens("access-1", "refresh-1"),
+        tokens("access-1", "refresh-2"),
+    ]);
     let reads = futures::future::join_all((0..5).map(|_| fixture.read(&provider))).await;
-    let second = first.next().unwrap();
+    let second = first.revision.next().unwrap();
     for read in reads {
         assert_eq!(token(read), (second, "access-1".into()));
     }
@@ -1123,11 +1223,24 @@ async fn unauthorized_report_causes_one_refresh_of_the_reported_revision() {
 
     // A late report on the replaced token does not expire its successor.
     let refreshed = fixture.state().await;
-    service
-        .report_unauthorized(fixture.id, first)
-        .await
-        .unwrap();
+    report(&first).await;
     assert_eq!(fixture.state().await, refreshed);
+
+    // Neither does a late duplicate after a refresh that returned the same token.
+    let before = fixture.secret(fixture.id).await;
+    report(&before).await;
+    assert_eq!(
+        token(fixture.read(&provider).await),
+        (second, "access-1".into())
+    );
+    let refreshed = fixture.state().await;
+    report(&before).await;
+    assert_eq!(fixture.state().await, refreshed);
+    assert_eq!(
+        token(fixture.read(&provider).await),
+        (second, "access-1".into())
+    );
+    assert_eq!(request_count(&provider).await, 2);
 }
 
 #[test]
@@ -1176,7 +1289,7 @@ async fn restored_environment_continues_with_its_refresh_token() {
     assert!(fixture.read(&provider).await.is_none());
     fixture
         .service
-        .report_unauthorized(fixture.id, revision)
+        .report_unauthorized(fixture.id, revision, before.generation)
         .await
         .unwrap();
     assert_eq!(fixture.state().await, before);

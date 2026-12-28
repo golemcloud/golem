@@ -21,6 +21,7 @@ use super::oauth_flow::{
     CallbackRejection, IssuedTokens, OAuthCallback, issued_tokens, state_hash,
 };
 use super::registry_change_notifier::{RegistryChangeNotifier, RequiresNotificationSignalExt};
+use crate::config::OAuthSecretsConfig;
 use crate::repo::agent_secret::AgentSecretRepo;
 use crate::repo::model::agent_secrets::AgentSecretRepoError;
 use crate::repo::model::oauth_secret::{OAuthSecretConsent, OAuthSecretGrant, OAuthSecretToken};
@@ -36,22 +37,25 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::schema_value::SchemaValue;
 use golem_common::{SafeDisplay, error_forwarding};
 use golem_mcp_import::oauth::{self, AuthorizationServer, OAuthClient};
-use golem_mcp_import::transport::sender::{HttpClient, HttpPolicy, HttpSender};
+use golem_mcp_import::transport::sender::{AddressCheck, HttpClient, HttpPolicy, HttpSender};
 use golem_mcp_import::transport::{HttpSend, TransportError};
 use golem_service_base::model::agent_secret::{AgentSecret, AgentSecretOAuth, OAuthSecretRefusal};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
+use golem_service_base::volume::connection::{ConnectionPolicy, check_address};
 use jiff::Timestamp;
 use oauth2::{PkceCodeVerifier, RefreshToken};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::Instrument;
 use url::Url;
+use uuid::Uuid;
 
 const STATE_CONTEXT: &str = "golem secret OAuth callback state";
 const CONSENT_LIFETIME: jiff::SignedDuration = jiff::SignedDuration::from_mins(10);
-/// How long a refresh keeps trying to save tokens that the server has already issued.
+/// How long a refresh keeps trying to save its result.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +92,9 @@ fn describe(error: &TransportError) -> String {
         TransportError::Configuration(message)
         | TransportError::InvalidInput(message)
         | TransportError::Protocol(message) => message.clone(),
+        TransportError::Denied => {
+            "the address of the authorization server is not allowed".to_string()
+        }
         TransportError::Unreachable => "the authorization server cannot be reached".to_string(),
         TransportError::Network => {
             "the connection to the authorization server was lost".to_string()
@@ -145,8 +152,8 @@ impl OAuthSecretError {
 }
 
 /// Admits the requests of the OAuth flow. The operator chose the server in the definition, so a
-/// refresh needs no network permission of the agent that caused it. The environment owner's
-/// account pays for the requests.
+/// refresh needs no network permission of the agent that caused it. The installation restricts
+/// the addresses instead. The environment owner's account pays for the requests.
 pub struct OAuthSecretHttpPolicy {
     owner: AccountId,
     usage: Arc<AccountUsageService>,
@@ -177,6 +184,7 @@ pub struct OAuthSecretService {
     usage: Arc<AccountUsageService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     limits: oauth::Limits,
+    allowed_addresses: AddressCheck,
     #[cfg(test)]
     trusted_certificate: std::sync::RwLock<Option<reqwest::Certificate>>,
 }
@@ -189,7 +197,13 @@ impl OAuthSecretService {
         usage: Arc<AccountUsageService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         limits: oauth::Limits,
+        config: &OAuthSecretsConfig,
     ) -> Self {
+        let policy = ConnectionPolicy {
+            allowed_private_ranges: config.allowed_private_ranges.clone().into(),
+            allow_loopback: config.allow_loopback,
+            ..ConnectionPolicy::new(Box::new([]))
+        };
         Self {
             secrets,
             secret_repo,
@@ -197,6 +211,10 @@ impl OAuthSecretService {
             usage,
             registry_change_notifier,
             limits,
+            // The port matters only for protected endpoints, which this policy does not have.
+            allowed_addresses: Arc::new(move |ip| {
+                check_address(&policy, SocketAddr::new(ip, 0), &[], &[]).is_ok()
+            }),
             #[cfg(test)]
             trusted_certificate: std::sync::RwLock::new(None),
         }
@@ -219,7 +237,11 @@ impl OAuthSecretService {
         let certificate = self.trusted_certificate.read().unwrap().clone();
         #[cfg(not(test))]
         let certificate = None;
-        let client = HttpClient::with_connect_timeout(self.connect_timeout(), certificate)?;
+        let client = HttpClient::with_new_connections(
+            self.connect_timeout(),
+            self.allowed_addresses.clone(),
+            certificate,
+        )?;
         Ok(Arc::new(Mutex::new(client.sender(policy))))
     }
 
@@ -409,14 +431,21 @@ impl OAuthSecretService {
     }
 
     /// Marks the access token of `revision` expired after a resource answered 401 to it. The
-    /// next live read of the current revision refreshes it.
+    /// next live read of the current revision refreshes it. `grant_generation` comes from the
+    /// read that supplied the token, so a late report does not expire a refreshed token.
     pub async fn report_unauthorized(
         &self,
         id: AgentSecretId,
         revision: AgentSecretRevision,
+        grant_generation: Uuid,
     ) -> Result<(), OAuthSecretError> {
         self.oauth_repo
-            .report_unauthorized(id.0, revision.into(), Timestamp::now().into())
+            .report_unauthorized(
+                id.0,
+                revision.into(),
+                grant_generation,
+                Timestamp::now().into(),
+            )
             .await?
             .signal_new_events_available(&self.registry_change_notifier);
         Ok(())
@@ -437,8 +466,6 @@ impl OAuthSecretService {
         if secret.oauth.as_ref().is_none_or(has_usable_token) {
             return Ok(Some(secret));
         }
-        // Each refresh opens its own connection. A pooled one that the server closed in the
-        // meantime would lose the request and leave its result unknown.
         let sender = self.sender(AccountId(record.owner_account_id))?;
         self.clone().usable(id, self.deadline(), sender).await
     }
@@ -583,7 +610,7 @@ impl OAuthSecretService {
         let (client, timeout) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.oauth_repo.restore_refresh(id.0, generation).await?;
+                self.restore(id, generation).await?;
                 return Err(error);
             }
         };
@@ -619,7 +646,7 @@ impl OAuthSecretService {
                     TransportError::Denied | TransportError::Unreachable,
                 )),
             ) => {
-                self.oauth_repo.restore_refresh(id.0, generation).await?;
+                self.restore(id, generation).await?;
                 Err(error)
             }
             Err(error) => {
@@ -629,11 +656,7 @@ impl OAuthSecretService {
         }
     }
 
-    async fn end_grant(
-        &self,
-        id: AgentSecretId,
-        generation: uuid::Uuid,
-    ) -> Result<(), OAuthSecretError> {
+    async fn end_grant(&self, id: AgentSecretId, generation: Uuid) -> Result<(), OAuthSecretError> {
         self.oauth_repo
             .fail_refresh(id.0, generation)
             .await?
@@ -641,38 +664,55 @@ impl OAuthSecretService {
         Ok(())
     }
 
-    /// The server may already have replaced the refresh token, so a database error is retried
-    /// while the new one is still in memory. Repeating a committed save changes nothing.
+    /// Keeps a refresh token that the server did not receive.
+    async fn restore(&self, id: AgentSecretId, generation: Uuid) -> Result<(), OAuthSecretError> {
+        self.end_claim(id, || self.oauth_repo.restore_refresh(id.0, generation))
+            .await?;
+        Ok(())
+    }
+
     async fn save(
         &self,
         id: AgentSecretId,
-        generation: uuid::Uuid,
+        generation: Uuid,
         grant: OAuthSecretGrant,
         token: OAuthSecretToken,
     ) -> Result<(), OAuthSecretError> {
+        // A `false` result means that the state moved on, so the caller reads it.
+        self.end_claim(id, || {
+            self.oauth_repo
+                .publish_refresh(id.0, generation, grant.clone(), token.clone())
+        })
+        .await?
+        .signal_new_events_available(&self.registry_change_notifier);
+        Ok(())
+    }
+
+    /// Repeats a write that ends a refresh claim while the database fails. A claim that stays
+    /// open costs the grant, because nobody may take it over. Repeating a committed write changes
+    /// nothing.
+    async fn end_claim<T, F>(
+        &self,
+        id: AgentSecretId,
+        mut write: impl FnMut() -> F,
+    ) -> Result<T, AgentSecretRepoError>
+    where
+        F: Future<Output = Result<T, AgentSecretRepoError>>,
+    {
         let deadline = Instant::now() + SAVE_TIMEOUT;
         let mut backoff = Duration::from_millis(50);
         loop {
-            match self
-                .oauth_repo
-                .publish_refresh(id.0, generation, grant.clone(), token.clone())
-                .await
-            {
-                Ok(published) => {
-                    // A `false` result means that the state moved on, so the caller reads it.
-                    published.signal_new_events_available(&self.registry_change_notifier);
-                    return Ok(());
-                }
-                Err(error) if Instant::now() + backoff >= deadline => return Err(error.into()),
-                Err(error) => {
+            match write().await {
+                Err(error) if Instant::now() + backoff < deadline => {
                     tracing::warn!(
                         agent_secret_id = %id,
                         %error,
-                        "Failed to save a refreshed OAuth token, trying again"
+                        "Failed to save the result of an OAuth token refresh, trying again"
                     );
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(1));
                 }
+                result => return result,
             }
         }
     }
@@ -759,7 +799,7 @@ fn client(
 
 fn grant(
     tokens: IssuedTokens,
-    authorized_by: uuid::Uuid,
+    authorized_by: Uuid,
     server: oauth::AuthorizationServerMetadata,
 ) -> (OAuthSecretGrant, OAuthSecretToken) {
     (

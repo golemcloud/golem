@@ -259,7 +259,7 @@ fn validate_token(token: &BasicTokenResponse) -> Result<(), TransportError> {
     Ok(())
 }
 
-fn validate_scopes(scopes: &[String]) -> Result<(), TransportError> {
+pub fn validate_scopes(scopes: &[String]) -> Result<(), TransportError> {
     if scopes.iter().any(|scope| {
         scope.is_empty()
             || !scope

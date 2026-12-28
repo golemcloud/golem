@@ -4616,6 +4616,7 @@ fn oauth_secrets_are_never_filled_or_replaced_and_need_their_client_secret() {
                 resource: "https://api.example.com".into(),
             },
             status: OAuthSecretStatus::PendingConsent,
+            grant_generation: uuid::Uuid::new_v4(),
             access_expires_at: None,
             refusal: None,
         }),

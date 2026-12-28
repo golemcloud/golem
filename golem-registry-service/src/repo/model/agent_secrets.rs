@@ -319,6 +319,7 @@ pub struct AgentSecretExtRevisionRecord {
 pub struct AgentSecretOAuthColumns {
     pub oauth_definition: Option<Json<OAuthDefinition>>,
     pub oauth_status: Option<String>,
+    pub oauth_generation: Option<Uuid>,
     pub oauth_access_expires_at: Option<SqlDateTime>,
 }
 
@@ -326,13 +327,17 @@ impl TryFrom<AgentSecretOAuthColumns> for Option<AgentSecretOAuth> {
     type Error = anyhow::Error;
 
     fn try_from(columns: AgentSecretOAuthColumns) -> Result<Self, Self::Error> {
-        let (Some(definition), Some(status)) = (columns.oauth_definition, columns.oauth_status)
-        else {
+        let (Some(definition), Some(status), Some(grant_generation)) = (
+            columns.oauth_definition,
+            columns.oauth_status,
+            columns.oauth_generation,
+        ) else {
             return Ok(None);
         };
         Ok(Some(AgentSecretOAuth {
             definition: definition.0,
             status: status.parse()?,
+            grant_generation,
             access_expires_at: columns.oauth_access_expires_at.map(SqlDateTime::into_utc),
             refusal: None,
         }))

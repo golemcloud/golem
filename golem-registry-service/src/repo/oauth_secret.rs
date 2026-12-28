@@ -133,11 +133,15 @@ pub trait OAuthSecretRepo: Send + Sync {
         generation: Uuid,
     ) -> RepoResult<RequiresNotificationSignal<bool>>;
 
-    /// Marks the access token expired when `revision` is current and not yet expired.
+    /// Marks the access token expired when `revision` is current and not yet expired, and
+    /// `generation` still is the one that the reported token was read with. A refresh that
+    /// returned the same access token changes only the generation. The generation alone is not
+    /// enough, because a read of an older revision carries the current one.
     async fn report_unauthorized(
         &self,
         agent_secret_id: Uuid,
         revision: i64,
+        generation: Uuid,
         now: SqlDateTime,
     ) -> RepoResult<RequiresNotificationSignal<bool>>;
 
@@ -251,6 +255,7 @@ impl DbOAuthSecretRepo<PostgresPool> {
             .fetch_optional_as(
                 sqlx::query_as(indoc! {"
                     SELECT definition AS oauth_definition, status AS oauth_status,
+                        generation AS oauth_generation,
                         access_expires_at AS oauth_access_expires_at
                     FROM agent_secret_oauth WHERE agent_secret_id = $1
                 "})
@@ -771,6 +776,7 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
         &self,
         agent_secret_id: Uuid,
         revision: i64,
+        generation: Uuid,
         now: SqlDateTime,
     ) -> RepoResult<RequiresNotificationSignal<bool>> {
         self.db_pool
@@ -778,7 +784,7 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
                 async move {
                     let sql = formatdoc! {"
                         UPDATE agent_secret_oauth SET generation = $3, access_expires_at = $4
-                        WHERE agent_secret_id = $1 AND status = 'granted'
+                        WHERE agent_secret_id = $1 AND generation = $5 AND status = 'granted'
                             AND (access_expires_at IS NULL OR access_expires_at > $4)
                             AND EXISTS (
                                 SELECT 1 FROM agent_secrets cur
@@ -796,7 +802,8 @@ impl OAuthSecretRepo for DbOAuthSecretRepo<PostgresPool> {
                                 .bind(agent_secret_id)
                                 .bind(revision)
                                 .bind(Uuid::new_v4())
-                                .bind(now),
+                                .bind(now)
+                                .bind(generation),
                         )
                         .await?
                         .is_some();

@@ -448,7 +448,7 @@ impl AgentSecretsApi {
 
     /// End the OAuth grant of an OAuth-backed agent secret.
     ///
-    /// New requests cannot use any earlier access token.
+    /// Removes the refresh token and any started consent.
     #[oai(
         path = "/agent-secrets/:agent_secret_id/oauth/disconnect",
         method = "post",

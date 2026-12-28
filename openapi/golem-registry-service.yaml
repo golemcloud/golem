@@ -2663,7 +2663,7 @@ paths:
       - RegistryService
       - AgentSecrets
       summary: End the OAuth grant of an OAuth-backed agent secret.
-      description: New requests cannot use any earlier access token.
+      description: Removes the refresh token and any started consent.
       parameters:
       - name: agent_secret_id
         schema:

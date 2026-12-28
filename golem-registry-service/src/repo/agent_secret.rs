@@ -524,7 +524,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
                 sqlx::query_as(indoc! {r#"
                     SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                         sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                        oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at,
+                        oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at,
                         er.name AS environment_name,
                         ap.name AS application_name,
                         ap.application_id,
@@ -561,7 +561,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
                 sqlx::query_as(indoc! {r#"
                     SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                         sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                        oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at
+                        oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at
                     FROM agent_secrets sec
                     LEFT JOIN agent_secret_oauth oa ON oa.agent_secret_id = sec.agent_secret_id
                     JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
@@ -582,7 +582,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         Ok(self.with_ro("get_for_environment_and_path").fetch_optional_as(sqlx::query_as(indoc! {r#"
             SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                 sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at
+                oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at
             FROM agent_secrets sec
             LEFT JOIN agent_secret_oauth oa ON oa.agent_secret_id = sec.agent_secret_id
             JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
@@ -599,7 +599,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         Ok(self.with_ro("get_for_agent_owner").fetch_all_as(sqlx::query_as(indoc! {r#"
             SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                 sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at
+                oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at
             FROM agent_secrets sec
             LEFT JOIN agent_secret_oauth oa ON oa.agent_secret_id = sec.agent_secret_id
             JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
@@ -620,7 +620,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         Ok(self.with_ro("get_for_agent_type").fetch_all_as(sqlx::query_as(indoc! {r#"
             SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                 sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at
+                oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at
             FROM agent_secrets sec
             LEFT JOIN agent_secret_oauth oa ON oa.agent_secret_id = sec.agent_secret_id
             JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
@@ -655,7 +655,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
                     sqlx::query_as(indoc! {r#"
                         SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                             sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                            oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at
+                            oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at
                         FROM agent_secrets sec
                         LEFT JOIN agent_secret_oauth oa ON oa.agent_secret_id = sec.agent_secret_id
                         JOIN environments e ON e.environment_id = sec.environment_id
@@ -676,7 +676,7 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
                     sqlx::query_as(indoc! {r#"
                         SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
                             sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
-                            oa.definition AS oauth_definition, oa.status AS oauth_status, oa.access_expires_at AS oauth_access_expires_at
+                            oa.definition AS oauth_definition, oa.status AS oauth_status, oa.generation AS oauth_generation, oa.access_expires_at AS oauth_access_expires_at
                         FROM agent_secrets sec
                         LEFT JOIN agent_secret_oauth oa ON oa.agent_secret_id = sec.agent_secret_id
                         JOIN environments e ON e.environment_id = sec.environment_id

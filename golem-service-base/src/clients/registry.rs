@@ -469,11 +469,14 @@ pub trait RegistryService: Send + Sync {
     }
 
     /// Marks the access token of an OAuth-backed secret expired after a resource answered 401
-    /// to it. Does nothing when `revision` is no longer current.
+    /// to it. `grant_generation` comes from the read that supplied the token, and the status must
+    /// have been `Granted` in that read. Does nothing when `revision` is no longer current or
+    /// the token was refreshed after that read.
     async fn report_agent_secret_unauthorized(
         &self,
         _agent_secret_id: AgentSecretId,
         _revision: AgentSecretRevision,
+        _grant_generation: uuid::Uuid,
     ) -> Result<(), RegistryServiceError> {
         Err(RegistryServiceError::internal_client_error(
             "report_agent_secret_unauthorized is not supported by this registry service",
@@ -1901,10 +1904,12 @@ impl RegistryService for GrpcRegistryService {
         &self,
         agent_secret_id: AgentSecretId,
         revision: AgentSecretRevision,
+        grant_generation: uuid::Uuid,
     ) -> Result<(), RegistryServiceError> {
         let request = ReportAgentSecretUnauthorizedRequest {
             agent_secret_id: Some(agent_secret_id.0.into()),
             revision: revision.into(),
+            grant_generation: Some(grant_generation.into()),
         };
         let response = self
             .client

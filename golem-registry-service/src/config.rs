@@ -285,6 +285,8 @@ pub struct RegistryServiceConfig {
     /// Limits of the OAuth requests of MCP imports and OAuth-backed secrets.
     pub mcp_oauth: golem_mcp_import::oauth::Limits,
     #[serde(default)]
+    pub oauth_secrets: OAuthSecretsConfig,
+    #[serde(default)]
     pub mcp_import: McpImportResolverConfig,
     /// HTTP/2 settings of the API port.
     #[serde(default)]
@@ -452,6 +454,7 @@ impl SafeDisplay for RegistryServiceConfig {
             self.security_scheme.strict_issuer_url_validation
         );
         let _ = writeln!(&mut result, "MCP OAuth limits: {:?}", self.mcp_oauth);
+        let _ = writeln!(&mut result, "OAuth secrets: {:?}", self.oauth_secrets);
         let _ = writeln!(&mut result, "MCP import resolver: {:?}", self.mcp_import);
         let _ = writeln!(&mut result, "HTTP server:");
         let _ = writeln!(
@@ -587,6 +590,7 @@ impl Default for RegistryServiceConfig {
             resource_grants: ResourceGrantsConfig::default(),
             security_scheme: SecuritySchemeConfig::default(),
             mcp_oauth: golem_mcp_import::oauth::Limits::default(),
+            oauth_secrets: OAuthSecretsConfig::default(),
             mcp_import: McpImportResolverConfig::default(),
             http_server: HttpServerConfig::default(),
             body_limits: RequestBodyLimits::default(),
@@ -1009,6 +1013,17 @@ impl Default for SecuritySchemeConfig {
             strict_issuer_url_validation: true,
         }
     }
+}
+
+/// Where the registry may connect to obtain and refresh the access tokens of OAuth-backed
+/// secrets. Users choose these servers, so only public addresses are allowed by default.
+/// Link-local, cloud metadata, shared (CGNAT) and reserved addresses are always refused.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuthSecretsConfig {
+    /// Private ranges, in CIDR notation, that hold authorization servers.
+    pub allowed_private_ranges: Vec<ipnet::IpNet>,
+    pub allow_loopback: bool,
 }
 
 pub fn make_config_loader() -> ConfigLoader<RegistryServiceConfig> {
