@@ -128,7 +128,6 @@ fn completed<'a>(outcome: &'a InvocationOutcome, rejected_case: Option<u32>) -> 
         Some(outcome),
         true,
         rejected_case,
-        false,
     )
     .unwrap()
 }
@@ -144,7 +143,7 @@ fn unfinished_and_cancelled_invocations_map_to_their_task_states() {
         (InvocationState::Interrupted, TaskState::Working),
         (InvocationState::Cancelled, TaskState::Canceled),
     ] {
-        let view = task_view(state, None, true, Some(1), false).unwrap();
+        let view = task_view(state, None, true, Some(1)).unwrap();
         assert_eq!(view.state, expected, "{state:?}");
         assert_eq!(view.message, None, "{state:?}");
         assert!(view.result.is_none(), "{state:?}");
@@ -171,14 +170,7 @@ fn a_completed_normal_result_is_a_completed_task_with_the_ok_value() {
 #[test]
 fn a_handler_without_a_declared_error_completes_with_its_whole_value() {
     let outcome = method_outcome(SchemaType::string(), SchemaValue::String("answer".into()));
-    let view = task_view(
-        InvocationState::Completed,
-        Some(&outcome),
-        false,
-        None,
-        false,
-    )
-    .unwrap();
+    let view = task_view(InvocationState::Completed, Some(&outcome), false, None).unwrap();
     assert_eq!(view.state, TaskState::Completed);
     assert_eq!(
         view.result.map(|result| result.value),
@@ -283,14 +275,7 @@ fn a_failed_invocation_fails_with_its_error_as_text() {
         let outcome = InvocationOutcome::Failure(InvocationFailure {
             error: error.into(),
         });
-        let view = task_view(
-            InvocationState::Failed,
-            Some(&outcome),
-            true,
-            Some(1),
-            false,
-        )
-        .unwrap();
+        let view = task_view(InvocationState::Failed, Some(&outcome), true, Some(1)).unwrap();
         assert_eq!(view.state, TaskState::Failed);
         assert_eq!(view.message, Some(vec![StandardPart::text(error)]));
     }
@@ -312,62 +297,10 @@ fn a_result_before_a_background_failure_decides_the_task() {
         Some(&outcome),
         true,
         Some(1),
-        false,
     )
     .unwrap();
     assert_eq!(view.state, TaskState::Rejected);
     assert_eq!(view.message, None);
-}
-
-#[test]
-fn an_open_input_promise_makes_only_an_unfinished_task_input_required() {
-    let returned = method_outcome(
-        handler_output(error_enum()),
-        SchemaValue::Result(ResultValuePayload::Ok {
-            value: Some(Box::new(SchemaValue::String("answer".into()))),
-        }),
-    );
-    let failed = InvocationOutcome::Failure(InvocationFailure {
-        error: "trap".into(),
-    });
-    for (state, outcome, expected) in [
-        (InvocationState::Scheduled, None, TaskState::InputRequired),
-        (InvocationState::Pending, None, TaskState::InputRequired),
-        (InvocationState::Running, None, TaskState::InputRequired),
-        (InvocationState::Waiting, None, TaskState::InputRequired),
-        (InvocationState::Retrying, None, TaskState::InputRequired),
-        (InvocationState::Interrupted, None, TaskState::InputRequired),
-        (
-            InvocationState::Completed,
-            Some(&returned),
-            TaskState::Completed,
-        ),
-        (InvocationState::Cancelled, None, TaskState::Canceled),
-        (InvocationState::Failed, Some(&failed), TaskState::Failed),
-    ] {
-        let view = task_view(state, outcome, true, Some(1), true).unwrap();
-        assert_eq!(view.state, expected, "{state:?}");
-    }
-    let background = InvocationOutcome::BackgroundFailure(InvocationBackgroundFailure {
-        value: Some(
-            TypedSchemaValue::new(
-                SchemaGraph::anonymous(handler_output(error_enum())),
-                err(SchemaValue::Enum { case: 0 }),
-            )
-            .try_into()
-            .unwrap(),
-        ),
-        error: "the agent failed afterwards".into(),
-    });
-    let view = task_view(
-        InvocationState::BackgroundFailed,
-        Some(&background),
-        true,
-        Some(1),
-        true,
-    )
-    .unwrap();
-    assert_eq!(view.state, TaskState::Failed);
 }
 
 #[test]
@@ -386,35 +319,17 @@ fn a_finished_invocation_without_its_result_is_an_error() {
         (InvocationState::Failed, None),
     ] {
         assert!(
-            task_view(state, outcome, true, Some(1), false).is_err(),
+            task_view(state, outcome, true, Some(1)).is_err(),
             "{state:?} with {outcome:?}"
         );
     }
     let mismatched = method_outcome(handler_output(record_rejection()), err(variant(0, None)));
-    assert!(
-        task_view(
-            InvocationState::Completed,
-            Some(&mismatched),
-            true,
-            Some(0),
-            false
-        )
-        .is_err()
-    );
+    assert!(task_view(InvocationState::Completed, Some(&mismatched), true, Some(0)).is_err());
     for value in [
         SchemaValue::Result(ResultValuePayload::Err { value: None }),
         SchemaValue::Result(ResultValuePayload::Ok { value: None }),
     ] {
         let mismatched = method_outcome(handler_output(record_rejection()), value);
-        assert!(
-            task_view(
-                InvocationState::Completed,
-                Some(&mismatched),
-                true,
-                Some(0),
-                false
-            )
-            .is_err()
-        );
+        assert!(task_view(InvocationState::Completed, Some(&mismatched), true, Some(0)).is_err());
     }
 }

@@ -20,7 +20,7 @@ use crate::a2a::operations::{
     A2aAuthority, A2aExport, A2aOperations, OUTPUT_ARTIFACT_ID, RESULT_ARTIFACT_ID,
     STREAM_PAGE_BYTES, STREAM_PAGE_ITEMS,
 };
-use crate::mcp::{InvocationHarness, NativeSessions, ScriptedInvocation};
+use crate::mcp::{InvocationHarness, NativeSessions, ScriptedInvocation, ScriptedSession};
 use crate::service::worker::test_audit::test_audit;
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -28,7 +28,7 @@ use golem_a2a::a2a::{
     A2AError, CancelTaskRequest, GetTaskRequest, ListTasksRequest, Message, Part, Role,
     SendMessageConfiguration, SendMessageRequest, SendMessageResponse, Task, TaskState,
 };
-use golem_api_grpc::proto::golem::worker::agent_target;
+use golem_api_grpc::proto::golem::worker::{InvocationRejectionReason, agent_target};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationLifecycleState as State, ReadStreamSlotSuccess, StreamSlotItem,
     StreamSlotReadAdmission, stream_slot_item,
@@ -246,12 +246,24 @@ impl Fixture {
 
     /// The next invocation session accepts `invocation`, and finishes at once with `finish`.
     pub(super) fn starts(&self, invocation: ScriptedInvocation, finish: bool) {
+        self.session(
+            invocation,
+            if finish {
+                ScriptedSession::Finishes
+            } else {
+                ScriptedSession::Runs
+            },
+        );
+    }
+
+    /// The next invocation session answers its start for `invocation` as `session` scripts.
+    pub(super) fn session(&self, invocation: ScriptedInvocation, session: ScriptedSession) {
         self.harness
             .invocations
             .lock()
             .unwrap()
             .starts
-            .push_back((invocation, finish));
+            .push_back((invocation, session));
     }
 
     pub(super) fn reads(&self, pages: impl IntoIterator<Item = Option<ReadStreamSlotSuccess>>) {
@@ -899,54 +911,236 @@ async fn a_queued_stream_task_is_submitted_without_artifacts() {
 }
 
 #[test]
-async fn a_scoped_caller_repeats_its_attempt_only_for_the_same_message() {
+async fn every_task_start_is_a_new_attempt_that_the_executor_admits() {
     let fixture = fixture(standard_multimodal_schema_type(), false).await;
     let context = fixture.agent(1);
-    for low in 1..=5 {
+    for low in 1..=3 {
         fixture.starts(
             with_result(invocation(low, State::Completed, 100), multimodal(&["ok"])),
             true,
         );
     }
-    let send = |caller: Caller, text: &'static str| {
-        let fixture = &fixture;
-        async move {
-            fixture
-                .send(
-                    &caller,
-                    message("m-1", Some(context), vec![Part::text(text)]),
-                    false,
-                    None,
-                )
-                .await
-                .unwrap();
-        }
-    };
 
-    send(signed_in(), "hi").await;
-    send(signed_in(), "hi").await;
-    send(signed_in(), "changed").await;
-    send(Caller::anonymous(), "hi").await;
-    send(Caller::anonymous(), "hi").await;
+    for (caller, id) in [
+        (signed_in(), "m-1"),
+        (signed_in(), "m-2"),
+        (Caller::anonymous(), "m-3"),
+    ] {
+        fixture
+            .send(
+                &caller,
+                message(id, Some(context), vec![Part::text("hi")]),
+                false,
+                None,
+            )
+            .await
+            .expect("the executor admits the start");
+    }
 
     let attempts = fixture
         .sessions()
         .iter()
-        .map(|start| start.attempt_id.expect("an attempt"))
+        .map(|start| uuid::Uuid::from(start.attempt_id.expect("an attempt")))
         .collect::<Vec<_>>();
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.get_version() == Some(uuid::Version::Random)),
+        "the executor admits a streaming attempt only as a UUIDv4: {attempts:?}"
+    );
+    assert_ne!(attempts[0], attempts[1]);
+    assert_ne!(attempts[1], attempts[2]);
+}
+
+/// The tasks that the agent knows.
+fn known_tasks(fixture: &Fixture) -> usize {
+    fixture
+        .harness
+        .invocations
+        .lock()
+        .unwrap()
+        .invocations
+        .len()
+}
+
+#[test]
+async fn a_repeated_attempt_whose_session_detaches_answers_the_first_task_that_finished() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    let caller = signed_in();
+    let first = || with_result(invocation(1, State::Completed, 200), multimodal(&["done"]));
+    fixture.starts(first(), true);
+    fixture.session(first(), ScriptedSession::Detaches);
+
+    let sent = fixture
+        .send(
+            &caller,
+            message("m-1", Some(context), vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let retried = fixture
+        .send(
+            &caller,
+            message("m-1", Some(context), vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await
+        .expect("the executor revokes only the retry's attachment");
+
+    assert_eq!(retried.id, sent.id, "the retry answers the first task");
+    assert_eq!(retried.status.state, TaskState::Completed);
+    assert_eq!(artifacts(&retried), artifacts(&sent));
+    assert_eq!(known_tasks(&fixture), 1, "the retry starts nothing");
+}
+
+#[test]
+async fn a_session_that_breaks_after_acceptance_answers_the_running_task() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    fixture.session(
+        with_result(invocation(1, State::Completed, 200), multimodal(&["done"])),
+        ScriptedSession::Breaks,
+    );
+
+    let task = fixture
+        .send(
+            &signed_in(),
+            message("m-1", Some(context), vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await
+        .expect("a lost session after acceptance keeps the task");
+
+    assert_eq!(task.id, task_of(context, 1));
     assert_eq!(
-        attempts[0], attempts[1],
-        "a retry of the same message is the same attempt"
+        task.status.state,
+        TaskState::Working,
+        "the task runs on without the session"
     );
-    assert_ne!(
-        attempts[0], attempts[2],
-        "another message with the same messageId is another attempt"
+}
+
+/// The task that `message_id` keys for `caller` on `context`, as the executor derives it, in
+/// `state`, and a next session that refuses its attempt because an earlier attempt admitted
+/// the key.
+fn admitted_task(
+    fixture: &Fixture,
+    caller: &Caller,
+    context: AgentId,
+    message_id: &str,
+    state: State,
+) -> InvocationId {
+    let fingerprint = fixture.harness.metadata.lock().unwrap()[&context].fingerprint;
+    let admitted = OwnedInvocationId::external(
+        context,
+        fingerprint,
+        HANDLER,
+        IdempotencyScope::of(caller),
+        Some(&IdempotencyKey::new(message_id.to_string())),
+    )
+    .id();
+    fixture.known(ScriptedInvocation {
+        id: admitted,
+        ..with_result(invocation(0, state, 100), multimodal(&["done"]))
+    });
+    fixture.session(
+        invocation(9, State::Running, 100),
+        ScriptedSession::Rejects(InvocationRejectionReason::AttemptConflict),
     );
-    assert_ne!(
-        attempts[3], attempts[4],
-        "a caller without a scope has no retry, so every send is its own attempt"
+    admitted
+}
+
+#[test]
+async fn a_retry_refused_for_its_attempt_answers_the_task_of_its_messageid() {
+    for (state, return_immediately, expected) in [
+        (State::Completed, false, TaskState::Completed),
+        (State::Running, false, TaskState::Working),
+        (State::Running, true, TaskState::Working),
+    ] {
+        let fixture = fixture(standard_multimodal_schema_type(), false).await;
+        let context = fixture.agent(1);
+        let caller = signed_in();
+        let admitted = admitted_task(&fixture, &caller, context, "m-1", state);
+
+        let task = fixture
+            .send(
+                &caller,
+                message("m-1", Some(context), vec![Part::text("hi")]),
+                return_immediately,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            task.id,
+            OwnedInvocationId::new(context, admitted).to_string(),
+            "the retry answers the task that its messageId keys under the caller's scope"
+        );
+        assert_eq!(
+            task.status.state, expected,
+            "{state:?}, {return_immediately}"
+        );
+        assert_eq!(known_tasks(&fixture), 1, "the retry starts nothing");
+    }
+}
+
+#[test]
+async fn a_refused_attempt_whose_messageid_keys_no_task_is_an_internal_error() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    let caller = signed_in();
+    admitted_task(&fixture, &caller, context, "m-1", State::Completed);
+
+    let failure = fixture
+        .send(
+            &caller,
+            message("m-2", Some(context), vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        protocol(failure).code,
+        A2AError::internal("").code,
+        "the request named no task, and the executor admitted m-2 for no other task"
     );
-    assert_ne!(attempts[0], attempts[3]);
+}
+
+#[test]
+async fn a_conflict_of_the_messageid_is_invalid_params() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    fixture.session(
+        invocation(1, State::Running, 100),
+        ScriptedSession::Rejects(InvocationRejectionReason::IdempotencyConflict),
+    );
+
+    let failure = protocol(
+        fixture
+            .send(
+                &signed_in(),
+                message("m-1", Some(context), vec![Part::text("changed")]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        (failure.code, failure.message.as_str()),
+        (
+            A2AError::invalid_params("").code,
+            "the messageId was already used by another request"
+        )
+    );
 }
 
 #[test]
@@ -1177,6 +1371,20 @@ async fn list_tasks_refills_a_page_that_the_filter_shortened_and_counts_only_vis
         "the hidden task is left out and the page is refilled, newest first"
     );
     assert!(!first.next_page_token.is_empty());
+    assert!(
+        fixture
+            .harness
+            .invocations
+            .lock()
+            .unwrap()
+            .lists
+            .iter()
+            .any(
+                |list| list.cursor.as_ref().map(|cursor| cursor.value.as_str())
+                    == Some(first.next_page_token.as_str())
+            ),
+        "the page token is the executor's cursor, unchanged"
+    );
     assert_eq!(ids(&second), vec![task_of(context, 2), task_of(context, 1)]);
     assert_eq!(second.next_page_token, "", "the last page has no token");
     assert_eq!(
@@ -1221,7 +1429,7 @@ async fn a_page_token_that_names_no_executor_cursor_is_invalid_params() {
     let context = fixture.agent(1);
     fixture.known(invocation(1, State::Running, 100));
 
-    let not_base64 = protocol(
+    let malformed = protocol(
         fixture
             .list(ListTasksRequest {
                 page_token: Some("not a token!".into()),
@@ -1240,7 +1448,7 @@ async fn a_page_token_that_names_no_executor_cursor_is_invalid_params() {
             .unwrap_err(),
     );
 
-    for failure in [not_base64, forged] {
+    for failure in [malformed, forged] {
         assert_eq!(
             (failure.code, failure.message.as_str()),
             (A2AError::invalid_params("").code, "invalid pageToken")

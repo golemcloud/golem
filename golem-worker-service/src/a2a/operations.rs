@@ -35,8 +35,6 @@ use crate::custom_api::route_authority::CompatibilityRouteAuthorizer;
 use crate::service::worker::{
     InvocationListQuery, InvocationStreamSlotRead, WorkerService, WorkerServiceError,
 };
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures::StreamExt;
 use golem_a2a::a2a::{
     A2AError, Artifact, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
@@ -44,7 +42,8 @@ use golem_a2a::a2a::{
 };
 use golem_a2a::parts::{a2a_part_from_standard, standard_part_from_a2a};
 use golem_api_grpc::proto::golem::worker::{
-    AgentInvocationMode, InvocationRequest, InvocationStart, invocation_response,
+    AgentInvocationMode, InvocationRejectionReason, InvocationRequest, InvocationStart,
+    invocation_response,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::stream_slot_item;
 use golem_common::SafeDisplay;
@@ -77,7 +76,7 @@ use golem_service_base::model::auth::{AuthCtx, Authorizer};
 use golem_service_base::model::component::Component;
 use prost::Message as _;
 use std::sync::Arc;
-use tracing::error;
+use tracing::{error, warn};
 
 /// The most items that one read of a task's stream asks for.
 pub const STREAM_PAGE_ITEMS: u32 = 256;
@@ -375,7 +374,17 @@ impl A2aOperations {
                 return_immediately,
             )
             .await?;
-        let invocation = self.invocation(served, &task, &task.to_string()).await?;
+        // The request named no task, and the task that it started or retried exists.
+        let invocation = self
+            .invocation(served, &task, &task.to_string())
+            .await
+            .map_err(|failure| match failure {
+                A2aFailure::Protocol(error) if error.code == A2AError::task_not_found("").code => {
+                    error!(%task, "The task of an A2A message is not found");
+                    A2aFailure::internal("the task of the message is not found")
+                }
+                failure => failure,
+            })?;
         Ok(SendMessageResponse::Task(
             self.task_of(served, &handler, &task, &invocation, history_length, true)
                 .await?,
@@ -461,14 +470,21 @@ impl A2aOperations {
     }
 
     /// Starts the handler with `parts` as its one standard multimodal parameter through the
-    /// invocation-session path, so that its stream output is readable by the invocation. Ends
-    /// the session when the invocation is accepted with `return_immediately`, else when it
-    /// finishes; losing the session never cancels the invocation.
+    /// invocation-session path, so that its stream output is readable by the invocation, and
+    /// answers the task. A `return_immediately` call answers at acceptance; a blocking call
+    /// answers when its session reports the task finished. Losing the session never cancels the
+    /// invocation, and a session that ends after acceptance answers the task in its current
+    /// state.
     ///
-    /// The request stream stays open until this call returns, so the session lives as long as
-    /// the call needs it. A caller with a scope repeats its attempt when it repeats
-    /// the same message, so the executor answers the retained start of a retry; another message
-    /// with the same `messageId` is another attempt, which the executor refuses.
+    /// The request stream stays open until this call returns, because the executor ends a
+    /// session whose request stream ends. Each call is a new attempt. A caller with a scope keys
+    /// the invocation by its `messageId`, so a retry reaches the task of the first call: the
+    /// executor accepts the retry on that invocation, or refuses its attempt because an earlier
+    /// attempt admitted the key. Either way the call answers that task by its ID, in its current
+    /// state, because only the session of the first attempt reports when it finishes. The
+    /// executor does not say whether a refused attempt carried the same message, so another
+    /// message under the same `messageId`, or the same message from another sign-in, also
+    /// answers the first task.
     #[allow(clippy::too_many_arguments)]
     async fn start_task(
         &self,
@@ -486,13 +502,7 @@ impl A2aOperations {
             fields: vec![standard_multimodal_value(&parts)],
         })
         .map_err(A2aFailure::internal)?;
-        // The executor ends a session whose request stream ends, so the stream stays open while
-        // `_open` lives, and ends when this call returns or is dropped.
         let (_open, requests) = tokio::sync::mpsc::channel::<InvocationRequest>(1);
-        let attempt_id = match &scope {
-            Some(scope) => repeated_attempt(agent_id, scope, key, &input),
-            None => uuid::Uuid::new_v4(),
-        };
         let start = InvocationStart {
             target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
                 target: Some(
@@ -502,13 +512,13 @@ impl A2aOperations {
             method_name: Some(handler.method.name.clone()),
             input: Some(input),
             idempotency_key: Some(key.clone().into()),
-            request_key: Some(InvocationRequestKey::external(scope, Some(key)).into()),
+            request_key: Some(InvocationRequestKey::external(scope.clone(), Some(key)).into()),
             auth_ctx: Some(AuthCtx::System.into()),
             caller: Some(caller.clone().into()),
             environment_id: Some(served.component.environment_id.into()),
             component_id: Some(served.component.id.into()),
             mode: AgentInvocationMode::Await as i32,
-            attempt_id: Some(attempt_id.into()),
+            attempt_id: Some(uuid::Uuid::new_v4().into()),
             allow_streams: true,
             ..Default::default()
         };
@@ -524,44 +534,79 @@ impl A2aOperations {
             .await
             .map_err(|error| service_failure(error, unknown_context))?;
         let mut task = None;
-        let mut finished = false;
         while let Some(response) = responses.next().await {
-            let response = response.map_err(|status| {
-                error!(%status, "The session of an A2A task start failed");
-                A2aFailure::internal("the task could not start")
-            })?;
+            let response = match (response, &task) {
+                (Ok(response), _) => response,
+                (Err(status), None) => {
+                    error!(%status, "The session of an A2A task start failed");
+                    return Err(A2aFailure::internal("the task could not start"));
+                }
+                // The invocation is accepted, so only this session is lost.
+                (Err(status), Some(task)) => {
+                    warn!(%status, %task, "The session of an accepted A2A task failed");
+                    break;
+                }
+            };
             match response.response {
                 Some(invocation_response::Response::Accepted(accepted)) => {
                     let id = accepted
                         .idempotency_key
                         .ok_or_else(|| A2aFailure::internal("an accepted invocation has no ID"))?;
-                    task = Some(OwnedInvocationId::new(
-                        agent_id,
-                        InvocationId(uuid::Uuid::from(id)),
-                    ));
+                    let accepted =
+                        OwnedInvocationId::new(agent_id, InvocationId(uuid::Uuid::from(id)));
                     if return_immediately {
-                        break;
+                        return Ok(accepted);
                     }
+                    task = Some(accepted);
                 }
                 Some(invocation_response::Response::Rejected(rejected)) => {
-                    return Err(rejection(rejected));
+                    let Some(scope) = scope.as_ref().filter(|_| {
+                        rejected.reason() == InvocationRejectionReason::AttemptConflict
+                    }) else {
+                        return Err(rejection(rejected));
+                    };
+                    // An earlier attempt admitted the key, so its invocation is the task.
+                    return self.keyed_task(served, handler, agent_id, scope, key).await;
                 }
                 Some(invocation_response::Response::Finished(_)) => {
-                    finished = true;
-                    break;
+                    return task.ok_or_else(|| {
+                        A2aFailure::internal("the invocation finished before it was accepted")
+                    });
                 }
                 _ => {}
             }
         }
-        let task = task
-            .ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))?;
-        if !return_immediately && !finished {
-            error!(%task, "The session of a blocking A2A task ended before the task finished");
-            return Err(A2aFailure::internal(
-                "the task's session ended before the task finished",
-            ));
-        }
-        Ok(task)
+        // A retry whose earlier session detached is accepted on the first invocation, and its
+        // own attachment is revoked; a lost session also ends here. The task is known by its ID.
+        task.ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))
+    }
+
+    /// The invocation of the handler that `key` names under `scope` on `agent_id`.
+    async fn keyed_task(
+        &self,
+        served: &A2aExport,
+        handler: &A2aHandler<'_>,
+        agent_id: AgentId,
+        scope: &IdempotencyScope,
+        key: &IdempotencyKey,
+    ) -> Result<OwnedInvocationId, A2aFailure> {
+        let metadata = self
+            .worker_service
+            .get_metadata(
+                &OwnedAgentId::new(served.component.environment_id, &agent_id),
+                None,
+                AuthCtx::System,
+                Surface::A2a,
+            )
+            .await
+            .map_err(|error| service_failure(error, unknown_context))?;
+        Ok(OwnedInvocationId::external(
+            agent_id,
+            metadata.fingerprint,
+            &handler.method.name,
+            Some(scope.clone()),
+            Some(key),
+        ))
     }
 
     /// `GetTask`.
@@ -610,12 +655,9 @@ impl A2aOperations {
             }
             Some(size) => (size as u32).min(MAX_PAGE_SIZE),
         };
-        let mut cursor = request
-            .page_token
-            .as_deref()
-            .filter(|token| !token.is_empty())
-            .map(decode_page_token)
-            .transpose()?;
+        // The page token is the executor's cursor. It is already URL-safe, and the executor
+        // refuses one that it did not issue for this agent.
+        let mut cursor = request.page_token.clone().filter(|token| !token.is_empty());
         let agent_id = served.context(context_id)?;
         let listing = self
             .decide(
@@ -734,10 +776,7 @@ impl A2aOperations {
         Ok(ListTasksResponse {
             page_size: page_size as i32,
             tasks,
-            next_page_token: next_cursor
-                .as_deref()
-                .map(encode_page_token)
-                .unwrap_or_default(),
+            next_page_token: next_cursor.unwrap_or_default(),
             total_size: total_size as i32,
         })
     }
@@ -1140,7 +1179,6 @@ fn view<'a>(
         invocation.result.as_ref(),
         handler.has_declared_error,
         handler.rejected_case,
-        false,
     )
     .map_err(|message| {
         error!(
@@ -1201,56 +1239,15 @@ fn timestamp(time: chrono::DateTime<chrono::Utc>) -> jiff::Timestamp {
         .unwrap_or(jiff::Timestamp::MAX)
 }
 
-/// The page token of an executor cursor: its unsigned base64url form. The cursor is a keyset
-/// position inside an agent that the caller was allowed to list, so a forged token shows nothing
-/// that the caller may not see.
-fn encode_page_token(cursor: &str) -> String {
-    URL_SAFE_NO_PAD.encode(cursor)
-}
-
-fn decode_page_token(token: &str) -> Result<String, A2aFailure> {
-    URL_SAFE_NO_PAD
-        .decode(token)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(|| A2AError::invalid_params("invalid pageToken").into())
-}
-
-/// The attempt of a task start by a caller with `scope`: the same for the same message to the
-/// same agent, and another one for any other message.
-fn repeated_attempt(
-    agent_id: AgentId,
-    scope: &IdempotencyScope,
-    key: &IdempotencyKey,
-    input: &ProtoSchemaValue,
-) -> uuid::Uuid {
-    let mut identity = Vec::new();
-    for part in [
-        agent_id.to_string().into_bytes(),
-        scope.encoded(),
-        key.value.clone().into_bytes(),
-        input.encode_to_vec(),
-    ] {
-        identity.extend_from_slice(&(part.len() as u64).to_be_bytes());
-        identity.extend_from_slice(&part);
-    }
-    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, &identity)
-}
-
 /// The A2A failure of a rejected invocation start.
 fn rejection(rejected: golem_api_grpc::proto::golem::worker::InvocationRejected) -> A2aFailure {
     match rejected.reason() {
-        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::NotFound => {
-            unknown_context()
-        }
-        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::Validation => {
-            A2AError::invalid_params(rejected.error).into()
-        }
-        // A scoped caller repeats its attempt only with the same message, so another attempt
-        // or request under its key is another message with the same `messageId`.
-        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::IdempotencyConflict
-        | golem_api_grpc::proto::golem::worker::InvocationRejectionReason::AttemptConflict => {
-            A2AError::invalid_params("the messageId was already used for another message").into()
+        InvocationRejectionReason::NotFound => unknown_context(),
+        InvocationRejectionReason::Validation => A2AError::invalid_params(rejected.error).into(),
+        // The key of a scoped caller is its `messageId`, and the executor refuses it with
+        // another request: another message, or the same message from another sign-in.
+        InvocationRejectionReason::IdempotencyConflict => {
+            A2AError::invalid_params("the messageId was already used by another request").into()
         }
         reason => {
             error!(

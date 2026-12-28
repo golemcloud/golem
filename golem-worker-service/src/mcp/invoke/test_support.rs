@@ -488,10 +488,29 @@ pub(crate) enum NativeSessions {
     /// As [`Self::Hold`], but the session answers with a successful tool result when the test
     /// calls [`InvocationHarness::release_native_session`].
     HoldUntilReleased,
-    /// The session accepts the next start of [`InvocationTable::starts`], which joins the
-    /// table as running. When that start finishes, the invocation takes its scripted state and
-    /// result as the session sends `Finished`.
+    /// The session follows the next start of [`InvocationTable::starts`]: an accepted start of
+    /// an unknown invocation joins the table as running, and takes its scripted state and result
+    /// when the session sends `Finished`. As the executor does, the session refuses an attempt
+    /// ID that is not a UUIDv4.
     Scripted,
+}
+
+/// How a [`NativeSessions::Scripted`] session answers its start.
+#[derive(Clone, Debug)]
+pub(crate) enum ScriptedSession {
+    /// Accepted, and `Finished` at once.
+    Finishes,
+    /// Accepted, and open until the test ends it.
+    Runs,
+    /// Accepted, then `AttachmentRevoked` and the end of the responses. The executor answers so
+    /// a repeated attempt of a finished request whose earlier session detached, as when the
+    /// worker client sends the opening frame of a session again. A new attempt of that request
+    /// is refused with `AttemptConflict` instead.
+    Detaches,
+    /// Accepted, then a transport error.
+    Breaks,
+    /// Rejected before acceptance with `reason`.
+    Rejects(golem_api_grpc::proto::golem::worker::InvocationRejectionReason),
 }
 
 /// An agent method invocation that the recording worker client knows, as the executor folds it.
@@ -514,7 +533,7 @@ pub(crate) struct InvocationTable {
     pub(crate) invocations: Vec<ScriptedInvocation>,
     /// What the next [`NativeSessions::Scripted`] sessions accept, and whether each finishes at
     /// once.
-    pub(crate) starts: VecDeque<(ScriptedInvocation, bool)>,
+    pub(crate) starts: VecDeque<(ScriptedInvocation, ScriptedSession)>,
     pub(crate) gets: Vec<golem_common::model::InvocationId>,
     pub(crate) lists: Vec<golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsRequest>,
     pub(crate) cancels: Vec<golem_common::model::InvocationId>,
@@ -1256,67 +1275,125 @@ impl WorkerClient for RecordingWorkerClient {
             }
             NativeSessions::Scripted => {
                 use golem_api_grpc::proto::golem::worker::{
-                    InvocationAccepted, InvocationResponse, InvocationSessionCompletion,
+                    AttachmentRevoked, InvocationAccepted, InvocationRejected,
+                    InvocationRejectionReason, InvocationResponse, InvocationSessionCompletion,
                     invocation_response, invocation_session_completion,
                 };
                 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
+                let respond = |response: invocation_response::Response| -> Result<
+                    InvocationResponse,
+                    tonic::Status,
+                > {
+                    Ok(InvocationResponse {
+                        response: Some(response),
+                    })
+                };
+                let attempt = log
+                    .starts
+                    .last()
+                    .and_then(|start| start.attempt_id)
+                    .map(uuid::Uuid::from);
+                if attempt.is_none_or(|attempt| {
+                    attempt.is_nil() || attempt.get_version() != Some(uuid::Version::Random)
+                }) {
+                    let rejected = respond(invocation_response::Response::Rejected(
+                        InvocationRejected {
+                            reason: InvocationRejectionReason::Validation as i32,
+                            error: "streaming attempt must be a non-nil UUIDv4".into(),
+                            ..Default::default()
+                        },
+                    ));
+                    return Ok(Box::pin(futures::stream::once(async move { rejected })));
+                }
                 let mut table = self.invocations.lock().unwrap();
-                let (finished, finish) = table
+                let (finished, session) = table
                     .starts
                     .pop_front()
                     .expect("a scripted invocation start");
-                let accepted = InvocationResponse {
-                    response: Some(invocation_response::Response::Accepted(
-                        InvocationAccepted {
-                            idempotency_key: Some(finished.id.0.into()),
+                if let ScriptedSession::Rejects(reason) = session {
+                    let rejected = respond(invocation_response::Response::Rejected(
+                        InvocationRejected {
+                            reason: reason as i32,
+                            error: format!("{reason:?}: scripted"),
                             ..Default::default()
                         },
-                    )),
-                };
-                table.invocations.insert(
-                    0,
-                    ScriptedInvocation {
-                        state: InvocationLifecycleState::Running,
-                        result: None,
-                        ..finished.clone()
-                    },
-                );
-                let accepted = futures::stream::once(async move { Ok(accepted) });
-                if !finish {
-                    log.tails.push_back(tail);
-                    return Ok(Box::pin(futures::StreamExt::chain(
-                        accepted,
-                        futures::stream::pending(),
-                    )));
+                    ));
+                    return Ok(Box::pin(futures::stream::once(async move { rejected })));
                 }
-                let invocations = self.invocations.clone();
-                // As the executor does, a session whose request stream ended before the
-                // invocation finished ends without `Finished`, and the invocation runs on.
-                let completion = futures::StreamExt::filter_map(
-                    futures::stream::once(async move {
-                        let mut tail = tail;
-                        if let Some(None) =
-                            futures::FutureExt::now_or_never(futures::StreamExt::next(&mut tail))
-                        {
-                            return None;
-                        }
-                        let mut table = invocations.lock().unwrap();
-                        if let Ok(invocation) = table.find(&finished.id) {
-                            *invocation = finished;
-                        }
-                        Some(Ok(InvocationResponse {
-                            response: Some(invocation_response::Response::Finished(
-                                InvocationSessionCompletion {
-                                    outcome: Some(invocation_session_completion::Outcome::Success(
-                                        golem_schema::proto::golem::common::Empty {},
-                                    )),
-                                },
-                            )),
-                        }))
-                    }),
-                    futures::future::ready,
-                );
-                Box::pin(futures::StreamExt::chain(accepted, completion))
+                let accepted = respond(invocation_response::Response::Accepted(
+                    InvocationAccepted {
+                        idempotency_key: Some(finished.id.0.into()),
+                        ..Default::default()
+                    },
+                ));
+                if table.find(&finished.id).is_err() {
+                    table.invocations.insert(
+                        0,
+                        ScriptedInvocation {
+                            state: InvocationLifecycleState::Running,
+                            result: None,
+                            ..finished.clone()
+                        },
+                    );
+                }
+                let accepted = futures::stream::once(async move { accepted });
+                match session {
+                    ScriptedSession::Rejects(_) => unreachable!(),
+                    ScriptedSession::Runs => {
+                        log.tails.push_back(tail);
+                        Box::pin(futures::StreamExt::chain(
+                            accepted,
+                            futures::stream::pending(),
+                        ))
+                    }
+                    ScriptedSession::Detaches => {
+                        let revoked = respond(invocation_response::Response::AttachmentRevoked(
+                            AttachmentRevoked {
+                                details: "the attachment of an earlier attempt detached".into(),
+                            },
+                        ));
+                        Box::pin(futures::StreamExt::chain(
+                            accepted,
+                            futures::stream::once(async move { revoked }),
+                        ))
+                    }
+                    ScriptedSession::Breaks => Box::pin(futures::StreamExt::chain(
+                        accepted,
+                        futures::stream::once(async {
+                            Err(tonic::Status::unavailable("the session's transport broke"))
+                        }),
+                    )),
+                    ScriptedSession::Finishes => {
+                        let invocations = self.invocations.clone();
+                        // As the executor does, a session whose request stream ended before the
+                        // invocation finished ends without `Finished`, and the invocation runs on.
+                        let completion = futures::StreamExt::filter_map(
+                            futures::stream::once(async move {
+                                let mut tail = tail;
+                                if let Some(None) = futures::FutureExt::now_or_never(
+                                    futures::StreamExt::next(&mut tail),
+                                ) {
+                                    return None;
+                                }
+                                let mut table = invocations.lock().unwrap();
+                                if let Ok(invocation) = table.find(&finished.id) {
+                                    *invocation = finished;
+                                }
+                                Some(respond(invocation_response::Response::Finished(
+                                    InvocationSessionCompletion {
+                                        outcome: Some(
+                                            invocation_session_completion::Outcome::Success(
+                                                golem_schema::proto::golem::common::Empty {},
+                                            ),
+                                        ),
+                                    },
+                                )))
+                            }),
+                            futures::future::ready,
+                        );
+                        Box::pin(futures::StreamExt::chain(accepted, completion))
+                    }
+                }
             }
             NativeSessions::HoldUntilReleased => {
                 log.tails.push_back(tail);

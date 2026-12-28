@@ -3,7 +3,9 @@ pub use auth::{McpBearerAuth, oauth_proxy_routes};
 pub use deployment::{McpCapabilities, McpDeployment};
 pub use endpoint::*;
 #[cfg(test)]
-pub(crate) use invoke::test_support::{InvocationHarness, NativeSessions, ScriptedInvocation};
+pub(crate) use invoke::test_support::{
+    InvocationHarness, NativeSessions, ScriptedInvocation, ScriptedSession,
+};
 pub use mcp_capabilities_lookup::*;
 
 mod agent_mcp_capability;

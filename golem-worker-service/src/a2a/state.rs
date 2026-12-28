@@ -54,15 +54,12 @@ pub struct HandlerValue<'a> {
 
 /// The task view of an invocation in `state` with `outcome`. `declared_error` says whether the
 /// handler's output is a `result<X, E>`, and `rejected_case` is the case of `E` named
-/// `rejected`. `open_input` says whether the invocation has an open input promise, which makes
-/// an unfinished task INPUT_REQUIRED; a promise outlives the invocation that created it, so it
-/// never changes the state of a finished one.
+/// `rejected`.
 pub fn task_view<'a>(
     state: InvocationState,
     outcome: Option<&'a InvocationOutcome>,
     declared_error: bool,
     rejected_case: Option<u32>,
-    open_input: bool,
 ) -> Result<TaskView<'a>, String> {
     let unfinished = |state| TaskView {
         state,
@@ -70,7 +67,6 @@ pub fn task_view<'a>(
         result: None,
     };
     match state {
-        _ if open_input && !state.is_terminal() => Ok(unfinished(TaskState::InputRequired)),
         InvocationState::Scheduled | InvocationState::Pending => {
             Ok(unfinished(TaskState::Submitted))
         }
