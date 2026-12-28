@@ -148,6 +148,25 @@ async fn tool_http_body_result_and_fresh_invocations(
 
 #[test]
 #[timeout("120s")]
+async fn tool_http_zero_input_routes_accept_bodyless_requests(
+    #[dimension(db)] ctx: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let ctx = build_context(&ctx.user.deps).await;
+    assert_eq!(tool_invocation_count(&ctx).await?, 0);
+    let response = ctx.get("/ledger/health").send().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_json_content_type(&response);
+    assert_eq!(response.json::<Value>().await?, json!("healthy"));
+    let response = ctx.head("/ledger/health").send().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_json_content_type(&response);
+    assert!(response.bytes().await?.is_empty());
+    assert_eq!(tool_invocation_count(&ctx).await?, 2);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn tool_http_rejects_bad_inputs_and_maps_tool_failures(
     #[dimension(db)] ctx: &HttpTestContext,
 ) -> anyhow::Result<()> {

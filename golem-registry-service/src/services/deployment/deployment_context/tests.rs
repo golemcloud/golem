@@ -2010,7 +2010,71 @@ fn compile_http_tools_uses_effective_declarations_and_exact_route_selection() {
         }
     }
 
+    *context
+        .http_api_deployments
+        .values_mut()
+        .next()
+        .unwrap()
+        .tools
+        .get_mut(&name)
+        .unwrap() = HttpApiDeploymentToolOptions::default();
     let original = chains[&name].effective_definition.clone();
+    for (method, rejected) in [
+        (HttpMethod::Trace(Empty {}), true),
+        (HttpMethod::Connect(Empty {}), true),
+        (
+            HttpMethod::Custom(golem_schema::http::CustomHttpMethod {
+                value: "TRACE".into(),
+            }),
+            true,
+        ),
+        (
+            HttpMethod::Custom(golem_schema::http::CustomHttpMethod {
+                value: "CONNECT".into(),
+            }),
+            true,
+        ),
+        (HttpMethod::Get(Empty {}), false),
+        (HttpMethod::Head(Empty {}), false),
+        (HttpMethod::Delete(Empty {}), false),
+        (HttpMethod::Options(Empty {}), false),
+        (
+            HttpMethod::Custom(golem_schema::http::CustomHttpMethod {
+                value: "POST".into(),
+            }),
+            false,
+        ),
+    ] {
+        let definition = &mut chains.get_mut(&name).unwrap().effective_definition;
+        *definition = original.clone();
+        let Some(CommandHttp::Endpoint(endpoint)) = &mut definition.commands.nodes[1].http else {
+            unreachable!()
+        };
+        endpoint.http_method = method;
+        errors.clear();
+        let routes = context.compile_http_api_routes(
+            &chains,
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        if rejected {
+            assert!(errors.iter().any(|error| matches!(error,
+                DeployValidationError::HttpApiDeploymentInvalidTool { tool_name, error, .. }
+                    if tool_name == &name && error.contains("execute") && error.contains("not supported by the gateway")
+            )), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|route| matches!(route.behaviour, RouteBehaviour::CallTool(_)))
+                .count(),
+            usize::from(!rejected)
+        );
+    }
     for unsupported in [
         "path",
         "query",
@@ -2234,6 +2298,27 @@ fn compile_http_tools_uses_effective_declarations_and_exact_route_selection() {
     );
 
     chains.remove(&second_name);
+    errors.clear();
+    let routes = context.compile_http_api_routes(
+        &chains,
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(
+        matches!(errors.as_slice(), [DeployValidationError::HttpApiDeploymentInvalidTool { tool_name, .. }] if tool_name == &second_name),
+        "{errors:?}"
+    );
+    let names = routes
+        .iter()
+        .filter_map(|route| match &route.behaviour {
+            RouteBehaviour::CallTool(call) => Some(call.tool_name.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec![name.clone()]);
+
     let definition = &mut chains.get_mut(&name).unwrap().effective_definition;
     let mut close = definition.commands.nodes[1].clone();
     close.name = "close".into();

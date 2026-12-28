@@ -19,9 +19,9 @@ use golem_common::model::invocation_session_public::{
 };
 use golem_common::model::oplog::PublicExternalToolResult;
 use golem_common::model::{IdempotencyKey, InvocationRequestKey};
-use golem_common::schema::SchemaValue;
 use golem_common::schema::public_json::{PublicSchemaValueError, encode_public_schema_value};
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
+use golem_common::schema::{SchemaType, SchemaValue};
 use golem_service_base::custom_api::{CallToolBehaviour, RequestBodySchema};
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
@@ -45,15 +45,23 @@ impl CallToolHandler {
         resolved: &ResolvedRouteEntry,
         behaviour: &CallToolBehaviour,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        let ParsedRequestBody::JsonBody(value) = request
-            .parse_request_body(&RequestBodySchema::JsonBody {
-                expected: behaviour.input.clone(),
-            })
-            .await?
-        else {
-            return Err(RequestHandlerError::invariant_violated(
-                "missing tool input",
-            ));
+        let value = if matches!(
+            behaviour.input.graph.resolve_ref(&behaviour.input.graph.root),
+            Ok(SchemaType::Record { fields, .. }) if fields.is_empty()
+        ) {
+            SchemaValue::Record { fields: vec![] }
+        } else {
+            let ParsedRequestBody::JsonBody(value) = request
+                .parse_request_body(&RequestBodySchema::JsonBody {
+                    expected: behaviour.input.clone(),
+                })
+                .await?
+            else {
+                return Err(RequestHandlerError::invariant_violated(
+                    "missing tool input",
+                ));
+            };
+            value
         };
         let input = PublicTypedValue {
             graph: behaviour.input.graph.clone(),

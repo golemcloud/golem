@@ -16,6 +16,12 @@ trait Ledger {
 
     #[endpoint(post = "/close")]
     fn close(&self, reason: String) -> Result<String, LedgerError>;
+
+    #[endpoint(get = "/health")]
+    fn health(&self) -> String;
+
+    #[endpoint(head = "/health")]
+    fn health_head(&self) -> String;
 }
 
 thread_local! {
@@ -52,5 +58,13 @@ impl Ledger for LedgerImpl {
             return Err(LedgerError::Rejected(reason));
         }
         Ok(reason)
+    }
+
+    fn health(&self) -> String {
+        "healthy".into()
+    }
+
+    fn health_head(&self) -> String {
+        "healthy".into()
     }
 }

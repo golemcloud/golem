@@ -387,12 +387,17 @@ pub fn add_tool_http_routes(
             defs: definition.schema.defs.clone(),
             root: result.type_.clone(),
         });
-        let implicit_query = matches!(
-            render_http_method(&HttpMethod::Method(route.endpoint.http_method.clone())).as_str(),
-            "GET" | "HEAD" | "DELETE"
-        ) && !definition
-            .canonical_input_fields(route.command_index)
-            .is_empty();
+        let method = render_http_method(&HttpMethod::Method(route.endpoint.http_method.clone()));
+        if matches!(method.as_str(), "TRACE" | "CONNECT") {
+            errors.push(invalid_route(
+                "TRACE and CONNECT are not supported by the gateway",
+            ));
+            continue;
+        }
+        let implicit_query = matches!(method.as_str(), "GET" | "HEAD" | "DELETE")
+            && !definition
+                .canonical_input_fields(route.command_index)
+                .is_empty();
         let typed_stream =
             golem_common::schema::agent::contains_stream_in_graph(&input, &input.root)
                 || result.as_ref().is_some_and(|graph| {
