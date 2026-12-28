@@ -1118,6 +1118,29 @@ async fn rejected_start_cleans_up_its_prepared_unkeyed_identity_exactly_once() {
 
 #[test]
 #[test_timeout("10s")]
+async fn an_exchange_that_fails_before_readiness_withdraws_its_queued_invocation() {
+    let mut h = harness(1);
+    let mut session = h.start_session();
+    let _ = call(&mut h.calls).await;
+    send(&h.response_txs[0], connection::queued(accepted(1, None))).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::QueuedAccepted(_)
+    ));
+    send(&h.response_txs[0], failed()).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::Error(HttpSessionError::Rejected(None))
+    ));
+    let (agent, _) = timeout(Duration::from_secs(1), h.cleanups.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent, owned_agent());
+}
+
+#[test]
+#[test_timeout("10s")]
 async fn dropping_events_cancels_and_cleans_up_exactly_once() {
     let mut h = harness(1);
     let session =

@@ -247,13 +247,16 @@ pub(super) fn validate_mode(
 pub(super) fn handshake_input(
     agent: &AgentTypeSchema,
     method: &AgentMethodSchema,
+    endpoint: &HttpEndpointDetails,
 ) -> Result<InputSchema, String> {
     let mut fields = Vec::new();
     for field in method.input_schema.fields() {
-        if !matches!(
+        if matches!(
             resolve(&agent.schema, &field.schema)?,
             SchemaType::Stream { .. }
         ) {
+            reject_stream_binding(endpoint, &field.name)?;
+        } else {
             fields.push(field.clone());
         }
     }
@@ -489,7 +492,7 @@ fn reject_stream_binding(endpoint: &HttpEndpointDetails, name: &str) -> Result<(
     let header_bound = endpoint.header_vars.iter().any(|v| v.variable_name == name);
     if path_bound || query_bound || header_bound {
         Err(format!(
-            "Durable Streams parameter '{name}' cannot be bound to path, query or header"
+            "stream parameter '{name}' cannot be bound to path, query or header"
         ))
     } else {
         Ok(())

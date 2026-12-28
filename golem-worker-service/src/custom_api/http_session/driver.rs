@@ -311,8 +311,11 @@ pub(super) async fn run_session(
                 {
                     continue 'attempts;
                 }
-                // A queued invocation can end before it is prepared.
-                Some(invocation_response::Response::Finished(finished)) => {
+                // The failure does not prove that the queued invocation ended, so an exchange
+                // still has to withdraw it. A connection never does.
+                Some(invocation_response::Response::Finished(finished))
+                    if owner == SessionOwner::Connection =>
+                {
                     record_completion(&finished, &completed);
                     send_event(&events, &cancelled, HttpSessionEvent::Finished(finished)).await;
                     return;

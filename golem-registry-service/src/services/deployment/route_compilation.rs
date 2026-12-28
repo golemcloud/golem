@@ -423,7 +423,7 @@ pub fn add_agent_method_http_routes(
             let (http_input, durable_streams) = if route_mode == AgentRouteMode::WebSocket {
                 (
                     ok_or_continue!(
-                        super::durable_streams::handshake_input(agent, agent_method)
+                        super::durable_streams::handshake_input(agent, agent_method, http_endpoint)
                             .map_err(&make_route_validation_error),
                         errors
                     ),
@@ -1570,7 +1570,9 @@ mod tests {
 
     #[test]
     fn web_socket_routes_bind_only_their_non_stream_inputs() {
+        use golem_common::model::agent::PathSegment as AgentPathSegment;
         use golem_common::schema::{NamedField, NamedFieldType};
+        use golem_schema::http::PathVariable;
         let stream = || SchemaType::stream(Some(SchemaType::string()));
         let mut agent = test_agent(AgentMode::Durable, false);
         agent.methods[0].http_endpoint[0].mode = Some(AgentRouteMode::WebSocket);
@@ -1597,6 +1599,20 @@ mod tests {
             calls[0].method_parameters.as_slice(),
             [MethodParameter::Query { query_parameter_name, .. }] if query_parameter_name == "room"
         ));
+
+        // The messages of the client fill a stream input, so the handshake cannot bind it.
+        let mut bound = agent.clone();
+        bound.methods[0].http_endpoint[0].path_suffix = vec![AgentPathSegment::Segment(
+            schema_http::PathSegment::PathVariable(PathVariable {
+                variable_name: "messages".into(),
+            }),
+        )];
+        let (routes, errors) = compile_test_routes(&bound);
+        assert!(routes.is_empty());
+        assert!(
+            format!("{errors:?}").contains("'messages' cannot be bound"),
+            "{errors:?}"
+        );
 
         // A handshake cannot carry a record that holds a stream.
         agent.methods[0].input_schema = InputSchema::parameters([NamedField::user_supplied(
