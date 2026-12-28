@@ -54,6 +54,12 @@ pub enum RegistrySubscriptionResponse {
         through_event_id: u64,
         ttl: Duration,
     },
+    /// Answers the renewal `renewal_id` when a later event had committed. The registry sent the
+    /// missing events and a heartbeat before this frame. Every renewal gets one answer, a grant
+    /// or a denial.
+    LeaseDenied {
+        renewal_id: u64,
+    },
     /// The subscriber clears its caches, then counts every event up to `committed_event_id` as
     /// applied.
     ReloadRequired {

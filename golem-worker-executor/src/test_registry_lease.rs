@@ -53,7 +53,8 @@ pub(crate) struct ScriptedLease {
     /// The frames of the current connection. The subscription reopens a stream that stays
     /// silent for longer than its lease, and every connection gets its own frames.
     frames: Arc<Mutex<Frames>>,
-    renewals: mpsc::UnboundedReceiver<u64>,
+    /// Each renewal with the frames of the connection that sent it.
+    renewals: mpsc::UnboundedReceiver<(u64, Frames)>,
     _subscription: AbortOnDropHandle<()>,
 }
 
@@ -81,16 +82,6 @@ impl ScriptedLease {
                     freshness,
                     Arc::new(NoCaches),
                     move |mut requests: RegistrySubscriptionRequests| {
-                        let renewal_sender = renewal_sender.clone();
-                        tokio::spawn(async move {
-                            while let Some(request) = requests.next().await {
-                                if let RegistrySubscriptionRequest::Renew { renewal_id, .. } =
-                                    request
-                                {
-                                    let _ = renewal_sender.send(renewal_id);
-                                }
-                            }
-                        });
                         // A later connection resumes from the applied event 0, so it needs no
                         // reload.
                         let responses =
@@ -99,6 +90,17 @@ impl ScriptedLease {
                                 *frames.lock().unwrap() = sender;
                                 responses
                             });
+                        let connection = frames.lock().unwrap().clone();
+                        let renewal_sender = renewal_sender.clone();
+                        tokio::spawn(async move {
+                            while let Some(request) = requests.next().await {
+                                if let RegistrySubscriptionRequest::Renew { renewal_id, .. } =
+                                    request
+                                {
+                                    let _ = renewal_sender.send((renewal_id, connection.clone()));
+                                }
+                            }
+                        });
                         async move {
                             Ok::<_, RegistryServiceError>(Box::pin(
                                 tokio_stream::wrappers::UnboundedReceiverStream::new(responses),
@@ -122,7 +124,12 @@ impl ScriptedLease {
     pub(crate) async fn grant(&mut self, ttl: Duration) {
         tokio::time::timeout(WAIT, async {
             while !self.freshness.is_current() {
-                while self.renewals.try_recv().is_ok() {}
+                // The subscription sends no renewal while one waits for its answer. A denial
+                // answers each earlier renewal, and the subscription then renews again.
+                while let Ok((renewal_id, connection)) = self.renewals.try_recv() {
+                    let _ = connection
+                        .send(Ok(RegistrySubscriptionResponse::LeaseDenied { renewal_id }));
+                }
                 let frames = self.frames.lock().unwrap().clone();
                 let heartbeat = RegistrySubscriptionResponse::Heartbeat {
                     committed_event_id: 0,
@@ -134,12 +141,12 @@ impl ScriptedLease {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
-                let Ok(Some(renewal_id)) =
+                let Ok(Some((renewal_id, connection))) =
                     tokio::time::timeout(Duration::from_millis(100), self.renewals.recv()).await
                 else {
                     continue;
                 };
-                let _ = frames.send(Ok(RegistrySubscriptionResponse::LeaseGranted {
+                let _ = connection.send(Ok(RegistrySubscriptionResponse::LeaseGranted {
                     renewal_id,
                     through_event_id: 0,
                     ttl,

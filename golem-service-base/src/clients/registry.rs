@@ -2289,6 +2289,9 @@ pub fn proto_registry_subscription_response_to_model(
                 ttl,
             })
         }
+        Some(Frame::LeaseDenied(denied)) => Ok(RegistrySubscriptionResponse::LeaseDenied {
+            renewal_id: denied.renewal_id,
+        }),
         Some(Frame::ReloadRequired(reload)) => Ok(RegistrySubscriptionResponse::ReloadRequired {
             committed_event_id: reload.committed_event_id,
         }),

@@ -90,7 +90,7 @@ pub async fn run_registry_subscription<S, F>(
             applied,
             queue: VecDeque::new(),
             in_flight: None,
-            renewals: VecDeque::new(),
+            renewal: None,
             next_renewal_id: 1,
             known_fence: 0,
             frame_deadline: FRAME_DEADLINE_BEFORE_THE_FIRST_GRANT,
@@ -142,9 +142,6 @@ struct Renewal {
     generation: u64,
 }
 
-/// Unanswered renewals beyond this many are dropped, oldest first.
-const MAX_OUTSTANDING_RENEWALS: usize = 16;
-
 /// The loop stops reading the stream while this many received events wait for their
 /// application. The registry then waits too, so neither side holds a whole backlog in memory.
 const MAX_QUEUED_EVENTS: usize = 256;
@@ -161,7 +158,8 @@ struct Session {
     applied: Option<u64>,
     queue: VecDeque<Work>,
     in_flight: Option<Application>,
-    renewals: VecDeque<Renewal>,
+    /// The renewal that waits for its answer.
+    renewal: Option<Renewal>,
     next_renewal_id: u64,
     known_fence: u64,
     /// The longest time without a frame, while the loop reads, before it reopens the stream.
@@ -219,10 +217,7 @@ impl Session {
                 frame = responses.next(), if reading => {
                     silent_since = Instant::now();
                     match frame {
-                        Some(Ok(frame)) => self
-                            .on_frame(frame)
-                            .await
-                            .map(|heartbeat| heartbeat.then_some(true)),
+                        Some(Ok(frame)) => self.on_frame(frame).await,
                         Some(Err(error)) => Err(format!("error receiving registry event: {error}")),
                         None => Err("registry invalidation stream ended".to_string()),
                     }
@@ -230,7 +225,7 @@ impl Session {
                 (through, result) = async { self.in_flight.as_mut().unwrap().await },
                     if self.in_flight.is_some() => {
                     self.in_flight = None;
-                    self.on_applied(through, result).await.map(|()| Some(false))
+                    self.on_applied(through, result).await.map(|()| true)
                 }
                 _ = async {
                     match frame_deadline {
@@ -243,8 +238,8 @@ impl Session {
                 )),
             };
             match step {
-                Ok(Some(after_heartbeat)) => self.renew(after_heartbeat, &requests),
-                Ok(None) => {}
+                Ok(true) => self.renew(&requests),
+                Ok(false) => {}
                 Err(reason) => {
                     warn!(service = self.service_name, "{reason}, reconnecting");
                     break;
@@ -268,8 +263,7 @@ impl Session {
         true
     }
 
-    /// Returns whether the frame is a heartbeat, which calls for a renewal, or why the stream must
-    /// be reopened.
+    /// Returns whether the frame calls for a renewal, or why the stream must be reopened.
     async fn on_frame(&mut self, frame: RegistrySubscriptionResponse) -> Result<bool, String> {
         match frame {
             RegistrySubscriptionResponse::Event(event) => {
@@ -287,7 +281,7 @@ impl Session {
                     return Ok(false);
                 }
                 if event_id != received + 1 {
-                    self.lose_authority();
+                    self.freshness.close();
                     return Err(format!(
                         "registry event {event_id} arrived after {received}, events are missing"
                     ));
@@ -306,13 +300,13 @@ impl Session {
                     .received
                     .is_none_or(|received| received < committed_event_id)
                 {
-                    self.lose_authority();
+                    self.freshness.close();
                     return Err(format!(
                         "registry heartbeat reports event {committed_event_id}, which did not arrive"
                     ));
                 }
                 if self.applied.unwrap_or(0) < self.known_fence && self.freshness.is_current() {
-                    self.lose_authority();
+                    self.freshness.close();
                 }
                 Ok(true)
             }
@@ -323,39 +317,47 @@ impl Session {
             } => {
                 self.frame_deadline = ttl;
                 // A renewal goes out only when every received event is applied, and every loss of
-                // authority drops the outstanding renewals, so a matching grant covers applied
-                // events. Accepting a grant drops every older renewal.
-                match self
-                    .renewals
-                    .iter()
-                    .position(|renewal| renewal.id == renewal_id)
-                {
-                    Some(index) => {
-                        let renewal = self.renewals.drain(..=index).next_back().unwrap();
-                        match renewal.sent_at.checked_add(ttl) {
-                            Some(expires_at)
-                                if renewal.applied == through_event_id
-                                    && renewal.generation == self.freshness.generation()
-                                    && expires_at > Instant::now()
-                                    && self.applied.unwrap_or(0) >= self.known_fence =>
-                            {
-                                self.freshness.grant(expires_at)
-                            }
-                            _ => debug!(
-                                service = self.service_name,
-                                renewal_id, "Ignoring an expired or fenced registry lease"
-                            ),
+                // authority moves the generation, so a matching grant from the same generation
+                // covers applied events.
+                match self.renewal.take_if(|renewal| renewal.id == renewal_id) {
+                    Some(renewal) => match renewal.sent_at.checked_add(ttl) {
+                        Some(expires_at)
+                            if renewal.applied == through_event_id
+                                && renewal.generation == self.freshness.generation()
+                                && expires_at > Instant::now()
+                                && self.applied.unwrap_or(0) >= self.known_fence =>
+                        {
+                            self.freshness.grant(expires_at)
                         }
-                    }
+                        _ => debug!(
+                            service = self.service_name,
+                            renewal_id, "Ignoring an expired or fenced registry lease"
+                        ),
+                    },
                     None => debug!(
                         service = self.service_name,
-                        renewal_id, "Ignoring a superseded or unknown registry lease"
+                        renewal_id, "Ignoring a registry lease for an unknown renewal"
                     ),
                 }
                 Ok(false)
             }
+            RegistrySubscriptionResponse::LeaseDenied { renewal_id } => {
+                if self
+                    .renewal
+                    .take_if(|renewal| renewal.id == renewal_id)
+                    .is_some()
+                {
+                    Ok(true)
+                } else {
+                    debug!(
+                        service = self.service_name,
+                        renewal_id, "Ignoring a registry lease denial for an unknown renewal"
+                    );
+                    Ok(false)
+                }
+            }
             RegistrySubscriptionResponse::ReloadRequired { committed_event_id } => {
-                self.lose_authority();
+                self.freshness.close();
                 self.queue.clear();
                 self.queue.push_back(Work::Reload(committed_event_id));
                 self.received = Some(committed_event_id);
@@ -373,7 +375,7 @@ impl Session {
                 Ok(())
             }
             Err(error) => {
-                self.lose_authority();
+                self.freshness.close();
                 self.applied = None;
                 Err(format!(
                     "applying registry event {through} failed: {error:#}; the next connection reloads"
@@ -401,29 +403,22 @@ impl Session {
         }));
     }
 
-    /// Sends a renewal when every received event is applied. A heartbeat always renews, because
-    /// the registry answers a renewal that it cannot grant with a heartbeat. A completed
-    /// application renews only when no renewal is outstanding. A grant never renews, so the
-    /// next renewal waits for the next heartbeat.
-    fn renew(
-        &mut self,
-        after_heartbeat: bool,
-        requests: &mpsc::UnboundedSender<RegistrySubscriptionRequest>,
-    ) {
+    /// Sends a renewal when every received event is applied and no renewal waits for its answer.
+    /// The registry answers every renewal with a grant or a denial, so one renewal waits at a
+    /// time. A heartbeat, a denial and a completed application renew. A grant does not, so the
+    /// renewal after a grant waits for the next heartbeat.
+    fn renew(&mut self, requests: &mpsc::UnboundedSender<RegistrySubscriptionRequest>) {
         let caught_up = self.in_flight.is_none()
             && self.queue.is_empty()
             && self.applied.is_some()
             && self.applied == self.received;
-        if !caught_up || (!after_heartbeat && !self.renewals.is_empty()) {
+        if !caught_up || self.renewal.is_some() {
             return;
         }
         let applied = self.applied.unwrap_or_default();
         let id = self.next_renewal_id;
         self.next_renewal_id += 1;
-        if self.renewals.len() == MAX_OUTSTANDING_RENEWALS {
-            self.renewals.pop_front();
-        }
-        self.renewals.push_back(Renewal {
+        self.renewal = Some(Renewal {
             id,
             sent_at: Instant::now(),
             applied,
@@ -433,11 +428,6 @@ impl Session {
             renewal_id: id,
             applied_event_id: applied,
         });
-    }
-
-    fn lose_authority(&mut self) {
-        self.renewals.clear();
-        self.freshness.close();
     }
 }
 

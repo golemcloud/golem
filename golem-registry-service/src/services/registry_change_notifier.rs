@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::registry::v1::{
     CardLimitChangedEvent, CardRevokedEvent, CardTokenRevokedEvent, CardTombstonedEvent,
     DeploymentChangedEvent, DomainRegistrationChangedEvent, EnvironmentDeletedEvent,
     EnvironmentPermissionsChangedEvent, RegistryChangeHeartbeat, RegistryInvalidationEvent,
-    RegistryLeaseGranted, RegistryReloadRequired, RegistrySubscriptionRequest,
+    RegistryLeaseDenied, RegistryLeaseGranted, RegistryReloadRequired, RegistrySubscriptionRequest,
     RegistrySubscriptionResponse, ResourceDefinitionChangedEvent, RetryPolicyChangedEvent,
     SecuritySchemeChangedEvent, WalletCardInstalledEvent, WalletCardUninstalledEvent,
     registry_invalidation_event::Payload, registry_subscription_request,
@@ -822,7 +822,11 @@ impl Subscription {
             ))
             .await
         } else {
-            self.catch_up().await
+            self.catch_up().await?;
+            self.send(registry_subscription_response::Frame::LeaseDenied(
+                RegistryLeaseDenied { renewal_id },
+            ))
+            .await
         }
     }
 
@@ -1410,6 +1414,7 @@ mod tests {
                 granted.through_event_id,
                 std::time::Duration::try_from(granted.ttl.unwrap()).unwrap()
             ),
+            Frame::LeaseDenied(denied) => format!("denial {}", denied.renewal_id),
             Frame::ReloadRequired(reload) => format!("reload {}", reload.committed_event_id),
         }
     }
@@ -1512,8 +1517,8 @@ mod tests {
         server.renew(7, 1);
 
         assert_eq!(
-            server.frames(2).await,
-            vec!["account 2", "heartbeat 2 fence 2"]
+            server.frames(3).await,
+            vec!["account 2", "heartbeat 2 fence 2", "denial 7"]
         );
         server.renew(8, 2);
         assert_eq!(server.frames(1).await, vec!["grant 8 through 2 for 5s"]);

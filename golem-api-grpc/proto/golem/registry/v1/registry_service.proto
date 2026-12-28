@@ -729,6 +729,7 @@ message RegistrySubscriptionResponse {
     RegistryChangeHeartbeat heartbeat = 2;
     RegistryLeaseGranted lease_granted = 3;
     RegistryReloadRequired reload_required = 4;
+    RegistryLeaseDenied lease_denied = 5;
   }
 }
 
@@ -746,6 +747,13 @@ message RegistryLeaseGranted {
   uint64 renewal_id = 1;
   uint64 through_event_id = 2;
   google.protobuf.Duration ttl = 3;
+}
+
+// Answers the renewal with `renewal_id` when a later event had committed. The server sends the
+// missing events and a heartbeat before this frame. Every renewal gets one answer, a grant or a
+// denial.
+message RegistryLeaseDenied {
+  uint64 renewal_id = 1;
 }
 
 // The journal no longer holds every event after the client's cursor, the cursor is beyond the

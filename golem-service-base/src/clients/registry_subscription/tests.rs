@@ -167,10 +167,6 @@ impl Harness {
         let renewal_id = self.renewal(0).await;
         frames.send(Ok(granted(renewal_id, 0, ttl))).unwrap();
         self.until(|harness| harness.freshness.is_current()).await;
-        // The reload and the heartbeat can each send a renewal.
-        while let Ok(Some(_)) =
-            tokio::time::timeout(Duration::from_millis(50), self.requests.recv()).await
-        {}
         frames
     }
 
@@ -214,6 +210,10 @@ fn granted(renewal_id: u64, through: u64, ttl: Duration) -> RegistrySubscription
         through_event_id: through,
         ttl,
     }
+}
+
+fn denied(renewal_id: u64) -> RegistrySubscriptionResponse {
+    RegistrySubscriptionResponse::LeaseDenied { renewal_id }
 }
 
 fn reload(committed: u64) -> RegistrySubscriptionResponse {
@@ -295,34 +295,66 @@ async fn a_lease_counts_from_the_renewal_send() {
 }
 
 #[test]
-async fn a_grant_sends_no_renewal() {
+async fn a_renewal_waits_for_its_answer_and_the_renewal_after_a_grant_for_a_heartbeat() {
     let mut harness = Harness::start();
     let frames = harness.fresh_at_zero().await;
 
     frames.send(Ok(heartbeat(0, 0))).unwrap();
     let renewal_id = harness.renewal(0).await;
+    frames.send(Ok(heartbeat(0, 0))).unwrap();
+    frames.send(Ok(heartbeat(0, 0))).unwrap();
+    harness.no_request().await;
+
     frames.send(Ok(granted(renewal_id, 0, TTL))).unwrap();
     harness.no_request().await;
+    frames.send(Ok(heartbeat(0, 0))).unwrap();
+    harness.renewal(0).await;
 }
 
 #[test]
-async fn a_grant_older_than_an_accepted_one_does_not_reopen() {
+async fn a_second_grant_for_an_answered_renewal_does_not_reopen() {
     let mut harness = Harness::start();
     let frames = harness.fresh_at_zero().await;
     harness.freshness.close();
 
     frames.send(Ok(heartbeat(0, 0))).unwrap();
-    let first = harness.renewal(0).await;
-    frames.send(Ok(heartbeat(0, 0))).unwrap();
-    let second = harness.renewal(0).await;
-    frames.send(Ok(granted(second, 0, TTL))).unwrap();
+    let renewal_id = harness.renewal(0).await;
+    frames.send(Ok(granted(renewal_id, 0, TTL))).unwrap();
     harness.until(|h| h.freshness.is_current()).await;
 
     harness.freshness.close();
-    frames.send(Ok(granted(first, 0, TTL))).unwrap();
+    frames.send(Ok(granted(renewal_id, 0, TTL))).unwrap();
     frames.send(Ok(heartbeat(0, 0))).unwrap();
     harness.renewal(0).await;
     assert!(!harness.freshness.is_current());
+}
+
+#[test]
+async fn a_denied_renewal_goes_out_again_once_the_subscriber_caught_up() {
+    let mut harness = Harness::start();
+    let frames = harness.fresh_at_zero().await;
+    harness
+        .handler
+        .gate
+        .acquire_many(OPEN_GATE)
+        .await
+        .unwrap()
+        .forget();
+
+    frames.send(Ok(heartbeat(0, 0))).unwrap();
+    let first = harness.renewal(0).await;
+    // Event 1 committed before the registry read the renewal, so the registry sends it, a
+    // heartbeat and the denial.
+    frames.send(Ok(event(1))).unwrap();
+    frames.send(Ok(heartbeat(1, 0))).unwrap();
+    frames.send(Ok(denied(first))).unwrap();
+    harness.no_request().await;
+
+    harness.handler.gate.add_permits(1);
+    let second = harness.renewal(1).await;
+    // A subscriber that has applied every event renews at once after a denial.
+    frames.send(Ok(denied(second))).unwrap();
+    harness.renewal(1).await;
 }
 
 #[test]
@@ -552,4 +584,128 @@ async fn a_stream_that_ends_before_a_required_reload_reloads_on_the_next_connect
         *harness.handler.applied.lock().unwrap(),
         vec!["reload 0", "event 1"]
     );
+}
+
+const FAST_HEARTBEAT: Duration = Duration::from_millis(10);
+const LONG_LEASE: Duration = Duration::from_secs(5);
+const SLOW_GRANT_RUN: Duration = Duration::from_secs(12);
+
+fn paused(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+/// What the gate did while the registry granted every renewal late.
+struct SlowGrants {
+    first_open: Option<Duration>,
+    closed_after_it_opened: bool,
+    renewals: usize,
+}
+
+/// Serves a registry with no journal changes, which sends a heartbeat every 10 ms and grants
+/// every renewal for 5 s, each grant `grant_delay` after its renewal and in renewal order.
+async fn serve_slow_grants(grant_delay: Duration) -> SlowGrants {
+    let mut harness = Harness::start();
+    let start = Instant::now();
+    let frames = harness.connection().await;
+    harness.request().await;
+    frames.send(Ok(reload(0))).unwrap();
+    let mut requests = std::mem::replace(&mut harness.requests, mpsc::unbounded_channel().1);
+    let renewals = Arc::new(AtomicUsize::new(0));
+    let registry = tokio::spawn({
+        let frames = frames.clone();
+        let renewals = renewals.clone();
+        async move {
+            let mut heartbeats = tokio::time::interval(FAST_HEARTBEAT);
+            loop {
+                tokio::select! {
+                    _ = heartbeats.tick() => {
+                        let _ = frames.send(Ok(heartbeat(0, 0)));
+                    }
+                    Some(request) = requests.recv() => {
+                        if let RegistrySubscriptionRequest::Renew { renewal_id, applied_event_id } = request {
+                            renewals.fetch_add(1, Ordering::SeqCst);
+                            let frames = frames.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(grant_delay).await;
+                                let _ = frames.send(Ok(granted(renewal_id, applied_event_id, LONG_LEASE)));
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut first_open = None;
+    let mut closed_after_it_opened = false;
+    while start.elapsed() < SLOW_GRANT_RUN {
+        tokio::time::sleep(FAST_HEARTBEAT).await;
+        match (harness.freshness.is_current(), first_open) {
+            (true, None) => first_open = Some(start.elapsed()),
+            (false, Some(_)) => closed_after_it_opened = true,
+            _ => {}
+        }
+    }
+    registry.abort();
+    SlowGrants {
+        first_open,
+        closed_after_it_opened,
+        renewals: renewals.load(Ordering::SeqCst),
+    }
+}
+
+/// One renewal waits for its answer at a time, so each renewal takes at least `grant_delay`.
+fn renewals_with_one_in_flight(grant_delay: Duration) -> usize {
+    (SLOW_GRANT_RUN.as_millis() / grant_delay.as_millis()) as usize + 1
+}
+
+#[test]
+fn a_lease_opens_and_stays_open_when_each_grant_takes_twenty_heartbeats() {
+    paused(async {
+        let grant_delay = Duration::from_millis(205);
+        let run = serve_slow_grants(grant_delay).await;
+        assert!(
+            run.first_open
+                .is_some_and(|at| at < Duration::from_millis(300)),
+            "the gate opened at {:?}",
+            run.first_open
+        );
+        assert!(
+            !run.closed_after_it_opened,
+            "the gate closed after it opened"
+        );
+        assert!(
+            run.renewals <= renewals_with_one_in_flight(grant_delay),
+            "{} renewals in {SLOW_GRANT_RUN:?}",
+            run.renewals
+        );
+    });
+}
+
+#[test]
+fn a_lease_opens_and_stays_open_when_each_grant_takes_twelve_heartbeats() {
+    paused(async {
+        let grant_delay = Duration::from_millis(125);
+        let run = serve_slow_grants(grant_delay).await;
+        assert!(
+            run.first_open
+                .is_some_and(|at| at < Duration::from_millis(200)),
+            "the gate opened at {:?}",
+            run.first_open
+        );
+        assert!(
+            !run.closed_after_it_opened,
+            "the gate closed after it opened"
+        );
+        assert!(
+            run.renewals <= renewals_with_one_in_flight(grant_delay),
+            "{} renewals in {SLOW_GRANT_RUN:?}",
+            run.renewals
+        );
+    });
 }
