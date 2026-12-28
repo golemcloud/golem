@@ -758,7 +758,7 @@ owner.update() |> ignore
 Inside the handler, before writing the response:
 
 ```go
-fileowner.Update.MustCall(fileowner.FileOwner.Upsert(fileowner.FileOwnerID{Name: "from-router"}), golem.Unit{})
+fileowner.Update.MustCall(r.Context(), fileowner.FileOwner.Upsert(fileowner.FileOwnerID{Name: "from-router"}), golem.Unit{})
 ```
 </Tabs.Tab>
 </Tabs>

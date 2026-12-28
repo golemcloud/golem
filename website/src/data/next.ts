@@ -14,19 +14,20 @@ export const hero = {
   title: site.title,
   label: "Golem application cloud",
   headline: ["A cloud for", "every app,", "whoever wrote it."],
-  description: site.description,
+  description:
+    "Run apps and AI agents on Golem. Scale to zero mid-job and pick up where you left off. Golem enforces the permissions you set, even for AI-written code.",
   intro:
-    "Your app can scale to zero and pick up where it left off. Golem enforces the permissions you set, even if AI wrote every line.",
+    "Your whole app can scale to zero halfway through a job and pick up where it left off. Golem enforces the permissions you set, even if AI wrote every line.",
   primary: "Start building",
   secondary: "Try the demo",
   alt: "The Golem mascot holds a floating orange cube above the mountains.",
 };
 
 export const demo = {
-  label: "Interactive example",
+  label: "Interactive simulation",
   title: "Your AI built a spending tracker.",
   finish: "You set the rules.",
-  intro: "Let the tracker read your statement. Block it from sending a copy to another site.",
+  intro: "Let the tracker look up exchange rates. Block uploads to other sites.",
   name: "Spending tracker",
   month: "October",
   total: "Total spending",
@@ -36,53 +37,81 @@ export const demo = {
     ["Home", 280],
     ["Other", 150],
   ] as const,
-  wake: {
-    label: "Back online",
-    lines: [
-      ["Statements", "Aug · Sep · Oct"],
-      ["Active compute", "Running"],
-    ],
-    copy: "Reopen the tracker and all three statements are there. Golem starts the app again for you.",
-  },
   cap: "Monthly budget",
   remaining: "left",
   exceeded: "over budget",
   states: [
     {
-      title: "Block an upload",
-      copy: "The tracker tries to upload the file anyway. Golem blocks the request. The rule lives outside the app, where its code can’t change it.",
-      label: "Golem policy",
-      lines: [
-        ["Read sample.csv", "Allowed"],
-        ["Upload to another site", "Blocked"],
-      ],
+      title: "Resume a report",
+      label: "Report suspended",
+      rates: { recorded: 1.08, live: 1.24 },
+      copy: "The report paused after looking up the exchange rate. The rate has since changed. Which one will the tracker use when it resumes?",
+      action: "Resume →",
+      reset: "Replay ↺",
+      result: {
+        label: "Report complete",
+        copy: "The report resumed with the original rate. Golem recorded the reply, so even a crash wouldn’t force a second lookup.",
+        links: [
+          {
+            text: "Simulate a crash",
+            href: `${urls.tracker}#optional-exercise--interrupt-a-report`,
+          },
+          {
+            text: "Can a request repeat?",
+            href: `${learn}/concepts/durable-execution#execution-guarantees`,
+          },
+        ],
+      },
     },
     {
-      title: "Interrupt the report",
-      copy: "To convert October’s spending to euros, allow only the exchange rate provider. The server fails and the rate changes. Golem resumes the report with the reply it recorded. Your coding agent didn’t have to save it.",
-      link: {
-        text: "What if the server crashes before the reply?",
-        href: `${learn}/concepts/durable-execution#execution-guarantees`,
+      title: "Block an upload",
+      label: "Permissions",
+      lines: [
+        ["Read sample.csv", "Allowed"],
+        ["Upload to another site", "Denied"],
+      ],
+      copy: "You’ve allowed the tracker to contact only the exchange rate provider. Try sending sample data to another site.",
+      action: "Try upload →",
+      reset: "Reset ↺",
+      result: {
+        label: "Upload blocked",
+        lines: [
+          ["Read sample.csv", "Allowed"],
+          ["Data sent", "0 bytes"],
+        ],
+        copy: "Golem blocked the upload before any data reached the other site. The rule lives outside the app, where its code can’t change it.",
+        links: [
+          {
+            text: "Test the policy locally",
+            href: `${urls.tracker}#prove-golem-blocks-the-upload`,
+          },
+        ],
       },
-      label: "Dollars per euro",
-      rates: { recorded: 1.08, live: 1.24 },
-      lines: [],
     },
     {
       title: "Leave it for a month",
-      canWake: true,
-      copy: "Golem unloads the idle tracker. All three statements stay in storage while the app uses zero CPU and RAM.",
       label: "Suspended",
       lines: [
         ["Statements", "3 saved"],
         ["Active compute", "0 CPU · 0 RAM"],
       ],
+      copy: "Golem unloads the idle tracker. All three statements stay in storage while the app uses zero CPU and RAM.",
+      action: "Return →",
+      reset: "Go idle ↺",
+      result: {
+        label: "Back online",
+        lines: [
+          ["Statements", "Aug · Sep · Oct"],
+          ["Active compute", "Running"],
+        ],
+        copy: "Reopen the tracker and all three statements are there. Golem starts the app again for you.",
+      },
     },
     {
       title: "Add a budget",
-      copy: "Ask your coding agent to add a $1,500 monthly budget. All three months of spending are still there. Try changing the limit.",
       label: "New feature",
       lines: [],
+      copy: "Ask your coding agent to add a $1,500 monthly budget. All three months of spending are still there. Try changing the limit.",
     },
   ],
 };
@@ -90,8 +119,9 @@ export const demo = {
 export const model = {
   label: "The programming model",
   title: "A whole app from two building blocks.",
-  intro: "Each actor and each function call runs in its own durable WebAssembly sandbox.",
-  policy: "Golem enforces the permissions you set for both.",
+  intro:
+    "Each actor runs in its own durable WebAssembly virtual machine. Each function call gets a fresh VM.",
+  policy: "Golem enforces your permissions.",
   permissions: `${learn}/concepts/permissions`,
   wait: {
     title: "Wait weeks for approval. Continue on the next line of code.",

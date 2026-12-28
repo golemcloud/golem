@@ -41,7 +41,7 @@ mac_address = ["dep:mac_address"]
 nonempty_collections = ["dep:nonempty-collections"]
 num_bigint = ["dep:num-bigint"]
 proptest = ["dep:proptest"]
-protobuf = ["dep:prost", "dep:miette", "dep:prost-build", "dep:protox"]
+protobuf = ["dep:prost", "dep:stacker", "dep:miette", "dep:prost-build", "dep:protox"]
 regex = ["dep:regex"]
 rich-validation = ["regex", "url"]
 rust_decimal = ["dep:rust_decimal"]
@@ -70,6 +70,7 @@ regex = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+stacker = { workspace = true, optional = true }
 thiserror = { workspace = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true }

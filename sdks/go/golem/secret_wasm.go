@@ -55,7 +55,13 @@ func init() {
 
 func (s *Secret[T]) secretBindPath(path []string) {
 	s.read = func() (T, error) { return readSecretValue[T](defs, path) }
-	s.take = func() (*types.Secret, error) { return configSecretHandle[T](defs, path) }
+	s.take = func() (*types.Secret, func(), error) {
+		h, err := configSecretHandle[T](defs, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return h, h.Drop, nil
+	}
 	s.borrow = func() (*types.Secret, func(), error) {
 		h, err := configSecretHandle[T](defs, path)
 		if err != nil {
@@ -93,18 +99,22 @@ func (s *Secret[T]) secretAdopt(h *types.Secret) {
 			borrows--
 		}, nil
 	}
-	s.take = func() (*types.Secret, error) {
+	s.take = func() (*types.Secret, func(), error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if *held == nil {
-			return nil, ErrSecretMoved
+			return nil, nil, ErrSecretMoved
 		}
 		if borrows != 0 {
-			return nil, ErrSecretBorrowed
+			return nil, nil, ErrSecretBorrowed
 		}
 		h := *held
 		*held = nil
-		return h, nil
+		return h, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			*held = h
+		}, nil
 	}
 }
 

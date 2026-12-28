@@ -28,13 +28,13 @@ var (
 	Ping   = Pinger.Method[golem.Unit, string]("ping")
 )
 
-func pingAll(ids []golem.AgentID) {
+func pingAll(ctx context.Context, ids []golem.AgentID) {
 	for _, id := range ids {
 		c, err := Pinger.GetByID(id)
 		if err != nil {
 			continue
 		}
-		reply, err := Ping.Call(c, golem.Unit{})
+		reply, err := Ping.Call(ctx, c, golem.Unit{})
 		fmt.Println(id, reply, err)
 	}
 }
@@ -56,7 +56,7 @@ var (
 )
 
 c, err := Counter.Upsert(CounterID{Name: "main"}) // the keyed actor; an error when the target is not deployed
-total, err := Add.Call(c, AddIn{By: 5})
+total, err := Add.Call(ctx, c, AddIn{By: 5})
 
 fresh, err := Counter.Create(CounterID{Name: "main"}) // a new actor with a new actor ID and no key
 agentID, err := fresh.AgentID()
@@ -105,7 +105,7 @@ client, err := counter.Upsert(map[string]any{"name": "main"})
 if err != nil {
 	panic(err)
 }
-total, invocation, err := client.Call("add", map[string]any{"by": "5"}) // s64 is a string
+total, invocation, err := client.Call(ctx, "add", map[string]any{"by": "5"}) // s64 is a string
 if err != nil {
 	var rce *golem.RemoteCallError
 	if errors.As(err, &rce) {
@@ -119,7 +119,7 @@ fmt.Println(golem.Must(client.AgentID()), total, invocation.InvocationID)
 - `Upsert` takes the constructor arguments by name and addresses the keyed actor, which the host creates if it does not exist. `Create(ctorArgs, opts...)` creates a new actor with a new actor ID and no key (`reflection.Keyed()` creates the keyed actor instead, and fails with kind `golem.RemoteConflict` when it exists; `reflection.WithEnv(name, value)` adds an environment variable). `GetByID(agentID)` addresses an existing actor of this type and never creates it. `LookupID(ctorArgs)` returns the actor ID of the keyed actor, or `None`, without creating it. `client.AgentID()` returns `(golem.AgentID, error)`.
 - `reflection.WithConfigJSON(path, value)` overrides one declared configuration value at creation, as canonical JSON (`reflection.WithConfigValue(path, schema.SchemaValue)` takes a schema-model value); only `Create` accepts it. Undeclared paths, secrets and invalid values are refused before anything is sent.
 - `Call` also returns the invocation's `golem.InvocationMetadata`. `AgentID` names the actor that ran the invocation — for an ephemeral actor, the only record of which instance ran — and `InvocationID` is a `golem.InvocationID`, whose `String()` is `<agent-id>.<uuid>`; `golem.ParseInvocationID` reads that form back. An awaited call cannot be withdrawn by abandoning it.
-- `Trigger(method, args)` and `Schedule(at, method, args)` return a `*golem.Invocation[any]` once the target has durably accepted the invocation. Its `ID()` identifies the invocation, `Status()` reads its state, `AwaitResult()` returns the result as canonical JSON, as `Call` does, and `Cancel()` withdraws it while it has not started (`false` once it finished; kind `golem.RemoteCannotCancelRunning` while it runs). Only the caller that started the invocation, or a manager, may use the handle. Neither carries a scope card.
+- `Trigger(method, args)` and `Schedule(at, method, args)` return a `*golem.Invocation[any]` once the target has durably accepted the invocation. Its `ID()` identifies the invocation, `Status()` reads its state, `AwaitResult()` returns the result as canonical JSON, as `Call` does, and `Cancel()` withdraws it while it has not started (`false` once it finished; while it runs, `Cancel()` records a cancel request that its code observes). Only the caller that started the invocation, or a manager, may use the handle. Neither carries a scope card.
 - Missing, unexpected or invalid arguments fail with `*schema.ValidationError`, listing every problem, before anything is sent.
 - Remote failures are `*golem.RemoteCallError`; for a remote actor error, its `Cause` is a `*golem.AgentError`.
 
@@ -147,7 +147,7 @@ m, _ := t.Method(method)
 input := golem.Must(m.Input().PackJSON(args))
 
 client := golem.Must(reflection.GetByID(agentID))
-out, _, err := client.Call(method, input)
+out, _, err := client.Call(ctx, method, input)
 if err != nil {
 	panic(err)
 }

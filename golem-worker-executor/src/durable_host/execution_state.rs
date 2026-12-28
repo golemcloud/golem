@@ -26,6 +26,7 @@
 //! most one invocation entry is open next to the agent-level entry.
 
 use super::attribution::InvocationKey;
+use super::cancel_delivery::CancelDelivery;
 use super::durability::{ImportOrdinals, RetryPolicyScope};
 use super::stream_outcome::InvocationStreams;
 use super::tail_work::TailWorkTracker;
@@ -566,9 +567,28 @@ pub struct InvocationExecutionState {
     /// invocation loop ends it. The beginning of another invocation does not close the entry of
     /// an invocation in flight.
     in_flight: bool,
+    /// The delivery of the invocation's cancel request to its guest code. Closing the entry
+    /// closes it.
+    cancel_delivery: Option<Arc<CancelDelivery>>,
 }
 
 impl InvocationExecutionState {
+    /// The delivery of the invocation's cancel request, while it is open.
+    pub fn cancel_delivery(&self) -> Option<&Arc<CancelDelivery>> {
+        self.cancel_delivery.as_ref()
+    }
+
+    pub fn set_cancel_delivery(&mut self, delivery: Option<CancelDelivery>) {
+        self.cancel_delivery = delivery.map(Arc::new);
+    }
+
+    /// Closes the delivery of the invocation's cancel request. No marker follows.
+    pub fn close_cancel_delivery(&mut self) {
+        if let Some(delivery) = self.cancel_delivery.take() {
+            delivery.close();
+        }
+    }
+
     /// Whether the operator authorizes the host calls of the invocation.
     pub fn operator_authorized(&self) -> bool {
         self.operator_authorized
@@ -660,6 +680,7 @@ impl Default for InvocationExecutionState {
             import_ordinals: ImportOrdinals::default(),
             streams: InvocationStreams::default(),
             in_flight: false,
+            cancel_delivery: None,
         }
     }
 }
@@ -744,6 +765,7 @@ impl Invocations {
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
+            entry.close_cancel_delivery();
         }
         self.entries.insert(key, entry);
     }
@@ -765,6 +787,7 @@ impl Invocations {
                 self.closed_numbering
                     .insert(key, (anchor, entry.import_ordinals.clone()));
             }
+            entry.close_cancel_delivery();
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -789,6 +812,12 @@ impl Invocations {
             self.loop_key = key;
         }
         self.loop_key == key
+    }
+
+    /// Restores the loop's saved focus after inspecting another entry. The saved invocation
+    /// may already be closed; restoring it must keep its folded agent-level fallback.
+    pub fn restore_focus(&mut self, key: InvocationKey) {
+        self.loop_key = key;
     }
 
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
@@ -969,6 +998,35 @@ mod tests {
 
     fn invocation() -> InvocationKey {
         InvocationKey::Invocation(InvocationId(uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn inspecting_another_invocation_restores_open_agent_level_and_closed_focus() {
+        for previous_kind in 0..3 {
+            let mut invocations = Invocations::default();
+            let previous = invocation();
+            let candidate = invocation();
+            invocations.begin(previous);
+            invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
+            invocations.set_in_flight(previous, true);
+            invocations.begin(candidate);
+            invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+            invocations.focus(previous);
+            match previous_kind {
+                0 => {}
+                1 => invocations.focus_agent_level(),
+                _ => invocations.close(previous),
+            }
+            let saved = invocations.loop_key();
+            let fallback = invocations.get(None).retry_point;
+            invocations.focus(candidate);
+            assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+            invocations.restore_focus(saved);
+            assert_eq!(invocations.loop_key(), saved);
+            assert_eq!(invocations.get(None).retry_point, fallback);
+            assert_eq!(invocations.is_open(previous), previous_kind != 2);
+            assert!(invocations.is_open(candidate));
+        }
     }
 
     #[test]

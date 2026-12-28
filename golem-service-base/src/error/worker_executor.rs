@@ -187,9 +187,6 @@ pub enum WorkerExecutorError {
     /// The invocation was cancelled before it started (pending or scheduled). Its outcome is
     /// `cancelled`; reusing its key returns this again and never runs it.
     InvocationCancelled,
-    /// A cancel request for an invocation that is running. Cancelling a running invocation is
-    /// not supported yet; until it is, this typed answer replaces the spec's `202`.
-    CannotCancelRunningInvocation,
     /// The agent is a never-live sandbox fork. It runs only to replay its history for a pending
     /// automatic update, so it refuses new work and the reads that need a running instance:
     /// wallet reads, and file reads and listings in `Live` mode. Other file reads and listings
@@ -213,6 +210,11 @@ pub enum WorkerExecutorError {
     /// so it would never run. The request was not accepted, or was ended before it started.
     ReentrantCall {
         details: String,
+    },
+    /// A revert of the target agent removed the reservation of the dispatched awaited call. The
+    /// request was not accepted; the caller may reserve and dispatch it again.
+    AwaitedRpcReservationLost {
+        agent_id: AgentId,
     },
 }
 
@@ -654,10 +656,7 @@ impl Display for WorkerExecutorError {
                  {agent_id} comes from the pages of another query or of another incarnation \
                  of the agent"
             ),
-            Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
-            Self::CannotCancelRunningInvocation => {
-                write!(f, "The invocation is running and cannot be cancelled yet")
-            }
+            Self::InvocationCancelled => write!(f, "Invocation was cancelled"),
             Self::AgentNeverLive { agent_id } => write!(
                 f,
                 "Agent {agent_id} is a never-live sandbox fork. It does not accept invocations, \
@@ -678,6 +677,10 @@ impl Display for WorkerExecutorError {
                  {retry_after_seconds} seconds"
             ),
             Self::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
+            Self::AwaitedRpcReservationLost { agent_id } => write!(
+                f,
+                "Agent {agent_id} has no reservation for the dispatched awaited call"
+            ),
         }
     }
 }
@@ -731,11 +734,11 @@ impl Error for WorkerExecutorError {
             Self::OplogFailed { .. } => "Oplog failed",
             Self::StaleCursor { .. } => "Stale oplog cursor",
             Self::InvocationCancelled => "Invocation cancelled",
-            Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
             Self::AgentNeverLive { .. } => "Agent is a never-live sandbox fork",
             Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
             Self::PendingBoundFull { .. } => "Too many pending invocations",
             Self::ReentrantCall { .. } => "Reentrant call",
+            Self::AwaitedRpcReservationLost { .. } => "Awaited call lost its reservation",
         }
     }
 }
@@ -781,11 +784,11 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::OplogFailed { .. } => "OplogFailed",
             Self::StaleCursor { .. } => "StaleCursor",
             Self::InvocationCancelled => "InvocationCancelled",
-            Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
             Self::AgentNeverLive { .. } => "AgentNeverLive",
             Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
             Self::PendingBoundFull { .. } => "PendingBoundFull",
             Self::ReentrantCall { .. } => "ReentrantCall",
+            Self::AwaitedRpcReservationLost { .. } => "AwaitedRpcReservationLost",
         }
     }
 
@@ -804,10 +807,10 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::OplogFenced { .. }
             | Self::StaleCursor { .. }
             | Self::InvocationCancelled
-            | Self::CannotCancelRunningInvocation
             | Self::AgentNeverLive { .. }
             | Self::PendingBoundFull { .. }
             | Self::ReentrantCall { .. }
+            | Self::AwaitedRpcReservationLost { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -895,9 +898,9 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::NotAnAgent { .. }
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
-            | WorkerExecutorError::CannotCancelRunningInvocation
             | WorkerExecutorError::PendingBoundFull { .. }
             | WorkerExecutorError::ReentrantCall { .. }
+            | WorkerExecutorError::AwaitedRpcReservationLost { .. }
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
@@ -1298,13 +1301,6 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
-            WorkerExecutorError::CannotCancelRunningInvocation => Self {
-                error: Some(
-                    golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(
-                        golem::worker::v1::CannotCancelRunningInvocation {},
-                    ),
-                ),
-            },
             WorkerExecutorError::PendingBoundFull {
                 agent_id,
                 retry_after_seconds,
@@ -1314,6 +1310,15 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                         golem::worker::v1::PendingBoundFull {
                             agent_id: Some(agent_id.into()),
                             retry_after_seconds,
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::AwaitedRpcReservationLost { agent_id } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::AwaitedRpcReservationLost(
+                        golem::worker::v1::AwaitedRpcReservationLost {
+                            agent_id: Some(agent_id.into()),
                         },
                     ),
                 ),
@@ -1679,9 +1684,6 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             Some(golem::worker::v1::worker_execution_error::Error::InvocationCancelled(_)) => {
                 Ok(Self::InvocationCancelled)
             }
-            Some(
-                golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(_),
-            ) => Ok(Self::CannotCancelRunningInvocation),
             Some(golem::worker::v1::worker_execution_error::Error::AgentNeverLive(error)) => {
                 Ok(Self::AgentNeverLive {
                     agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
@@ -1701,6 +1703,11 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     retry_after_seconds: error.retry_after_seconds,
                 })
             }
+            Some(
+                golem::worker::v1::worker_execution_error::Error::AwaitedRpcReservationLost(error),
+            ) => Ok(Self::AwaitedRpcReservationLost {
+                agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+            }),
             Some(golem::worker::v1::worker_execution_error::Error::ReentrantCall(error)) => {
                 Ok(Self::ReentrantCall {
                     details: error.details,
@@ -1834,7 +1841,6 @@ mod read_only_violation_trap_tests {
                 requested_key: "Cart(\"a\")".to_string(),
             },
             WorkerExecutorError::InvocationCancelled,
-            WorkerExecutorError::CannotCancelRunningInvocation,
             WorkerExecutorError::AgentNeverLive {
                 agent_id: golem_common::model::AgentId::from_parts(7, 4),
             },

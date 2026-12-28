@@ -462,6 +462,7 @@ pub fn encode_agent_error(
         M::InvalidType(s) => core_wire::AgentError::InvalidType(s.clone()),
         M::InvalidAgentId(s) => core_wire::AgentError::InvalidAgentId(s.clone()),
         M::CustomError(typed) => core_wire::AgentError::CustomError(encode_typed(typed)?),
+        M::Cancelled => core_wire::AgentError::Cancelled,
     })
 }
 
@@ -477,6 +478,7 @@ pub fn decode_agent_error(
         core_wire::AgentError::InvalidType(s) => M::InvalidType(s),
         core_wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
         core_wire::AgentError::CustomError(typed) => M::CustomError(decode_typed(&typed)?),
+        core_wire::AgentError::Cancelled => M::Cancelled,
     })
 }
 
@@ -507,6 +509,7 @@ pub fn decode_agent_error_rejecting_quota_with<
         core_wire::AgentError::InvalidMethod(s) => M::InvalidMethod(s),
         core_wire::AgentError::InvalidType(s) => M::InvalidType(s),
         core_wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
+        core_wire::AgentError::Cancelled => M::Cancelled,
         core_wire::AgentError::CustomError(typed) => {
             M::CustomError(decode_typed_rejecting_quota_with(typed, dropper)?)
         }
@@ -1528,6 +1531,7 @@ mod tests {
             golem_common::model::agent::AgentError::InvalidMethod("nope".to_string()),
             golem_common::model::agent::AgentError::InvalidType("type".to_string()),
             golem_common::model::agent::AgentError::InvalidAgentId("id".to_string()),
+            golem_common::model::agent::AgentError::Cancelled,
         ];
         for original in cases {
             let wire = encode_agent_error(&original).expect("encode");

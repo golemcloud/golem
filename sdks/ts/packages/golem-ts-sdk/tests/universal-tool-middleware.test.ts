@@ -99,6 +99,7 @@ function invocation(
     commandPath: ['nested', 'run'],
     input: wireValue(z.string(), 'input'),
     caller: Caller.anonymous(),
+    signal: new AbortController().signal,
     ...overrides,
   };
 }

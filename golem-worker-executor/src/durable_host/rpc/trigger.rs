@@ -70,7 +70,7 @@ pub async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
             let response = complete_denied(accessor, handle, &span_id, denial).await?;
             accepted(accessor, response, &span_id)
         }
-        RpcCallOpening::Open { handle, call } => {
+        RpcCallOpening::Open { handle, call, .. } => {
             let response = resolve(accessor, handle, &call, &this).await?;
             accepted(accessor, response, call.span_id())
         }

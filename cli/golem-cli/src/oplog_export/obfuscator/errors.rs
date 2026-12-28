@@ -56,6 +56,7 @@ pub fn agent_error_text(error: &AgentError) -> ErrorText {
         AgentError::ReadOnlyViolation(_) => ErrorText::Fixed,
         AgentError::PermissionDenied(_) => ErrorText::Free,
         AgentError::ReentrantCall(_) => ErrorText::Free,
+        AgentError::Cancelled => ErrorText::Fixed,
     }
 }
 
@@ -81,6 +82,7 @@ pub fn agent_error_ordinal(error: &AgentError) -> usize {
         AgentError::ReadOnlyViolation(_) => 16,
         AgentError::PermissionDenied(_) => 17,
         AgentError::ReentrantCall(_) => 18,
+        AgentError::Cancelled => 19,
     }
 }
 
@@ -116,6 +118,7 @@ pub fn agent_error_samples() -> Vec<AgentError> {
         }),
         AgentError::PermissionDenied(text()),
         AgentError::ReentrantCall(text()),
+        AgentError::Cancelled,
     ]
 }
 

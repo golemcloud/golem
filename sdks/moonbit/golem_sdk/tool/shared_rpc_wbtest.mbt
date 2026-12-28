@@ -11,7 +11,6 @@ test "shared RPC errors preserve every transport case through both tool decoders
     ),
     (@types.Conflict("conflict"), Conflict("conflict")),
     (@types.Cancelled("cancelled"), Cancelled("cancelled")),
-    (@types.CannotCancelRunning("running"), CannotCancelRunning("running")),
     (@types.ReentrantCall("self"), ReentrantCall("self")),
     (@types.ResourceExhausted("quota"), ResourceExhausted("quota")),
   ]

@@ -62,7 +62,6 @@ const (
 	CallProtocolError       = tool.CallProtocolError
 	CallInternalError       = tool.CallInternalError
 	CallConflict            = tool.CallConflict
-	CallCannotCancelRunning = tool.CallCannotCancelRunning
 	CallRemoteAgentError    = tool.CallRemoteAgentError
 	CallReentrantCall       = tool.CallReentrantCall
 	UsageError              = tool.UsageError

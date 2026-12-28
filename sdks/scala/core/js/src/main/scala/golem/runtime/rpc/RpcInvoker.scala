@@ -16,7 +16,7 @@
 
 package golem.runtime.rpc
 
-import golem.{AgentId, Datetime}
+import golem.{AgentId, CancellationSignal, Datetime}
 import golem.host.PermissionsApi.ScopeCard
 import golem.host.js.schema.JsSchemaValueTree
 
@@ -44,7 +44,8 @@ private[rpc] trait RpcInvoker {
   def invokeAndAwait(
     functionName: String,
     input: JsSchemaValueTree,
-    scopeCard: Option[ScopeCard]
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal = CancellationSignal.never
   ): Future[InvocationResult[Option[JsSchemaValueTree]]]
 
   /**

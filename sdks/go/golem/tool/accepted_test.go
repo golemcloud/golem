@@ -85,7 +85,6 @@ func TestAcceptedToolDecodesEverySharedRPCError(t *testing.T) {
 		{types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: witOf(golem.EncodeTypedValue("payload"))})), CallDeclaredError},
 		{types.MakeRpcErrorConflict("conflict"), CallConflict},
 		{types.MakeRpcErrorCancelled("cancelled"), CallCancelled},
-		{types.MakeRpcErrorCannotCancelRunning("running"), CallCannotCancelRunning},
 		{types.MakeRpcErrorResourceExhausted("quota"), CallResourceExhausted},
 		{types.MakeRpcErrorReentrantCall("self"), CallReentrantCall},
 	} {

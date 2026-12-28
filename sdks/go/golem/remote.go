@@ -32,7 +32,7 @@ import (
 //	var Ping   = Pinger.Method[golem.Unit, string]("ping")
 //
 //	c, err := Pinger.GetByID(agentID)
-//	reply, err := Ping.Call(c, golem.Unit{})
+//	reply, err := Ping.Call(ctx, c, golem.Unit{})
 //
 // A full client also declares the target type's name, constructor (Id) and
 // lifecycle, so it creates and addresses instances like the agent's own
@@ -42,7 +42,7 @@ import (
 //	var Add     = Counter.Method[AddIn, int64]("add")
 //
 //	c, err := Counter.Upsert(CounterID{Name: "c1"})
-//	total, err := Add.Call(c, AddIn{By: 3})
+//	total, err := Add.Call(ctx, c, AddIn{By: 3})
 //
 // Neither is published by the component: [DefineAgent] declares an agent the
 // component provides, which is a different thing.

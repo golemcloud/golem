@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/identity"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
@@ -149,7 +150,7 @@ func encodeID[Id any](d *definitions, op, name string, id Id) (*agentEntry, type
 	if e == nil {
 		panic(fmt.Errorf("golem: %s: unknown agent %s", op, name))
 	}
-	ctor, err := tryEncodeParams(e.idFields, reflect.ValueOf(&id).Elem())
+	ctor, err := tryEncodeParams(&engine.ValBuilder{}, e.idFields, reflect.ValueOf(&id).Elem())
 	if err != nil {
 		return e, ctor, fmt.Errorf("golem: %s %s: the id does not encode: %w", op, name, err)
 	}
@@ -320,6 +321,9 @@ const (
 	AgentInvalidAgentID
 	// AgentCustomError means the agent reported a custom error.
 	AgentCustomError
+	// AgentCancelled means the invocation ended early because a cancel request
+	// reached it.
+	AgentCancelled
 )
 
 // AgentError is a typed error from invoking an agent. Its Kind lets callers
@@ -341,6 +345,8 @@ func (e *AgentError) Error() string {
 		return "invalid agent id: " + e.Message
 	case AgentCustomError:
 		return "custom error: " + e.Message
+	case AgentCancelled:
+		return "cancelled"
 	default:
 		return e.Message
 	}
@@ -360,6 +366,8 @@ func agentErrorToGo(e types.AgentError) error {
 		return &AgentError{Kind: AgentInvalidAgentID, Message: e.InvalidAgentId()}
 	case types.AgentErrorCustomError:
 		return &AgentError{Kind: AgentCustomError, Message: customErrorMessage(e.CustomError())}
+	case types.AgentErrorCancelled:
+		return &AgentError{Kind: AgentCancelled}
 	default:
 		panic(fmt.Sprintf("golem: unhandled agent-error case %d", e.Tag()))
 	}

@@ -63,6 +63,8 @@ use std::collections::BTreeMap;
 use std::task::Poll;
 use test_r::test;
 
+mod awaited_origin_race;
+
 mod retained_admission {
     use super::*;
     use crate::Bootstrap;
@@ -1128,6 +1130,18 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
     assert_eq!(
         same_origin_stream_invocation(&original, &original),
         Ok(true)
+    );
+    let mut proof_retry = fork.clone();
+    proof_retry.awaited_rpc_proof = Some(golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
+        call: vec![91; 8],
+        payload: Vec::new(),
+        binding_index: 13,
+        source_epoch: 29,
+    });
+    assert_eq!(
+        same_origin_stream_invocation(&original, &build(&proof_retry)),
+        Ok(true),
+        "evidence pointers do not change the retained execution configuration"
     );
     let mut unreadable = original.clone();
     unreadable.invocation.execution_config = vec![99];

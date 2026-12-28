@@ -39,6 +39,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, error, info, info_span, warn};
 
+pub struct ScheduleIdentityRead(());
+
 #[async_trait]
 pub trait SchedulerService: Send + Sync {
     async fn schedule(&self, time: jiff::Timestamp, action: ScheduledAction) -> ScheduleId;
@@ -812,6 +814,7 @@ impl SchedulerService for SchedulerServiceDefault {
                 let create = match self
                     .oplog_service
                     .read_source(
+                        &ScheduleIdentityRead(()).into(),
                         owned_agent_id,
                         golem_common::model::agent::AgentMode::Durable,
                         OplogIndex::INITIAL,

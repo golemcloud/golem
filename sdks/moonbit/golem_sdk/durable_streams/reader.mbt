@@ -22,24 +22,24 @@ priv struct PendingBatch {
 ///|
 /// One bounded batch is retained until every item has been delivered. State is
 /// reconstructed by ordinary durable execution, not by serializing native handles.
-pub struct Reader[T] {
-  priv mut request : @durable-streams.DurableStreamReadRequest
-  priv mut resource : @durable-streams.DurableStreamReader?
-  priv mode : @durable-streams.DurableStreamMode
-  priv live_transport : Transport
-  priv decode : (Items, Int32) -> T raise
-  priv retry : Retry
-  priv idle_delay_ms : UInt64
-  priv mut pending : PendingBatch?
-  priv mut failure : Error?
-  priv mut closed : Bool
-  priv mut transferred : Bool
-  priv lock : @async-core.Mutex
-  priv read_batch : async (
+struct Reader[T] {
+  mut request : @durable-streams.DurableStreamReadRequest
+  mut resource : @durable-streams.DurableStreamReader?
+  mode : @durable-streams.DurableStreamMode
+  live_transport : Transport
+  decode : (Items, Int32) -> T raise
+  retry : Retry
+  idle_delay_ms : UInt64
+  mut pending : PendingBatch?
+  mut failure : Error?
+  mut closed : Bool
+  mut transferred : Bool
+  lock : @async-core.Mutex
+  read_batch : async (
     @durable-streams.DurableStreamReadRequest,
     @durable-streams.DurableStreamReader,
   ) -> Result[@durable-streams.DurableStreamBatch, HostError]
-  priv wait : async (UInt64) -> Unit
+  wait : async (UInt64) -> Unit
 }
 
 ///|

@@ -47,6 +47,7 @@ service WorkerService {
   // agent-session WebSocket and its PublicInvocationRequest envelope.
   rpc InvokeAgentSession (stream golem.worker.InvocationRequest) returns (stream golem.worker.InvocationResponse);
   rpc CancelInvocation (CancelInvocationRequest) returns (CancelInvocationResponse);
+  rpc RelayAwaitedRpc (golem.worker.AwaitedRpcRelayRequest) returns (golem.worker.AwaitedRpcRelayResponse);
   // Internal host-authored control; the target enforces starter-or-management authorization.
   rpc InvocationHandle (golem.workerexecutor.v1.InvocationHandleRequest) returns (golem.workerexecutor.v1.InvocationHandleResponse);
   rpc ControlDurableStreamAttachment (DurableStreamAttachmentControlRequest) returns (DurableStreamAttachmentControlResponse);

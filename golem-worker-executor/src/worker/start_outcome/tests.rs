@@ -2764,6 +2764,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
             .unwrap_or(OplogIndex::INITIAL);
         let horizon = oplog.current_oplog_index().await;
         let replay = ReplayState::new_for_owner(
+            None,
             owned_agent_id.clone(),
             oplog,
             DeletedRegions::default(),

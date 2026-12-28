@@ -210,4 +210,5 @@ object WitToolError {
   final case class ConstraintViolation(message: String)   extends WitToolError
   final case class InvalidResult(message: String)         extends WitToolError
   final case class CustomError(error: WitCustomToolError) extends WitToolError
+  case object Cancelled                                 extends WitToolError
 }

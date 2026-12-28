@@ -16,7 +16,7 @@
 
 package golem.runtime.rpc
 
-import golem.{AgentId, Datetime}
+import golem.{AgentId, CancellationSignal, Datetime}
 import golem.concurrent.GolemExecutionContext
 import golem.host.js.JsAgentId
 import golem.host.PermissionsApi.ScopeCard
@@ -52,9 +52,10 @@ final case class RemoteAgentClient(
   def invokeAndAwait(
     functionName: String,
     input: JsSchemaValueTree,
-    scopeCard: Option[ScopeCard] = None
+    scopeCard: Option[ScopeCard] = None,
+    signal: CancellationSignal = CancellationSignal.never
   ): Future[InvocationResult[Option[JsSchemaValueTree]]] =
-    rpc.invokeAndAwait(functionName, input, scopeCard)
+    rpc.invokeAndAwait(functionName, input, scopeCard, signal)
 
   /**
    * Triggers the method, and returns its handle once the target has durably
@@ -112,9 +113,10 @@ object RemoteAgentClient {
     override def invokeAndAwait(
       functionName: String,
       input: JsSchemaValueTree,
-      scopeCard: Option[ScopeCard]
+      scopeCard: Option[ScopeCard],
+      signal: CancellationSignal
     ): Future[InvocationResult[Option[JsSchemaValueTree]]] =
-      attempt(withScopeCard(scopeCard)(client.invokeAndAwait(functionName, input, _)))
+      attempt(withScopeCard(scopeCard)(client.invokeAndAwait(functionName, input, _, signal)))
         .flatMap(succeeded)
         .map(result => result.copy(value = result.value.toOption))
 

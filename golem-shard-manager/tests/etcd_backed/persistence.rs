@@ -1051,6 +1051,35 @@ async fn an_unrelated_write_on_the_backend_does_not_move_our_revision(
 // Outside the three-backend matrix because the SQL backends have no leader key to fence on.
 
 #[test]
+async fn epoch_authority_read_requires_both_revision_and_leadership(etcd: &Arc<DockerEtcd>) {
+    let (store, leader_key, persistence) = fenced_etcd_persistence(etcd).await;
+    let revision = persistence
+        .write(&sample_shard_state(NUMBER_OF_SHARDS), NO_REVISION)
+        .await
+        .unwrap();
+    persistence
+        .validate_authoritative_revision(revision)
+        .await
+        .unwrap();
+    assert!(
+        persistence
+            .validate_authoritative_revision(NO_REVISION)
+            .await
+            .is_err()
+    );
+
+    // The state revision is unchanged, but another replica can now acquire leadership.
+    store.kv().await.delete(leader_key, None).await.unwrap();
+    assert_eq!(persistence.read().await.unwrap().1, revision);
+    assert!(
+        persistence
+            .validate_authoritative_revision(revision)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
 #[tracing::instrument(skip_all)]
 async fn a_write_after_the_leader_key_is_deleted_is_rejected_as_leadership_lost(
     etcd: &Arc<DockerEtcd>,

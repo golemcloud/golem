@@ -548,6 +548,11 @@ async fn start_probe(
     }
 }
 
+/// The time that a probe gives its create. The create waits for the constructor. If the quota runs
+/// out while the agent starts, the executor can suspend the agent, and the create then does not
+/// return until something starts the agent again. A new probe runs under the refreshed policy.
+const PROBE_START_LIMIT: Duration = Duration::from_secs(1);
+
 async fn wait_for_policy_rejection(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
@@ -563,9 +568,11 @@ async fn wait_for_policy_rejection(
                     .await
                     .map(|_| Some(worker_id))
             } else if policy_probe_uses_start(exhaustion) {
-                start_probe(executor, component, exhaustion, probe)
-                    .await
-                    .map(Some)
+                let start = start_probe(executor, component, exhaustion, probe);
+                match tokio::time::timeout(PROBE_START_LIMIT, start).await {
+                    Ok(started) => started.map(Some),
+                    Err(_) => continue,
+                }
             } else {
                 executor
                     .invoke_and_await_agent(component, &probe, "increment", data_value!())
@@ -607,9 +614,11 @@ async fn wait_for_policy_admission(
         loop {
             let probe = probe_agent(exhaustion);
             let result = if policy_probe_uses_start(exhaustion) {
-                start_probe(executor, component, exhaustion, probe)
-                    .await
-                    .map(Some)
+                let start = start_probe(executor, component, exhaustion, probe);
+                match tokio::time::timeout(PROBE_START_LIMIT, start).await {
+                    Ok(started) => started.map(Some),
+                    Err(_) => continue,
+                }
             } else {
                 executor
                     .invoke_and_await_agent(component, &probe, "increment", data_value!())
@@ -730,6 +739,7 @@ inherit_test_dep!(
 test_r::tag_suite!(fenced_outcome, group5);
 test_r::tag_suite!(p2_ready, group5);
 
+mod cancellation;
 mod card_transfers;
 mod component_owner;
 mod create_deletion_admission;

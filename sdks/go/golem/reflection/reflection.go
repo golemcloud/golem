@@ -19,6 +19,7 @@
 package reflection
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -44,7 +45,7 @@ import (
 //	agentType, found := reflection.DiscoverAgentType("Greeter")
 //	if !found { ... }
 //	client, err := agentType.Get(map[string]any{"name": "ada"})
-//	result, metadata, err := client.Call("greet", map[string]any{"greeting": "hi"})
+//	result, metadata, err := client.Call(ctx, "greet", map[string]any{"greeting": "hi"})
 //	invocation, err := client.Trigger("greet", map[string]any{"greeting": "hi"})
 //
 // Arguments and results are canonical JSON — ordinary Go values read against
@@ -319,7 +320,7 @@ func (c *AgentClient) WithScopeCard(card golem.ScopeCard) *AgentClient {
 type agentRPC interface {
 	// call makes an awaited call, and returns its result with the
 	// invocation's identity.
-	call(method string, input types.SchemaValueTree, scopeCard witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error)
+	call(ctx context.Context, method string, input types.SchemaValueTree, scopeCard witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error)
 	trigger(method string, input types.SchemaValueTree) (link.InvocationOps, error)
 	schedule(at time.Time, method string, input types.SchemaValueTree) (link.InvocationOps, error)
 	// agentID asks the host for the ID of the agent, which creates an agent
@@ -382,16 +383,18 @@ func (c *AgentClient) packNotAwaited(form, method string, args map[string]any) (
 // invocation's identity. A call that the target withdrew before it started
 // fails with a [golem.RemoteCallError] of kind [golem.RemoteCancelled].
 //
-// An awaited call cannot be withdrawn by abandoning it: the goroutine that
-// makes it waits for its result. Use Trigger and [golem.Invocation.Cancel] for
-// work that may need to be withdrawn before it starts.
-func (c *AgentClient) Call(method string, args map[string]any, opts ...CallOpt) (any, golem.InvocationMetadata, error) {
+// Cancelling ctx drops the awaited call and requests cooperative cancellation
+// at its target.
+func (c *AgentClient) Call(ctx context.Context, method string, args map[string]any, opts ...CallOpt) (any, golem.InvocationMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, golem.InvocationMetadata{}, err
+	}
 	scope := scopeCardOf(c.scopeCard, opts)
 	m, input, err := c.pack(method, args)
 	if err != nil {
 		return nil, golem.InvocationMetadata{}, err
 	}
-	res, metadata, err := c.rpc.call(method, input, scope)
+	res, metadata, err := c.rpc.call(ctx, method, input, scope)
 	if err != nil {
 		return nil, golem.InvocationMetadata{}, err
 	}
@@ -452,8 +455,9 @@ func (c *AgentClient) Trigger(method string, args map[string]any) (*golem.Invoca
 
 // Schedule arranges for a method to be invoked at the given time, and returns
 // the handle of the invocation once the target has durably accepted it. The
-// handle's Cancel withdraws the invocation until it starts. A Schedule never
-// carries a scope card, and refuses a method that takes or returns a stream.
+// handle's Cancel withdraws pending work or requests cooperative cancellation
+// of running work. A Schedule never carries a scope card, and refuses a method
+// that takes or returns a stream.
 func (c *AgentClient) Schedule(at time.Time, method string, args map[string]any) (*golem.Invocation[any], error) {
 	m, input, err := c.packNotAwaited("Schedule", method, args)
 	if err != nil {

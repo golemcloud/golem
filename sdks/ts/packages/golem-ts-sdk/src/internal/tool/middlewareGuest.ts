@@ -23,6 +23,7 @@ import type { UnderlyingTool } from 'golem:tool/underlying@0.1.0';
 import type { ByteStreamItem, ToolOutputWriter } from 'golem:tool/streams@0.1.0';
 import type { toolMiddlewareGuest as ToolMiddlewareGuest } from 'agent-guest';
 import { currentInvocationContext } from '../../caller';
+import { isInvocationCancellation } from '../pollableUtils';
 import {
   middlewareRegistrationError,
   ToolMiddlewareRegistry,
@@ -57,18 +58,27 @@ async function invokeToolMiddleware(
   const entry = ToolMiddlewareRegistry.get(middlewareName);
   if (!entry) throw invalidToolName(middlewareName);
   const invoke = entry.invoke;
-  return await invoke({
-    toolName,
-    toolMetadata,
-    parameters,
-    commandPath,
-    input,
-    stdin: stdin === undefined ? undefined : decodeByteStream(stdin),
-    stdout,
-    stderr,
-    caller: currentInvocationContext().caller,
-    wrapped,
-  });
+  const { caller, signal } = currentInvocationContext();
+  try {
+    return await invoke({
+      toolName,
+      toolMetadata,
+      parameters,
+      commandPath,
+      input,
+      stdin: stdin === undefined ? undefined : decodeByteStream(stdin),
+      stdout,
+      stderr,
+      caller,
+      signal,
+      wrapped,
+    });
+  } catch (error) {
+    if (isInvocationCancellation(error, signal)) {
+      throw { tag: 'cancelled' } satisfies ToolError;
+    }
+    throw error;
+  }
 }
 
 function throwRegistrationError(): void {

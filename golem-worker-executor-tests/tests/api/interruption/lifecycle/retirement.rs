@@ -5,7 +5,7 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
 use golem_test_framework::oplog::OplogView;
-use golem_worker_executor::services::oplog::OplogService;
+use golem_worker_executor::services::oplog::{OplogService, TEST_READ};
 use golem_worker_executor::services::{HasOplogService, UsesAllDeps};
 use golem_worker_executor::workerctx::default::Context as WorkerContext;
 use pretty_assertions::assert_eq;
@@ -240,7 +240,13 @@ impl StopOrder {
         let source = worker.all().oplog_service();
         let original_last = source.get_last_index(&owned, mode).await?;
         let original_prefix = source
-            .read_exact(&owned, mode, OplogIndex::INITIAL, original_last.as_u64())
+            .read_exact(
+                TEST_READ,
+                &owned,
+                mode,
+                OplogIndex::INITIAL,
+                original_last.as_u64(),
+            )
             .await?;
         assert!(
             !original_prefix.is_empty(),
@@ -421,7 +427,13 @@ impl StopOrder {
         let last = self.source.get_last_index(&self.owned, self.mode).await?;
         let stored = self
             .source
-            .read_exact(&self.owned, self.mode, OplogIndex::INITIAL, last.as_u64())
+            .read_exact(
+                TEST_READ,
+                &self.owned,
+                self.mode,
+                OplogIndex::INITIAL,
+                last.as_u64(),
+            )
             .await?;
         assert!(stored.len() >= self.original_prefix.len());
         assert_eq!(

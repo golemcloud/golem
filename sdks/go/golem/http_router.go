@@ -162,7 +162,7 @@ func defineRouterInto[Cfg any](d *definitions, spec RouterSpec) *HTTPRouter[Cfg]
 		snapshot:  SnapshotDisabled,
 		idType:    reflect.TypeFor[routerID](),
 		methods:   map[string]*methodEntry{},
-		newState:  func(reflect.Value, func() Caller) any { return &routerState{} },
+		newState:  func(reflect.Value, *InvocationContext) any { return &routerState{} },
 		zeroState: func() any { return &routerState{} },
 		router:    &routerEntry{staticFiles: spec.StaticFiles, fileHeaders: spec.FileResponseHeaders},
 	}
@@ -222,7 +222,7 @@ func (r *HTTPRouter[Cfg]) HandleRaw(h func(ctx context.Context, req HTTPRequest)
 	m := MethodDef[routerID, routerHandleIn, HTTPResponse]{name: routerHandleMethod, desc: "Handles an HTTP request"}
 	bindMethodInto[routerID, routerState, routerHandleIn, HTTPResponse](r.d, e, m,
 		func(c *Context[routerState], in routerHandleIn) HTTPResponse {
-			return h(r.scope(c.caller), in.Request)
+			return h(r.scope(c.InvocationContext), in.Request)
 		})
 	return Registered{}
 }
@@ -259,8 +259,8 @@ type (
 	routerCallerKey struct{}
 )
 
-func (r *HTTPRouter[Cfg]) scope(caller func() Caller) context.Context {
-	ctx := context.WithValue(context.Background(), routerScopeKey{}, r.name)
+func (r *HTTPRouter[Cfg]) scope(caller *InvocationContext) context.Context {
+	ctx := context.WithValue(caller, routerScopeKey{}, r.name)
 	return context.WithValue(ctx, routerCallerKey{}, caller)
 }
 
@@ -271,8 +271,8 @@ func (r *HTTPRouter[Cfg]) scope(caller func() Caller) context.Context {
 // an anonymous caller. The host is asked on the first call.
 func (r *HTTPRouter[Cfg]) Caller(ctx context.Context) Caller {
 	checkRouterScope(ctx, r.name, "Caller")
-	read, _ := ctx.Value(routerCallerKey{}).(func() Caller)
-	return callerOf(read)
+	caller, _ := ctx.Value(routerCallerKey{}).(*InvocationContext)
+	return caller.Caller()
 }
 
 // Config returns the router's config. ctx must be the context of one of this

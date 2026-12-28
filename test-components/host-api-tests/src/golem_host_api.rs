@@ -398,7 +398,7 @@ pub trait GolemHostApi {
     async fn tool_rpc_cancel_and_collect_stdout(
         &self,
         tool_name: String,
-    ) -> (Result<(), String>, Result<Vec<u8>, String>);
+    ) -> (Result<(), String>, Vec<u8>, Option<String>);
 }
 
 #[agent_definition(mode = "ephemeral")]
@@ -1812,7 +1812,7 @@ impl GolemHostApi for GolemHostApiImpl {
     async fn tool_rpc_cancel_and_collect_stdout(
         &self,
         tool_name: String,
-    ) -> (Result<(), String>, Result<Vec<u8>, String>) {
+    ) -> (Result<(), String>, Vec<u8>, Option<String>) {
         let (stdout_target, mut stdout) = tool_host::create_output().await;
         let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
@@ -1825,25 +1825,32 @@ impl GolemHostApi for GolemHostApiImpl {
             );
         let port = std::env::var("MCP_STDOUT_CHECKPOINT_PORT")
             .expect("MCP_STDOUT_CHECKPOINT_PORT is configured");
-        let response = wasi_fetch::Client::new()
-            .get(&format!("http://localhost:{port}/checkpoint/{tool_name}"))
-            .send()
-            .await
-            .expect("MCP cancellation checkpoint request failed");
-        assert_eq!(response.status().as_u16(), 200);
-        let _ = response.into_body().bytes().await;
+        let checkpoint = async || {
+            let response = wasi_fetch::Client::new()
+                .get(&format!("http://localhost:{port}/checkpoint/{tool_name}"))
+                .send()
+                .await
+                .expect("MCP cancellation checkpoint request failed");
+            assert_eq!(response.status().as_u16(), 200);
+            let _ = response.into_body().bytes().await;
+        };
+        checkpoint().await;
         result.cancel();
+        let result = result.observe().await;
+        // The cancelled call resolves before its body ends. A reader that starts now frees
+        // buffer space, and the body could write more output before it observes the request.
+        checkpoint().await;
         let read = async move {
             let mut bytes = Vec::new();
             while let Some(item) = stdout.next().await {
                 match item {
                     Ok(chunk) => bytes.extend(chunk),
-                    Err(error) => return Err(format!("{error:?}")),
+                    Err(error) => return (bytes, Some(format!("{error:?}"))),
                 }
             }
-            Ok(bytes)
+            (bytes, None)
         };
-        let (result, stdout) = (result.observe(), read).join().await;
+        let stdout = read.await;
         // Make the observed stream terminal part of a subsequent durable claim.
         // Returning it alone does not validate what reconstruction recomputes.
         let _ = tool_host::ToolRpc::create(&tool_name)
@@ -1858,7 +1865,8 @@ impl GolemHostApi for GolemHostApiImpl {
             .await;
         (
             result.map(|_| ()).map_err(|error| format!("{error:?}")),
-            stdout,
+            stdout.0,
+            stdout.1,
         )
     }
 }
