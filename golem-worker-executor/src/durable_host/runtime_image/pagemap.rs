@@ -19,13 +19,17 @@
 //! zero page. `/proc/self/pagemap` tells them apart without touching the memory. The result is a
 //! superset of the changed pages: the encoder compares every candidate with its base.
 
+#[cfg(any(target_os = "linux", test))]
 use super::codec::PAGE;
 
+#[cfg(any(target_os = "linux", test))]
 const PRESENT: u64 = 1 << 63;
+#[cfg(any(target_os = "linux", test))]
 const SWAPPED: u64 = 1 << 62;
+#[cfg(any(target_os = "linux", test))]
 const FILE_OR_SHARED_ANON: u64 = 1 << 61;
 
-/// The numbers of the [`PAGE`]-sized pages of `memory` that were written since it was mapped,
+/// The numbers of the [`PAGE`](super::codec::PAGE)-sized pages of `memory` that were written since it was mapped,
 /// or `None` when this host cannot tell, in which case every page is a candidate.
 pub fn written_pages(memory: &[u8]) -> Option<Vec<u32>> {
     #[cfg(target_os = "linux")]
@@ -43,11 +47,13 @@ pub fn written_pages(memory: &[u8]) -> Option<Vec<u32>> {
 /// A swapped-out page is anonymous, so it was written. A present page was written when it is not
 /// the file's page. Such a page is not always mapped exclusively: a forked process shares it
 /// until either side writes. The shared zero page also counts, which only adds a comparison.
+#[cfg(any(target_os = "linux", test))]
 fn written(entry: u64) -> bool {
     entry & SWAPPED != 0 || (entry & PRESENT != 0 && entry & FILE_OR_SHARED_ANON == 0)
 }
 
 /// Expands host page numbers that [`written`] accepted into [`PAGE`] numbers.
+#[cfg(any(target_os = "linux", test))]
 fn expand(entries: &[u64], host_page: usize) -> Vec<u32> {
     let per_host_page = host_page / PAGE;
     entries
