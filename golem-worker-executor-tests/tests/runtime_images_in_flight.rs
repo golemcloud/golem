@@ -6664,3 +6664,431 @@ async fn a_wait_after_a_custom_operation_that_ran_twice_continues_from_an_image_
     );
     Ok(())
 }
+
+/// The functions of the receives.
+const RECEIVE: &str = "golem:websocket/client::receive";
+const TIMED_RECEIVE: &str = "golem:websocket/client::receive-with-timeout";
+
+/// A `receive_twice` whose second receive waits when the agent crashes.
+struct CrashedReceive {
+    /// Whether the connection is opened again after the crash.
+    reconnects: bool,
+    timeout: Option<u64>,
+    /// How long the second receive waits at least before the crash.
+    waits: Duration,
+    script: PeerScript,
+    /// What the second receive gives.
+    second: &'static str,
+    /// How many connections the peer accepts.
+    connections: usize,
+}
+
+impl CrashedReceive {
+    /// Starts the invocation and waits until its second receive began. Gives the `Start` of that.
+    async fn start(
+        &self,
+        fixture: &InFlightFixture,
+        peer: &TestPeer,
+    ) -> anyhow::Result<(JoinHandle<anyhow::Result<AgentResult>>, OplogIndex)> {
+        let run = fixture.spawn(
+            "receive_twice",
+            data_value!(peer.url(), self.reconnects, self.timeout),
+        );
+        let (function, position) = match self.timeout {
+            Some(_) => (TIMED_RECEIVE, 0),
+            None => (RECEIVE, 1),
+        };
+        let oplog = fixture
+            .executor
+            .wait_for_oplog(
+                &fixture.worker_id,
+                IMAGE_TIMEOUT,
+                "the second receive",
+                |oplog| oplog.starts_of(function).len() > position,
+            )
+            .await?;
+        let second = oplog.starts_of(function)[position].oplog_index;
+        Ok((run, second))
+    }
+
+    fn assert_result(&self, result: &str, peer: &TestPeer) {
+        assert_eq!(
+            result,
+            format!("{} hello {}", heap_checksum(1), self.second)
+        );
+        assert_eq!(peer.accepted(), self.connections);
+    }
+
+    /// Crashes the agent while the second receive waits. Checks that it gives the same after a start
+    /// from an image of the wait and after a full replay, and that a full replay of the whole
+    /// history needs no peer.
+    async fn assert_continues(
+        self,
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+    ) -> anyhow::Result<()> {
+        let fixture = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            frequent_images,
+        )
+        .await?;
+        let peer = TestPeer::start(Accept::Concurrently, self.script).await;
+        let (run, second) = self.start(&fixture, &peer).await?;
+        let image = fixture.image_in_call_after(second, RECEIVE).await?;
+        tokio::time::sleep(self.waits).await;
+        let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+        fixture.executor.simulated_crash(&fixture.worker_id).await?;
+        let result = run.await??.into_typed::<String>()?;
+        self.assert_result(&result, &peer);
+        assert!(
+            first_recovery(&mut events).await? >= image,
+            "the start after the crash used an image of the wait"
+        );
+        fixture.assert_full_replay_gives(&[result]).await?;
+        assert_eq!(peer.accepted(), self.connections);
+
+        let without_image = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            no_image_in_time,
+        )
+        .await?;
+        let peer = TestPeer::start(Accept::Concurrently, self.script).await;
+        let (run, _) = self.start(&without_image, &peer).await?;
+        tokio::time::sleep(self.waits).await;
+        without_image
+            .executor
+            .simulated_crash(&without_image.worker_id)
+            .await?;
+        self.assert_result(&run.await??.into_typed::<String>()?, &peer);
+        assert_eq!(images_in_flight(&without_image.oplog().await?), []);
+        Ok(())
+    }
+}
+
+/// The default policy: the waiting receive tells of the lost session, and nothing connects again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_reports_the_lost_session_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: false,
+        timeout: None,
+        waits: Duration::ZERO,
+        script: PeerScript::SendThenDrain("hello"),
+        second: "session-lost",
+        connections: 1,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_with_a_timeout_reports_the_lost_session_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: false,
+        timeout: Some(60_000),
+        waits: Duration::ZERO,
+        script: PeerScript::SendThenDrain("hello"),
+        second: "session-lost",
+        connections: 1,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// The receive connects again and gets the first message of the new connection.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_connects_again_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: true,
+        timeout: None,
+        waits: Duration::ZERO,
+        script: PeerScript::SendThenDrain("hello"),
+        second: "hello",
+        connections: 2,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// The new connection gives no message, so the receive ends with its timeout.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_connects_again_and_times_out_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: true,
+        timeout: Some(5_000),
+        waits: Duration::ZERO,
+        script: PeerScript::SendByConnection {
+            first: "hello",
+            others: &[],
+            delay: Duration::ZERO,
+        },
+        second: "timeout",
+        connections: 2,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// The timeout of the receive starts again with the new connection. The receive had waited for 5 of
+/// its 10 seconds at the crash, and the message comes 7 seconds after the new connection: after the
+/// first deadline, and before the new one.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_has_its_whole_timeout_again_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: true,
+        timeout: Some(10_000),
+        waits: Duration::from_secs(5),
+        script: PeerScript::SendByConnection {
+            first: "hello",
+            others: &["late"],
+            delay: Duration::from_secs(7),
+        },
+        second: "late",
+        connections: 2,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// Two receives wait on the same connection, and one image holds both.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn two_waiting_receives_of_a_connection_continue_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, PeerScript::SendThenDrain("hello")).await;
+    let run = fixture.spawn(
+        "receive_beside",
+        data_value!(peer.url(), false, 0u32, 60_000u64),
+    );
+    let image = fixture
+        .image_in_call_after(OplogIndex::NONE, TIMED_RECEIVE)
+        .await?;
+    let oplog = fixture.oplog().await?;
+    let named = &open_entries(&oplog[position_of(&oplog, image)])
+        .expect("an image")
+        .calls;
+    assert_eq!(named.len(), 2, "the image holds both receives");
+
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} hello session-lost session-lost", heap_checksum(1))
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(peer.accepted(), 1);
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// Checks that the two receives of a `receive_beside` that connected again got one message each. They
+/// wait for the new connection together, and nothing says which of them reads first.
+fn assert_shared_messages(result: &str) {
+    let expected =
+        ["one two", "two one"].map(|messages| format!("{} hello {messages}", heap_checksum(1)));
+    assert!(expected.iter().any(|it| it == result), "{result}");
+}
+
+/// Two receives on the same connection wait at the crash. One of them connects again, and each gets
+/// one message of the new connection, as after a crash without an image. A full replay gives each of
+/// them the message that it got.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn two_waiting_receives_share_a_new_connection_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let script = PeerScript::SendByConnection {
+        first: "hello",
+        others: &["one", "two"],
+        delay: Duration::ZERO,
+    };
+
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, script).await;
+    let run = fixture.spawn(
+        "receive_beside",
+        data_value!(peer.url(), true, 0u32, 60_000u64),
+    );
+    let image = fixture
+        .image_in_call_after(OplogIndex::NONE, TIMED_RECEIVE)
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_shared_messages(&result);
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(peer.accepted(), 2);
+    fixture.assert_full_replay_gives(&[result]).await?;
+    assert_eq!(peer.accepted(), 2);
+
+    let without_image = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        no_image_in_time,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, script).await;
+    let run = without_image.spawn(
+        "receive_beside",
+        data_value!(peer.url(), true, 0u32, 60_000u64),
+    );
+    without_image
+        .recorded("both receives", |oplog| {
+            oplog.starts_of(RECEIVE).len() == 2 && oplog.starts_of(TIMED_RECEIVE).len() == 1
+        })
+        .await?;
+    without_image
+        .executor
+        .simulated_crash(&without_image.worker_id)
+        .await?;
+    assert_shared_messages(&run.await??.into_typed::<String>()?);
+    assert_eq!(peer.accepted(), 2);
+    assert_eq!(images_in_flight(&without_image.oplog().await?), []);
+    Ok(())
+}
+
+/// The length of a message for which the buffers of a connection have no room while the peer does
+/// not read.
+const LARGE_MESSAGE: u32 = 15_000_000;
+
+/// While a send runs, the agent takes no image of the receive that waits on the same connection.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_send_postpones_the_image_of_a_receive_on_its_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(
+        Accept::Concurrently,
+        PeerScript::SendThenRest {
+            text: "hello",
+            rest: Duration::from_secs(8),
+        },
+    )
+    .await;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn(
+        "receive_beside",
+        data_value!(peer.url(), false, LARGE_MESSAGE, 15_000u64),
+    );
+    let calls_run = |oplog: &[PublicOplogEntryWithIndex]| {
+        let sends = oplog.starts_of("golem:websocket/client::send");
+        sends.len() == 1 && oplog.starts_of(TIMED_RECEIVE).len() == 1
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the send and the receive",
+            calls_run,
+        )
+        .await?;
+    let send = oplog.starts_of("golem:websocket/client::send")[0].oplog_index;
+    let receive = oplog.starts_of(TIMED_RECEIVE)[0].oplog_index;
+    // The image has the send and the receive, and the Store has the future of the task that sends too.
+    postponed_after(
+        &mut images,
+        &oplog,
+        send.max(receive),
+        "pending host future(s), but the image has 2 call(s)",
+    )
+    .await?;
+    let oplog = fixture.oplog().await?;
+    assert!(oplog.call(send).ends.is_empty(), "the send runs");
+    assert!(
+        images_in_flight(&oplog).iter().all(|image| *image < send),
+        "no image was taken while the send ran"
+    );
+
+    let image = fixture.image_in_call_after(send, TIMED_RECEIVE).await?;
+    let oplog = fixture.oplog().await?;
+    assert!(
+        oplog.call(send).ends[0].oplog_index < image,
+        "the image came after the end of the send"
+    );
+    assert_eq!(
+        run.await??.into_typed::<String>()?,
+        format!("{} hello sent timeout", heap_checksum(1))
+    );
+    Ok(())
+}

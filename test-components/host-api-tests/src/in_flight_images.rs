@@ -16,9 +16,10 @@ use golem_rust::schema::{FromSchema, StreamError};
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::wit_bindgen::{FutureReader, StreamReader, StreamResult};
 use golem_rust::wasip3::{wit_future, wit_stream};
+use golem_rust::websocket::{WebSocketError, WebSocketReconstructionPolicy};
 use golem_rust::{
-    PromiseId, WebsocketConnection, agent_definition, agent_implementation, await_promise,
-    create_promise, oplog_commit,
+    PromiseId, WebSocketMessage, WebsocketConnection, agent_definition, agent_implementation,
+    await_promise, create_promise, oplog_commit,
 };
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
@@ -672,6 +673,24 @@ pub trait SerialWaiter {
     /// Runs a custom durable operation that sends the request `inside` and waits for `gate`, and goes
     /// on with `requests_around_timer`.
     async fn finish_operation(&mut self, gate: PromiseId, millis: u64) -> String;
+    /// Connects to `url` and receives two messages, the second one within `timeout` milliseconds if
+    /// that is given. A lost connection is opened again with `reconnects`.
+    async fn receive_twice(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        timeout: Option<u64>,
+    ) -> String;
+    /// Connects to `url` and receives a message. Then receives one within `timeout` milliseconds,
+    /// and beside that sends a text of `bytes` bytes, or receives without a timeout if that is 0.
+    /// A lost connection is opened again with `reconnects`.
+    async fn receive_beside(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        bytes: u32,
+        timeout: u64,
+    ) -> String;
     /// The results of the methods above so far.
     fn finished(&self) -> Vec<String>;
     /// The IDs of the scope cards that `derive_around_timer` derived.
@@ -694,6 +713,17 @@ async fn requests_around_timer(millis: u64) -> String {
     nap(2 * millis).await;
     let after = request("after").await;
     format!("{before} {after}")
+}
+
+/// The text that a receive gave.
+fn received(result: Result<Option<WebSocketMessage>, WebSocketError>) -> String {
+    match result {
+        Ok(Some(WebSocketMessage::Text(text))) => text,
+        Ok(Some(WebSocketMessage::Binary(bytes))) => format!("{} bytes", bytes.len()),
+        Ok(None) => "timeout".to_string(),
+        Err(WebSocketError::SessionLost) => "session-lost".to_string(),
+        Err(error) => format!("{error:?}"),
+    }
 }
 
 /// How many scope cards the wallet lists.
@@ -1266,6 +1296,57 @@ impl SerialWaiter for SerialWaiterImpl {
         .await;
         let answers = requests_around_timer(millis).await;
         self.finish(format!("{:x} {inside} {answers}", checksum(&heap)))
+    }
+
+    async fn receive_twice(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        timeout: Option<u64>,
+    ) -> String {
+        let heap = computed_heap(1);
+        let policy = if reconnects {
+            WebSocketReconstructionPolicy::ReconnectAutomatically
+        } else {
+            WebSocketReconstructionPolicy::ReportConnectionLoss
+        };
+        let connection = WebsocketConnection::connect(&url, None, Some(policy))
+            .await
+            .unwrap();
+        let first = received(connection.receive().await.map(Some));
+        let second = received(match timeout {
+            Some(timeout) => connection.receive_with_timeout(timeout).await,
+            None => connection.receive().await.map(Some),
+        });
+        self.finish(format!("{:x} {first} {second}", checksum(&heap)))
+    }
+
+    async fn receive_beside(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        bytes: u32,
+        timeout: u64,
+    ) -> String {
+        let heap = computed_heap(1);
+        let policy = reconnects.then_some(WebSocketReconstructionPolicy::ReconnectAutomatically);
+        let connection = WebsocketConnection::connect(&url, None, policy)
+            .await
+            .unwrap();
+        let first = received(connection.receive().await.map(Some));
+        let other = async {
+            if bytes == 0 {
+                return received(connection.receive().await.map(Some));
+            }
+            let message = WebSocketMessage::Text("x".repeat(bytes as usize));
+            match connection.send(&message).await {
+                Ok(()) => "sent".to_string(),
+                Err(error) => format!("{error:?}"),
+            }
+        };
+        let timed = async { received(connection.receive_with_timeout(timeout).await) };
+        let (other, timed) = (other, timed).join().await;
+        self.finish(format!("{:x} {first} {other} {timed}", checksum(&heap)))
     }
 
     fn finished(&self) -> Vec<String> {

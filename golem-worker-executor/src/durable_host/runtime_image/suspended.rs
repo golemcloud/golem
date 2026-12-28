@@ -50,7 +50,9 @@ use crate::durable_host::p3::http::in_flight as http;
 use crate::durable_host::p3::{DurableP3, durable_p3_view};
 use crate::durable_host::replay_state::is_custom_invocation_start;
 use crate::durable_host::rpc::WasmRpcEntry;
+use crate::durable_host::websocket::client::WebSocketConnectionEntry;
 use crate::preview2::golem::agent::host::{HostInvocationWithStore, HostWasmRpcWithStore};
+use crate::preview2::golem::websocket::client::HostWebsocketConnectionWithStore;
 use crate::preview2::golem_api_1_x::host::HostGetPromiseResultWithStore;
 use crate::services::oplog::{Oplog, OplogOps, OplogPayloadDownloadError};
 use crate::worker::owner_lane::OwnerInvocationId;
@@ -91,6 +93,8 @@ enum CallAgain {
         input: SchemaValueTree,
     },
     SendRequest(Box<SerializableP3HttpClientSend>),
+    ReceiveMessage,
+    ReceiveMessageWithTimeout(u64),
 }
 
 impl CallAgain {
@@ -124,6 +128,13 @@ impl CallAgain {
             (HostFunctionName::P3HttpClientSend, HostRequest::P3HttpClientSend(request)) => {
                 Ok(Self::SendRequest(Box::new(request.request)))
             }
+            (HostFunctionName::WebsocketClientReceive, HostRequest::WebsocketReceive(_)) => {
+                Ok(Self::ReceiveMessage)
+            }
+            (
+                HostFunctionName::WebsocketClientReceiveWithTimeout,
+                HostRequest::WebsocketReceiveWithTimeout(request),
+            ) => Ok(Self::ReceiveMessageWithTimeout(request.timeout_ms)),
             (function, _) => Err(format!(
                 "the recorded request of {function} cannot run again from an image"
             )),
@@ -371,6 +382,8 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
             | HostFunctionName::GolemRpcInvocationAwait
             | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
             | HostFunctionName::P3HttpClientSend
+            | HostFunctionName::WebsocketClientReceive
+            | HostFunctionName::WebsocketClientReceiveWithTimeout
     )
 }
 
@@ -601,6 +614,37 @@ fn reissue<Ctx: WorkerCtx>(
                 Box::pin(async move {
                     let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
                     Ok((http::send_again(&accessor, start, *request).await?,))
+                })
+            }))
+        }
+        (CallAgain::ReceiveMessage, &[connection]) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let connection = Resource::<WebSocketConnectionEntry>::new_borrow(connection);
+                    let result = <Durable<Ctx> as HostWebsocketConnectionWithStore<Ctx>>::receive(
+                        &accessor, connection,
+                    )
+                    .await
+                    .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
+                })
+            }))
+        }
+        (CallAgain::ReceiveMessageWithTimeout(timeout_ms), &[connection]) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let connection = Resource::<WebSocketConnectionEntry>::new_borrow(connection);
+                    let result =
+                        <Durable<Ctx> as HostWebsocketConnectionWithStore<Ctx>>::receive_with_timeout(
+                            &accessor, connection, timeout_ms,
+                        )
+                        .await
+                        .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
                 })
             }))
         }

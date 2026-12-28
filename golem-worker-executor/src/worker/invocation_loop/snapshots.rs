@@ -658,6 +658,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     store.data_mut().durable_ctx_mut(),
                     &recipes,
                     &pending.host_handles,
+                    &pending.guest_tasks,
                 )
                 .await?;
                 pending.recorded_host_handles();

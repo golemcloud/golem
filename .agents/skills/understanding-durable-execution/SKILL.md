@@ -4020,8 +4020,8 @@ other end is in the host when the executor can make that end again (see below). 
 subtask.
 
 Every durable call in flight must be one that a start can issue again from its recorded `Start`:
-timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, and an HTTP
-`client.send` (`is_reissued`). Any other open call, such as a running tool, postpones the image
+timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, an HTTP
+`client.send`, and the two receives of a websocket (`is_reissued`). Any other open call, such as a running tool, postpones the image
 until its retry time
 passed and the oplog has a new entry; `golem_runtime_image_postponed_total` counts these by
 function. An agent that is ready to suspend does not wait for the retry time: the loop makes one
@@ -4447,7 +4447,11 @@ reconstruction of its type and adds no behaviour of its own:
   always holds the guest's body stream, declines.
 - A websocket comes back as the replay placeholder registered with its connect request and the
   connect's `Start` (kept for live connects too), so its first use follows the reconstruction
-  policy; a terminal connection keeps its error. A durable stream reader or writer is its
+  policy; a terminal connection keeps its error. A waiting receive runs again on the placeholder, so
+  it reports the lost session or connects again, as in a full replay. Its timeout starts again. The
+  recipe accepts one owner of the connection for each waiting call that borrows the handle
+  (`CaptureScope::waiting_calls`), and declines for any other. A send, a close and a connect run
+  in a task of the Store, which postpones the image. A durable stream reader or writer is its
   recorded request with the selected revision, checked against its resource identity. A tool RPC
   is remade for the current owner and checked against the recorded owner.
 - Tool attachment endpoints, a running tool call, the entity-store-only underlying tool

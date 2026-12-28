@@ -125,6 +125,15 @@ pub(crate) enum PeerScript {
     SendThenClose(&'static str),
     /// Sends one text frame and then reads frames until Close.
     SendThenDrain(&'static str),
+    /// Sends `first` on the first connection, and each of `others` on the other ones after `delay`.
+    /// Then reads frames until Close.
+    SendByConnection {
+        first: &'static str,
+        others: &'static [&'static str],
+        delay: Duration,
+    },
+    /// As [`Self::SendThenDrain`], but reads nothing for `rest` after the frame.
+    SendThenRest { text: &'static str, rest: Duration },
 }
 
 /// An in-process websocket server for tests that need a plain peer. It counts accepted
@@ -246,6 +255,26 @@ async fn serve_test_peer_connection(
         }
         PeerScript::SendThenDrain(text) => {
             write.send(Message::text(text)).await.ok();
+            drain_until_close(&mut read).await;
+        }
+        PeerScript::SendByConnection {
+            first,
+            others,
+            delay,
+        } => {
+            if connection == 0 {
+                write.send(Message::text(first)).await.ok();
+            } else {
+                tokio::time::sleep(delay).await;
+                for text in others {
+                    write.send(Message::text(*text)).await.ok();
+                }
+            }
+            drain_until_close(&mut read).await;
+        }
+        PeerScript::SendThenRest { text, rest } => {
+            write.send(Message::text(text)).await.ok();
+            tokio::time::sleep(rest).await;
             drain_until_close(&mut read).await;
         }
     }

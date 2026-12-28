@@ -20,13 +20,19 @@
 //! `Start`. The recipe recreates an open connection, live or a placeholder, as that placeholder.
 //! A connection that a recorded failure or close ended is terminal; replay marks it terminal
 //! from the recorded error, and the recipe keeps that error.
+//!
+//! A `receive` of the guest can wait on the connection at the capture. It runs again from the image
+//! on the placeholder, so it ends as in a full replay: with the loss of the session, or with a
+//! message of the new connection. Any other call that holds the connection declines the capture.
 
 use super::client::{
     ConnectRequest, TerminalWebSocketError, WebSocketConnectionEntry, WebSocketConnectionState,
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, delete};
+use crate::durable_host::runtime_image::recipes::{
+    CaptureScope, Recipe, Recorded, declined, decode, delete,
+};
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
@@ -73,12 +79,26 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
+            let mut scope = CaptureScope::new([rep]);
+            self.record_among(ctx, rep, &mut scope).await
+        })
+    }
+
+    fn record_among<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        scope: &'a mut CaptureScope,
+    ) -> BoxFuture<'a, Result<Recorded, Decline>> {
+        Box::pin(async move {
             let entry = ctx
                 .table()
                 .get(&Resource::<WebSocketConnectionEntry>::new_borrow(rep))
                 .map_err(declined)?;
-            // A call keeps its own owner of the connection while it runs.
-            if Arc::strong_count(&entry.0) > 1 {
+            // Each call keeps one owner of the connection while it runs. An owner that no waiting
+            // call of the guest accounts for is a call that the guest dropped and that still runs.
+            // A waiting call that is no `receive` is refused with the calls that cannot run again.
+            if Arc::strong_count(&entry.0) != 1 + scope.waiting_calls(rep) {
                 return Err(Decline("a websocket call is in flight".to_string()));
             }
             let state = match &*entry.0.state.lock().map_err(declined)? {
