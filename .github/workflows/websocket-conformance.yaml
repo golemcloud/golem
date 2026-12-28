@@ -43,7 +43,6 @@ jobs:
           wasi-sdk-path: ${{ env.WASI_SDK_PATH }}
           wasm-rquickjs-version: ${{ env.WASM_RQUICKJS_VERSION }}
           install-cargo-component: "true"
-      - uses: ./.github/actions/setup-sdk-toolchains
       - name: Install Cargo tools
         run: cargo binstall --no-confirm --force --locked cargo-test-r@2.2.15 wasm-tools@1.248.0
       - name: Build the golem binaries
