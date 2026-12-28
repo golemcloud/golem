@@ -1594,12 +1594,13 @@ pub struct DurableStreamSessionStatus {
 }
 
 impl DurableStreamSessionStatus {
-    /// The current attachment epoch of a session whose input ends with its connection, while the
-    /// invocation can still read that input.
+    /// The current attachment epoch of a session whose input ends with its connection, while that
+    /// input can still be open. Background work can read it after the invocation returned, until
+    /// the session finishes. An invocation that ended before it was prepared never had an input.
     pub fn connection_epoch(&self) -> Option<u64> {
         self.attachment_epoch.filter(|_| {
             self.input_ends_with_connection
-                && !self.invocation_ended
+                && (self.prepared.is_some() || !self.invocation_ended)
                 && self.finished.is_none()
                 && self.lifecycle_error.is_none()
         })

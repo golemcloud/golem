@@ -539,8 +539,9 @@ A start with `input_ends_with_connection` is the exception, because its client c
 `Attached` records keep the flag. When the attachment of an epoch is lost, the executor schedules
 `EndDisconnectedSessionInput` for that epoch, due after `durable_stream.lease_ttl`
 (`worker/streaming/connection_loss.rs`). A detach schedules it. An executor that crashes writes no
-`Detached`, so loading an agent schedules it for each such session with an unfinished invocation,
-and `RunningWorkers` keeps the agent of such a session also when it is suspended. Delivery ends the
+`Detached`, so loading an agent schedules it for each such session that is not finished, and
+`RunningWorkers` keeps the agent of such a session also when it is suspended. The session outlives
+its invocation's result while background work can read the input. Delivery ends the
 open inputs as `Failed(Interrupted)` with cancellation intents, and wakes the agent. It does
 nothing when a later epoch replaced the attachment, or when a transport of this process still
 serves the session, as after a repeated start with the same attempt. It never cancels the

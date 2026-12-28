@@ -785,6 +785,34 @@ fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
 }
 
 #[test]
+fn a_connection_bound_input_can_outlive_its_invocation_until_the_session_finishes() {
+    let key = invocation_id(17);
+    let at = |index| Some(OplogIndex::from_u64(index));
+    for (name, prepared, ended, finished, expected) in [
+        ("queued", None, false, None, true),
+        ("cancelled while queued", None, true, None, false),
+        ("running", at(2), false, None, true),
+        ("returned with background work", at(2), true, None, true),
+        ("finished", at(2), true, at(4), false),
+    ] {
+        let mut status = AgentStatusRecord::default();
+        status.durable_stream_sessions.insert(
+            key,
+            DurableStreamSessionStatus {
+                session_key: Some(key),
+                attachment_epoch: Some(1),
+                input_ends_with_connection: true,
+                prepared,
+                invocation_ended: ended,
+                finished,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status.has_connection_bound_input(), expected, "{name}");
+    }
+}
+
+#[test]
 fn pending_stream_session_completion_requires_unfinished_prepared_session() {
     use crate::model::oplog::OplogErrorKind;
 
