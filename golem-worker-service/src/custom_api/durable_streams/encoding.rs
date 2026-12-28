@@ -287,7 +287,8 @@ pub(super) fn sse_events(
             }
         }
     }
-    let end = if r.closed && r.up_to_date {
+    // The read after the last item returns how the stream ended.
+    let end = if r.closed && r.up_to_date && r.items.is_empty() {
         end_event(r)?
     } else {
         None
@@ -325,8 +326,7 @@ fn push_event(body: &mut String, name: Option<&str>, id: &str, data: Option<&str
 }
 
 /// The name and the data of the event that ends an `sse` stream whose items were all read.
-/// `None` while the invocation of a stream that did not fail still runs, and for a batch with items
-/// of a completed one, because only the read after the last item returns the result.
+/// `None` while the invocation of a stream that did not fail still runs.
 fn end_event(
     r: &ReadStreamSlotSuccess,
 ) -> Result<Option<(&'static str, serde_json::Value)>, RequestHandlerError> {
@@ -354,9 +354,6 @@ fn end_event(
                 WorkerExecutorError::InvocationCancelled => StreamError::Cancelled,
                 error => StreamError::Trapped(invocation_failure_text(error)),
             }
-        }
-        (Some(StreamTerminal::Finished), Some(Outcome::Completed(_))) if !r.items.is_empty() => {
-            return Ok(None);
         }
         (Some(StreamTerminal::Finished), Some(Outcome::Completed(_))) => {
             let mut end = serde_json::json!({"outcome": {"kind": "completed"}});
@@ -925,7 +922,7 @@ mod tests {
             test_event_id,
         )
         .unwrap();
-        // The read after the last item returns the result, so this batch does not end the stream.
+        // The read after the last item returns the end, so this batch does not end the stream.
         assert_eq!((read_events(body).len(), last), (1, false));
 
         // The stream is closed and its invocation still runs.

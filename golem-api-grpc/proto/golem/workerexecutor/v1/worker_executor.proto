@@ -1038,7 +1038,9 @@ message ReadStreamSlotRequest {
   string route_scope = 13;
   // Makes a continuation at the end of a closed slot whose stream did not fail also wait, within
   // wait_millis, until the session's invocation ends, and return the value_parts of a completed
-  // one.
+  // one. A read that returns items then omits terminal, outcome and value_parts, because all of
+  // them together can exceed a message; the read after the last item returns them. A declared
+  // failure that is larger than a stream item may be is returned as resource-exhausted.
   bool await_outcome = 14;
 }
 
