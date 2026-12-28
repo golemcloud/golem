@@ -474,16 +474,15 @@ function rejectedCall(error, command, method, modes) {
   );
 }
 
+// A cancelled tool ends its own body, so its output streams can end in any way. Their
+// terminals do not change the outcome of the cancelled call.
 function deadlineCancelled(collected) {
   return (
     collected.timedOut &&
     collected.result.tag === "err" &&
     collected.result.val.tag === "cancelled" &&
-    [collected.stdout, collected.stderr].every(
-      (value) =>
-        !value?.overflow &&
-        (!value?.failure || value.failure.tag === "cancelled"),
-    )
+    !collected.stdout?.overflow &&
+    !collected.stderr?.overflow
   );
 }
 
@@ -923,10 +922,7 @@ function spawnTool(host, runtimeProcess, command, args, options) {
           collected.result.tag === "err" &&
           collected.result.val.tag === "cancelled" &&
           !collected.stdout?.overflow &&
-          !collected.stderr?.overflow &&
-          [collected.stdout, collected.stderr].every(
-            (value) => !value?.failure || value.failure.tag === "cancelled",
-          )
+          !collected.stderr?.overflow
         ) {
           terminal.error = undefined;
           terminal.status = null;

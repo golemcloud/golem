@@ -85,10 +85,16 @@ pub async fn MoonBitLifecycleGol40::abandon(
 pub async fn MoonBitLifecycleGol40::blocked(
   stdin : @asyncCore.Stream[Byte],
   stdout : @tool.ProviderOutput,
+  context : @tool.InvocationContext,
 ) -> UInt64 {
   guard stdout.write_all_bytes(b"blocked:") else { abort("blocked write") }
-  ignore(stdin.read(1))
-  47UL
+  @asyncCore.with_task_group(async fn(group) {
+    group.spawn_bg(no_wait=true, async fn() {
+      raise context.signal().cancelled()
+    })
+    ignore(stdin.read(1))
+    47UL
+  })
 }
 
 ///|

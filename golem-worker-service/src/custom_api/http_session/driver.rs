@@ -17,9 +17,10 @@ use futures::StreamExt;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
     AgentId as ProtoAgentId, DurableStreamMapping, InvocationAccepted, InvocationRejectionReason,
-    InvocationRequest, InvocationStart, ResumeAttach, ResumeOperation, StreamCursor,
-    StreamDirection, StreamEnd, StreamTerminalAuthor, input_stream_item, invocation_request,
-    invocation_response, stream_error, stream_terminal,
+    InvocationRequest, InvocationSessionCompletion, InvocationStart, ResumeAttach, ResumeOperation,
+    StreamCursor, StreamDirection, StreamEnd, StreamTerminalAuthor, input_stream_item,
+    invocation_request, invocation_response, invocation_session_completion, stream_error,
+    stream_terminal,
 };
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_common::model::environment::EnvironmentId;
@@ -310,6 +311,12 @@ pub(super) async fn run_session(
                 {
                     continue 'attempts;
                 }
+                // A queued invocation can end before it is prepared.
+                Some(invocation_response::Response::Finished(finished)) => {
+                    record_completion(&finished, &completed);
+                    send_event(&events, &cancelled, HttpSessionEvent::Finished(finished)).await;
+                    return;
+                }
                 _ => {
                     send_error(&events, HttpSessionError::Rejected(None)).await;
                     return;
@@ -559,19 +566,7 @@ pub(super) async fn run_session(
                             deliver(permit, HttpSessionEvent::Result(Box::new(result)));
                         }
                         invocation_response::Response::Finished(finished) => {
-                            completed.store(true, Ordering::Release);
-                            if let Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Failure(failure)) = &finished.outcome {
-                                tracing::warn!(
-                                    kind = failure.kind,
-                                    code = %failure.code,
-                                    error = %failure.message,
-                                    worker_error = ?failure.worker_error,
-                                    "HTTP invocation session finished with failure"
-                                );
-                            }
-                            let category = if matches!(finished.outcome, Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Success(_))) { "success" } else { "invocation_failure" };
-                            debug!(category, "HTTP session terminated");
-                            crate::metrics::record_http_session_terminal_cause(category);
+                            record_completion(&finished, &completed);
                             deliver(permit, HttpSessionEvent::Finished(finished));
                             return;
                         }
@@ -627,6 +622,25 @@ pub(super) async fn run_session(
             }
         }
     }
+}
+
+fn record_completion(finished: &InvocationSessionCompletion, completed: &AtomicBool) {
+    completed.store(true, Ordering::Release);
+    if let Some(invocation_session_completion::Outcome::Failure(failure)) = &finished.outcome {
+        tracing::warn!(
+            kind = failure.kind,
+            code = %failure.code,
+            error = %failure.message,
+            worker_error = ?failure.worker_error,
+            "HTTP invocation session finished with failure"
+        );
+    }
+    let category = match finished.outcome {
+        Some(invocation_session_completion::Outcome::Success(_)) => "success",
+        _ => "invocation_failure",
+    };
+    debug!(category, "HTTP session terminated");
+    crate::metrics::record_http_session_terminal_cause(category);
 }
 
 async fn cancel_and_drain(

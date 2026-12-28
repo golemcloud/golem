@@ -425,23 +425,8 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
     assert!(!outputs.success());
 }
 
-/// An invocation whose background work fails the agent after the result is `background-failed`:
-/// the invoke by key, which goes through the invocation session, prints the result and exits 0,
-/// `invocation get` shows the recorded result and the error, the state filter finds it, a
-/// same-key `agent invoke` by agent ID prints the result with a warning and exits 0. A method
-/// that fails before its result still fails the invoke by key and by agent ID.
-#[test]
-#[timeout("15 minutes")]
-async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
-    let mut ctx = TestContext::new();
-    let app_name = "invocations-background";
-
-    ctx.start_server().await;
-    let outputs = ctx
-        .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
-        .await;
-    assert!(outputs.success_or_dump());
-    ctx.cd(app_name);
+/// Replaces the generated manifest, because the agents of these tests have no HTTP mount.
+fn write_manifest_without_http_api(ctx: &TestContext, app_name: &str) {
     golem_cli::fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         indoc::formatdoc! { r#"
@@ -465,6 +450,26 @@ async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
         "#, MANIFEST_VERSION = golem_cli::versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION },
     )
     .unwrap();
+}
+
+/// An invocation whose background work fails the agent after the result is `background-failed`:
+/// the invoke by key, which goes through the invocation session, prints the result and exits 0,
+/// `invocation get` shows the recorded result and the error, the state filter finds it, a
+/// same-key `agent invoke` by agent ID prints the result with a warning and exits 0. A method
+/// that fails before its result still fails the invoke by key and by agent ID.
+#[test]
+#[timeout("15 minutes")]
+async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
+    let mut ctx = TestContext::new();
+    let app_name = "invocations-background";
+
+    ctx.start_server().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd(app_name);
+    write_manifest_without_http_api(&ctx, app_name);
     golem_cli::fs::write_str(
         ctx.cwd_path_join("src/counter_agent.rs"),
         indoc::indoc! { r#"
@@ -699,6 +704,7 @@ async fn invocation_cancel_awaits_the_outcome_of_a_running_invocation(_tracing: 
         .await;
     assert!(outputs.success_or_dump());
     ctx.cd(app_name);
+    write_manifest_without_http_api(&ctx, app_name);
     golem_cli::fs::write_str(
         ctx.cwd_path_join("src/counter_agent.rs"),
         indoc::indoc! { r#"

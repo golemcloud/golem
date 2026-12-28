@@ -198,6 +198,23 @@ pub(super) fn validate_mode(
                     &mut HashSet::new(),
                 )?;
             }
+            if mode == HttpRouteMode::WebSocket
+                && let OutputSchema::Single(output) = &method.output_schema
+                && let SchemaType::Record { fields, .. } = resolve(&agent.schema, output)?
+            {
+                for field in fields {
+                    if !matches!(
+                        resolve(&agent.schema, &field.body)?,
+                        SchemaType::Stream { .. }
+                    ) && contains_stream_in_graph(&agent.schema, &field.body)
+                    {
+                        return Err(format!(
+                            "webSocket output field '{}' must be a direct stream or contain no stream",
+                            field.name
+                        ));
+                    }
+                }
+            }
             if mode == HttpRouteMode::Sse {
                 if !inputs.is_empty() {
                     return Err("sse accepts no input stream; use durableStreams".into());

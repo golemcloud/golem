@@ -149,7 +149,7 @@ impl SchedulerStorageDecorator for LeaseTimer {
     }
 }
 
-/// A guest that has read the item 17 and waits for the next event of its open input.
+/// A guest whose input is open.
 struct OpenInput {
     executor: TestWorkerExecutor,
     component: ComponentDto,
@@ -160,11 +160,33 @@ struct OpenInput {
 }
 
 impl OpenInput {
+    /// A guest that has read the item 17 and waits for the next event of its input.
     async fn start(
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
         fixture: &PrecompiledComponent,
         timer: &Arc<LeaseTimer>,
+        input_ends_with_connection: bool,
+    ) -> anyhow::Result<Self> {
+        let mut open = Self::invoke(
+            deps,
+            last_unique_id,
+            fixture,
+            timer,
+            "observe_input_terminal",
+            input_ends_with_connection,
+        )
+        .await?;
+        open.send_item().await?;
+        Ok(open)
+    }
+
+    async fn invoke(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        fixture: &PrecompiledComponent,
+        timer: &Arc<LeaseTimer>,
+        method: &str,
         input_ends_with_connection: bool,
     ) -> anyhow::Result<Self> {
         let ExecutorTest {
@@ -190,7 +212,7 @@ impl OpenInput {
             .await?;
         let key = IdempotencyKey::fresh();
         let mut start = executor
-            .invocation(&component, "observe_input_terminal")
+            .invocation(&component, method)
             .on_agent(&worker)
             .idempotency_key(&key)
             .with_request_key()
@@ -205,14 +227,6 @@ impl OpenInput {
         start.input_ends_with_connection = input_ends_with_connection;
         let mut session = executor.open_session(start.clone()).await?;
         let accepted = session.accepted().await?;
-        session.send_input(1, 0, SchemaValue::U32(17)).await?;
-        let acknowledgment = within(GATE_TIMEOUT, "the item acknowledgment", session.next())
-            .await??
-            .expect("the session is open");
-        assert!(matches!(
-            acknowledgment,
-            invocation_response::Response::InputAck(_)
-        ));
         Ok(Self {
             executor,
             component,
@@ -221,6 +235,22 @@ impl OpenInput {
             accepted,
             session,
         })
+    }
+
+    async fn next_response(&mut self) -> anyhow::Result<invocation_response::Response> {
+        within(GATE_TIMEOUT, "the next response", self.session.next())
+            .await??
+            .context("the session is open")
+    }
+
+    async fn send_item(&mut self) -> anyhow::Result<()> {
+        self.session.send_input(1, 0, SchemaValue::U32(17)).await?;
+        let acknowledgment = self.next_response().await?;
+        assert!(
+            matches!(acknowledgment, invocation_response::Response::InputAck(_)),
+            "{acknowledgment:?}"
+        );
+        Ok(())
     }
 
     async fn result(&self) -> anyhow::Result<Result<u64, String>> {
@@ -289,6 +319,54 @@ async fn a_lost_connection_interrupts_its_input_after_the_lease(
 
     // The guest reads the end of its input, and its invocation completes.
     assert_interrupted(open.result().await?);
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn a_lost_connection_releases_an_agent_that_reads_after_its_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let timer = LeaseTimer::new();
+    let mut open = OpenInput::invoke(
+        deps,
+        last_unique_id,
+        fixture,
+        &timer,
+        "consume_until_failure_in_background",
+        true,
+    )
+    .await?;
+    let returned = open.next_response().await?;
+    assert!(
+        matches!(returned, invocation_response::Response::Result(_)),
+        "{returned:?}"
+    );
+    open.send_item().await?;
+
+    open.session.close_requests();
+    let epoch = open.accepted.epoch;
+    timer
+        .wait_for("the scheduled loss", |loss| loss.epoch == epoch)
+        .await?;
+    timer.let_the_lease_pass();
+
+    // The serial agent answers only after its background reader stopped.
+    let observed = within(
+        SETTLE_TIMEOUT,
+        "the next invocation",
+        open.executor.invoke_and_await_typed::<Vec<u32>>(
+            &open.component,
+            &agent_key!("StreamingRpcTarget", "connection-loss"),
+            "observed_input",
+            data_value!(),
+        ),
+    )
+    .await??;
+    assert_eq!(observed, vec![17]);
     Ok(())
 }
 

@@ -275,6 +275,29 @@ async fn a_queued_session_resumes_and_becomes_ready() {
 
 #[test]
 #[test_timeout("10s")]
+async fn a_queued_session_that_fails_before_readiness_reports_its_completion() {
+    let mut h = harness(1);
+    let mut session = connect(&h, start());
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], queued(accepted(1, None))).await;
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::QueuedAccepted(_)
+    ));
+    send(&h.response_txs[0], failed()).await;
+    let HttpSessionEvent::Finished(finished) = event(&mut session).await else {
+        panic!("expected the completion of the invocation")
+    };
+    assert!(matches!(
+        finished.outcome,
+        Some(invocation_session_completion::Outcome::Failure(failure)) if failure.code == "failed"
+    ));
+}
+
+#[test]
+#[test_timeout("10s")]
 async fn a_connection_outlives_more_executor_losses_than_one_exchange_may() {
     let losses = limits().max_resume_attempts + 2;
     let mut h = harness(losses + 1);

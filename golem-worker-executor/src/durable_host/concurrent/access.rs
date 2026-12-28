@@ -17,6 +17,7 @@ use super::*;
 pub(super) fn accept_access_terminal_effect<Resp, R, A>(
     response: &Resp,
     oplog: &Arc<dyn Oplog>,
+    assigned: crate::services::oplog::OplogAssignment,
     end: OplogEntry,
     accept: A,
 ) -> Option<(R, crate::services::oplog::OplogAddReceipt)>
@@ -27,7 +28,10 @@ where
     accept(
         response,
         Box::new(|reservation| {
-            accepted = Some((reservation, oplog.enqueue_add(end)));
+            accepted = Some((
+                reservation,
+                oplog.enqueue_add_with_assignment(end, assigned),
+            ));
         }),
     );
     accepted

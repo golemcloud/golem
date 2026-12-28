@@ -92,7 +92,9 @@ impl WebsocketConnection {
 }
 
 // `WebSocketMessage` is a schema type, so it can be the item type of a stream. On a `webSocket`
-// route, each item is one text or binary message of the connection.
+// route, each item is one text or binary message of the connection when this is the only item
+// stream in its direction. With several, each message is the JSON envelope
+// `{"stream": name, "item": value}`.
 
 impl direct::WireSchema for WebSocketMessage {
     fn append_schema(builder: &mut direct::WireSchemaBuilder) -> wire::TypeNodeIndex {

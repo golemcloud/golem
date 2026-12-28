@@ -1610,6 +1610,30 @@ mod tests {
         let (routes, errors) = compile_test_routes(&agent);
         assert!(routes.is_empty());
         assert!(format!("{errors:?}").contains("nested"), "{errors:?}");
+
+        // A connection carries the direct stream fields of a result, and no deeper ones.
+        let field = |name: &str, body: SchemaType| NamedFieldType {
+            name: name.into(),
+            body,
+            metadata: Default::default(),
+        };
+        agent.methods[0].input_schema = InputSchema::parameters([]);
+        let direct = vec![
+            field("messages", stream()),
+            field("room", SchemaType::string()),
+        ];
+        agent.methods[0].output_schema =
+            OutputSchema::Single(Box::new(SchemaType::record(direct.clone())));
+        let (_, errors) = compile_test_routes(&agent);
+        assert!(errors.is_empty(), "{errors:?}");
+        agent.methods[0].output_schema =
+            OutputSchema::Single(Box::new(SchemaType::record(vec![field(
+                "outer",
+                SchemaType::record(direct),
+            )])));
+        let (routes, errors) = compile_test_routes(&agent);
+        assert!(routes.is_empty());
+        assert!(format!("{errors:?}").contains("outer"), "{errors:?}");
     }
 
     #[test]

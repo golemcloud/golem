@@ -491,10 +491,12 @@ const metadataOf = (a: SchemaAST.AST): MetadataEnvelope => {
 function declarationMetadata(metadata: MetadataEnvelope): MetadataEnvelope
 function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined
 function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined {
-  const tag = metadata?.role?.tag
-  if (metadata === undefined || (tag !== "standard-multimodal" && tag !== "task-update")) {
-    return metadata
-  }
+  const role = metadata?.role
+  const marksShape =
+    role?.tag === "standard-multimodal" ||
+    role?.tag === "task-update" ||
+    (role?.tag === "other" && role.val === "web-socket-message")
+  if (metadata === undefined || !marksShape) return metadata
   const { role: _role, ...rest } = metadata
   return rest
 }

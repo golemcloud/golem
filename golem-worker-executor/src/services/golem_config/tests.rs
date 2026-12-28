@@ -416,6 +416,7 @@ fn invocation_results_config_constructs_configured_membership() {
         membership.insert(
             InvocationId(Uuid::new_v4()),
             golem_common::model::InvocationResultPosition {
+                stderr: Default::default(),
                 terminal: golem_common::model::oplog::OplogIndex::from_u64(index),
                 request: None,
                 end: golem_common::model::InvocationEnd::Completed,
