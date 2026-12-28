@@ -817,7 +817,8 @@ impl<Ctx: WorkerCtx> HostToolCommon for DurableWorkerCtx<Ctx> {}
 impl<Ctx: WorkerCtx> HostUnderlyingInvokeResult for DurableWorkerCtx<Ctx> {
     async fn cancel(&mut self, self_: Resource<UnderlyingInvokeResultEntry>) -> anyhow::Result<()> {
         if let FutureToolInvokeState::Active(execution) = &self.table().get(&self_)?.state {
-            execution.cancel();
+            let execution = execution.clone();
+            execution.request_cancel(self).await?;
         }
         Ok(())
     }

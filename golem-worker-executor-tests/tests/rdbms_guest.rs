@@ -16,7 +16,10 @@ use crate::Tracing;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::host_functions::{
+    HostFunctionName, host_request_from_typed_schema_value,
+};
+use golem_common::model::oplog::payload::HostRequestGolemRdbmsRequest;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{
     AgentStatus, IdempotencyKey, NamedRetryPolicy, OplogIndex, OwnedAgentId, Predicate,
@@ -1642,6 +1645,45 @@ fn starts_of(oplog: &[PublicOplogEntryWithIndex], suffix: &str) -> Vec<OplogInde
         .collect()
 }
 
+/// The `Start` of the only statement with the given function suffix whose SQL contains `text`.
+/// Statements that the guest issues together can record their `Start`s in any order, so a test
+/// selects one by its text and not by its position.
+fn statement_start(
+    oplog: &[PublicOplogEntryWithIndex],
+    suffix: &str,
+    text: &str,
+) -> anyhow::Result<OplogIndex> {
+    let mut selected = Vec::new();
+    for entry in oplog {
+        let PublicOplogEntry::Start(start) = &entry.entry else {
+            continue;
+        };
+        if !start.function_name.ends_with(suffix) {
+            continue;
+        }
+        let request = host_request_from_typed_schema_value(
+            &start.function_name,
+            start.request.clone().expect("the statement's request"),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let request =
+            HostRequestGolemRdbmsRequest::try_from(request).map_err(anyhow::Error::msg)?;
+        if request
+            .request
+            .is_some_and(|request| request.statement.contains(text))
+        {
+            selected.push(entry.oplog_index);
+        }
+    }
+    let [start] = selected[..] else {
+        anyhow::bail!(
+            "expected one statement with {text:?}, found {selected:?}\n{}",
+            describe_calls(oplog)
+        );
+    };
+    Ok(start)
+}
+
 /// One line per call-related oplog entry, for assertion messages.
 fn describe_calls(oplog: &[PublicOplogEntryWithIndex]) -> String {
     oplog
@@ -1785,6 +1827,10 @@ async fn run_cancellation_scenario(
 enum DroppedStatement {
     /// The statement ran: its `End` is recorded and its completion discarded, never cancelled.
     Dispatched(&'static str),
+    /// The guest dropped the call as soon as it issued it. The oplog holds one `Start` and its
+    /// `Cancelled`, however far the host was with the admission at the drop. A `Start` that
+    /// depends on that progress can be missing in the live run or unclaimed in replay.
+    Issued(&'static str),
     Unchecked,
 }
 
@@ -1814,13 +1860,15 @@ async fn await_settled(
         actual.sort_unstable();
         let statements = match dropped {
             Dispatched(suffix) => {
-                let starts = starts_of(&oplog, suffix);
-                let target = *starts.last().expect("the dropped statement's Start");
+                let target = statement_start(&oplog, suffix, " FROM pg_sleep(")?;
                 assert!(
                     !is_cancelled(&oplog, target),
                     "{scenario}: a dispatched call is not cancelled"
                 );
                 has_end(&oplog, target) && is_discarded(&oplog, target)
+            }
+            Issued(suffix) => {
+                matches!(starts_of(&oplog, suffix)[..], [start] if is_cancelled(&oplog, start))
             }
             Unchecked => true,
         };
@@ -1872,7 +1920,11 @@ async fn rdbms_postgres_dropped_calls_survive_restart(
             vec![1, 2],
             Dispatched("db-connection::execute"),
         ),
-        ("begin-dropped", vec![], Unchecked),
+        (
+            "begin-dropped",
+            vec![],
+            Issued("db-connection::begin-transaction"),
+        ),
         ("begin-dropped-late", vec![], Unchecked),
         ("stream-outlives-transaction", vec![], Unchecked),
     ] {
@@ -2231,7 +2283,7 @@ async fn rdbms_postgres_dropped_statement_before_incomplete_successor(
         loop {
             executor.commit_oplog(&worker.agent_id).await?;
             let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let insert = starts_of(&oplog, "db-connection::execute")[0];
+            let insert = statement_start(&oplog, "db-connection::execute", "INSERT INTO")?;
             if has_end(&oplog, insert) {
                 break;
             }
@@ -2251,12 +2303,12 @@ async fn rdbms_postgres_dropped_statement_before_incomplete_successor(
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let calls = describe_calls(&oplog);
-    let executes = starts_of(&oplog, "db-connection::execute");
+    let insert = statement_start(&oplog, "db-connection::execute", "INSERT INTO")?;
     assert!(
-        !is_cancelled(&oplog, executes[0]),
+        !is_cancelled(&oplog, insert),
         "the dispatched insert is not cancelled\n{calls}"
     );
-    assert!(has_end(&oplog, executes[0]), "{calls}");
+    assert!(has_end(&oplog, insert), "{calls}");
     let mut ids = inserted_ids(&pool, &table).await?;
     ids.sort_unstable();
     assert_eq!(ids, vec![1, 2, 2], "{outcome}\n{calls}");
@@ -2451,12 +2503,11 @@ async fn rdbms_postgres_dropped_pool_statement_does_not_wait_for_its_sibling(
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let executes = loop {
+    let dropped = loop {
         executor.commit_oplog(&worker.agent_id).await?;
         let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let executes = starts_of(&oplog, "db-connection::execute");
-        if executes.len() == 3 {
-            break executes;
+        if starts_of(&oplog, "db-connection::execute").len() == 3 {
+            break statement_start(&oplog, "db-connection::execute", "VALUES (2)")?;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -2465,7 +2516,6 @@ async fn rdbms_postgres_dropped_pool_statement_does_not_wait_for_its_sibling(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let dropped = executes[1];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let mut ids = inserted_ids(&pool, &table).await?;

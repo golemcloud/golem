@@ -199,9 +199,7 @@ async fn answer<Ctx: WorkerCtx>(
             InvocationHandleOperation::Await => {
                 awaited(worker, target, key, entry.state, ancestors).await?
             }
-            InvocationHandleOperation::Cancel => {
-                cancelled(worker, key, entry.state, caller).await?
-            }
+            InvocationHandleOperation::Cancel => cancelled(worker, key, caller).await?,
             InvocationHandleOperation::RegisterWaiter => {
                 registered_waiter(worker, key, caller).await?
             }
@@ -360,28 +358,24 @@ fn tool_output(
     ))
 }
 
-/// Withdraws an invocation that has not started, with `caller` as the requester of the cancel. A
-/// finished invocation is not cancelled, and a running one refuses the cancellation.
+/// Withdraws an invocation that has not started, and records the cancel request of one that has
+/// started and not settled, with `caller` as the requester of the cancel. An invocation that
+/// settled, or ended without a settlement, is not cancelled. The worker decides from its status
+/// under its instance lock, so a result that the listing shows while the invocation still settles
+/// does not answer the request.
 async fn cancelled<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     key: InvocationId,
-    state: InvocationState,
     caller: &Caller,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
-    let cancelled = match state {
-        InvocationState::Completed
-        | InvocationState::Failed
-        | InvocationState::Cancelled
-        | InvocationState::BackgroundFailed => Ok(false),
-        _ => match worker.cancel_invocation(key, Some(caller)).await? {
-            CancelInvocationOutcome::Withdrawn => Ok(true),
-            CancelInvocationOutcome::NotPending => Ok(false),
-            CancelInvocationOutcome::Running => {
-                Err(WorkerExecutorError::CannotCancelRunningInvocation)
-            }
-        },
+    let cancelled = match worker
+        .cancel_invocation_in_current_generation(key, Some(caller))
+        .await?
+    {
+        CancelInvocationOutcome::Withdrawn | CancelInvocationOutcome::Requested => true,
+        CancelInvocationOutcome::NotPending => false,
     };
-    cancelled.map(invocation_handle_success::Result::Cancelled)
+    Ok(invocation_handle_success::Result::Cancelled(cancelled))
 }
 
 /// Records the calling agent in the target's oplog as a waiter to wake when the invocation has a

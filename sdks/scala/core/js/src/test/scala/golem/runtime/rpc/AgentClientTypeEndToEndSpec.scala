@@ -67,7 +67,8 @@ object AgentClientTypeEndToEndSpec extends ZIOSpecDefault {
           override def invokeAndAwait(
             functionName: String,
             input: JsSchemaValueTree,
-            scopeCard: Option[golem.host.PermissionsApi.ScopeCard]
+            scopeCard: Option[golem.host.PermissionsApi.ScopeCard],
+            signal: golem.CancellationSignal
           ): scala.concurrent.Future[InvocationResult[Option[JsSchemaValueTree]]] =
             if (functionName != "echo")
               scala.concurrent.Future

@@ -409,9 +409,6 @@ pub(super) fn error_response(
             WorkerExecutorError::AgentNotFound { .. }
             | WorkerExecutorError::ComponentNotFound { .. },
         )) => StatusCode::NOT_FOUND,
-        RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
-            WorkerExecutorError::CannotCancelRunningInvocation,
-        )) => StatusCode::CONFLICT,
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::InternalCallError(
             CallWorkerExecutorError::FailedToGetRoutingTable(_)
             | CallWorkerExecutorError::FailedToConnectToPod(_),
@@ -1441,12 +1438,6 @@ mod tests {
                 _ => panic!("unexpected body for {details}"),
             }
         }
-        let running = error_response(RequestHandlerError::AgentInvocationFailed(
-            WorkerServiceError::GolemError(WorkerExecutorError::CannotCancelRunningInvocation),
-        ))
-        .unwrap();
-        assert_eq!(running.status, StatusCode::CONFLICT);
-
         let full = error_response(RequestHandlerError::AgentInvocationFailed(
             WorkerServiceError::GolemError(WorkerExecutorError::PendingBoundFull {
                 agent_id: golem_common::model::AgentId::from_parts(7, 3),

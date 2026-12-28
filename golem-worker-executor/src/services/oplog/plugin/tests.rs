@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::read_only_lock;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{DurableStreamOplogRecord, OplogFence};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::InvocationId;
@@ -698,7 +699,24 @@ impl Debug for InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let gate = if matches!(entry, OplogEntry::OplogProcessorCheckpoint { .. }) {
             self.checkpoint_add_gate.lock().unwrap().take()
         } else {
@@ -709,6 +727,9 @@ impl Oplog for InMemoryOplog {
         *idx = idx.next();
         entries.push(entry);
         let result = *idx;
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(result);
+        }
         Box::pin(async move {
             if let Some((entered, release)) = gate {
                 entered.notify_one();
@@ -845,6 +866,7 @@ impl Oplog for InMemoryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -1286,7 +1308,7 @@ async fn a_first_batch_starts_at_the_retained_start() {
     state.last_committed_idx = idx(7);
     state.try_flush().await;
 
-    let checkpoint = stored.read_exact(idx(6), 1).await.unwrap();
+    let checkpoint = stored.read_exact(TEST_READ, idx(6), 1).await.unwrap();
     let recovered_status = crate::worker::status::update_status_with_new_entries(
         AgentMode::Durable,
         status_writer.load_full().as_ref().clone(),
@@ -1447,7 +1469,7 @@ async fn abandoned_pair_receipt_keeps_pair_before_later_add() {
     drop(oplog.enqueue_add_pair(grow_memory(1), Box::new(|_| grow_memory(2))));
     let later = oplog.add(grow_memory(3)).await.unwrap();
     let entries = inner
-        .read_exact(OplogIndex::INITIAL, 3)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
         .await
         .unwrap()
         .into_values()
@@ -1787,6 +1809,73 @@ async fn cached_skipped_cached_range_uses_whole_range_fallback() {
     assert_eq!(sends[0].entry_count, 3);
     assert_eq!(memory_deltas(&sends[0].entries), vec![1, 2, 3]);
     assert_eq!(inner.read_exact_requests(), vec![(OplogIndex::INITIAL, 3)]);
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn forwarded_ephemeral_atomic_batch_waits_for_its_isolated_storage_receipt() {
+    use crate::services::oplog::multilayer::OplogArchive;
+
+    let fixture = crate::services::oplog::ephemeral::tests::fixture(8192).await;
+    let grant_id = PluginInstallationId::new();
+    let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
+    let oplog = Arc::new(
+        ForwardingOplog::new(
+            fixture.oplog.clone(),
+            Arc::new(RecordingOplogProcessorPlugin::new()),
+            Arc::new(FakeComponentService::with_one_oplog_processor_plugin(
+                grant_id,
+            )),
+            metadata,
+            status_lock,
+            OplogIndex::NONE,
+            Box::new(|| {}),
+            usize::MAX,
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
+    oplog.add(grow_memory(17)).await.unwrap();
+    let entries = vec![grow_memory(29), grow_memory(43), grow_memory(61)];
+    let write = tokio::spawn({
+        let oplog = oplog.clone();
+        let entries = entries.clone();
+        async move { oplog.add_atomic_batch(entries).await }
+    });
+    fixture.archive.wait_for_appends(1).await;
+    assert!(!write.is_finished());
+    fixture.archive.release(1);
+    fixture.archive.wait_for_appends(2).await;
+    assert!(
+        !write.is_finished(),
+        "forwarding must not acknowledge a buffered authority batch"
+    );
+    let stored = fixture
+        .archive
+        .read_source(OplogIndex::INITIAL, 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "the authority batch must not share the prefix write"
+    );
+    fixture.archive.release(1);
+    let added = write.await.unwrap().unwrap();
+    assert_eq!(
+        added
+            .iter()
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>(),
+        entries
+    );
+    let report = oplog.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(report.len(), 4);
+    assert_eq!(
+        oplog.inspect_state().await.last_oplog_idx,
+        OplogIndex::from_u64(4)
+    );
+    oplog.stop_and_wait().await.unwrap();
 }
 
 #[test]
@@ -2246,6 +2335,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
                 start_index: start,
                 partial: Some(payload),
                 span_finished: None,
+                awaited_rpc_binding: None,
             }
         } else {
             OplogEntry::End {
@@ -2295,7 +2385,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
             );
         }
         let stored = inner
-            .read_exact(hint, end.as_u64() - hint.as_u64() + 1)
+            .read_exact(TEST_READ, hint, end.as_u64() - hint.as_u64() + 1)
             .await
             .unwrap();
         let OplogEntry::SecretStandInCreated {
@@ -2877,7 +2967,10 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
         &sends[0].entries[2],
         OplogEntry::OplogProcessorCheckpoint { delivery: None, .. }
     ));
-    let kept = inner.read_exact(OplogIndex::INITIAL, 3).await.unwrap();
+    let kept = inner
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
+        .await
+        .unwrap();
     assert_eq!(kept.len(), 3);
     assert!(
         kept.values().all(holds_claims),
@@ -2894,6 +2987,7 @@ async fn the_forwarding_and_the_rate_limited_services_give_the_retention_of_the_
     use crate::services::resource_limits::ResourceLimitsDisabled;
 
     let oplog = RetainedOplog::new().await;
+    oplog.with_jumps(4).await;
     oplog.advance(4).await;
     let forwarding: Arc<dyn OplogService> = Arc::new(ForwardingOplogService::new(
         oplog.service.clone(),

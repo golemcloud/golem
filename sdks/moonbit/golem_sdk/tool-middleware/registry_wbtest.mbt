@@ -425,6 +425,43 @@ test "guest boundary cleans uninvoked input stdin and underlying on lookup failu
 
 ///|
 #warnings("-unused_async")
+test "a middleware that raises Cancelled ends as cancelled and releases the wrapped tool" {
+  clear_tool_middlewares_for_tests()
+  let raw_drops = Ref(0)
+  register_tool_middleware(universal_middleware("cooperative-cancel", []), async fn(
+    _invocation,
+    _underlying,
+  ) {
+    raise @caller.Cancelled
+  })
+  run_component_async(async fn() {
+    @async-core.with_task_group(async fn(group) {
+      let underlying = new_scoped_underlying_tool(
+        (_, _, _) => Ok({ result: None, stdout: None, stderr: None, }),
+        fn() { raw_drops.val = raw_drops.val + 1 },
+        group,
+      )
+      let result = invoke_registered_tool_middleware(
+        "cooperative-cancel",
+        "runtime-tool",
+        registry_tool("runtime-metadata"),
+        empty_parameter_value(),
+        [],
+        @model.typed_schema_value_to_wit(
+          @schema.try_into_typed_schema_value(()),
+        ),
+        None,
+        @caller.InvocationContext::anonymous(),
+        underlying,
+      )
+      assert_true(result is Err(@types.ToolError::Cancelled))
+    })
+    assert_eq(raw_drops.val, 1)
+  })
+}
+
+///|
+#warnings("-unused_async")
 test "guest boundary preserves protocol errors and transfers raw custom errors" {
   clear_tool_middlewares_for_tests()
   reset_resource_drop_counts()

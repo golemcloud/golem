@@ -22,6 +22,7 @@ use golem_schema::proto::golem::schema::{
     SchemaValue as ProtoSchemaValue, SchemaValueStreamReference, TupleValue, UnionValue,
     VariantValue, result_value as proto_result_value, schema_value as proto_schema_value,
 };
+use golem_schema::schema::protobuf::with_value_level_stack;
 use golem_schema::schema::{SchemaGraph, SchemaType, SchemaValue, SchemaValueStream};
 use prost::Message;
 
@@ -184,6 +185,15 @@ fn decode_recursive_stream_value_inner(
     stream: &mut impl FnMut(u64, &[StreamValuePathStep]) -> Result<SchemaValueStream, String>,
 ) -> Result<SchemaValue, String> {
     fn decode(
+        value: ProtoSchemaValue,
+        schema: Option<(&SchemaGraph, &SchemaType)>,
+        path: &mut Vec<StreamValuePathStep>,
+        stream: &mut impl FnMut(u64, &[StreamValuePathStep]) -> Result<SchemaValueStream, String>,
+    ) -> Result<SchemaValue, String> {
+        with_value_level_stack(|| decode_level(value, schema, path, stream))
+    }
+
+    fn decode_level(
         value: ProtoSchemaValue,
         schema: Option<(&SchemaGraph, &SchemaType)>,
         path: &mut Vec<StreamValuePathStep>,
@@ -404,6 +414,15 @@ fn encode_recursive_stream_value_inner(
     stream: &mut impl FnMut(&SchemaValueStream, &[StreamValuePathStep]) -> Result<u64, String>,
 ) -> Result<ProtoSchemaValue, String> {
     fn encode(
+        value: &SchemaValue,
+        schema: Option<(&SchemaGraph, &SchemaType)>,
+        path: &mut Vec<StreamValuePathStep>,
+        stream: &mut impl FnMut(&SchemaValueStream, &[StreamValuePathStep]) -> Result<u64, String>,
+    ) -> Result<ProtoSchemaValue, String> {
+        with_value_level_stack(|| encode_level(value, schema, path, stream))
+    }
+
+    fn encode_level(
         value: &SchemaValue,
         schema: Option<(&SchemaGraph, &SchemaType)>,
         path: &mut Vec<StreamValuePathStep>,

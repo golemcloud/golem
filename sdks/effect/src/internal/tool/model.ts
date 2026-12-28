@@ -273,6 +273,8 @@ export class BodyBuilder<
 export type HandlerContext = {
   /** Who caused the running invocation. The host is asked on first use. */
   readonly caller: Caller
+  /** The cancellation signal of this tool command. */
+  readonly signal: AbortSignal
   readonly stdin?: Stream.Stream<Uint8Array, ToolInvokeError>
   readonly stdout?: <R2>(
     source: Stream.Stream<Uint8Array, ToolInvokeError, R2>,

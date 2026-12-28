@@ -12,6 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { cancelRequested } from 'golem:agent/invocation-context@2.0.0';
+
+/** Capture the owner now without keeping its invocation alive until cancellation. */
+export function currentCancellationSignal(): AbortSignal {
+  const controller = new AbortController();
+  const cancellation = cancelRequested() as Promise<void> & { weak(): Promise<void> };
+  void cancellation.weak().then(() => controller.abort());
+  return controller.signal;
+}
+
+export function isInvocationCancellation(error: unknown, signal: AbortSignal): boolean {
+  return (
+    signal.aborted &&
+    (error === signal.reason || (error instanceof Error && error.name === 'AbortError'))
+  );
+}
+
 export function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
 

@@ -232,13 +232,19 @@ A revert stops and retires the generation, also when it then rejects the cut, an
 invocation loop runs durable pending work. So after the retirement the revert starts the
 generation that replaces it when the status after the revert leaves work for it
 (`AgentStatusRecord::needs_start`): a due pending invocation or a pending update, a promise
-value sent after the `Suspend` of a suspended agent, or an invocation that is running or retrying
-at the cut. A failed or exited agent does not start for a webhook delivery alone
-(`has_pending_work_to_recover`). Assignment recovery uses the same rule and
+value sent or a cancel request recorded after the `Suspend` of a suspended agent, or an invocation
+that is running or retrying at the cut. A failed or exited agent does not start for a webhook
+delivery alone (`has_pending_work_to_recover`). Assignment recovery uses the same rule and
 also restarts an `Idle` agent without due work. A revert does not start an ephemeral agent, an
 `Interrupted` agent, or a never-live agent without a pending update. A rejected cut starts the
-agent only when the revert stopped execution that was active or starting, so an unloaded agent
-stays unloaded. A revert refused before it stops the agent starts nothing.
+agent only when the revert stopped execution that was active or starting, or when a cancel request
+was recorded after the agent's `Suspend` (`has_undelivered_cancel_request`), because the retiring
+generation can have refused the start that the request asked for. Any other unloaded agent stays
+unloaded. A revert refused before it stops the agent starts nothing.
+
+A retired generation refuses to reserve or cancel an awaited call and to cancel an invocation,
+because nothing starts it. An external cancel moves to the generation that replaces it
+(`cancel_invocation_in_current_generation`), and the source sends a relayed one again.
 
 The revert does not wait for the start. It first schedules a `ScheduledAction::StartPendingWork`
 of the incarnation, then starts the successor in a background task and cancels the scheduled

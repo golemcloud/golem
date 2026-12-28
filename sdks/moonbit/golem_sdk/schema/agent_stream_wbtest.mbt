@@ -388,6 +388,33 @@ test "cancellation while unwrapping a stream stays canonical and drops it" {
 }
 
 ///|
+test "a ready owned result is not lost when its waiting task is cancelled" {
+  reset_resource_drop_counts()
+  run_agent_stream_async(async fn() {
+    let (result, complete) : (
+      @async-core.Future[AgentStream[Int32]],
+      @async-core.Promise[AgentStream[Int32]],
+    ) = @async-core.Future::new_with_cleanup(value => value.drop())
+    let (started, ready) = @async-core.Future::new()
+    @async-core.with_task_group(async fn(group) {
+      let read = group.spawn(async fn() {
+        ignore(ready.complete(()))
+        let stream = result.get()
+        stream.drop()
+      })
+      started.get()
+      assert_true(complete.complete(fake_agent_stream(191)))
+      read.cancel()
+      read.wait()
+    })
+    result.drop()
+    result.drop()
+    started.drop()
+  })
+  assert_eq(resource_drop_count(3), 1)
+}
+
+///|
 test "read distinguishes ownership wire and item failures" {
   reset_resource_drop_counts()
   run_agent_stream_async(async fn() {

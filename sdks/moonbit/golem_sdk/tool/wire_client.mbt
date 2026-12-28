@@ -205,7 +205,6 @@ fn[E] map_wire_rpc_error(
       Rpc(RemoteAgent(@model.sanitize_agent_error(error)))
     @types.Conflict(message) => Rpc(Conflict(message))
     @types.Cancelled(message) => Rpc(Cancelled(message))
-    @types.CannotCancelRunning(message) => Rpc(CannotCancelRunning(message))
     @types.ReentrantCall(message) => Rpc(ReentrantCall(message))
     @types.ResourceExhausted(message) => Rpc(ResourceExhausted(message))
     @types.RemoteToolError(@types.CustomError(error)) =>
@@ -224,6 +223,8 @@ fn[E] map_wire_rpc_error(
       RemoteTool(ConstraintViolation(message))
     @types.RemoteToolError(@types.InvalidResult(message)) =>
       RemoteTool(InvalidResult(message))
+    @types.RemoteToolError(@types.ToolError::Cancelled) =>
+      Rpc(Cancelled("tool invocation was cancelled"))
   }
 }
 

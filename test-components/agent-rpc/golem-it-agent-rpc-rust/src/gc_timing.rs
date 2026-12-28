@@ -391,7 +391,7 @@ impl GcTimingCaller for GcTimingCallerImpl {
 
     async fn warm_after_restore(&mut self) -> u64 {
         if self.restored {
-            increment(&target(&self.name)).await;
+            increment(&target(&self.name).await).await;
         }
         self.completed
     }

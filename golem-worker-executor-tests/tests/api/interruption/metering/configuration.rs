@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use golem_test_framework::dsl::GATE_TIMEOUT;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -89,6 +90,14 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
                 executor.worker_is_loaded(&owned_agent_id).await,
                 "the durable target must be loaded and idle before {exhausted:?} exhaustion"
             );
+            // The status is `Idle` before the agent releases its permit. While the agent holds
+            // the permit, the monthly monitor suspends it when the policy is exhausted.
+            let target = executor
+                .production_active_agent(&owned_agent_id)
+                .await
+                .context("the durable target is active")?
+                .primary();
+            wait_evictable(&target, "the durable target's permit release").await?;
         }
 
         let mut exhausted_policy = available_policy.clone();

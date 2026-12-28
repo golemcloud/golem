@@ -36,7 +36,6 @@ describe("accepted tool invocations", () => {
     "remote-internal-error",
     "conflict",
     "cancelled",
-    "cannot-cancel-running",
     "reentrant-call",
     "resource-exhausted",
   ] as const)("dispatches the outer %s terminal through the tool client", async (tag) => {

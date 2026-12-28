@@ -345,6 +345,67 @@ object ToolGuestSpec extends ZIOSpecDefault {
     SchemaWireInterop.typedToJs(input).asInstanceOf[js.Any]
 
   def spec: Spec[Any, Any] = suite("ToolGuestSpec")(
+    test("tool exports classify request-associated cancellation after handler cleanup") {
+      ZIO
+        .foreach(List("cancelled", "abort-error", "completed", "failed")) { outcome =>
+          ZIO.fromFuture { _ =>
+            implicit val ec                = golem.concurrent.GolemExecutionContext.global
+            val request                    = Promise[Unit]()
+            val started                    = Promise[Unit]()
+            val global                     = js.Dynamic.global.globalThis
+            val previous                   = global.selectDynamic("__golemScalaTestHost")
+            val read: js.Function0[js.Any] = () => {
+              val weak: js.Function0[js.Promise[Unit]] = () => FutureInterop.toPromise(request.future)
+              js.Dynamic.literal(weak = weak)
+            }
+            global.updateDynamic("__golemScalaTestHost")(
+              js.Dynamic.global.Object
+                .assign(js.Dynamic.literal(), previous, js.Dynamic.literal(cancelRequested = read))
+            )
+            val attachments = invocationAttachments()
+            val tool        = stdoutTool(s"guest-cancellation-$outcome")
+            var cleaned     = false
+            ToolRegistry.registerInvoker(
+              tool,
+              (_, _, _, _, _, context) => {
+                val delivered = Promise[Unit]()
+                context.signal.onAbort { () => delivered.trySuccess(()); () }
+                started.success(())
+                delivered.future.flatMap { _ =>
+                  outcome match {
+                    case "completed"   => Future.successful(Right(ToolInvocationResult(None)))
+                    case "failed"      => Future.failed(new IllegalStateException("unrelated failure"))
+                    case "abort-error" =>
+                      Future.failed(js.JavaScriptException(js.Dynamic.literal(name = "AbortError")))
+                    case _ => Future.failed(context.signal.reason)
+                  }
+                }.andThen { case _ => cleaned = true }
+              }
+            )
+            val pending = FutureInterop.fromPromise(
+              invokeAtGuest(tool.toolName, encodedInput(emptyInput(tool)), None, Some(attachments.stdout))
+            )
+            started.future.foreach(_ => request.success(()))
+            pending.transform { result =>
+              global.updateDynamic("__golemScalaTestHost")(previous)
+              val cancelled = result.failed.toOption.exists {
+                case js.JavaScriptException(error) =>
+                  error.asInstanceOf[js.Dynamic].selectDynamic("tag").asInstanceOf[Any] == "cancelled"
+                case _ => false
+              }
+              scala.util.Success(
+                assertTrue(
+                  cleaned,
+                  result.isSuccess == (outcome == "completed"),
+                  cancelled == (outcome == "cancelled" || outcome == "abort-error"),
+                  attachments.stdoutFinishes() + attachments.stdoutFailures() == 1
+                )
+              )
+            }
+          }
+        }
+        .map(results => results.reduce(_ && _))
+    },
     test("raw disposal failure preserves rejection and still releases stdin") {
       val attachments = invocationAttachments(disposeFails = true)
       rejectionOf(

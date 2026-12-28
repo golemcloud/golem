@@ -62,8 +62,6 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
       assertTrue(
         ToolHostApi.decodeRpcFailure(variant("conflict", "duplicate")) ==
           ToolRpcFailure.Shared(golem.tool.RpcError.Conflict("duplicate")),
-        ToolHostApi.decodeWireRpcFailure(variant("cannot-cancel-running", "running")) ==
-          WireToolRpcFailure.Shared(golem.tool.RpcError.CannotCancelRunning("running")),
         ToolHostApi.decodeRpcFailure(variant("reentrant-call", "self")) ==
           ToolRpcFailure.Shared(golem.tool.RpcError.ReentrantCall("self")),
         ToolHostApi.decodeWireRpcFailure(variant("reentrant-call", "self")) ==

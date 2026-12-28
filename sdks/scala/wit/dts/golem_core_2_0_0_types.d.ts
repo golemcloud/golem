@@ -955,6 +955,10 @@ declare module 'golem:core/types@2.0.0' {
   {
     tag: 'custom-error'
     val: CustomToolError
+  } |
+  /** The body cooperatively ended after its own committed cancellation request. */
+  {
+    tag: 'cancelled'
   };
   /**
    * Agent-level failures returned by an agent export.
@@ -979,6 +983,13 @@ declare module 'golem:core/types@2.0.0' {
   {
     tag: 'custom-error'
     val: TypedSchemaValue
+  } |
+  /**
+   * The invocation ended early because a cancel request reached it
+   * (`invocation-context.cancel-requested`).
+   */
+  {
+    tag: 'cancelled'
   };
   /**
    * Failures of an agent or tool RPC operation, including its remote outcome.
@@ -1014,16 +1025,12 @@ declare module 'golem:core/types@2.0.0' {
     val: string
   } |
   /**
-   * The invocation was withdrawn before starting, or explicit nested-call
-   * cancellation won terminal arbitration.
+   * The invocation was withdrawn before starting, ended early because a
+   * cancel request reached it, or explicit nested-call cancellation won
+   * terminal arbitration.
    */
   {
     tag: 'cancelled'
-    val: string
-  } |
-  /** Cancellation found an accepted invocation already running. */
-  {
-    tag: 'cannot-cancel-running'
     val: string
   } |
   /**

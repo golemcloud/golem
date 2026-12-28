@@ -57,7 +57,6 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </div>
-        <a class="more" href={urls.tracker}>Build this app →</a>
       </div>
       <div id="tracker">
         <div class="window">
@@ -86,56 +85,65 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             {
               demo.states.map((state, i) => (
                 <div data-panel hidden={i !== 0}>
-                  {(state.canWake ? [state, demo.wake] : [state]).map((view, index) => (
-                    <div
-                      data-awake={state.canWake ? String(index === 1) : undefined}
-                      hidden={index === 1}
-                    >
+                  {(state.result ? [state, state.result] : [state]).map((view, index) => (
+                    <div data-outcome={index} hidden={index !== 0}>
                       <p class="mono">{view.label}</p>
-                      {state.rates && (
-                        <>
-                          <dl class="rates">
-                            <div>
-                              <dt>Recorded</dt>
-                              <dd>${state.rates.recorded}</dd>
+                      {state.rates &&
+                        (index === 0 ? (
+                          <>
+                            <div class="event">
+                              Dollars per euro<b>${state.rates.recorded}</b>
                             </div>
-                            <div>
-                              <dt>Live now</dt>
-                              <dd>${state.rates.live}</dd>
+                            <div class="event">
+                              Active compute<b>0 CPU · 0 RAM</b>
                             </div>
-                            <div>
-                              <dt>Reused</dt>
-                              <dd>${state.rates.recorded}</dd>
+                          </>
+                        ) : (
+                          <>
+                            <dl class="rates" aria-label="Dollars per euro">
+                              <div>
+                                <dt>Recorded</dt>
+                                <dd>${state.rates.recorded}</dd>
+                              </div>
+                              <div>
+                                <dt>Live now</dt>
+                                <dd>${state.rates.live}</dd>
+                              </div>
+                              <div>
+                                <dt>Reused</dt>
+                                <dd>${state.rates.recorded}</dd>
+                              </div>
+                            </dl>
+                            <div class="event converted">
+                              October in euros
+                              <b>
+                                {(total / state.rates.recorded).toLocaleString("en-US", {
+                                  style: "currency",
+                                  currency: "EUR",
+                                })}
+                              </b>
                             </div>
-                          </dl>
-                          <div class="event converted">
-                            October in euros
-                            <b>
-                              {(total / state.rates.recorded).toLocaleString("en-US", {
-                                style: "currency",
-                                currency: "EUR",
-                              })}
-                            </b>
-                          </div>
-                        </>
-                      )}
-                      {view.lines.map(([name, result]) => (
+                          </>
+                        ))}
+                      {view.lines?.map(([name, result]) => (
                         <div class="event">
                           {name}
-                          <b>{result}</b>
+                          <b class:list={{ denied: result === "Denied" }}>{result}</b>
                         </div>
                       ))}
                     </div>
                   ))}
-                  {state.canWake && (
-                    <button class="wake" type="button">
-                      <span data-awake="false">Return →</span>
-                      <span data-awake="true" hidden>
-                        Go idle ↺
-                      </span>
+                  {state.result && (
+                    <button
+                      class="demo-action"
+                      type="button"
+                      data-action={state.action}
+                      data-reset={state.reset}
+                    >
+                      {state.action}
                     </button>
                   )}
-                  {i === 3 && (
+                  {!state.result && (
                     <div class="event budget">
                       <label for="cap">{demo.cap}</label>
                       <div>
@@ -167,26 +175,27 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
           {
             demo.states.map((state, i) => (
               <p data-note hidden={i !== 0}>
-                {state.canWake ? (
-                  <>
-                    <span data-awake="false">{state.copy}</span>
-                    <span data-awake="true" hidden>
-                      {demo.wake.copy}
-                    </span>
-                  </>
-                ) : (
-                  state.copy
-                )}
-                {state.link && (
-                  <a class="cloud-link" href={state.link.href}>
-                    {state.link.text}&nbsp;↗
-                  </a>
+                <span data-outcome="0">{state.copy}</span>
+                {state.result && (
+                  <span data-outcome="1" hidden>
+                    {state.result.copy}
+                    {state.result.links && (
+                      <span class="evidence">
+                        {state.result.links.map((link) => (
+                          <a class="cloud-link" href={link.href}>
+                            {link.text}&nbsp;↗
+                          </a>
+                        ))}
+                      </span>
+                    )}
+                  </span>
                 )}
               </p>
             ))
           }
         </div>
       </div>
+      <a class="more" href={urls.tracker}>Build this app →</a>
     </section>
     <section id="platform" class="dark">
       <div class="frame pad">
@@ -235,6 +244,10 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </div>
+        <div class="continuity">
+          <h3>{model.wait.title}</h3>
+          <p>{model.wait.copy}</p>
+        </div>
       </div>
     </section>
     <StackExplorer />
@@ -266,12 +279,11 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
       <div class="operations-intro">
         <p class="kicker">{operations.label}</p>
         <h2 id="operations-title">{operations.title} <em>{operations.emphasis}</em></h2>
-        <p class="lead">
-          {operations.intro}
-          <a class="cloud-link" href={operations.href}>{operations.deploy}</a>.
-          {operations.access}
-          <a class="cloud-link" href={operations.accessHref}>{operations.target}</a>.
-        </p>
+        <p class="lead">{operations.intro}</p>
+        <div class="operations-links">
+          <a class="cloud-link" href={operations.href}>{operations.deploy}&#160;↗</a>
+          <a class="cloud-link" href={operations.accessHref}>{operations.access}&#160;↗</a>
+        </div>
       </div>
       <div class="operations-guides aligned-row">
         {
@@ -325,13 +337,22 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
           <a class="cloud-link" href="/cloud/">Explore Golem Cloud →</a>
         </p>
         <p>
-          <a class="more" href={urls.tracker}>Build the spending tracker →</a>
+          <a class="more" href={urls.tracker}>Test permissions with sample data →</a>
         </p>
         <a class="more" href={urls.quickstart}>{start.quick} →</a>
         <p class="langs mono">{start.languages.join(" · ")}</p>
       </div>
       <div class="prompt">
-        <h3>{start.promptLabel}</h3>
+        <div class="prompt-top">
+          <h3>{start.promptLabel}</h3>
+          <button
+            id="copy"
+            class="button orange"
+            data-done={start.copied}
+            data-error={start.fallback}>{start.copyButton}</button
+          >
+        </div>
+        <span id="status" role="status"></span>
         <p class="prompt-hint">{start.promptHint}</p>
         <p id="instruction">
           {
@@ -343,46 +364,48 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </p>
-        <button id="copy" class="button orange" data-done={start.copied} data-error={start.fallback}
-          >{start.copyButton}</button
-        >
-        <span id="status" role="status"></span>
       </div>
     </section>
   </main>
 </BaseLayout>
 <script>
   const tracker = document.getElementById("tracker")!;
-  const results = tracker.querySelector<HTMLElement>(".events")!;
+  const results = tracker.querySelector<HTMLElement>(".explanation")!;
   const steps = document.querySelectorAll<HTMLButtonElement>("[data-step]");
   const panels = document.querySelectorAll<HTMLElement>("[data-panel]");
   const notes = document.querySelectorAll<HTMLElement>("[data-note]");
-  const wake = tracker.querySelector<HTMLButtonElement>(".wake")!;
-  const views = tracker.querySelectorAll<HTMLElement>("[data-awake]");
-  let awake = false;
-  function setAwake(active: boolean) {
-    awake = active;
-    views.forEach((view) => {
-      view.hidden = view.dataset.awake !== String(active);
-    });
+  function revealResult() {
+    if (results.getBoundingClientRect().bottom <= innerHeight) return;
+    if (matchMedia("(max-width: 860px)").matches) {
+      tracker.scrollIntoView({ block: "start" });
+    } else {
+      results.scrollIntoView({ block: "nearest" });
+    }
   }
-  wake.addEventListener("click", (event) => {
-    setAwake(!awake);
-    if (event.detail === 0) wake.focus({ preventScroll: true });
+  function showResult(index: number, visible: boolean) {
+    const button = panels[index].querySelector<HTMLButtonElement>(".demo-action");
+    if (!button) return;
+    for (const container of [panels[index], notes[index]]) {
+      container.querySelectorAll<HTMLElement>("[data-outcome]").forEach((view) => {
+        view.hidden = view.dataset.outcome !== (visible ? "1" : "0");
+      });
+    }
+    button.textContent = visible ? button.dataset.reset! : button.dataset.action!;
+  }
+  panels.forEach((panel, i) => {
+    panel.querySelector(".demo-action")?.addEventListener("click", () => {
+      showResult(i, panel.querySelector<HTMLElement>('[data-outcome="1"]')!.hidden);
+      revealResult();
+    });
   });
   steps.forEach((step) =>
     step.addEventListener("click", () => {
-      if (awake) setAwake(false);
       steps.forEach((s, i) => {
+        if (s === step) showResult(i, false);
         s.setAttribute("aria-pressed", String(s === step));
         panels[i].hidden = notes[i].hidden = s !== step;
       });
-      if (
-        matchMedia("(max-width: 860px)").matches &&
-        results.getBoundingClientRect().bottom > innerHeight
-      ) {
-        tracker.scrollIntoView({ block: "nearest" });
-      }
+      revealResult();
     })
   );
   const cap = document.querySelector<HTMLInputElement>("#cap")!;

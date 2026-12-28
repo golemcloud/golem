@@ -24,7 +24,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durability::{
     AsyncRetryDecision, ClassifiedHostError, DurabilityHost, HostFailureKind, InFunctionRetryHost,
-    InFunctionRetryState, TaskRetryContext, is_write_side_effect,
+    InFunctionRetryState, TaskRetryContext, evaluate_host_trap_retry, is_write_side_effect,
     semantic_trap_retry_override_error, try_trigger_host_trap_retry, wait_retry_backoff,
 };
 use crate::durable_host::http::policy::{
@@ -37,6 +37,7 @@ use crate::workerctx::WorkerCtx;
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures::future::{Either, select};
+use golem_common::model::agent::AgentMode;
 use golem_common::model::invocation_context::{AttributeValue, InvocationContextSpan, SpanId};
 use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::HostPayloadPair;
@@ -49,7 +50,9 @@ use golem_common::model::oplog::{
     HostResponseP3HttpClientSendResult, OplogEntry, OplogIndex, SpanFinished, SpanKind,
     SpanStarted,
 };
-use golem_common::model::{NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties};
+use golem_common::model::{
+    InterruptKind, NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties,
+};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::headers::TraceContextHeaders;
 use http::HeaderMap;
@@ -98,9 +101,38 @@ impl<U: Send + 'static, Ctx: WorkerCtx> client::HostWithStore<U> for DurableP3<C
     }
 }
 
+/// The body transmission wiring of a request until its send starts the transmission task.
+///
+/// A guest that drops a send without a result resolves the transmission future with the error
+/// that the built-in `WasiHttp` reports for a dropped send. No oplog entry is written: the guest
+/// dropped the send, so replay resolves the future at the same point.
+///
+/// Once the oplog can hold the `End` of the send, replay starts the transmission task even if the
+/// guest dropped the send. A drop then closes the future without a value, which traps.
+///
+/// A send that returns before it starts the transmission task closes the future without a value,
+/// and so does a drop after teardown began. After a trap the Store is still polled to settle its
+/// tool children, and a value would be lowered into the trapped guest.
+struct SendTransmission {
+    pending: Option<PendingHttpRequestBodyTransmission>,
+    has_result: bool,
+    teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Drop for SendTransmission {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take()
+            && !self.has_result
+            && !(self.teardown)()
+        {
+            pending.resolve_dropped_send();
+        }
+    }
+}
+
 pub async fn send_with_durability<Ctx, U, P, A>(
     store: &A,
-    mut req: A::Request,
+    req: A::Request,
     function_type: DurableFunctionType,
 ) -> HttpResult<A::Response>
 where
@@ -109,7 +141,32 @@ where
     P: DropPolicy,
     A: HttpSendAccess<Ctx, U>,
 {
+    let mut transmission = None;
+    let result =
+        send_with_transmission::<Ctx, U, P, A>(store, req, function_type, &mut transmission).await;
+    // The send returned, so this is not a guest drop. A send with a result already gave the wiring
+    // to the transmission task.
+    if let Some(transmission) = &mut transmission {
+        transmission.pending = None;
+    }
+    result
+}
+
+async fn send_with_transmission<Ctx, U, P, A>(
+    store: &A,
+    mut req: A::Request,
+    function_type: DurableFunctionType,
+    transmission: &mut Option<SendTransmission>,
+) -> HttpResult<A::Response>
+where
+    Ctx: WorkerCtx,
+    U: Send + 'static,
+    P: DropPolicy,
+    A: HttpSendAccess<Ctx, U>,
+{
     // The body transmission recorded after the send carries the same invocation id.
+    // Reserve it before `prepare_request`: that call can identify a pending body write, and an
+    // import cannot reserve its id after a later guest operation has one.
     let custom_scope = store.custom_invocation_scope().map_err(HttpError::trap)?;
     let invocation_id = InvocationIdSource::Reserved(
         store
@@ -124,14 +181,20 @@ where
     // send resolves would let a concurrently created request clobber it. The
     // wiring is held locally through the arms below; the durable recording of
     // the transmission result starts after the send terminal is recorded (see
-    // `start_transmission_recording`). On the trap paths it is simply dropped —
-    // the invocation is torn down and the guest future is never polled again.
+    // `start_transmission_recording`). A guest that drops this send can still read
+    // its transmission future, which `SendTransmission` then resolves.
     //
     // `None` here means the request resource was not created through the durable
     // `request::new` wrapper (e.g. a forwarded incoming request); such a request
     // has no guest-held transmission future wired through us, so there is
     // nothing to record — deterministically on both live and replay paths.
-    let mut pending_transmission = store.prepare_request(&req)?;
+    let pending_transmission = transmission.insert(SendTransmission {
+        pending: store.prepare_request(&req)?,
+        has_result: false,
+        teardown: store.with(|mut access| {
+            durable_worker_ctx::<Ctx, U>(access.data_mut()).stream_runtime_teardown_probe()
+        }),
+    });
     // A never-live owner refuses a send that executes now before the read-only check, so that a
     // send in its load hook is not replayable rather than a read-only violation.
     if let Err(error) = store.with(|mut access| {
@@ -399,6 +462,14 @@ where
     let mut restored_body = None;
     let mut restored_transmission = None;
     if !handle.is_live() {
+        let recorded_request = handle.recorded_request_ref().map_err(HttpError::trap)?;
+        let frames = store.with(|mut access| {
+            let replay = &durable_worker_ctx::<Ctx, U>(access.data_mut())
+                .state
+                .replay_state;
+            pending_transmission.has_result = replay.has_completion_marker(send_start_index);
+            replay.http_request_frames(send_start_index)
+        });
         // Intake cannot wait for send resolution: the guest writer can issue another durable
         // call after its last write, whose retained completion must advance the replay cursor
         // before this send can be classified as incomplete.
@@ -407,7 +478,7 @@ where
             .consume_request(
                 req,
                 Some(ReplayedRequestBodyRecording {
-                    send_start_index,
+                    frames: frames.clone(),
                     trap_context: handle.trap_context(),
                     recording_complete_at_end: false,
                 }),
@@ -467,8 +538,10 @@ where
                                     request: serialized_request,
                                     injected_headers,
                                     recorded_status,
-                                    recorded_request_body: send_start_index,
-                                    durable_body: None,
+                                    body: ResendBody::Replayed {
+                                        request: recorded_request,
+                                        frames,
+                                    },
                                     replayed_request_body_drain,
                                 }),
                                 body_is_placeholder: true,
@@ -479,7 +552,7 @@ where
                         // at the same point as the live path, so a demanded
                         // recording's `Start` is claimed where it was appended.
                         if let Err(error) = store.start_transmission(
-                            pending_transmission,
+                            pending_transmission.pending.take(),
                             observational_owner,
                             invocation_id,
                         ) {
@@ -516,7 +589,7 @@ where
                         // at the same point as the live path, so a demanded
                         // recording's `Start` is claimed where it was appended.
                         if let Err(error) = store.start_transmission(
-                            pending_transmission,
+                            pending_transmission.pending.take(),
                             observational_owner,
                             invocation_id,
                         ) {
@@ -561,13 +634,14 @@ where
                     request: serialized_request.clone(),
                     injected_headers: Vec::new(),
                     recorded_status: 0,
-                    recorded_request_body: send_start_index,
-                    durable_body: None,
+                    body: ResendBody::Replayed {
+                        request: recorded_request,
+                        frames: frames.clone(),
+                    },
                     replayed_request_body_drain,
                 };
                 let recovery = RequestBodyRecovery::default();
                 if recorded_request_body_replayability(
-                    store,
                     &mut rebuild,
                     recovery.clone(),
                     continuation.is_some(),
@@ -581,6 +655,7 @@ where
                         )));
                     }
                     let error_code = ErrorCode::HttpResponseIncomplete;
+                    pending_transmission.has_result = true;
                     let (_, delivery) = handle
                         .complete_access_deferred_with_span(
                             store,
@@ -602,7 +677,7 @@ where
                         return Err(HttpError::trap(error));
                     }
                     if let Err(error) = store.start_transmission(
-                        pending_transmission,
+                        pending_transmission.pending.take(),
                         observational_owner,
                         invocation_id,
                     ) {
@@ -616,13 +691,7 @@ where
                         .map_err(HttpError::trap)?;
                     return Err(error_code.into());
                 }
-                let oplog = store.with(|mut access| {
-                    durable_worker_ctx::<Ctx, U>(access.data_mut())
-                        .state
-                        .oplog
-                        .clone()
-                });
-                let scan = scan_recorded_request_body_frames(oplog.clone(), send_start_index)
+                let scan = scan_recorded_request_body_frames(&frames)
                     .await
                     .map_err(|error| {
                         let error = error
@@ -647,8 +716,7 @@ where
                 };
                 restored_body = Some(DurableRequestBody::from_recording(
                     continuation,
-                    oplog,
-                    send_start_index,
+                    frames,
                     recording_tasks,
                     scan,
                     recovery,
@@ -671,6 +739,7 @@ where
 
     if let Some(denied) = denied {
         let _ = store.consume_request(req, None).await?;
+        pending_transmission.has_result = true;
         let (response, delivery) = handle
             .complete_access_deferred_with_span(
                 store,
@@ -690,9 +759,11 @@ where
                 .await
                 .map_err(HttpError::trap)?;
         }
-        if let Err(error) =
-            store.start_transmission(pending_transmission, observational_owner, invocation_id)
-        {
+        if let Err(error) = store.start_transmission(
+            pending_transmission.pending.take(),
+            observational_owner,
+            invocation_id,
+        ) {
             delivery.suppress();
             return Err(HttpError::trap(error));
         }
@@ -767,6 +838,7 @@ where
             // The guest-visible error return below is the real delivery boundary: record
             // the terminal through the deferred API so a future torn between the `End` and
             // the return records the discard instead of replay redelivering the error.
+            pending_transmission.has_result = true;
             let (_, delivery) = handle
                 .complete_access_deferred_with_span(
                     store,
@@ -786,7 +858,7 @@ where
                     return Err(HttpError::trap(error));
                 }
                 if let Err(error) = store.start_transmission(
-                    pending_transmission,
+                    pending_transmission.pending.take(),
                     observational_owner,
                     invocation_id,
                 ) {
@@ -808,7 +880,7 @@ where
                     .await
                     .map_err(HttpError::trap)?;
                 if let Err(error) = store.start_transmission(
-                    pending_transmission,
+                    pending_transmission.pending.take(),
                     observational_owner,
                     invocation_id,
                 ) {
@@ -821,7 +893,7 @@ where
         }
     };
     let PhysicalSend::Replayable(physical) = converted;
-    if let Some(pending) = pending_transmission.as_mut() {
+    if let Some(pending) = pending_transmission.pending.as_mut() {
         pending.recovery = physical.body.recovery.clone();
     }
     let mut retry_state = InFunctionRetryState::new();
@@ -832,10 +904,9 @@ where
         RetryContext::http(&retry_method, &retry_uri),
     )
     .await;
-    // A backoff waits durably only while the request body can become resendable
-    // (`may_replay_after_send_failure`); a body that is still streaming is drained to its terminal
-    // before the wait. Otherwise a delay above the threshold keeps the trap fallback, whose
-    // reconstruction rebuilds the body from its recording.
+    // A backoff waits durably only while the request body can become resendable.
+    // Status retries can continue its live writer; transport retries first try a
+    // bounded body drain. Otherwise a delay above the threshold keeps the trap fallback.
     let send_waits_durably = retry_task_ctx.durable_wait;
 
     let mut send_semantic_override = None;
@@ -871,7 +942,7 @@ where
                         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
                         ctx.state.is_live() && !ctx.state.snapshotting_mode
                     })
-                    && matching_status_retry_policy(
+                    && let Some(policy) = matching_status_retry_policy(
                         store,
                         &mut retry_task_ctx,
                         &retry_method,
@@ -880,12 +951,8 @@ where
                         &serialized_request.method,
                     )
                     .await
-                    .is_some()
                 {
                     let status = response.status().as_u16();
-                    // The rejected response's connection may hold undrained bytes; keep the
-                    // pool from reusing it (same as the inline-retry and p2 status paths).
-                    poison_p3_pooled_connection(&pooled_connection);
                     let properties = http_retry_properties(
                         store,
                         &retry_method,
@@ -894,19 +961,25 @@ where
                         "http-status",
                         &serialized_request.method,
                     );
-                    let for_retry: Result<(), String> = Err(format!(
-                        "HTTP status {status} matched a status-code retry policy in an observational call"
-                    ));
-                    handle
-                        .try_trigger_retry_context(
-                            store,
-                            durable_worker_ctx::<Ctx, U>,
-                            &for_retry,
-                            |_| HostFailureKind::Transient,
-                            properties,
-                        )
-                        .await
-                        .map_err(|err| HttpError::trap(wasmtime::Error::from_anyhow(err)))?;
+                    if let Some(semantic_override) = evaluate_host_trap_retry(
+                        &policy,
+                        &properties,
+                        retry_task_ctx.current_retry_policy_state.as_ref(),
+                        retry_task_ctx.retry_point,
+                    ) {
+                        // The discarded response may hold undrained bytes.
+                        poison_p3_pooled_connection(&pooled_connection);
+                        let error = semantic_trap_retry_override_error(
+                            semantic_override,
+                            HostFailureKind::Transient,
+                            format!(
+                                "HTTP status {status} matched a status-code retry policy in an observational call"
+                            ),
+                        );
+                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                            handle.trap(error),
+                        )));
+                    }
                     // The policy gave up (retry budget exhausted): expose the rejected
                     // response to the guest as-is.
                     break Ok((response, io));
@@ -946,34 +1019,31 @@ where
                             poison_p3_pooled_connection(&pooled_connection);
                             drop(response);
                             drop(io);
-                            match drain_retry_body(store, &mut handle, &physical.body).await? {
-                                DurableRequestBodyDrainOutcome::Replayable => {
-                                    if let Err(interrupt_kind) = wait_retry_backoff(
-                                        store,
-                                        durable_worker_ctx::<Ctx, U>,
-                                        delay,
-                                    )
-                                    .await
-                                    {
-                                        handle.abandon_for_trap();
-                                        let error: anyhow::Error = interrupt_kind.into();
-                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
-                                            error,
-                                        )));
-                                    }
-                                    continue;
-                                }
-                                // The body cannot be resent (guest body error
-                                // or a frame-recording failure): the inline
-                                // retry is refused and the failure surfaces
-                                // through the common post-loop handling.
-                                DurableRequestBodyDrainOutcome::NotReplayable => {
-                                    break Err(ErrorCode::InternalError(Some(
-                                        "request body could not be replayed in-function"
-                                            .to_string(),
-                                    )));
-                                }
+                            let replayable = prepare_retry_body(
+                                store,
+                                &mut handle,
+                                &physical.body,
+                                physical.body.prepare_for_status_retry(),
+                            )
+                            .await?;
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
                             }
+                            if !replayable {
+                                break Err(ErrorCode::InternalError(Some(
+                                    "request body could not be replayed in-function".to_string(),
+                                )));
+                            }
+                            if let Err(interrupt_kind) =
+                                wait_retry_backoff(store, durable_worker_ctx::<Ctx, U>, delay).await
+                            {
+                                handle.abandon_for_trap();
+                                let error: anyhow::Error = interrupt_kind.into();
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
+                            }
+                            continue;
                         }
                         AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                             let status = response.status().as_u16();
@@ -991,22 +1061,22 @@ where
                                     "HTTP status {status} matched retry policy but exceeded the in-function retry delay threshold"
                                 ),
                             });
-                            let trap = if let Some(payload) = semantic_override {
-                                Some(anyhow::Error::new(
+                            let semantic_override = semantic_override.or_else(|| {
+                                evaluate_host_trap_retry(
+                                    &policy,
+                                    &properties,
+                                    retry_task_ctx.current_retry_policy_state.as_ref(),
+                                    retry_task_ctx.retry_point,
+                                )
+                            });
+                            let trap = semantic_override.map(|payload| {
+                                anyhow::Error::new(
                                     crate::durable_host::durability::SemanticTrapRetryOverrideMarker {
                                         payload,
                                         inner: failure,
                                     },
-                                ))
-                            } else {
-                                try_trigger_host_trap_retry(
-                                    &mut retry_task_ctx,
-                                    failure,
-                                    properties,
                                 )
-                                .await
-                                .err()
-                            };
+                            });
                             if let Some(err) = trap {
                                 poison_p3_pooled_connection(&pooled_connection);
                                 return Err(HttpError::trap(wasmtime::Error::from_anyhow(
@@ -1055,16 +1125,68 @@ where
                     .await
                 {
                     AsyncRetryDecision::RetryAfterDelay(delay) => {
-                        // A retry needs the body terminal even if the transport stopped
-                        // polling after its last data frame. Drain recorded bodies as for
-                        // status retries; this does not require a durable backoff timer.
-                        let replayable = physical.body.can_replay_after_send_failure()
-                            || (physical.body.may_replay_after_send_failure()
-                                && matches!(
-                                    drain_retry_body(store, &mut handle, &physical.body).await?,
-                                    DurableRequestBodyDrainOutcome::Replayable
-                                ));
+                        let mut replayable = physical.body.can_replay_after_send_failure();
+                        if !replayable && physical.body.may_replay_after_send_failure() {
+                            let interrupt = store.with(|mut access| {
+                                durable_worker_ctx::<Ctx, U>(access.data_mut())
+                                    .create_interrupt_signal()
+                            });
+                            physical.body.abandon_active_live_view();
+                            let drained = match select(
+                                Box::pin(physical.body.drain_for_transport_retry()),
+                                interrupt,
+                            )
+                            .await
+                            {
+                                Either::Left((outcome, _)) => outcome,
+                                Either::Right((kind, _)) => {
+                                    handle.abandon_for_trap();
+                                    let error: anyhow::Error = kind.into();
+                                    return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                        error,
+                                    )));
+                                }
+                            };
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
+                            }
+                            match drained {
+                                Ok(outcome) => {
+                                    replayable = matches!(
+                                        outcome,
+                                        DurableRequestBodyDrainOutcome::Replayable
+                                    )
+                                }
+                                Err(_)
+                                    if store.with(|mut access| {
+                                        durable_worker_ctx::<Ctx, U>(access.data_mut()).agent_mode()
+                                            == AgentMode::Durable
+                                    }) =>
+                                {
+                                    // The writer may await the response before closing. Rebuild
+                                    // this incomplete send using the retry already recorded above.
+                                    handle.abandon_for_trap();
+                                    return Err(HttpError::trap(
+                                        WorkerExecutorError::Interrupted {
+                                            kind: InterruptKind::Restart,
+                                        },
+                                    ));
+                                }
+                                Err(_) => {
+                                    // Ephemeral agents cannot reconstruct. The next view
+                                    // replays the settled prefix and keeps the live writer.
+                                    replayable = true;
+                                }
+                            }
+                        }
                         if !replayable {
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
+                            }
                             break Err(error_code);
                         }
                         if let Err(interrupt_kind) =
@@ -1102,7 +1224,6 @@ where
     match send_result {
         Ok((http_response, io)) => {
             let response_status = http_response.status().as_u16();
-            let send_start_index = handle.start_index();
             let mut response = response_resource_from_http::<Ctx, U, _>(
                 store,
                 http_response,
@@ -1126,6 +1247,7 @@ where
             // record the terminal through the deferred API so a future torn between the `End`
             // and the return records the discard instead of replay redelivering the response.
             // The span stays open with the response, so there is no post-`End` entry.
+            pending_transmission.has_result = true;
             let (_, delivery) = handle
                 .complete_access_deferred(
                     store,
@@ -1148,8 +1270,7 @@ where
                         request: serialized_request,
                         injected_headers,
                         recorded_status: response_status,
-                        recorded_request_body: send_start_index,
-                        durable_body: Some(physical.body.clone()),
+                        body: ResendBody::Live(physical.body.clone()),
                         replayed_request_body_drain: None,
                     }),
                     body_is_placeholder: false,
@@ -1160,9 +1281,11 @@ where
             // deterministic point (right after the send `End`, mirrored by the
             // replay arm above): if the guest reads the transmission future,
             // the result is recorded here; otherwise no entries are written.
-            if let Err(error) =
-                store.start_transmission(pending_transmission, observational_owner, invocation_id)
-            {
+            if let Err(error) = store.start_transmission(
+                pending_transmission.pending.take(),
+                observational_owner,
+                invocation_id,
+            ) {
                 delivery.suppress();
                 return Err(HttpError::trap(error));
             }
@@ -1231,6 +1354,7 @@ where
             // The guest-visible error return below is the real delivery boundary: record the
             // terminal through the deferred API so a future torn between the `End` and the
             // return records the discard instead of replay redelivering the error.
+            pending_transmission.has_result = true;
             let (_, delivery) = handle
                 .complete_access_deferred_with_span(
                     store,
@@ -1261,9 +1385,11 @@ where
             // send consumed the request even on failure, so a demanded
             // transmission result — `Ok(())` from the dropped I/O wiring,
             // or a deterministic body-validation error — still resolves.
-            if let Err(error) =
-                store.start_transmission(pending_transmission, observational_owner, invocation_id)
-            {
+            if let Err(error) = store.start_transmission(
+                pending_transmission.pending.take(),
+                observational_owner,
+                invocation_id,
+            ) {
                 delivery.suppress();
                 return Err(HttpError::trap(error));
             }

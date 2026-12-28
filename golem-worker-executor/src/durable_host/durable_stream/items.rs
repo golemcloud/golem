@@ -21,6 +21,8 @@ use super::registration::{registration_matches, registration_record};
 use super::terminals::fenced_by_terminal;
 use super::*;
 
+pub struct StreamDataRead(());
+
 /// Latest committed position and terminal state of a durable stream.
 pub struct StreamHead {
     pub offset: Option<StreamOffset>,
@@ -261,15 +263,40 @@ impl DurableStreamStore {
         &self,
         oplog_index: OplogIndex,
     ) -> Result<StreamSessionRecord, StreamStoreError> {
-        Self::read_session_record_from_oplog(self.oplog.as_ref(), &self.producer, oplog_index).await
-    }
-
-    pub async fn read_session_record_from_oplog(
-        oplog: &dyn Oplog,
-        producer: &AgentId,
-        oplog_index: OplogIndex,
-    ) -> Result<StreamSessionRecord, StreamStoreError> {
-        Self::decode_session_record(oplog, producer, oplog_index, oplog.read(oplog_index).await?)
+        let Some((service, mode, fingerprint)) = self.control_metadata_provider.get() else {
+            return Self::decode_session_record(
+                self.oplog.as_ref(),
+                &self.producer,
+                oplog_index,
+                self.oplog
+                    .read(&StreamDataRead(()).into(), oplog_index)
+                    .await?,
+            )
+            .await;
+        };
+        self.oplog
+            .retention()
+            .check_agent_from(&self.producer, oplog_index)?;
+        let tail = self.oplog.stream_tail().await;
+        let payload = if oplog_index > tail.committed {
+            tail.session(oplog_index)
+        } else {
+            service
+                .durable_stream_session_payloads(
+                    &OwnedAgentId::new(self.environment_id, &self.producer),
+                    *mode,
+                    *fingerprint,
+                    &[oplog_index],
+                )
+                .await?
+                .pop()
+        }
+        .ok_or_else(|| {
+            StreamStoreError::CorruptHistory(
+                "session metadata points at a non-session record".into(),
+            )
+        })?;
+        Self::decode_session_payload(self.oplog.as_ref(), &self.producer, oplog_index, payload)
             .await
     }
 
@@ -284,6 +311,15 @@ impl DurableStreamStore {
                 "session metadata points at a non-session record".into(),
             ));
         };
+        Self::decode_session_payload(oplog, producer, oplog_index, record).await
+    }
+
+    async fn decode_session_payload(
+        oplog: &dyn Oplog,
+        producer: &AgentId,
+        oplog_index: OplogIndex,
+        record: OplogPayload<StreamSessionRecord>,
+    ) -> Result<StreamSessionRecord, StreamStoreError> {
         let record = Self::download_history_payload(oplog, producer, oplog_index, record).await?;
         if !record.has_supported_format() {
             return Err(StreamStoreError::CorruptHistory(
@@ -297,7 +333,11 @@ impl DurableStreamStore {
         &self,
         oplog_index: OplogIndex,
     ) -> Result<MaterializedStreamItemsRecord, StreamStoreError> {
-        let OplogEntry::StreamItems { record, .. } = self.oplog.read(oplog_index).await? else {
+        let OplogEntry::StreamItems { record, .. } = self
+            .oplog
+            .read(&StreamDataRead(()).into(), oplog_index)
+            .await?
+        else {
             return Err(StreamStoreError::CorruptHistory(
                 "stream batch index points at a non-item record".into(),
             ));

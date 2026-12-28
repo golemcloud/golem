@@ -139,7 +139,6 @@ pub enum ToolInvokeError<E> {
     Denied(String),
     NotFound(String),
     Conflict(String),
-    CannotCancelRunning(String),
     ReentrantCall(String),
     #[cfg(feature = "export_golem_agentic")]
     RemoteAgent(crate::agentic::reflection::RemoteAgentError),
@@ -173,7 +172,6 @@ impl<E> ToolInvokeError<E> {
             Self::Denied(message) => ToolInvokeError::Denied(message),
             Self::NotFound(message) => ToolInvokeError::NotFound(message),
             Self::Conflict(message) => ToolInvokeError::Conflict(message),
-            Self::CannotCancelRunning(message) => ToolInvokeError::CannotCancelRunning(message),
             Self::ReentrantCall(message) => ToolInvokeError::ReentrantCall(message),
             #[cfg(feature = "export_golem_agentic")]
             Self::RemoteAgent(error) => ToolInvokeError::RemoteAgent(error),
@@ -208,7 +206,6 @@ impl<E: Display> Display for ToolInvokeError<E> {
             Self::Denied(message) => write!(f, "denied: {message}"),
             Self::NotFound(message) => write!(f, "not found: {message}"),
             Self::Conflict(message) => write!(f, "conflict: {message}"),
-            Self::CannotCancelRunning(message) => write!(f, "cannot cancel running: {message}"),
             Self::ReentrantCall(message) => write!(f, "reentrant call: {message}"),
             #[cfg(feature = "export_golem_agentic")]
             Self::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
@@ -745,7 +742,6 @@ fn decode_underlying_error<E>(
         RpcError::Denied(message) => ToolInvokeError::Denied(message),
         RpcError::NotFound(message) => ToolInvokeError::NotFound(message),
         RpcError::Conflict(message) => ToolInvokeError::Conflict(message),
-        RpcError::CannotCancelRunning(message) => ToolInvokeError::CannotCancelRunning(message),
         RpcError::ReentrantCall(message) => ToolInvokeError::ReentrantCall(message),
         RpcError::RemoteAgentError(error) => {
             ToolInvokeError::RemoteAgent(crate::agentic::reflection::remote_agent_error(error))
@@ -762,6 +758,7 @@ fn decode_wire_error<E>(
     decode_custom_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String>,
 ) -> ToolInvokeError<E> {
     match error {
+        wire::ToolError::Cancelled => ToolInvokeError::Cancelled,
         wire::ToolError::InvalidToolName(name) => ToolInvokeError::InvalidToolName(name),
         wire::ToolError::InvalidCommandPath(path) => ToolInvokeError::InvalidCommandPath(path),
         wire::ToolError::InvalidInput(message) => ToolInvokeError::InvalidInput(message),
@@ -942,10 +939,6 @@ mod tests {
                 ToolInvokeError::Conflict("conflict".into()),
             ),
             (
-                RpcError::CannotCancelRunning("running".into()),
-                ToolInvokeError::CannotCancelRunning("running".into()),
-            ),
-            (
                 RpcError::RemoteInternalError("internal".into()),
                 ToolInvokeError::InternalError("internal".into()),
             ),
@@ -1055,7 +1048,6 @@ mod tests {
                 | ToolInvokeError::Denied(_)
                 | ToolInvokeError::NotFound(_)
                 | ToolInvokeError::Conflict(_)
-                | ToolInvokeError::CannotCancelRunning(_)
                 | ToolInvokeError::ReentrantCall(_)
                 | ToolInvokeError::InternalError(_)
                 | ToolInvokeError::Cancelled

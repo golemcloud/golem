@@ -401,7 +401,7 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
         assertTrue(
           output.contains("pong"),
           output.contains("10"),
-          "Completed:false:5:pong:Scheduled:true:Cancelled:Cancelled:(Running|Waiting):CannotCancelRunning:5".r
+          "Completed:false:5:pong:Scheduled:true:Cancelled:Cancelled:(Running|Waiting):true:5".r
             .findFirstIn(output)
             .isDefined
         )

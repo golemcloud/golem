@@ -648,9 +648,6 @@ mod tests {
             RpcError::Conflict {
                 details: "key conflict".to_string(),
             },
-            RpcError::CannotCancelRunning {
-                details: "already running".to_string(),
-            },
         ] {
             let details = error.to_string();
             assert_eq!(

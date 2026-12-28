@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/tool-middleware-authoring-test"
 
 import {
@@ -106,9 +106,7 @@ pub async fn PresentedClient::unit(Self) -> Result[Unit, @tool.ToolError[@tool-c
 pub async fn PresentedClient::value(Self, String) -> Result[Int32, @tool.ToolError[@tool-core.NoToolError]]
 pub async fn PresentedClient::value_stdout(Self, String) -> Result[@tool.TypedToolInvocation[Int32, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
 
-pub struct PresentedUnderlying {
-  // private fields
-}
+type PresentedUnderlying
 pub async fn PresentedUnderlying::admin__run(Self, Bool, String) -> Result[String, @tool-middleware.ToolInvokeError[@tool-core.NoToolError]]
 pub async fn PresentedUnderlying::retry(Self, String) -> Result[Int32, @tool-middleware.ToolInvokeError[@tool-core.NoToolError]]
 pub async fn PresentedUnderlying::start_abandon_stdout(Self) -> Result[@tool-middleware.UnderlyingInvocation[Unit, @tool-core.NoToolError], @tool-middleware.ToolInvokeError[@tool-core.NoToolError]]
@@ -146,9 +144,7 @@ pub fn StorageClient::new_for(String) -> Self
 pub async fn StorageClient::schedule_fetch(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 pub async fn StorageClient::trigger_fetch(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
-pub struct StorageUnderlying {
-  // private fields
-}
+type StorageUnderlying
 pub async fn StorageUnderlying::fetch(Self, String) -> Result[String, @tool-middleware.ToolInvokeError[@tool-core.NoToolError]]
 pub async fn StorageUnderlying::start_fetch(Self, String) -> Result[@tool-middleware.UnderlyingInvocation[String, @tool-core.NoToolError], @tool-middleware.ToolInvokeError[@tool-core.NoToolError]]
 

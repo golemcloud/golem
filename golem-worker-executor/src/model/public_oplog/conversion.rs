@@ -24,6 +24,7 @@ use golem_common::model::oplog::payload::types::{
     SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult,
 };
+use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
 use golem_common::schema::FromSchema;
 use prost::Message;
 
@@ -147,7 +148,13 @@ async fn public_remote_result(
     }
     access.check(index).await?;
     let entry = oplog_service
-        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .read_exact(
+            &super::InspectionRead(()).into(),
+            owned_agent_id,
+            agent_mode,
+            index,
+            1,
+        )
         .await?
         .remove(&index)
         .ok_or_else(|| corrupt(format!("referenced entry {index} is missing")))?;
@@ -217,7 +224,13 @@ async fn public_host_response(
             if let RecordedRpcResult::Remote(reference) = &response.result {
                 access.check(start).await?;
                 let entry = oplog_service
-                    .read_exact(owned_agent_id, agent_mode, start, 1)
+                    .read_exact(
+                        &super::InspectionRead(()).into(),
+                        owned_agent_id,
+                        agent_mode,
+                        start,
+                        1,
+                    )
                     .await?
                     .remove(&start);
                 let Some(OplogEntry::Start {
@@ -494,6 +507,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 start_index,
                 partial,
                 span_finished,
+                awaited_rpc_binding: _,
             } => {
                 let partial_value = if let Some(partial_payload) = partial {
                     let host_response: HostResponse = oplog_service
@@ -1096,6 +1110,27 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     removal_reason,
                 },
             )),
+            OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index,
+            } => Ok(PublicOplogEntry::InvocationCancelRequested(
+                InvocationCancelRequestedParams {
+                    timestamp,
+                    invocation_id,
+                    entity_parent_start_index,
+                },
+            )),
+            OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id,
+                ..
+            } => Ok(PublicOplogEntry::InvocationCancelDelivered(
+                InvocationCancelDeliveredParams {
+                    timestamp,
+                    invocation_id,
+                },
+            )),
             OplogEntry::BeginRemoteTransaction {
                 timestamp,
                 transaction_id,
@@ -1431,6 +1466,19 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         .map_err(|e| e.to_string())?,
                 }))
             }
+            OplogEntry::AwaitedRpc { timestamp, record } => {
+                let record = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, record)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::AwaitedRpc(AwaitedRpcParams {
+                    timestamp,
+                    invocation_id: record.invocation_id(),
+                    record_kind: record.kind().to_string(),
+                }))
+            }
             OplogEntry::CardEventQueued {
                 timestamp, event, ..
             } => Ok(PublicOplogEntry::CardEventQueued(CardEventQueuedParams {
@@ -1672,7 +1720,13 @@ pub(crate) async fn with_expected_request(
     }
     let index = divergence.oplog_index;
     let request = match oplog_service
-        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .read_exact(
+            &super::InspectionRead(()).into(),
+            owned_agent_id,
+            agent_mode,
+            index,
+            1,
+        )
         .await
         .map(|mut entries| entries.remove(&index))
     {

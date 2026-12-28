@@ -71,7 +71,7 @@ Each invocation through an `Upsert` client of an ephemeral actor runs on a new o
 ```go
 c := handler.Agent.Upsert(handler.ID{})
 for _, input := range inputs {
-    result := handler.Handle.MustCall(c, handler.HandleIn{Input: input})
+    result := handler.Handle.MustCall(ctx, c, handler.HandleIn{Input: input})
     _ = result
 }
 ```

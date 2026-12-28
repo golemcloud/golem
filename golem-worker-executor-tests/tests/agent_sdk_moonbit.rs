@@ -943,12 +943,13 @@ async fn moonbit_invocation_handles(
     Ok(())
 }
 
-/// Cancelling an invocation that has already started raises `RpcError::CannotCancelRunning`,
-/// and the invocation keeps running: it returns once its gate promise is completed.
+/// Cancelling an invocation that has already started records its cancel request, and the
+/// invocation, which ignores the request, keeps running: it returns once its gate promise is
+/// completed.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn moonbit_invocation_handle_cannot_cancel_running(
+async fn moonbit_invocation_handle_requests_the_cancel_of_a_running_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[dimension(backend)] agent_sdk_moonbit: &PrecompiledComponent,
@@ -990,9 +991,9 @@ async fn moonbit_invocation_handle_cannot_cancel_running(
         "the wait should have started: {}",
         report.running_status
     );
-    assert_eq!(report.cancel_running, "cannot-cancel-running");
+    assert_eq!(report.cancel_running, "requested");
 
-    // The refused cancellation left the wait running: completing its gate lets it finish,
+    // The ignored cancel request left the wait running: completing its gate lets it finish,
     // and the target runs its next invocation only after that.
     executor
         .complete_promise(

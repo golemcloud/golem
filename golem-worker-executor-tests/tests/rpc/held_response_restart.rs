@@ -236,6 +236,7 @@ impl RpcDecorator for HoldResponseRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         if method == "inc_by" {
             self.callee_callers
@@ -265,6 +266,7 @@ impl RpcDecorator for HoldResponseRpc {
                 config,
                 auth,
                 card,
+                awaited_rpc_proof,
             )
             .await;
         if hold {

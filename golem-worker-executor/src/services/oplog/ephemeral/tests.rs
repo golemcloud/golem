@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::TEST_READ;
 use uuid::Uuid;
 
 use golem_common::model::InvocationId;
@@ -445,14 +446,14 @@ async fn read_exact_combines_persisted_handed_off_and_buffer_without_reading_buf
 
     let all = fixture
         .oplog
-        .read_exact(OplogIndex::INITIAL, 5)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 5)
         .await
         .unwrap();
     assert_eq!(all.into_values().collect::<Vec<_>>(), expected);
     let reads = fixture.archive.read_calls.load(Ordering::Relaxed);
     let suffix = fixture
         .oplog
-        .read_exact(OplogIndex::from_u64(3), 3)
+        .read_exact(TEST_READ, OplogIndex::from_u64(3), 3)
         .await
         .unwrap();
     assert_eq!(suffix.into_values().collect::<Vec<_>>(), expected[2..]);
@@ -732,7 +733,7 @@ async fn a_refused_batch_fails_the_commit_waiting_on_it_and_every_later_write() 
     assert_eq!(
         fixture
             .oplog
-            .read_exact(OplogIndex::INITIAL, 1)
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 1)
             .await
             .unwrap()
             .into_values()

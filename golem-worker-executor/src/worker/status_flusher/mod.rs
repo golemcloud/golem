@@ -222,11 +222,11 @@ impl AgentStatusFlusher {
         }
     }
 
-    /// Adds the worker to the recovery index before a send that makes the index track it is
-    /// stored. `on_status_changed` adds the same member after the commit; the earlier write
-    /// covers a crash between the commit and that call. Skipped where `on_status_changed` skips
-    /// the index.
-    pub async fn track_before_send(&self) -> Result<(), String> {
+    /// Adds the worker to the recovery index before a send or a cancel request that makes the
+    /// index track it is stored. `on_status_changed` adds the same member after the commit; the
+    /// earlier write covers a crash between the commit and that call. Skipped where
+    /// `on_status_changed` skips the index.
+    pub async fn track_before_commit(&self) -> Result<(), String> {
         if self.is_ephemeral || self.writes_stopped() {
             return Ok(());
         }

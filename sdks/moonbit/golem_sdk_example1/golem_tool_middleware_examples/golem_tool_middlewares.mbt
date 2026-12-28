@@ -533,6 +533,12 @@ fn[T : @schema.IntoSchema + @schema.FromSchema, E] __golem_middleware_decode_can
       Err(@toolMiddleware.ToolInvokeError::ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) =>
       Err(@toolMiddleware.ToolInvokeError::InvalidResult(message))
+    @types.ToolError::Cancelled =>
+      Err(
+        @toolMiddleware.ToolInvokeError::Cancelled(
+          "tool invocation was cancelled",
+        ),
+      )
     @types.ToolError::CustomError(value) => {
       @model.drop_wit_capabilities(value.payload.value)
       Err(
@@ -548,8 +554,8 @@ fn[T : @schema.IntoSchema + @schema.FromSchema, E] __golem_middleware_decode_can
 
 ///|
 ///
-pub struct MessagesUnderlying {
-  priv underlying : @toolMiddleware.UnderlyingTool
+struct MessagesUnderlying {
+  underlying : @toolMiddleware.UnderlyingTool
 }
 
 ///|
@@ -648,8 +654,8 @@ pub async fn MessagesUnderlying::start_send(
 
 ///|
 ///
-pub struct StorageUnderlying {
-  priv underlying : @toolMiddleware.UnderlyingTool
+struct StorageUnderlying {
+  underlying : @toolMiddleware.UnderlyingTool
 }
 
 ///|

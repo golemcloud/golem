@@ -19,4 +19,4 @@ replace github.com/golemcloud/golem/sdks/go/golem => ../../../../sdks/go/golem
 
 replace github.com/golemcloud/golem/sdks/go/core => ../../../../sdks/go/core
 
-replace go.bytecodealliance.org/pkg => github.com/golemcloud/go-pkg v0.2.3-golem.2
+replace go.bytecodealliance.org/pkg => github.com/golemcloud/go-pkg v0.2.4-0.20261223165058-a37ac2bfa025

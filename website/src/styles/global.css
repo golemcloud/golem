@@ -1,5 +1,6 @@
 /* The application cloud palette and shared page frame. */
 :root {
+  --nav-height: 68px;
   --ink: #211f19;
   --muted: #595851;
   --rule: #dcdad1;
@@ -340,8 +341,30 @@ body > header {
   left: auto;
   right: -6px;
 }
+body > header {
+  background: var(--paper);
+  z-index: 7;
+}
+header .bar {
+  height: var(--nav-height);
+  gap: clamp(14px, 1.5vw, 22px);
+}
+.mobile-start {
+  display: none;
+}
+/* Leave section links and keyboard focus clear of the persistent navigation. */
+@media (min-height: 500px) {
+  html {
+    scroll-padding-top: calc(var(--nav-height) + 8px);
+  }
+  body > header {
+    position: sticky;
+    top: 0;
+  }
+}
 .skip {
-  position: absolute;
+  position: fixed;
+  top: 4px;
   left: -100vw;
   z-index: 9;
 }
@@ -435,26 +458,55 @@ body > header {
   display: none;
 }
 
-@media (max-width: 1050px) {
-  .bar,
-  .bar nav {
-    gap: 18px;
+@media (max-width: 1150px) {
+  header .bar nav {
+    gap: 16px;
   }
-  .bar .button {
+  header .bar {
+    padding-inline: 16px;
+    gap: 14px;
+  }
+}
+@media (min-width: 961px) and (max-width: 1050px) {
+  header .bar {
+    font-size: 14px;
+  }
+  header .brand img {
+    width: 112px;
+    height: auto;
+  }
+}
+@media (max-width: 1050px) {
+  .bar .small {
     gap: 12px;
     padding: 0 16px;
   }
   .bar {
+    gap: 18px;
     height: 70px;
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 960px) {
+  :root {
+    --nav-height: 62px;
+  }
+  header .bar {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .mobile-start {
+    display: block;
+  }
+  .nav-start {
+    display: none;
+  }
   #menu {
     order: 1;
     display: grid;
-    width: 42px;
-    height: 42px;
+    flex: none;
+    width: 44px;
+    height: 44px;
     place-content: center;
     gap: 6px;
   }
@@ -471,6 +523,9 @@ body > header {
     display: grid;
     position: absolute;
     top: 100%;
+    max-height: calc(100dvh - var(--nav-height) - 6px);
+    overflow: auto;
+    gap: 16px;
     left: 0;
     right: 0;
     padding: 24px;
@@ -496,12 +551,6 @@ body > header {
   .btn {
     min-height: 46px;
   }
-  .bar .small {
-    font-size: 13px;
-    padding: 0 11px;
-    gap: 6px;
-    height: 38px;
-  }
   footer .bar {
     height: auto;
     flex-wrap: wrap;
@@ -514,12 +563,19 @@ body > header {
   }
 }
 
-@media (max-width: 370px) {
-  .bar .button span {
-    font-size: 17px;
-  }
-  .bar {
-    padding: 0 8px;
+@media (max-width: 385px) {
+  header .bar {
+    padding-inline: 8px;
     gap: 5px;
+  }
+}
+
+@media (max-width: 355px) {
+  header .bar {
+    gap: 3px;
+    padding-inline: 5px;
+  }
+  header .brand img {
+    width: 88px;
   }
 }

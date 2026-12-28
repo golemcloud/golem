@@ -5,31 +5,26 @@ test "shared mapping corpus compiles ordered structural metadata" {
       "../../../golem-service-base/tests/fixtures/http-handlers/corpus.json",
     ),
   )
-  let cases = corpus.value("cases").unwrap().as_array().unwrap()
+  let cases = corpus_array(corpus_field(corpus, "cases"))
   let mut count = 0
   for case in cases {
-    if case.value("suite") != Some("mapping") {
+    if corpus_field(case, "suite") != "mapping" {
       continue
     }
     count += 1
-    let id = case.value("id").unwrap().as_string().unwrap()
-    let pairs = case
-      .value("input")
-      .unwrap()
-      .value("mappings")
-      .unwrap()
-      .as_array()
-      .unwrap()
-      .map(p => {
-        let p = p.as_array().unwrap()
-        (p[0].as_string().unwrap(), p[1].as_string().unwrap())
-      })
-    let expected = case.value("expect").unwrap()
+    let id = corpus_string(corpus_field(case, "id"))
+    let pairs = corpus_array(
+      corpus_field(corpus_field(case, "input"), "mappings"),
+    ).map(p => {
+      let p = corpus_array(p)
+      (corpus_string(p[0]), corpus_string(p[1]))
+    })
+    let expected = corpus_field(case, "expect")
     try @lib.compile_http_file_mappings(pairs) catch {
       @lib.AgentParseError(category) =>
         assert_eq(
-          Some(ToJson::to_json(category)),
-          expected.value("error"),
+          ToJson::to_json(category),
+          corpus_field(expected, "error"),
           msg=id,
         )
     } noraise {
@@ -55,8 +50,8 @@ test "shared mapping corpus compiles ordered structural metadata" {
           }
         })
         assert_eq(
-          Some(ToJson::to_json(projection)),
-          expected.value("compiled"),
+          ToJson::to_json(projection),
+          corpus_field(expected, "compiled"),
           msg=id,
         )
       }

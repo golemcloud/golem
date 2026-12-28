@@ -75,7 +75,7 @@ final class TriggerCallerImpl(private val name: String) extends TriggerCaller {
       awaitCancelled  <- errorName(scheduled.awaitResult())
       slow            <- handles.slowCount.trigger(5000)
       runningStatus   <- waitUntilStarted(slow, 100)
-      cancelRunning   <- errorName(slow.cancel())
+      cancelRunning   <- slow.cancel()
       slowResult      <- slow.awaitResult()
     } yield List(
       triggeredStatus,

@@ -31,6 +31,7 @@ use crate::durable_host::concurrent::{
     reserve_invocation_id_before_await,
 };
 use crate::durable_host::permissions::LentScopeHandle;
+use crate::durable_host::replay_state::HostInternalCalls;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
@@ -38,7 +39,7 @@ use crate::worker::target::ResolvedTarget;
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::InvocationAncestors;
 use golem_common::model::RetryProperties;
-use golem_common::model::agent::InvocationFreshnessDisposition;
+use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
 use golem_common::model::invocation_context::SpanId;
@@ -138,6 +139,7 @@ struct RpcCallRequest<SpanBuilder> {
     ancestors: InvocationAncestors,
 }
 
+/// Opens the call with replay-drop ownership installed before its Start is handed over.
 pub async fn open_rpc_call<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     this: &Resource<WasmRpcEntry>,
@@ -185,14 +187,31 @@ where
     let request_target = call_target.clone();
     let request_scope_card = scope_card.clone();
     let request_ancestors = ancestors.clone();
+    let replay_drop = if matches!(kind, RpcCallKind::Awaited)
+        && accessor.with(|mut access| access.get().agent_mode() == AgentMode::Durable)
+    {
+        Some(
+            DurableCallSession::<Pair, Cancellable>::prepare_replay_drop(
+                accessor,
+                accessor.getter(),
+            )?,
+        )
+    } else {
+        None
+    };
     let mut handle =
         DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority_and_indexed_request(
             accessor,
             accessor.getter(),
             DurableFunctionType::WriteRemote,
             AccessClaimOptions {
+                replay_drop,
                 permission_check: Some(permission_check),
-                host_internal_calls: prepared.is_ephemeral(),
+                host_internal_calls: if prepared.is_ephemeral() {
+                    HostInternalCalls::ClaimedAfterResolution
+                } else {
+                    HostInternalCalls::None
+                },
                 abandon_incomplete_host_internal_calls: parks_incomplete_replay,
                 ..Default::default()
             },
@@ -218,9 +237,14 @@ where
             },
         )
         .await?;
-    let decision = decision.await.ok().flatten();
     let started_live = handle.is_live();
-    let span_id = restore_recorded_span(accessor, &mut handle, kind).await?;
+    let (idempotency_key, remote_agent_id) = call_target
+        .at(handle.start_index())
+        .map_err(|error| handle.trap(error))?;
+    let known_fingerprint =
+        recorded_target_fingerprint(accessor, this).map_err(|error| handle.trap(error))?;
+    let decision = decision.await.ok().flatten();
+    let span_id = restore_recorded_span(accessor, &mut handle, kind)?;
 
     Ok(match decision {
         Some(Err(denial)) if started_live => RpcCallOpening::Denied {
@@ -229,11 +253,6 @@ where
             denial,
         },
         _ => {
-            let (idempotency_key, remote_agent_id) = call_target
-                .at(handle.start_index())
-                .map_err(|error| handle.trap(error))?;
-            let known_fingerprint =
-                recorded_target_fingerprint(accessor, this).map_err(|error| handle.trap(error))?;
             let start_index = handle.start_index();
             RpcCallOpening::Open {
                 handle,
@@ -252,6 +271,20 @@ where
             }
         }
     })
+}
+
+/// The ID of the target's invocation of a call.
+fn final_invocation_id(
+    idempotency_key: &IdempotencyKey,
+    remote_agent_id: &OwnedAgentId,
+    method_name: &str,
+    fingerprint: AgentFingerprint,
+) -> OwnedInvocationId {
+    InvocationRequestKey::Internal(idempotency_key.clone()).finalize(
+        remote_agent_id.agent_id(),
+        fingerprint,
+        method_name,
+    )
 }
 
 /// Validates the request and captures what the call needs after its first await. An invalid
@@ -331,7 +364,7 @@ fn rpc_call_request<Ctx: WorkerCtx>(
 
 /// Restores the span that the call's `Start` recorded, and closes it if the guest drops the
 /// call.
-async fn restore_recorded_span<U, Ctx, Pair>(
+fn restore_recorded_span<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut DurableCallSession<Pair, Cancellable>,
     kind: RpcCallKind,
@@ -342,9 +375,7 @@ where
     Pair: HostPayloadPair,
 {
     let started = handle
-        .recorded_span_started_access(accessor, accessor.getter())
-        .await
-        .map_err(|error| handle.trap(error))?
+        .recorded_span_started()
         .ok_or_else(|| {
             WorkerExecutorError::unexpected_oplog_entry(
                 handle.start_index(),
@@ -528,10 +559,11 @@ impl RpcCall {
 
     /// The ID of the target's invocation, once the target's fingerprint is known.
     pub fn final_id(&self, fingerprint: AgentFingerprint) -> OwnedInvocationId {
-        InvocationRequestKey::Internal(self.idempotency_key.clone()).finalize(
-            self.remote_agent_id.agent_id(),
-            fingerprint,
+        final_invocation_id(
+            &self.idempotency_key,
+            &self.remote_agent_id,
             &self.prepared.method_name,
+            fingerprint,
         )
     }
 
@@ -551,7 +583,7 @@ impl RpcCall {
         if self.started_live {
             return Ok(CallResolution::Live(handle));
         }
-        let (completed, handle) = self.completed_replay(accessor, handle).await?;
+        let (completed, handle) = self.completed_replay(handle)?;
         Ok(match replay_call(accessor, handle).await? {
             CallResolution::Recorded(response) => CallResolution::Recorded((response, completed)),
             CallResolution::Live(handle) => CallResolution::Live(handle),
@@ -573,7 +605,7 @@ impl RpcCall {
         if self.started_live {
             return Ok(CallResolution::Live(handle));
         }
-        let (completed, handle) = self.completed_replay(accessor, handle).await?;
+        let (completed, handle) = self.completed_replay(handle)?;
         Ok(match replay_call_deferred(accessor, handle).await? {
             CallResolution::Recorded((response, delivery)) => {
                 CallResolution::Recorded((response, delivery, completed))
@@ -583,19 +615,15 @@ impl RpcCall {
     }
 
     /// Reads what the replay of this call claims once it replays the call's `End`.
-    async fn completed_replay<U, Ctx, Pair>(
+    fn completed_replay<Pair>(
         &self,
-        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
         mut handle: DurableCallSession<Pair, Cancellable>,
     ) -> anyhow::Result<(CompletedReplay, DurableCallSession<Pair, Cancellable>)>
     where
-        U: Send + 'static,
-        Ctx: WorkerCtx,
         Pair: HostPayloadPair,
     {
         let denied = handle
-            .recorded_denial_access(accessor, accessor.getter())
-            .await
+            .recorded_denial()
             .map_err(|error| handle.trap(error))?;
         let preparation = (self.prepared.is_ephemeral() && !denied).then(|| {
             (

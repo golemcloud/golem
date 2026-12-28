@@ -22,7 +22,31 @@ runs:
       run: |
         npm ci --ignore-scripts --prefix .github/main-validation
         npm ci --ignore-scripts --prefix .validation-control/.github/main-validation
+    - name: Read selected MoonBit pins
+      id: moonbit
+      shell: bash
+      run: |
+        bun -e '
+          const action = Bun.YAML.parse(await Bun.file(".github/actions/setup-sdk-toolchains/action.yml").text());
+          const steps = action?.runs?.steps;
+          if (!Array.isArray(steps)) throw new Error("Missing SDK toolchain steps");
+          const moonbit = steps.filter(step => step?.uses === "hustcer/setup-moonbit@v1");
+          if (moonbit.length !== 1) throw new Error("Expected exactly one MoonBit setup step");
+          const pins = [["version", "moonbit-version"], ["core-version", "moonbit-core-version"]].map(([key, input]) => {
+            const value = moonbit[0].with?.[key];
+            const pin = value === "\u0024{{ inputs." + input + " }}" ? action.inputs?.[input]?.default : value;
+            if (typeof pin !== "string" || !/^\d+\.\d+\.\d+(?:-rc\d+)?\+[0-9a-f]{9,40}$/.test(pin)) {
+              throw new Error("Invalid literal MoonBit pin: " + key);
+            }
+            return key + "=" + pin + "\n";
+          });
+          const { appendFileSync } = await import("node:fs");
+          appendFileSync(process.env.GITHUB_OUTPUT, pins.join(""));
+        '
     - uses: ./.validation-control/.github/actions/setup-sdk-toolchains
+      with:
+        moonbit-version: ${{ steps.moonbit.outputs.version }}
+        moonbit-core-version: ${{ steps.moonbit.outputs.core-version }}
     - uses: ./.validation-control/.github/actions/setup-mill
     - uses: shogo82148/actions-setup-redis@v1.49.0
       with:

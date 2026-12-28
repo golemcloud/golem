@@ -38,6 +38,11 @@ struct RecordingWorkerService {
 
 #[async_trait]
 impl WorkerService for RecordingWorkerService {
+    fn cancellation_recovery_index(
+        &self,
+    ) -> Arc<crate::services::worker::recovery_index::RecoveryIndex> {
+        unimplemented!()
+    }
     async fn get(
         &self,
         _owned_agent_id: &OwnedAgentId,
