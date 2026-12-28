@@ -28,6 +28,7 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use golem_common::data_value;
 use golem_common::model::IdempotencyKey;
+use golem_common::model::agent::OwnedAgentId;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
 use golem_common::model::oplog::{
@@ -598,7 +599,8 @@ const BODY_TRANSMISSION: &str = "http::types::request::body-transmission";
 /// taken the request, and drops the request headers itself when one of them is rejected.
 /// Dropping an unread transmission future must record nothing, so a successful request, a
 /// failed `send` and a rejected header leave no `body-transmission` call in the oplog, and a
-/// restart replays all three without divergence or a repeated request.
+/// restart replays all three without divergence or a repeated request. The `send` fails because
+/// the server reads the complete upload and closes the connection without a response.
 ///
 /// The oplog is what this test can observe. That the component's handle tables are empty at
 /// idle was shown with a resource survey of the Wasmtime handle tables, which no test can read.
@@ -616,8 +618,8 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
     let gets = Arc::new(AtomicUsize::new(0));
     let posts = Arc::new(AtomicUsize::new(0));
     let (gets_in_server, posts_in_server) = (gets.clone(), posts.clone());
-    // The server counts an upload only after it has read the failed body, which can be after
-    // the invocation returned, so the test waits for this signal before it samples the count.
+    // The server counts an upload before it closes the connection without a response, so the
+    // upload arrives before the `send` fails.
     let (post_received, mut post_receipts) = unbounded_channel::<()>();
     let server = raw_http_server(move |received| {
         if received.starts_with(b"GET ") {
@@ -650,15 +652,15 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
         .invoke_and_await_typed::<String>(&component, &http.key, "callback", data_value!("a"))
         .await?;
     let send_failed = executor
-        .invoke_and_await_typed::<String>(&component, &http.key, "post-failing-body", data_value!())
+        .invoke_and_await_typed::<String>(&component, &http.key, "post-unanswered", data_value!())
         .await?;
     let header_rejected = executor
         .invoke_and_await_typed::<String>(&component, &http.key, "invalid-header", data_value!())
         .await?;
-    let live = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+    let live = settled_oplog(&executor, &http.id, 4).await?;
     within(
         SETTLE_TIMEOUT,
-        "the server to receive the failing upload",
+        "the server to receive the unanswered upload",
         post_receipts.recv(),
     )
     .await?
@@ -671,7 +673,7 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
     let after_replay = executor
         .invoke_and_await_typed::<String>(&component, &http.key, "callback", data_value!("b"))
         .await?;
-    let replayed = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+    let replayed = settled_oplog(&executor, &http.id, 5).await?;
     executor.check_oplog_is_queryable(&http.id).await?;
 
     drop(executor);
@@ -692,7 +694,8 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
     assert_eq!(gets.load(Ordering::SeqCst), 2);
     assert_eq!(posts.load(Ordering::SeqCst), live_posts);
 
-    // Both histories are settled: every call has its terminal, every invocation its settlement.
+    // Both histories are settled: every call has its terminal, and `settled_oplog` waited for the
+    // settlement of every invocation.
     OplogShape::of(&live).assert_settled();
     OplogShape::of(&replayed).assert_settled();
 
@@ -708,4 +711,42 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
         replayed.describe()
     );
     Ok(())
+}
+
+/// The oplog of `agent` once it has `finished` finished invocations, its initialization included,
+/// and a settlement of each.
+/// An invocation returns at its `AgentInvocationFinished`, before its `AgentInvocationSettled`.
+async fn settled_oplog(
+    executor: &(impl TestDsl + Sync),
+    agent: &OwnedAgentId,
+    finished: usize,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    executor
+        .wait_for_oplog(
+            agent,
+            SETTLE_TIMEOUT,
+            format!("{finished} finished invocations and a settlement of each"),
+            |oplog| {
+                let settled: HashSet<_> = oplog
+                    .iter()
+                    .filter_map(|entry| match &entry.entry {
+                        PublicOplogEntry::AgentInvocationSettled(params) => {
+                            Some(params.invocation_id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let finished_ids: Vec<_> = oplog
+                    .iter()
+                    .filter_map(|entry| match &entry.entry {
+                        PublicOplogEntry::AgentInvocationFinished(params) => {
+                            Some(params.invocation_id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                finished_ids.len() == finished && finished_ids.iter().all(|id| settled.contains(id))
+            },
+        )
+        .await
 }
