@@ -58,7 +58,8 @@ cases.
   or `simulated_crash`; a cursor reset or `resume` on a resident worker is not a restart.
   Then check both guest-visible state and oplog shape (`get_oplog`, `search_oplog`): one
   `Finished` per key; every `Start` in successfully settled history has a terminal, except a
-  `LeaveIncompleteOnDrop` call that was in flight when its entity body was cancelled; any other
+  `LeaveIncompleteOnDrop` call that was in flight when the guest dropped it or its entity body was
+  cancelled; any other
   incomplete `Start` is expected only where the crash was injected; no positional `Start`/`End`
   of an invocation after its `AgentInvocationSettled`, or after its terminal
   (`AgentInvocationFinished` or `AgentInvocationFailed`) when it writes no `Settled`

@@ -792,7 +792,12 @@ async fn tool_trap_disposal_retains_pending_upload_before_terminal() {
 
 #[test]
 fn tool_trap_disposal_does_not_cancel_replay_or_leave_incomplete_calls() {
-    fn check<P: DropPolicy>(replay: bool, persisted: bool, entity_admission: bool) {
+    fn check<P: DropPolicy>(
+        replay: bool,
+        persisted: bool,
+        entity_admission: bool,
+        leaves_incomplete: bool,
+    ) {
         let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut session = live_unfinished_handle::<P>(OplogIndex::from_u64(8), sink.clone());
         session.entity_admission = entity_admission;
@@ -817,13 +822,21 @@ fn tool_trap_disposal_does_not_cancel_replay_or_leave_incomplete_calls() {
             )
         };
         drop(session);
-        assert!(events.try_recv().is_err());
+        if leaves_incomplete {
+            let left = events.try_recv();
+            assert!(matches!(
+                left,
+                Ok(DropEvent::LeftIncomplete { start }) if start == OplogIndex::from_u64(8)
+            ));
+        }
+        assert!(events.try_recv().is_err(), "an unexpected event");
     }
-    check::<NotCancellable>(true, false, false);
-    check::<NotCancellable>(false, false, false);
-    check::<LeaveIncompleteOnDrop>(false, true, false);
-    check::<LeaveIncompleteOnDrop>(true, false, true);
-    check::<LeaveIncompleteOnDrop>(false, false, true);
+    check::<NotCancellable>(true, false, false, false);
+    check::<NotCancellable>(false, false, false, false);
+    check::<LeaveIncompleteOnDrop>(false, true, false, true);
+    check::<LeaveIncompleteOnDrop>(true, false, false, true);
+    check::<LeaveIncompleteOnDrop>(true, false, true, false);
+    check::<LeaveIncompleteOnDrop>(false, false, true, false);
 }
 
 #[test]

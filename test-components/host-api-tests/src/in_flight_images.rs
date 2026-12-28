@@ -695,6 +695,10 @@ pub trait SerialWaiter {
         bytes: u32,
         timeout: u64,
     ) -> String;
+    /// Connects to `url` and receives a message. Then drops a receive and a receive with a timeout
+    /// after a timer of `millis` each, and goes on with `requests_around_timer`. Then receives once
+    /// more, and waits for a last timer.
+    async fn drop_receives(&mut self, url: String, millis: u64) -> String;
     /// Adds 5 to the value of the row 1 of `table` in the Postgres database at `address`, and gives
     /// how many rows changed.
     async fn update_row(&mut self, address: String, table: String) -> String;
@@ -1426,6 +1430,29 @@ impl SerialWaiter for SerialWaiterImpl {
         let timed = async { received(connection.receive_with_timeout(timeout).await) };
         let (other, timed) = (other, timed).join().await;
         self.finish(format!("{:x} {first} {other} {timed}", checksum(&heap)))
+    }
+
+    async fn drop_receives(&mut self, url: String, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let connection = WebsocketConnection::connect(&url, None, None)
+            .await
+            .unwrap();
+        let first = received(connection.receive().await.map(Some));
+        let patience = || async {
+            nap(millis).await;
+            "dropped".to_string()
+        };
+        let receive = async { received(connection.receive().await.map(Some)) };
+        let second = (receive, patience()).race().await;
+        let receive = async { received(connection.receive_with_timeout(600_000).await) };
+        let third = (receive, patience()).race().await;
+        let answers = requests_around_timer(millis).await;
+        let last = received(connection.receive().await.map(Some));
+        nap(millis).await;
+        self.finish(format!(
+            "{:x} {first} {second} {third} {answers} {last}",
+            checksum(&heap)
+        ))
     }
 
     async fn update_row(&mut self, address: String, table: String) -> String {

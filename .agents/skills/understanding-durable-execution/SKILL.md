@@ -4046,6 +4046,14 @@ queue of dropped calls (`DropEventQueue`). A begin that the guest dropped postpo
 its entries are recorded, and for as long as it is queued when the recording failed, because only the
 queue knows of that failure. An open custom durable invocation postpones every image.
 
+A receive of a websocket that loses a race has no terminal either (`LeaveIncompleteOnDrop`), and a
+full replay claims its `Start` and drops it again. Its session tells the `DropEventQueue` of the drop,
+live and in replay, and `CallTrees::find` then does not count the `Start` as open (`LeftIncomplete`). It
+needs that proof: a receive whose drop is not known postpones the image. A start from an image did
+not see the drops before it, but the image names each open call that the guest had not dropped, so a
+receive before it that it does not name was dropped. This holds for the two receives only
+(`ends_with_its_drop`), because they run in the call of the guest and leave no host work.
+
 A Store task runs each database operation, also after the guest dropped it. The capture knows the
 tasks of the operations that can run again (`OperationTasks` in `rdbms/access.rs`), and declines when
 the guest does not wait for one of them. The task of any other operation (`query-stream` and all that

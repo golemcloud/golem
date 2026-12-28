@@ -93,8 +93,8 @@ Mistake caught: "cursor rewind is recreation" and fixes that only work while cac
 Do: drop the executor (or `simulated_crash`) and start again; then assert (a) guest-visible state
 via a fresh invocation and (b) oplog shape via `get_oplog`/`search_oplog`: exactly one
 `AgentInvocationFinished` per key, every `Start` in successfully settled history has one
-terminal (except a `LeaveIncompleteOnDrop` call that was in flight when its entity body was
-cancelled; any other incomplete `Start` is expected only where the crash was injected), no
+terminal (except a `LeaveIncompleteOnDrop` call that was in flight when the guest dropped it or its
+entity body was cancelled; any other incomplete `Start` is expected only where the crash was injected), no
 positional `Start`/`End` of an invocation after its `AgentInvocationSettled`, or
 after its terminal (`AgentInvocationFinished` or `AgentInvocationFailed`) when it writes no
 `Settled` (methods that use streams, through stream inputs or a stream result, snapshot save and

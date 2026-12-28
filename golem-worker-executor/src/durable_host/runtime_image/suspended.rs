@@ -41,6 +41,7 @@ use super::codec::{
 use super::open_entries;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InvocationKey;
+use crate::durable_host::concurrent::LeftIncomplete;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
 use crate::durable_host::durable_session::OpenOutput;
 use crate::durable_host::execution_state::InvocationExecutionState;
@@ -390,6 +391,16 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
             | HostFunctionName::WebsocketClientReceive
             | HostFunctionName::WebsocketClientReceiveWithTimeout
     ) || run_again::runs_again(function)
+}
+
+/// Whether a call of `function` has no host work left once the guest dropped it, although its
+/// `Start` stays without a terminal.
+fn ends_with_its_drop(function: &HostFunctionName) -> bool {
+    matches!(
+        function,
+        HostFunctionName::WebsocketClientReceive
+            | HostFunctionName::WebsocketClientReceiveWithTimeout
+    )
 }
 
 /// Puts the guest tasks of an image into `instance`, whose memories and handle tables are
@@ -797,6 +808,8 @@ pub(crate) struct InFlight {
     http_tasks: usize,
     /// The `Start` of each call that the guest dropped and that the agent has yet to cancel.
     dropped_calls: BTreeSet<OplogIndex>,
+    /// The calls that the guest dropped and that nothing will end.
+    left_incomplete: LeftIncomplete,
     /// The `Start` of each running database operation that an image can hold.
     database_operations: BTreeSet<OplogIndex>,
     /// The stream data that the guest has not read, which the image copies.
@@ -820,6 +833,7 @@ impl InFlight {
         let mut in_flight = InFlight {
             http_tasks: ctx.state.host_ends.live_tasks(),
             dropped_calls: ctx.state.dropped_call_events.dropped_calls(),
+            left_incomplete: ctx.state.dropped_call_events.left_incomplete().clone(),
             database_operations: ctx.state.database_operations.all(),
             unread_bytes: ctx.state.host_ends.unread_bytes(),
             ..Default::default()
@@ -1055,10 +1069,16 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         |key| in_flight.start(key),
         |start| in_flight.invocations.iter().any(|open| open.start == start),
     )?;
-    let trees = CallTrees::find(entries, &ids, &http.feeding, |start| {
-        ctx.state.active_custom_invocations.contains_key(&start)
-            || in_flight.dropped_calls.contains(&start)
-    })
+    let trees = CallTrees::find(
+        entries,
+        &ids,
+        &http.feeding,
+        |start| {
+            ctx.state.active_custom_invocations.contains_key(&start)
+                || in_flight.dropped_calls.contains(&start)
+        },
+        |start| in_flight.left_incomplete.contains(start),
+    )
     .map_err(|postponed| {
         if let Some(function) = &postponed.by {
             crate::metrics::workers::record_runtime_image_postponed(function);
@@ -1303,6 +1323,12 @@ impl CallTrees {
     /// them, as it skips those of an earlier invocation. A terminal that comes after the record is
     /// skipped with its `Start`.
     ///
+    /// The guest also drops a call of its own that loses a race. A receive of a websocket then stays
+    /// without a terminal, live and in replay. It is not open here when `is_left` names it, which
+    /// needs the drop itself: a `Start` whose call is only unknown is open. The receive runs in the
+    /// guest's call, so no host work goes on after the drop. For any other function the drop does not
+    /// say that, and its `Start` is open.
+    ///
     /// `is_held` tells whether the guest still has the custom durable invocation at a `Start`, or
     /// the agent has yet to cancel the call there. It need not know a call whose host work still
     /// runs in the Store: that work is a future there, and the capture fails for each future that is
@@ -1317,6 +1343,7 @@ impl CallTrees {
         ids: &[DurableInvocationId],
         feeding: &[FeedingCall],
         is_held: impl Fn(OplogIndex) -> bool,
+        is_left: impl Fn(OplogIndex) -> bool,
     ) -> Result<CallTrees, Postponed> {
         for call in feeding {
             for start in [Some(call.start), call.undelivered].into_iter().flatten() {
@@ -1387,7 +1414,7 @@ impl CallTrees {
                                 .is_some_and(|owner| abandoned.contains(&owner)))
                     {
                         abandoned.insert(*index);
-                    } else {
+                    } else if !(ends_with_its_drop(function_name) && is_left(*index)) {
                         others.insert(*index, function_name);
                     }
                 }

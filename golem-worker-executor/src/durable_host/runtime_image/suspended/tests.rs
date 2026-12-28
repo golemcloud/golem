@@ -14,7 +14,7 @@
 
 use super::{CallTrees, FeedingCall, check_entries};
 use crate::durable_host::concurrent::{
-    Cancellable, DropEventQueue, LeaveIncompleteOnDrop, live_unfinished_handle,
+    Cancellable, DropEventQueue, LeaveIncompleteOnDrop, LeftIncomplete, live_unfinished_handle,
 };
 use crate::durable_host::runtime_image::codec::{
     GuestTaskImage, GuestTasks, InvocationImage, InvocationReturn, StoreImage, StreamOutputImage,
@@ -90,12 +90,23 @@ fn find(
 /// The error for the history `entries`, in which the guest waits for the timer 0, or `None` when
 /// an image can hold it. The guest holds the calls at `held`.
 fn postponed(entries: impl IntoIterator<Item = (u64, OplogEntry)>, held: &[u64]) -> Option<String> {
+    postponed_with(entries, held, &LeftIncomplete::default())
+}
+
+/// As [`postponed`]. The guest dropped the calls at `left`, which stay without a terminal.
+fn postponed_with(
+    entries: impl IntoIterator<Item = (u64, OplogEntry)>,
+    held: &[u64],
+    left: &LeftIncomplete,
+) -> Option<String> {
     let entries = entries
         .into_iter()
         .map(|(at, entry)| (index(at), entry))
         .collect::<BTreeMap<_, _>>();
     let is_held = |start: OplogIndex| held.contains(&u64::from(start));
-    match CallTrees::find(&entries, &[id(0)], &[], is_held) {
+    match CallTrees::find(&entries, &[id(0)], &[], is_held, |start| {
+        left.contains(start)
+    }) {
         Ok(trees) => {
             assert_eq!(
                 trees.entries, trees.roots,
@@ -137,7 +148,8 @@ fn find_feeding(
         .into_iter()
         .map(|(at, entry)| (index(at), entry))
         .collect::<BTreeMap<_, _>>();
-    CallTrees::find(&entries, ids, feeding, |_| false).map_err(|postponed| postponed.reason)
+    CallTrees::find(&entries, ids, feeding, |_| false, |_| false)
+        .map_err(|postponed| postponed.reason)
 }
 
 fn custom() -> HostFunctionName {
@@ -311,6 +323,82 @@ fn a_nested_custom_invocation_that_the_guest_holds_is_in_flight_after_its_parent
     };
     *parent_start_index = Some(index(3));
     let error = postponed([(3, scope(1)), (4, nested), (5, timer(0))], &[4]).unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+}
+
+fn receive(ordinal: u64) -> OplogEntry {
+    call(HostFunctionName::WebsocketClientReceive, ordinal)
+}
+
+#[test]
+fn a_dropped_receive_is_in_flight_until_its_drop_is_known() {
+    let history = [(3, receive(1)), (4, timer(0))];
+    let mut queue = DropEventQueue::new();
+    let session = live_unfinished_handle::<LeaveIncompleteOnDrop>(index(3), queue.sender());
+    let error = postponed_with(history.clone(), &[], queue.left_incomplete()).unwrap();
+    assert!(error.contains("at 3 is in flight"), "{error}");
+
+    drop(session);
+    assert!(queue.is_empty(), "the drop leaves no work");
+    assert!(queue.take_all().is_empty());
+    let left = queue.left_incomplete().clone();
+    assert_eq!(postponed_with(history, &[], &left), None);
+    // The drop of one receive says nothing of another one.
+    let error = postponed_with(
+        [(3, receive(1)), (4, receive(2)), (5, timer(0))],
+        &[],
+        &left,
+    )
+    .unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+
+    queue.forget_left_incomplete(Some(index(3)));
+    assert!(
+        queue.left_incomplete().contains(index(3)),
+        "its invocation is open"
+    );
+    queue.forget_left_incomplete(Some(index(4)));
+    assert!(!queue.left_incomplete().contains(index(3)));
+}
+
+#[test]
+fn a_start_from_an_image_knows_the_receives_that_were_dropped_before_it() {
+    // The image at 6 names the receive at 4, for which the guest waits, and not the one at 3.
+    let mut queue = DropEventQueue::new();
+    queue.started_from(index(6), vec![index(4)]);
+    let left = queue.left_incomplete();
+    let history = |receive_at| [(receive_at, receive(1)), (8, timer(0))];
+    assert_eq!(postponed_with(history(3), &[], left), None);
+    let error = postponed_with(history(4), &[], left).unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+    let error = postponed_with(history(7), &[], left).unwrap();
+    assert!(error.contains("at 7 is in flight"), "{error}");
+}
+
+/// What the agent knows after the guest dropped the call at `start`.
+fn dropped(start: u64) -> LeftIncomplete {
+    let mut queue = DropEventQueue::new();
+    drop(live_unfinished_handle::<LeaveIncompleteOnDrop>(
+        index(start),
+        queue.sender(),
+    ));
+    queue.left_incomplete().clone()
+}
+
+#[test]
+fn a_dropped_call_that_can_have_host_work_is_in_flight() {
+    let connect = call(HostFunctionName::WebsocketClientConnect, 1);
+    let error = postponed_with([(3, connect), (4, timer(0))], &[], &dropped(3)).unwrap();
+    assert!(error.contains("at 3 is in flight"), "{error}");
+
+    // A call that a dropped receive would have made does not end with it.
+    let child = start(custom(), None, Some(3), None);
+    let error = postponed_with(
+        [(3, receive(1)), (4, child), (5, timer(0))],
+        &[],
+        &dropped(3),
+    )
+    .unwrap();
     assert!(error.contains("at 4 is in flight"), "{error}");
 }
 
