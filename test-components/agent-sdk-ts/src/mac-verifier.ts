@@ -4,7 +4,7 @@ import { defineAgent, method, s } from '@golemcloud/golem-ts-sdk';
 export const MacVerifierAgent = defineAgent({
   name: 'MacVerifierAgent',
   id: { name: z.string() },
-  config: { key: s.secret(z.string()) },
+  config: { secret: s.secret(z.string()) },
   methods: {
     // Checks the hexadecimal HMAC-SHA256 signature of `message` with the configured key.
     verify: method({
@@ -18,7 +18,7 @@ export const MacVerifierAgentImpl = MacVerifierAgent.implement({
   init: () => ({}),
   methods: {
     verify({ message, signature }) {
-      return this.config.key.verifyMac({
+      return this.config.secret.verifyMac({
         algorithm: 'hmac-sha256',
         message,
         signature,

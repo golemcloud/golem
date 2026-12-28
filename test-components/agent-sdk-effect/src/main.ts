@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect";
 import { defineAgent, defineConfig, method, Secrets } from "@golemcloud/effect-golem";
 
 class MacVerifierConfig extends defineConfig("MacVerifierAgent.Config", {
-  key: Schema.Redacted(Schema.String),
+  secret: Schema.Redacted(Schema.String),
 }) {}
 
 defineAgent({
@@ -22,7 +22,7 @@ defineAgent({
     verify: ({ message, signature }) =>
       Effect.gen(function* () {
         const config = yield* MacVerifierConfig;
-        const key = yield* config.key.borrow;
+        const key = yield* config.secret.borrow;
         return yield* Secrets.verifyMac(key, {
           algorithm: "hmac-sha256",
           message,

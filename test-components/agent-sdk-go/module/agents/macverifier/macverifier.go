@@ -6,7 +6,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type Id struct{ Name string }
 
-type Config struct{ Key golem.Secret[string] }
+type Config struct{ Secret golem.Secret[string] }
 
 type VerifyInput struct {
 	Message   string

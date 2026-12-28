@@ -25,13 +25,16 @@ import (
 )
 
 // TestSecretVerifyMac — VerifyMac lends the handle to the host for one call,
-// passes the signature with its encoding, and never reads the plaintext.
+// passes the signature with its encoding and the path for errors, and never
+// reads the plaintext.
 func TestSecretVerifyMac(t *testing.T) {
 	original := verifyMacHost
 	t.Cleanup(func() { verifyMacHost = original })
 
 	borrows := 0
+	path := []string{"api", "key"}
 	secret := Secret[string]{
+		path: path,
 		read: func() (string, error) {
 			t.Fatal("VerifyMac must not reveal the key")
 			return "", nil
@@ -52,9 +55,12 @@ func TestSecretVerifyMac(t *testing.T) {
 		{Base64Signature("Cv8="), MacSignature{[]byte("Cv8="), macBase64}, false, nil},
 		{RawSignature([]byte{10, 255}), MacSignature{[]byte{10, 255}, macRaw}, false, denied},
 	} {
-		verifyMacHost = func(_ *types.Secret, algorithm MacAlgorithm, message []byte, signature MacSignature) (bool, error) {
+		verifyMacHost = func(gotPath []string, _ *types.Secret, algorithm MacAlgorithm, message []byte, signature MacSignature) (bool, error) {
 			if borrows != 1 {
 				t.Errorf("the host call ran with %d borrows, want 1", borrows)
+			}
+			if !reflect.DeepEqual(gotPath, path) {
+				t.Errorf("host got path %v, want %v", gotPath, path)
 			}
 			if algorithm != HmacSHA1 || string(message) != "payload" || !reflect.DeepEqual(signature, c.want) {
 				t.Errorf("host got %v %q %v, want signature %v", algorithm, message, signature, c.want)

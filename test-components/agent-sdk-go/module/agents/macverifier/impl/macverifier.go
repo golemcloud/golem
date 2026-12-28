@@ -14,7 +14,7 @@ var agent = macverifier.Agent.Implement(func(macverifier.Id) *state { return &st
 
 func init() {
 	agent.Handle(macverifier.Verify, func(ctx *golem.Context[state], in macverifier.VerifyInput) bool {
-		key := ctx.Config(macverifier.Agent).Key
-		return key.MustVerifyMac(golem.HmacSHA256, []byte(in.Message), golem.HexSignature(in.Signature))
+		secret := ctx.Config(macverifier.Agent).Secret
+		return secret.MustVerifyMac(golem.HmacSHA256, []byte(in.Message), golem.HexSignature(in.Signature))
 	})
 }

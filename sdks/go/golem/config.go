@@ -552,16 +552,26 @@ func configValueErrorToGo(path []string, e host.ConfigValueError) error {
 // secretErrorToGo maps a host secret-error onto a Go error, keeping the case
 // distinguishable rather than flattening it to a bare string.
 func secretErrorToGo(path []string, e secrets.SecretError) error {
+	prefix := secretErrorPrefix(path)
 	switch e.Tag() {
 	case secrets.SecretErrorEgressAuth:
-		return fmt.Errorf("golem/secret %v: %s", path, egressAuthErrorName(e.EgressAuth()))
+		return fmt.Errorf("%s: %s", prefix, egressAuthErrorName(e.EgressAuth()))
 	case secrets.SecretErrorUnavailable:
-		return fmt.Errorf("golem/secret %v: unavailable: %s", path, e.Unavailable())
+		return fmt.Errorf("%s: unavailable: %s", prefix, e.Unavailable())
 	case secrets.SecretErrorInternal:
-		return fmt.Errorf("golem/secret %v: internal error: %s", path, e.Internal())
+		return fmt.Errorf("%s: internal error: %s", prefix, e.Internal())
 	default:
-		return fmt.Errorf("golem/secret %v: secret error (tag %d)", path, e.Tag())
+		return fmt.Errorf("%s: secret error (tag %d)", prefix, e.Tag())
 	}
+}
+
+// secretErrorPrefix starts a secret's error text. It names the path of a config
+// secret; a received secret has none.
+func secretErrorPrefix(path []string) string {
+	if len(path) == 0 {
+		return "golem/secret"
+	}
+	return fmt.Sprintf("golem/secret %v", path)
 }
 
 // egressAuthErrorNames are the WIT case names of egress-auth-error, by tag.

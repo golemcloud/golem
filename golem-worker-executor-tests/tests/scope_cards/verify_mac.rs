@@ -237,7 +237,7 @@ async fn assert_sdk_checks_signatures(
     let authority = Arc::new(ScopeCardAuthority::default());
     let environments = Arc::new(TestEnvironmentStateService::default());
     environments.set_agent_secret(AgentSecret {
-        path: CanonicalAgentSecretPath(vec!["key".to_string()]),
+        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
         ..string_secret(context.default_environment_id, FIRST_KEY)
     });
     let overrides = scope_card_overrides(&authority).with_environment_state(&environments);

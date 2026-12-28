@@ -1,7 +1,7 @@
 ///|
 #derive.config
 pub(all) struct MacVerifierConfig {
-  key : @config.Secret[String]
+  secret : @config.Secret[String]
 }
 
 ///|
@@ -27,7 +27,7 @@ pub async fn MacVerifierAgent::verify(
   message : String,
   signature : String,
 ) -> Bool {
-  self.config.value.key.verify_mac(
+  self.config.value.secret.verify_mac(
     HMAC_SHA256,
     @utf8.encode(message),
     Hex(signature),

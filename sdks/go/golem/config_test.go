@@ -391,6 +391,10 @@ func TestSecretErrorToGo(t *testing.T) {
 			t.Errorf("%s: error should name the path: %q", c.name, got)
 		}
 	}
+	received := secretErrorToGo(nil, secrets.MakeSecretErrorUnavailable("source down")).Error()
+	if received != "golem/secret: unavailable: source down" {
+		t.Errorf("a received secret has no path to name: %q", received)
+	}
 }
 
 type SecretIn struct{ Key Secret[string] }

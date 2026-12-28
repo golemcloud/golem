@@ -91,7 +91,7 @@ func (s Secret[T]) VerifyMac(algorithm MacAlgorithm, message []byte, signature M
 		return false, err
 	}
 	defer release()
-	return verifyMacHost(key, algorithm, message, signature)
+	return verifyMacHost(s.path, key, algorithm, message, signature)
 }
 
 // MustVerifyMac is [Secret.VerifyMac] that panics if the check could not run.

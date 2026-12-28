@@ -8,7 +8,7 @@ import zio.blocks.schema.Schema
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.Future
 
-final case class MacVerifierConfig(key: Secret[String])
+final case class MacVerifierConfig(secret: Secret[String])
 object MacVerifierConfig {
   implicit val schema: Schema[MacVerifierConfig] = Schema.derived
 }
@@ -24,5 +24,5 @@ trait MacVerifierAgent extends BaseAgent with AgentConfig[MacVerifierConfig] {
 @agentImplementation()
 final class MacVerifierAgentImpl(name: String, config: Config[MacVerifierConfig]) extends MacVerifierAgent {
   override def verify(message: String, signature: String): Future[Boolean] =
-    config.value.key.verifyMac(MacAlgorithm.HmacSha256, message.getBytes(UTF_8), MacSignature.Hex(signature))
+    config.value.secret.verifyMac(MacAlgorithm.HmacSha256, message.getBytes(UTF_8), MacSignature.Hex(signature))
 }

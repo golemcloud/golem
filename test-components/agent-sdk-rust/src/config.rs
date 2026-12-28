@@ -521,7 +521,7 @@ impl LocalCasingSharedConfigAgent for LocalCasingSharedConfigAgentImpl {
 #[derive(ConfigSchema)]
 pub struct MacVerifierConfig {
     #[config_schema(secret)]
-    pub key: Secret<String>,
+    pub secret: Secret<String>,
 }
 
 #[agent_definition]
@@ -546,7 +546,7 @@ impl MacVerifierAgent for MacVerifierAgentImpl {
         self.config
             .get()
             .expect("config access should be allowed")
-            .key
+            .secret
             .verify_mac(
                 MacAlgorithm::HmacSha256,
                 message,
