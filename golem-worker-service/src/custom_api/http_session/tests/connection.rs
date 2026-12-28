@@ -107,7 +107,7 @@ pub(in crate::custom_api) fn edit_accepted(
     response
 }
 
-fn queued(accepted: InvocationResponse) -> InvocationResponse {
+pub(super) fn queued(accepted: InvocationResponse) -> InvocationResponse {
     edit_accepted(accepted, |accepted| {
         accepted.component_revision = None;
         accepted.stream_mappings.clear();
