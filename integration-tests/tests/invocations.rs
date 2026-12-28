@@ -14,6 +14,7 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
 use golem_client::api::{
@@ -31,30 +32,43 @@ use golem_common::model::caller::{
     Caller, ClaimVisibility, Claims, Pair, Principal, PrincipalRef, PublicCaller, TokenProvenance,
     ToolPrincipal, UserPrincipal,
 };
+use golem_common::model::card::EffectiveSurface;
 use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
 use golem_common::model::environment::Environment;
+use golem_common::model::invocation_session_public::{
+    INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicNativeToolTarget,
+    PublicServerMessage, PublicTypedValue,
+};
 use golem_common::model::oplog::OplogInclude;
+use golem_common::model::plan::PlanId;
 use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId, Timestamp};
+use golem_common::schema::public_json::{PublicSchemaValueError, encode_public_schema_value};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
     TypedSchemaValue,
 };
 use golem_common::{agent_key, data_value};
-use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
 use golem_test_framework::components::worker_service::{
     WorkerService, restartable::RestartableWorkerService,
 };
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::invocation_session::id_target;
+use golem_test_framework::dsl::invocation_error::InvocationError;
+use golem_test_framework::dsl::invocation_session::{
+    InvocationStartBuilder, SessionTerminal, id_target,
+};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::assert_api_error;
+use integration_tests::public_session::PublicInvocationSocket;
 use integration_tests::registry::{env_path, share_permissions};
-use integration_tests::standalone_tool::{IDEMPOTENCY_KEY, StandaloneToolCall, TOOL_NAME};
+use integration_tests::standalone_tool::{
+    IDEMPOTENCY_KEY, StandaloneToolCall, TOOL_NAME, no_stream_input,
+};
 use pretty_assertions::assert_eq;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -452,7 +466,8 @@ fn assert_looks_unknown(
 /// Only the starter of a standalone invocation reaches it. Another caller who may view and
 /// invoke everything in the environment gets the answer of an invocation or an owner that does
 /// not exist. The starter who names the owner by agent ID gets `NOT_AN_AGENT`, and the refusal
-/// changes nothing.
+/// changes nothing. A session start on the owner is a validation rejection for the starter and
+/// the system, on gRPC and on the public WebSocket session.
 #[test]
 #[timeout("6m")]
 async fn standalone_tool_invocations_answer_only_their_starter(
@@ -520,6 +535,75 @@ async fn standalone_tool_invocations_answer_only_their_starter(
             error_code::NOT_AN_AGENT,
             "starter, {route}: {body}"
         );
+    }
+
+    // A session start that names the owner by agent ID → a validation rejection for the
+    // starter and the system, so that an RPC caller does not retry it. The starter check
+    // compares only the account, so the starter's plan and grants stay empty.
+    let starter_auth = AuthCtx::User(UserAuthCtx {
+        account_id: call.starter.account_id,
+        account_email: call.starter.account_email.clone(),
+        account_plan_id: PlanId(Uuid::nil()),
+        account_roles: BTreeSet::new(),
+        effective_surface: EffectiveSurface::default(),
+        delegation_surface: None,
+        authenticated_by: None,
+    });
+    let owner_target = OwnedAgentId::new(call.env.id, &call.owner);
+    for (who, auth) in [("starter", starter_auth), ("system", AuthCtx::System)] {
+        let start = InvocationStartBuilder::new(&call.caller_component, "no-stream", auth)
+            .on_agent(&owner_target)
+            .build()?;
+        let outcome = call.starter.open_session(start).await?.collect().await?;
+        match outcome.terminal {
+            SessionTerminal::Rejected(InvocationError::Rejected { rejected, .. }) => assert_eq!(
+                rejected.reason,
+                InvocationRejectionReason::Validation as i32,
+                "{who}, session start: {rejected:?}"
+            ),
+            other => anyhow::bail!("{who}, session start: not rejected: {other:?}"),
+        }
+    }
+    // The starter's tool start on the owner over the public WebSocket session → a validation
+    // rejection too.
+    let (graph, value) = no_stream_input()?.into_parts();
+    let input = PublicTypedValue {
+        value: encode_public_schema_value(&graph, &graph.root, &value, |_, _| {
+            Err(PublicSchemaValueError::new(
+                PublicErrorCode::UnsupportedValue,
+                "no-stream takes no streams",
+            ))
+        })
+        .map_err(|error| anyhow!("{error:?}"))?,
+        graph,
+    };
+    let mut socket = PublicInvocationSocket::connect(deps, call.env.id, Some(starter)).await?;
+    socket
+        .send(&PublicClientMessage::ToolStart {
+            attempt_id: Uuid::new_v4(),
+            application: call.env.application_name.to_string(),
+            environment: call.env.name.to_string(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tool_name: TOOL_NAME.to_string(),
+            command_path: vec!["no-stream".to_string()],
+            target: PublicNativeToolTarget::Agent {
+                agent_id: call.owner,
+            },
+            input: Box::new(input),
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            env_overlay: BTreeMap::new(),
+            version: INVOCATION_SESSION_VERSION,
+        })
+        .await?;
+    match socket.receive().await? {
+        PublicServerMessage::InvocationRejected { code, message, .. } => assert_eq!(
+            code,
+            PublicErrorCode::ValidationError,
+            "starter, WebSocket tool start: {message}"
+        ),
+        other => anyhow::bail!("starter, WebSocket tool start: not rejected: {other:?}"),
     }
 
     // The refused delete left the invocation in place for its starter.

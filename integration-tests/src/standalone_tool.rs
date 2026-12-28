@@ -19,11 +19,13 @@ use crate::registry::{env_path, grpc_registry, share_permissions};
 use anyhow::Context;
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
+use golem_common::model::component::{ComponentDto, ComponentUpdate, ToolDeploymentConfigUpdate};
 use golem_common::model::environment::Environment;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId};
-use golem_common::schema::{ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue};
+use golem_common::schema::{
+    ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue, TypedSchemaValue,
+};
 use golem_service_base::clients::registry::RegistryService;
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
@@ -50,6 +52,8 @@ pub struct StandaloneToolCall {
     /// components, agents and tool.
     pub other: TestUserContext<EnvBasedTestDependencies>,
     pub env: Environment,
+    /// The component whose agent type the tool binds.
+    pub caller_component: ComponentDto,
     pub invocation_id: OwnedInvocationId,
     /// The agent ID of the invocation's owner, derived from the tool's type ID as the worker
     /// service derives it.
@@ -127,6 +131,7 @@ impl StandaloneToolCall {
             starter,
             other,
             env,
+            caller_component: caller,
             invocation_id,
             owner,
             missing_owner,
@@ -200,18 +205,22 @@ impl StandaloneToolCall {
     }
 }
 
+/// The input of the command `no-stream` of [`TOOL_NAME`].
+pub fn no_stream_input() -> anyhow::Result<TypedSchemaValue> {
+    Ok(StandaloneToolInput {
+        value: "standalone-tool-call".into(),
+    }
+    .into_typed_schema_value()?)
+}
+
 /// Starts the command `no-stream` of [`TOOL_NAME`] without an agent and waits for its result.
 async fn invoke_no_stream(
     deps: &EnvBasedTestDependencies,
     user: &TestUserContext<EnvBasedTestDependencies>,
     env: &Environment,
 ) -> anyhow::Result<OwnedInvocationId> {
-    let input: ExternalTypedSchemaValue = StandaloneToolInput {
-        value: "standalone-tool-call".into(),
-    }
-    .into_typed_schema_value()?
-    .try_into()
-    .map_err(anyhow::Error::msg)?;
+    let input: ExternalTypedSchemaValue =
+        no_stream_input()?.try_into().map_err(anyhow::Error::msg)?;
     let service = deps.worker_service();
     let response = service
         .base_http_client()
