@@ -380,6 +380,16 @@ async fn a_revert_inside_a_tool_invocation_runs_it_again_with_its_overlay(
             },
         )
         .await?;
+    let expected = EnvOverlayObservation {
+        term: Some(OWNER_TERM.to_string()),
+        columns: Some("132".to_string()),
+        lines: None,
+        golem_agent_id: Some(agent.to_string()),
+    };
+
+    // The run before the revert sees the overlay of its request.
+    assert_eq!(rest_observation(response.result)?, expected);
+
     let invocation_id = response
         .invocation_id
         .parse::<OwnedInvocationId>()
@@ -423,13 +433,6 @@ async fn a_revert_inside_a_tool_invocation_runs_it_again_with_its_overlay(
     .await?;
 
     // The run after the revert sees the overlay of the original request.
-    let expected = EnvOverlayObservation {
-        term: Some(OWNER_TERM.to_string()),
-        columns: Some("132".to_string()),
-        lines: None,
-        golem_agent_id: Some(agent.to_string()),
-    };
-    assert_eq!(rest_observation(response.result)?, expected);
     assert_eq!(
         fixture
             .read_invocation(deps, &response.invocation_id)
