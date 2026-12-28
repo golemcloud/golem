@@ -32,7 +32,9 @@ use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueS
 use golem_worker_executor::storage::keyvalue::namespace_routed::NamespaceRoutedKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
-use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
+use golem_worker_executor::storage::keyvalue::{
+    KeyValueStorage, KeyValueStorageNamespace, StreamIndexPublication, StreamIndexStage,
+};
 use pretty_assertions::assert_eq;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -1153,6 +1155,94 @@ fn cas_namespace() -> KeyValueStorageNamespace {
         owned_agent_id: crate::fresh_owned_agent_id(),
         fingerprint: AgentFingerprint::new(),
     }
+}
+
+#[test]
+async fn a_stream_index_replacement_is_conditional_and_consumes_the_stage(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    assert_stream_index_publication(kvs.get_key_value_storage().await).await;
+}
+
+#[test]
+async fn stream_index_publication_on_direct_redis(deps: &WorkerExecutorTestDependencies) {
+    let kvs = isolated_redis_kvs(deps.redis.public_host(), deps.redis.public_port()).await;
+    assert_stream_index_publication(kvs).await;
+}
+
+async fn assert_stream_index_publication(kvs: Arc<dyn KeyValueStorage + Send + Sync>) {
+    let owned_agent_id = crate::fresh_owned_agent_id();
+    let fingerprint = AgentFingerprint::new();
+    let shared = KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
+        owned_agent_id: owned_agent_id.clone(),
+        fingerprint,
+    };
+    let winner = StreamIndexStage {
+        owned_agent_id,
+        fingerprint,
+        generation: Uuid::new_v4(),
+    };
+    let stale = StreamIndexStage {
+        generation: Uuid::new_v4(),
+        ..winner.clone()
+    };
+    for (namespace, marker, key) in [
+        (shared.clone(), b"old".as_slice(), "obsolete"),
+        (winner.namespace(), b"new", "visible"),
+        (stale.namespace(), b"late", "stale"),
+    ] {
+        assert!(
+            kvs.compare_and_mutate_many(
+                SVC,
+                API,
+                ENTITY,
+                namespace,
+                "coverage",
+                None,
+                &[("coverage", marker), (key, b"data")],
+                &[],
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+        );
+    }
+    let publish = Some(StreamIndexPublication {
+        marker: "coverage",
+        expected: Some(b"old"),
+    });
+    kvs.finish_stream_index(&winner, publish).await.unwrap();
+    kvs.finish_stream_index(&stale, publish).await.unwrap();
+    // A retried publication must not replace the winner with an empty namespace.
+    kvs.finish_stream_index(
+        &winner,
+        Some(StreamIndexPublication {
+            marker: "coverage",
+            expected: Some(b"new"),
+        }),
+    )
+    .await
+    .unwrap();
+    for stage in [winner, stale] {
+        assert!(
+            kvs.keys(SVC, API, stage.namespace())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        sorted(kvs.keys(SVC, API, shared.clone()).await.unwrap()),
+        vec!["coverage", "visible"]
+    );
+    assert_eq!(
+        kvs.get(SVC, API, ENTITY, shared, "coverage")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"new".as_slice())
+    );
 }
 
 #[test]

@@ -208,21 +208,21 @@ impl StreamSession {
             deleted_outputs,
             existing_intents,
         } = metadata.materialization_state();
-        let prepared_position = metadata.prepared_position();
-        drop(metadata);
         let (method_name, invocation_return) = if self.entity_parent_start_index.is_none()
-            && let Some(index) = prepared_position
+            && let Some(target) = metadata.prepared_target()
         {
-            match self.session_record_at(index).await? {
-                StreamSessionRecord::Prepared(prepared) => match prepared.attempt.invocation.target {
-                    golem_common::model::durable_stream::PersistedInvocationTarget::AgentMethod { method_name } => (Some(method_name), true),
-                    golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. } => (None, false),
-                },
-                _ => return Err("session prepared position names a different record".into()),
+            match target {
+                golem_common::model::durable_stream::PersistedInvocationTarget::AgentMethod {
+                    method_name,
+                } => (Some(method_name.clone()), true),
+                golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool {
+                    ..
+                } => (None, false),
             }
         } else {
             (None, self.entity_parent_start_index.is_none())
         };
+        drop(metadata);
         let cancellation_epoch = if first_result && (cancel_session || !deleted_outputs.is_empty())
         {
             Some(self.authoritative_attachment_state().await?.epoch)
@@ -1850,7 +1850,7 @@ impl StreamSession {
             return Ok(false);
         };
         Self::has_committed_finished_for(
-            self.oplog.as_ref(),
+            self.producer.as_ref(),
             journal.as_ref(),
             &self.session_key,
             &self.session_reference,
@@ -1859,7 +1859,7 @@ impl StreamSession {
     }
 
     pub async fn has_committed_finished_for(
-        oplog: &dyn Oplog,
+        producer: &DurableStreamStore,
         journal: &dyn DurableStreamConsumerJournal,
         session_key: &StreamSessionKey,
         session_reference: &StreamRegistrationInvocation,
@@ -1867,9 +1867,7 @@ impl StreamSession {
         let Some(index) = journal.committed_finished_index(session_key).await? else {
             return Ok(false);
         };
-        let record =
-            DurableStreamStore::read_session_record_from_oplog(oplog, &session_key.callee, index)
-                .await?;
+        let record = producer.read_session_record(index).await?;
         match record {
             StreamSessionRecord::Finished(record) if &record.session_key == session_reference => {
                 Ok(true)

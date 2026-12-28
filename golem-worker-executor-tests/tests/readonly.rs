@@ -2406,7 +2406,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
             )
             .await?;
         let proof = AwaitedRpcProof {
-            source: binding.source.clone(),
+            binding: binding.clone(),
             binding_index,
             source_epoch,
         };
@@ -2488,7 +2488,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
             agent_id: Some(target.agent_id.into()),
             operation: Some(Operation::Cancel(
                 DroppedRpcCancelProof {
-                    source: binding.source.clone(),
+                    binding: binding.clone(),
                     cancelled_index,
                     source_epoch,
                 }

@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::caller::Caller;
-use golem_common::model::oplog::{OplogEntry, PublicAgentInvocation};
+use golem_common::model::oplog::{OplogEntry, OplogPayload, PublicAgentInvocation};
 use golem_common::model::{
     AgentInvocation, IdempotencyScope, InvocationRequestKey, OwnedInvocationId, ScheduleId,
     ScheduledAction, ShardAssignment, ShardId,
@@ -1196,7 +1196,15 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| config.oplog.max_payload_size = 1)),
+            ..Default::default()
+        },
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
@@ -1258,8 +1266,12 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
             .expect("the future invocation must remain pending");
 
         if cancel_wins {
+            let request = &status.history.requests[&pending.oplog_index];
+            let OplogPayload::External { payload_id, .. } = &request.payload else {
+                panic!("the scheduled request must require a payload download");
+            };
             let (selected, release_selection) =
-                executor.gate_next_oplog_read(&target.agent_id, pending.oplog_index);
+                executor.gate_next_oplog_payload_read(&target.agent_id, payload_id.clone());
             assert!(
                 jiff::Timestamp::now() < due,
                 "the selection gate must precede the deadline"

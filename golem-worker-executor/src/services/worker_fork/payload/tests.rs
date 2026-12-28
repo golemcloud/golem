@@ -56,7 +56,11 @@ async fn only_sanitized_awaited_rpc_facts_can_be_copied() {
 
 #[async_trait::async_trait]
 impl InvocationResultReader for Reader {
-    async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+    async fn read(
+        &self,
+        _permit: &crate::services::oplog::ReadPermit,
+        _: OplogIndex,
+    ) -> anyhow::Result<OplogEntry> {
         Ok(self
             .0
             .clone()

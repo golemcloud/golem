@@ -566,6 +566,7 @@ impl<Ctx: 'static> AsContextMut for PrimaryStore<Ctx> {
 /// A replay generation owns its cursor and live wallet together. Stores attach to the installed
 /// generation; cloning a [`ReplayState`] does not create another cursor over the same oplog.
 pub struct OwnerExecution {
+    replay_scratch: crate::services::agent_filesystem::ReplayScratch,
     owner_id: OwnedAgentId,
     suspension: Mutex<Arc<super::suspension::OwnerSuspension>>,
     oplog: Arc<dyn Oplog>,
@@ -627,6 +628,7 @@ impl Drop for ClockNowGateHandle {
 
 impl OwnerExecution {
     pub(crate) fn new(
+        replay_scratch: crate::services::agent_filesystem::ReplayScratch,
         owner_id: OwnedAgentId,
         oplog: Arc<dyn Oplog>,
         commit: Arc<OwnerCommitController>,
@@ -637,6 +639,7 @@ impl OwnerExecution {
         let lane = OwnerLane::new(owner_id.clone());
         let primary_tail_work = crate::durable_host::tail_work::TailWorkTracker::new();
         Self {
+            replay_scratch,
             owner_id,
             suspension: Mutex::new(super::suspension::OwnerSuspension::new()),
             oplog,
@@ -701,12 +704,11 @@ impl OwnerExecution {
         let boundary = self.card_boundary.clone().lock_owned().await;
         self.commit(CommitLevel::Always).await?;
         let status = self.commit.repaired_status().await?;
-        let baseline = self
-            .wallet()
-            .await?
-            .baseline
-            .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
-            .await?;
+        let baseline = self.wallet().await?.baseline.reselect(
+            self.oplog.as_ref(),
+            &status,
+            initial_snapshot_skip_end,
+        )?;
         let overlap = self
             .generation
             .read()
@@ -758,6 +760,7 @@ impl OwnerExecution {
             old.wallet.retire();
         }
         let replay = ReplayState::new_for_owner(
+            Some(self.replay_scratch.clone()),
             self.owner_id.clone(),
             self.oplog.clone(),
             deleted_regions,

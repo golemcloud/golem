@@ -36,6 +36,7 @@ use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::durable_host::tool::ToolOwnerFailureMetadata;
 use golem_worker_executor::services::active_agents::ConcurrentAgentPermit;
 use golem_worker_executor::services::golem_config::FilesystemStorageMode;
+use golem_worker_executor::services::oplog::TEST_READ;
 use golem_worker_executor::services::{HasOplog, UsesAllDeps};
 use golem_worker_executor::worker::{CreateIntent, EvictionClass, NewOwner, Worker};
 use golem_worker_executor::workerctx::default::Context;
@@ -568,6 +569,7 @@ async fn initial_wait_processes_interrupt_after_permit_grant(
         let entries = worker
             .oplog()
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
@@ -591,6 +593,7 @@ async fn initial_wait_processes_interrupt_after_permit_grant(
         let oplog = worker.oplog();
         let entries = oplog
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 oplog.current_oplog_index().await.as_u64(),
             )
@@ -636,6 +639,7 @@ async fn initial_wait_processes_interrupt_after_permit_grant(
         let entries = worker
             .oplog()
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
@@ -757,6 +761,7 @@ async fn closed_window_retains_late_stop_health_without_reacquiring_permit(
         let entries = worker
             .oplog()
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
@@ -884,6 +889,7 @@ async fn released_window_late_stop_cancels_real_permit_reacquisition(
     let entries = worker
         .oplog()
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             worker.oplog().current_oplog_index().await.as_u64(),
         )
@@ -1104,7 +1110,13 @@ async fn a_resume_of_an_agent_waiting_for_a_permit_records_its_requester(
         .await
         .expect("the idle agent is active")
         .primary();
-    assert!(waiter_worker.stop_if_idle().await, "the idle agent unloads");
+    // The status is `Idle` before the invocation loop releases the permit and waits for a command.
+    within(GATE_TIMEOUT, "the idle agent to unload", async {
+        while !waiter_worker.stop_if_idle().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
 
     // The gated /poll server keeps the holder Running with the only permit.
     let poll_server = GatedPollServer::start().await?;

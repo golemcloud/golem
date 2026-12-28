@@ -35,7 +35,7 @@ pub(super) fn matching_admission_refusal(
                             ),
                         ),
                     ))
-                })? == claim.clone().with_abandoned_host_internal_calls(false)
+                })? == claim.recorded_identity()
         }
         SerializableToolAdmissionRefusal::AtRecordedOplogEntry { .. }
         | SerializableToolAdmissionRefusal::BeforePositional { .. }
@@ -56,6 +56,26 @@ pub(crate) enum StartKind {
     Call,
     /// A durable scope `Start`, which carries no request.
     Scope,
+}
+
+/// Whether a call makes host-internal calls under its own `Start` (see
+/// `DurableCallSession::invoke_host_internal_access`), and when replay claims them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HostInternalCalls {
+    /// The call makes none.
+    #[default]
+    None,
+    /// The call claims them before it resolves. A guest read recorded after them waits for them.
+    ClaimedBeforeResolution,
+    /// The call claims them only after it resolves. A guest read recorded while the call is open
+    /// must not wait for them: the terminal of the call can lie only behind that read.
+    ClaimedAfterResolution,
+}
+
+impl HostInternalCalls {
+    pub(crate) fn are_made(self) -> bool {
+        self != Self::None
+    }
 }
 
 /// Typed descriptor of the recorded `Start` entry a replay claim is looking for. Every claim is
@@ -85,6 +105,10 @@ pub(crate) struct StartClaim {
     /// `Cancelled` without a partial result, the guest never observed the call, and the records
     /// of those host-internal calls are drained instead of claimed.
     host_internal_calls: bool,
+    /// Replay policy, not recorded admission identity: the call claims its host-internal calls
+    /// only after it resolves.
+    #[transient(false)]
+    resolves_before_host_internal_calls: bool,
     /// Replay policy, not recorded admission identity: a completed tool abandoned this
     /// guest call at return, so its host-internal records need no reconstruction.
     #[transient(false)]
@@ -107,6 +131,7 @@ impl StartClaim {
             invocation_id: None,
             custom_invocation: false,
             host_internal_calls: false,
+            resolves_before_host_internal_calls: false,
             abandon_incomplete_host_internal_calls: false,
         }
     }
@@ -182,14 +207,30 @@ impl StartClaim {
         self
     }
 
-    /// Marks the call as one that makes host-internal calls under its own `Start`.
-    pub(crate) fn with_host_internal_calls(mut self, host_internal_calls: bool) -> Self {
-        self.host_internal_calls = host_internal_calls;
+    /// Sets whether the call makes host-internal calls, which is part of its recorded identity,
+    /// and when replay claims them, which is not.
+    pub(crate) fn with_host_internal_calls(mut self, calls: HostInternalCalls) -> Self {
+        self.host_internal_calls = calls.are_made();
+        self.resolves_before_host_internal_calls =
+            calls == HostInternalCalls::ClaimedAfterResolution;
         self
+    }
+
+    /// The claim without its replay policy, as an admission refusal records it.
+    fn recorded_identity(&self) -> Self {
+        Self {
+            resolves_before_host_internal_calls: false,
+            abandon_incomplete_host_internal_calls: false,
+            ..self.clone()
+        }
     }
 
     pub(super) fn makes_host_internal_calls(&self) -> bool {
         self.host_internal_calls
+    }
+
+    pub(super) fn resolves_before_host_internal_calls(&self) -> bool {
+        self.resolves_before_host_internal_calls
     }
 
     pub(crate) fn with_abandoned_host_internal_calls(mut self, abandoned: bool) -> Self {
@@ -235,12 +276,20 @@ impl StartClaim {
     }
 
     pub(super) fn matches_recorded(&self, recorded: &RecordedStart) -> bool {
-        self.matches_function_name(&recorded.function_name)
-            && recorded.function_type == self.function_type
-            && recorded.invocation_id == self.invocation_id
-            && recorded.observational_owner == self.observational_owner
-            && recorded.carries_request == self.carries_request()
-            && recorded.parent_start_index == self.parent_start_index
+        self.identities().any(|identity| identity == *recorded)
+    }
+
+    fn identities(&self) -> impl Iterator<Item = RecordedStart> {
+        std::iter::once(&self.function_name)
+            .chain(&self.tool_rejection_function_name)
+            .map(|name| RecordedStart {
+                function_name: name.clone(),
+                function_type: self.function_type.clone(),
+                parent_start_index: self.parent_start_index,
+                observational_owner: self.observational_owner,
+                invocation_id: self.invocation_id,
+                carries_request: self.carries_request(),
+            })
     }
 
     /// The host call that the claim stands for, without its request.
@@ -332,8 +381,8 @@ impl StartClaim {
 }
 
 /// The identity of a recorded `Start` entry: the fields a [`StartClaim`] matches.
-#[derive(Debug, Clone)]
-pub(super) struct RecordedStart {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordedStart {
     pub(super) function_name: HostFunctionName,
     function_type: DurableFunctionType,
     parent_start_index: Option<OplogIndex>,
@@ -342,7 +391,62 @@ pub(super) struct RecordedStart {
     carries_request: bool,
 }
 
+/// Positions move from the ahead index to the retained index or leave both on claim.
+#[derive(Debug, Default)]
+pub struct Candidates {
+    identities: HashMap<RecordedStart, std::collections::BTreeSet<OplogIndex>>,
+    calls: HashMap<DurableInvocationId, std::collections::BTreeSet<OplogIndex>>,
+}
+
+impl Candidates {
+    pub fn insert(&mut self, index: OplogIndex, start: RecordedStart) {
+        if let Some(id) = start.invocation_id {
+            self.calls.entry(id).or_default().insert(index);
+        }
+        self.identities.entry(start).or_default().insert(index);
+    }
+
+    pub fn remove(&mut self, index: OplogIndex, start: &RecordedStart) {
+        if let Some(id) = start.invocation_id
+            && let Some(set) = self.calls.get_mut(&id)
+        {
+            set.remove(&index);
+            if set.is_empty() {
+                self.calls.remove(&id);
+            }
+        }
+        if let Some(set) = self.identities.get_mut(start) {
+            set.remove(&index);
+            if set.is_empty() {
+                self.identities.remove(start);
+            }
+        }
+    }
+
+    pub fn first(&self, claim: &StartClaim, from: OplogIndex) -> Option<OplogIndex> {
+        claim
+            .identities()
+            .filter_map(|key| self.identities.get(&key)?.range(from..).next().copied())
+            .min()
+    }
+
+    pub fn latest(&self, claim: &StartClaim) -> Option<OplogIndex> {
+        claim
+            .identities()
+            .filter_map(|key| self.identities.get(&key)?.last().copied())
+            .max()
+    }
+
+    pub fn first_of(&self, id: DurableInvocationId, from: OplogIndex) -> Option<OplogIndex> {
+        self.calls.get(&id)?.range(from..).next().copied()
+    }
+}
+
 impl RecordedStart {
+    pub fn invocation_id(&self) -> Option<DurableInvocationId> {
+        self.invocation_id
+    }
+
     pub(super) fn replay_host_call(&self) -> ReplayHostCall {
         ReplayHostCall {
             function_name: self.function_name.to_string(),
@@ -579,11 +683,13 @@ impl ReplayState {
         admission: Option<AdmissionRefusal>,
         deferred_observation: bool,
     ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
-        enum Missing {
+        enum Decision {
+            Load(OplogIndex, u64),
             ReplayEnded,
             DeletedRegion(OplogIndex),
             StoreAlreadyLive,
         }
+        let mut selected = None;
         loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
@@ -592,10 +698,14 @@ impl ReplayState {
             let owned_claim = claim.clone();
             let on_claim = on_claim.clone();
             let admission = admission.clone();
+            let mut loaded = selected.take();
             let (claimed, blocked, missing) = self
                 .run_owned_cursor_op(move |state| async move {
                     let gated = async |tx: &mut super::cursor::CursorTx<'_>| {
-                        match tx.claim_start(&owned_claim).await {
+                        match tx.claim_start(&owned_claim, &mut loaded).await {
+                            Ok(StartClaimAttempt::Load(index, revision)) => {
+                                Ok((None, None, Some(Decision::Load(index, revision))))
+                            }
                             Ok(StartClaimAttempt::Claimed(handle, entry)) => {
                                 on_claim(handle.start_idx(), &entry);
                                 Ok((Some((handle, entry)), None, None))
@@ -635,10 +745,10 @@ impl ReplayState {
                                     }
                                 }
                                 if tx.cursor.at_replay_tail() {
-                                    return Ok((None, None, Some(Missing::ReplayEnded)));
+                                    return Ok((None, None, Some(Decision::ReplayEnded)));
                                 }
                                 if store_live {
-                                    return Ok((None, None, Some(Missing::StoreAlreadyLive)));
+                                    return Ok((None, None, Some(Decision::StoreAlreadyLive)));
                                 }
                                 if deferred_observation {
                                     return Ok((None, Some(BlockedOn::CursorProgress), None));
@@ -656,11 +766,11 @@ impl ReplayState {
                                         Ok((None, Some(BlockedOn::CursorProgress), None))
                                     }
                                     Some(index) => {
-                                        Ok((None, None, Some(Missing::DeletedRegion(index))))
+                                        Ok((None, None, Some(Decision::DeletedRegion(index))))
                                     }
                                     None => match tx.decide_missing_start(&owned_claim).await? {
                                         MissingStart::ReplayEnded => {
-                                            Ok((None, None, Some(Missing::ReplayEnded)))
+                                            Ok((None, None, Some(Decision::ReplayEnded)))
                                         }
                                         MissingStart::Blocked(on) => Ok((None, Some(on), None)),
                                     },
@@ -689,11 +799,26 @@ impl ReplayState {
                 });
             }
             match missing {
-                Some(Missing::ReplayEnded) => return Ok(ReplayStartClaimOutcome::ReplayEnded),
-                Some(Missing::DeletedRegion(start_index)) => {
+                Some(Decision::Load(index, revision)) => {
+                    // Neither the advance gate nor the state lock is held during page I/O.
+                    // Repeat admission and selection before using even a failed load.
+                    let entry = self
+                        .run_owned_cursor_op(move |state| async move {
+                            state.cursor.history.candidate(index).await
+                        })
+                        .await;
+                    selected = Some(SelectedStart {
+                        index,
+                        revision,
+                        entry,
+                    });
+                    continue;
+                }
+                Some(Decision::ReplayEnded) => return Ok(ReplayStartClaimOutcome::ReplayEnded),
+                Some(Decision::DeletedRegion(start_index)) => {
                     return Ok(ReplayStartClaimOutcome::DeletedRegion { start_index });
                 }
-                Some(Missing::StoreAlreadyLive) => {
+                Some(Decision::StoreAlreadyLive) => {
                     return Ok(ReplayStartClaimOutcome::StoreAlreadyLive);
                 }
                 None => {}

@@ -949,7 +949,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         }).await??
                     }
                 };
-                let host_internal_calls = prepared.claim_options.host_internal_calls;
+                let host_internal_calls = prepared.claim_options.host_internal_calls.are_made();
                 super::super::drop_events::drain_dropped_call_events_initiation(&mut access).await??;
                 let executed = Self::execute_initiation_start(
                     &mut access,

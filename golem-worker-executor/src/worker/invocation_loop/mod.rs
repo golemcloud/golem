@@ -1456,7 +1456,7 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
 }
 
 enum SelectedWork {
-    Durable(PendingInvocationRef),
+    Durable(PendingInvocationRef, Arc<AgentStatusRecord>),
     Resident(QueuedWorkerInvocation),
     ApplyPendingUpdate,
     Idle(Arc<AgentStatusRecord>),

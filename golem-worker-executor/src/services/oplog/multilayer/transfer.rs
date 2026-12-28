@@ -86,7 +86,11 @@ impl BackgroundTransfer for BackgroundTransferFromPrimary {
     async fn read_source(&self) -> Result<Vec<(OplogIndex, OplogEntry)>, String> {
         let entries = self
             .primary
-            .try_read_source(OplogIndex::INITIAL, self.last_transferred_idx.as_u64())
+            .try_read_source(
+                &crate::services::oplog::ReadPermit(()),
+                OplogIndex::INITIAL,
+                self.last_transferred_idx.as_u64(),
+            )
             .await?;
         validate_transfer_source(entries, self.last_transferred_idx, OplogReadSource::Primary)
             .map_err(|error| error.to_string())

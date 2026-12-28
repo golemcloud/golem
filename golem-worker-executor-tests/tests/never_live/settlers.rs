@@ -19,7 +19,9 @@ use super::{settled_update_outcomes, tip};
 use crate::Tracing;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::HostFunctionName;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::{AgentEvent, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_component_host::extraction::extract_component_metadata;
@@ -113,13 +115,23 @@ async fn peer_invocations(
         .get_oplog(peer, OplogIndex::INITIAL)
         .await?
         .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(params)
+                    if matches!(
+                        params.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(_)
+                    )
+            )
+        })
         .count())
 }
 
-/// An executor whose fork activation stays local, with the caller component. Its agent type
-/// `agent_type` can call the tools of the provider, and `tool` can use the files of the agent.
-async fn start_with_tool(
+/// Starts an executor with the caller component and the tools of the streaming provider. The agent
+/// type `agent_type` can call the tools, and `tool` can use the files of the agent. Agents take no
+/// snapshots.
+async fn start_with_streaming_tools(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
@@ -191,7 +203,7 @@ async fn a_never_live_fork_at_the_terminal_of_a_tool_records_no_removal(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, component) = start_with_tool(
+    let (executor, component) = start_with_streaming_tools(
         last_unique_id,
         deps,
         provider,
@@ -264,7 +276,7 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, component) = start_with_tool(
+    let (executor, component) = start_with_streaming_tools(
         last_unique_id,
         deps,
         provider,
@@ -373,11 +385,99 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
     Ok(())
 }
 
+/// A source awaits only a tool whose body waits on a clock. A never-live fork of that cut is
+/// updated to its own revision. The stop of the tool body can reach the agent before the agent
+/// has settled its replay, and the update must write one `SuccessfulUpdate` in either order.
+#[test]
+#[timeout("6m")]
+async fn an_open_tool_body_alone_of_a_never_live_fork_settles_with_one_outcome(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (executor, component) = start_with_streaming_tools(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "ToolStreamingCaller",
+        "capable-streaming",
+    )
+    .await?;
+    let agent = agent_key!(
+        "ToolStreamingCaller",
+        format!("e1d-{}", uuid::Uuid::new_v4())
+    );
+    let source_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_agent(
+            &component,
+            &agent,
+            "long_clock_through_tool_entity",
+            data_value!(),
+        )
+        .await?;
+    let (cut, held) = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let cut = tip(&executor, &source_id).await?;
+            let oplog = executor.get_oplog(&source_id, OplogIndex::INITIAL).await?;
+            let incomplete = incomplete_starts(&oplog);
+            let body_waits = incomplete.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start) if start.parent_start_index.is_some())
+            });
+            if body_waits && incomplete.iter().all(|entry| entry.oplog_index <= cut) {
+                break anyhow::Ok((
+                    cut,
+                    incomplete
+                        .iter()
+                        .map(|entry| entry.oplog_index)
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    let source_oplog = executor.get_oplog(&source_id, OplogIndex::INITIAL).await?;
+    let open_agent_calls = source_oplog
+        .iter()
+        .filter(|entry| {
+            held.contains(&entry.oplog_index)
+                && matches!(&entry.entry, PublicOplogEntry::Start(start) if start.parent_start_index.is_none())
+        })
+        .count();
+    assert_eq!(open_agent_calls, 1, "{:#?}", describe(&source_oplog));
+
+    let fork = executor.fork_worker_never_live(&source_id, cut).await?;
+    executor
+        .auto_update_worker(&fork, component.revision, false)
+        .await?;
+    let outcomes = settled_update_outcomes(&executor, &fork, cut).await?;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(
+        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
+        "{outcomes:?}"
+    );
+    let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
+    assert_eq!(non_update_entries(&oplog, cut), Vec::<String>::new());
+    let still_incomplete: Vec<OplogIndex> = incomplete_starts(&oplog)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
+        .collect();
+    assert_eq!(still_incomplete, held);
+    Ok(())
+}
+
 /// The function name of the custom durable call of `CustomDurability::cancel_pending_result`.
 const CANCEL_RESULT: &str = "golem-it::cancel-result";
 
 /// The entries appended to `oplog` after `cut` that are not update entries.
-fn non_update_entries(oplog: &[PublicOplogEntryWithIndex], cut: OplogIndex) -> Vec<String> {
+pub(super) fn non_update_entries(
+    oplog: &[PublicOplogEntryWithIndex],
+    cut: OplogIndex,
+) -> Vec<String> {
     super::entry_kinds(oplog, cut)
         .into_iter()
         .filter(|kind| {
