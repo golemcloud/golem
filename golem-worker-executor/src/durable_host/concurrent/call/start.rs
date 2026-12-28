@@ -696,7 +696,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         let result = result?;
                         if custom {
                             worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
-                        } else if initiation_type == DurableFunctionType::WriteRemote {
+                        } else if initiation_type == DurableFunctionType::WriteRemote
+                            || result.0.has_creation_record()
+                        {
+                            // The body of a tool must not run under a creation record that a
+                            // crash can still lose.
                             worker
                                 .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                                 .await?;
@@ -1196,7 +1200,8 @@ pub(super) struct StartHeader {
 /// `Start` index is assigned and returns the request and the span the `Start` records;
 /// `on_appended` sees the entry before the writer pushes it. A big request blob's upload is
 /// begun but not awaited, so concurrent calls' `Start`s stay in initiation order; the returned
-/// upload is awaited before the call's terminal.
+/// upload is awaited before the call's terminal. An error of the creation record's source refuses
+/// the call: nothing is appended, and the error keeps its type.
 pub(super) async fn append_start(
     oplog: &Arc<dyn Oplog>,
     header: StartHeader,
@@ -1212,6 +1217,8 @@ pub(super) async fn append_start(
     let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None, None)));
     let taken = built.clone();
     let record_source = header.creation_record;
+    let refusal = Arc::new(std::sync::Mutex::new(None));
+    let refused = refusal.clone();
     let ordered = oplog
         .add_start_with_indexed_reserved_payload(
             move |start_index| {
@@ -1220,7 +1227,11 @@ pub(super) async fn append_start(
                 let creation_record = record_source
                     .map(|source| source(start_index))
                     .transpose()
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| {
+                        let details = error.to_string();
+                        *refused.lock().unwrap() = Some(error);
+                        details
+                    })?
                     .flatten()
                     .map(Box::new);
                 *built.lock().unwrap() = (start_index, span_started.map(Box::new), creation_record);
@@ -1246,7 +1257,10 @@ pub(super) async fn append_start(
             },
         )
         .await
-        .map_err(start_write_error)?;
+        .map_err(|error| {
+            let refusal = refusal.lock().unwrap().take();
+            refusal.unwrap_or_else(|| start_write_error(error))
+        })?;
     Ok((
         RecordedRequest::new(ordered.index, ordered.entry),
         ordered.pending_upload,

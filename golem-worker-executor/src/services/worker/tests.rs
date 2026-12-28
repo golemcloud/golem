@@ -1409,47 +1409,6 @@ fn awaited_rpc_reservations_stay_out_of_the_core() {
     assert_eq!(dels, vec![stale], "a rebuild removes stale reservations");
 }
 
-/// An agent keeps the creation record of every tool invocation, so each one has a field of its own:
-/// a new tool invocation writes its record only.
-#[test]
-fn tool_creation_records_are_written_once_and_survive_the_cache() {
-    let index = OplogIndex::from_u64;
-    let mut previous = sample_status();
-    previous
-        .tool_creation_records
-        .insert(index(11), InvocationCreationRecord(vec![1, 0, 255]));
-    previous
-        .tool_creation_records
-        .insert(index(12), InvocationCreationRecord(Vec::new()));
-    let mut store = HashMap::new();
-    let mut core = previous.clone();
-    let parts = split_status(&mut core);
-    let (sets, dels) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
-    assert_eq!(
-        apply_and_reassemble(&mut store, sets, dels).as_ref(),
-        Some(&previous)
-    );
-
-    let mut new = previous.clone();
-    new.tool_creation_records.remove(&index(11));
-    new.tool_creation_records
-        .insert(index(13), InvocationCreationRecord(vec![2]));
-    let mut core = new.clone();
-    let parts = split_status(&mut core);
-    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
-    assert_eq!(
-        sets.iter()
-            .map(|(field, _)| field.as_str())
-            .collect::<HashSet<_>>(),
-        HashSet::from([STATUS_CORE_FIELD, "tc:13"])
-    );
-    assert_eq!(dels, ["tc:11"]);
-    assert_eq!(
-        apply_and_reassemble(&mut store, sets, dels).as_ref(),
-        Some(&new)
-    );
-}
-
 /// The input of an open source call is unbounded, so its binding has a field of its own, which
 /// leaves with the binding. A cache that lost such a field is a miss, not a status without it.
 #[test]

@@ -34,6 +34,15 @@ pub(super) fn stream_session_failure(
     }
 }
 
+/// How the failure `trap_type`, after which the executor gives up, ends the guest call. An interrupt
+/// only stops the Store: the invocation has no outcome, and a resume continues it.
+pub(super) fn give_up_call_end(trap_type: &TrapType) -> GuestCallEnd {
+    match trap_type {
+        TrapType::Interrupt(_) => GuestCallEnd::Undecided,
+        TrapType::Exit | TrapType::Error { .. } => GuestCallEnd::FinalOutcome,
+    }
+}
+
 struct TrapRetryPolicies {
     default: NamedRetryPolicy,
     agent_config: Vec<NamedRetryPolicy>,
@@ -114,7 +123,7 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 streaming_session
                     .as_ref()
                     .map(|(key, details)| (key, details.clone())),
-                || async {},
+                |_| async {},
             )
             .await;
         let (decision, rejected) = match outcome {
@@ -190,7 +199,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(GuestCallEnd) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         if let TrapType::Interrupt(kind) = trap_type {
@@ -292,7 +301,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(GuestCallEnd) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         let retry_policy_state = drain_give_up_retry_state(
@@ -418,7 +427,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             )
             || decision == RetryDecision::None;
         if giving_up {
-            on_give_up().await;
+            on_give_up(give_up_call_end(trap_type)).await;
         }
         // Persist the session failure after trap conversion and before notifying observers.
         if let Some((key, details)) = streaming_session
@@ -1783,10 +1792,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 retry_from,
                 &policies,
                 streaming_session,
-                || async {
-                    self.reach_loop_final_outcome();
-                    self.clear_invocation_scope_card().await;
-                },
+                |end| self.on_agent_invocation_finished(end),
             )
             .await
     }

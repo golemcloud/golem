@@ -3205,7 +3205,7 @@ keyed by start index and scope ID, and each record names its owner key.
   `reach_final_outcome` runs once, at the result, the failure or the cancellation. A suspension,
   an interrupt, a crash or a trap that is retried calls no hook: `GuestCallEnd::Undecided` ends
   the guest call without an outcome, and `on_invocation_failure` reports the outcome of a trap
-  that gives up. Nothing about the hooks is recorded: replay passes the same export return or
+  that gives up, except an interrupt, after which a resume continues the invocation. Nothing about the hooks is recorded: replay passes the same export return or
   recorded terminal and reaches the outcome again. `fork` gives the data of a forked copy, without
   what the owner excludes; for the authority that is the lent card and all that depends on it.
 - **Card decisions** name the attributed invocation in their request
@@ -3239,13 +3239,18 @@ before its batch), or the append of the `Start` of a tool or middleware invocati
 stores the record in the same write; the public oplog omits it. An error of the hook refuses the
 invocation: no entry is stored, and `OplogOps::delete_unappended_payload` deletes the uploaded
 request. A same-key retry, a scheduled wake and replay do not run the hook.
-The fold keeps the record with the pending, running or finished invocation, and in
-`tool_creation_records` by `Start` index for tools, so `Worker::invocation_creation_record` and
-`Worker::tool_creation_record` read it without starting the agent. The executor's own work,
-webhook deliveries, manual updates and refused tool calls have no record. Tests:
+The hook's error keeps its type; a refused tool or middleware call fails the calling invocation
+with it. A `Start` with a record is committed before the body runs, so a crash in the body does not
+lose the acceptance. The fold keeps the record with the pending, running or finished agent
+invocation, and `Worker::invocation_creation_record` reads it there. The status holds nothing for
+tools: `Worker::tool_creation_record` reads the `Start`, unless a revert dropped it. Neither starts
+the agent. The executor's own work, webhook deliveries, manual updates and refused tool calls have
+no record. Tests:
 `tests/creation_records.rs`,
 `tests/scheduled_durable.rs::scheduled_invocation_carries_the_creation_record_of_its_pending_entry`,
-`tests/tool_streaming/caller_chains.rs::a_tool_invocation_keeps_the_creation_record_of_its_start`.
+`tests/tool_streaming/caller_chains.rs::{a_tool_invocation_keeps_the_creation_record_of_its_start,
+a_tool_body_runs_only_after_its_creation_record_is_stored,
+a_refused_tool_invocation_fails_its_caller_with_the_refusal}`.
 
 **Call-tree admission.** `PendingAgentInvocation` and `AgentInvocationStarted` carry the raw
 `ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the

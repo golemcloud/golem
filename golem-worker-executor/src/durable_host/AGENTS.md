@@ -409,6 +409,6 @@ root cards, uses the admitted card explicitly.
 
 Data that an owner attaches to an invocation follows the hooks of `InvocationData`
 (`invocation_lifecycle.rs`): start, recovery, final outcome, next invocation and fork. Change it
-only there. A suspension, a crash or a retried trap is not a final outcome: end such a guest call
+only there. A suspension, an interrupt, a crash or a retried trap is not a final outcome: end such a guest call
 with `GuestCallEnd::Undecided`. A hook records nothing, so derive its data from the recorded
 acceptance on recovery and call no external service.

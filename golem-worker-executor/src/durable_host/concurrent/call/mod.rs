@@ -669,6 +669,16 @@ impl RecordedRequest {
         }
     }
 
+    fn has_creation_record(&self) -> bool {
+        matches!(
+            &*self.entry,
+            OplogEntry::Start {
+                creation_record: Some(_),
+                ..
+            }
+        )
+    }
+
     fn span(&self) -> Option<&golem_common::model::oplog::SpanStarted> {
         match &*self.entry {
             OplogEntry::Start { span_started, .. } => span_started.as_deref(),

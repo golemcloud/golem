@@ -22,7 +22,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::worker::{
     AcceptedInvocation, DurableStreamingInvocationRequest, InvocationAcceptance, Worker,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -37,12 +37,24 @@ pub struct CreationRecordSupplier {
     agent_invocations: Mutex<Vec<(InvocationId, InvocationCreationRecord)>>,
     tool_invocations: Mutex<Vec<(EntityInvocationId, InvocationCreationRecord)>>,
     refusing: AtomicBool,
+    refusing_tools: AtomicBool,
+    refused_tools: AtomicUsize,
 }
 
 impl CreationRecordSupplier {
     /// Refuses every new invocation from now on, or stops refusing them.
     pub fn refuse_invocations(&self, refuse: bool) {
         self.refusing.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Refuses every new tool invocation from now on, and accepts agent invocations.
+    pub fn refuse_tool_invocations(&self) {
+        self.refusing_tools.store(true, Ordering::SeqCst);
+    }
+
+    /// How many times the hook refused a tool invocation.
+    pub fn refused_tool_invocations(&self) -> usize {
+        self.refused_tools.load(Ordering::SeqCst)
     }
 
     /// The records supplied for the agent invocation `id`, one per run of the hook.
@@ -66,6 +78,12 @@ impl CreationRecordSupplier {
         acceptance: &InvocationAcceptance<'_>,
     ) -> Result<InvocationCreationRecord, WorkerExecutorError> {
         if self.refusing.load(Ordering::SeqCst) {
+            return Err(WorkerExecutorError::invalid_request(REFUSAL));
+        }
+        if matches!(acceptance.invocation, AcceptedInvocation::Tool(_))
+            && self.refusing_tools.load(Ordering::SeqCst)
+        {
+            self.refused_tools.fetch_add(1, Ordering::SeqCst);
             return Err(WorkerExecutorError::invalid_request(REFUSAL));
         }
         let record = InvocationCreationRecord(Uuid::new_v4().as_bytes().to_vec());

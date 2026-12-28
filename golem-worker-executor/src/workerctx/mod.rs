@@ -682,6 +682,10 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     /// request that an admission check or the preparation of its streams refuses. An error refuses
     /// the invocation: nothing is stored, and the uploaded request is deleted. The call runs in
     /// the writer of the agent's oplog, so it must not block.
+    ///
+    /// The record is durable before the invocation runs. A crash before that write loses the
+    /// acceptance with its record, so a request or a replay that accepts the invocation again
+    /// calls this again.
     fn on_invocation_accepted<T: HasAll<Ctx> + Send + Sync>(
         _this: &T,
         _acceptance: &crate::worker::InvocationAcceptance<'_>,

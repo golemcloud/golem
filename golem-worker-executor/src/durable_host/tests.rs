@@ -464,6 +464,33 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
     }
 }
 
+/// A resume continues an interrupted invocation, so the interrupt is not its final outcome, also
+/// when the executor gives up on the Store. An exit and an error that gives up are.
+#[test]
+fn an_interrupt_that_gives_up_is_not_the_final_outcome() {
+    use super::invocation::give_up_call_end;
+    use crate::workerctx::GuestCallEnd;
+
+    let interrupt = InterruptKind::Interrupt(Timestamp::now_utc());
+    assert_eq!(
+        give_up_call_end(&TrapType::Interrupt(interrupt)),
+        GuestCallEnd::Undecided
+    );
+    assert_eq!(
+        give_up_call_end(&TrapType::Exit),
+        GuestCallEnd::FinalOutcome
+    );
+    assert_eq!(
+        give_up_call_end(&TrapType::Error {
+            error: AgentError::Unknown("boom".to_string()),
+            retry_from: OplogIndex::from_u64(37),
+            semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
+        }),
+        GuestCallEnd::FinalOutcome
+    );
+}
+
 #[test]
 fn recovery_interrupt_selects_typed_session_failure() {
     use super::invocation::stream_session_failure;

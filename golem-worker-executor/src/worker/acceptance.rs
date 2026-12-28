@@ -15,8 +15,9 @@
 //! The acceptance of an invocation, and the creation record that its hook supplies.
 //!
 //! [`on_invocation_accepted`] runs right before the durable write that accepts
-//! the invocation, after deduplication, and that write stores the record. The status fold keeps
-//! the record with the invocation, so the lookups here read it without starting the agent.
+//! the invocation, after deduplication, and that write stores the record. The lookups here do not
+//! start the agent: the status fold keeps the record of an agent invocation, and the `Start` of a
+//! tool invocation holds its record.
 //!
 //! [`on_invocation_accepted`]: crate::workerctx::ExternalOperations::on_invocation_accepted
 
@@ -32,8 +33,7 @@ use golem_common::model::oplog::{HostRequest, OplogEntry};
 use golem_common::model::{AgentFingerprint, InvocationId, InvocationOperation, OwnedAgentId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 
-/// Reads the `Start` of a tool invocation whose creation record the status fold holds, to compare
-/// the identity of the entity.
+/// Reads the `Start` of a tool invocation for its creation record and the identity of its entity.
 pub struct CreationRecordRead(());
 
 /// A new invocation at its acceptance.
@@ -127,11 +127,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .and_then(|entry| entry.creation_record))
     }
 
-    /// The creation record of the tool invocation `invocation`, from the folded status and without
-    /// starting the agent. `None` when the agent has no such invocation or its acceptance has no
-    /// record. The status names a tool invocation by its `Start` only, so the entity is compared
-    /// with the one in the `Start`. An invocation whose `Start` the oplog no longer retains is not
-    /// found.
+    /// The creation record of the tool invocation `invocation`, from its `Start` and without
+    /// starting the agent. `None` when the agent has no such invocation, also because a revert
+    /// dropped it or the oplog no longer retains its `Start`, or when its acceptance has no record.
     pub async fn tool_creation_record(
         &self,
         invocation: &EntityInvocationId,
@@ -141,9 +139,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let start_index = invocation.start_index();
         let status = self.state_actor.try_status().await?;
-        let Some(record) = status.tool_creation_records.get(&start_index).cloned() else {
+        if start_index > status.oplog_idx
+            || status.deleted_regions.is_in_deleted_region(start_index)
+        {
             return Ok(None);
-        };
+        }
         let entry = match self
             .oplog
             .read(&CreationRecordRead(()).into(), start_index)
@@ -157,12 +157,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let OplogEntry::Start {
             request: Some(request),
+            creation_record: Some(record),
             ..
         } = entry
         else {
-            return Err(WorkerExecutorError::runtime(
-                "the Start entry of an indexed tool invocation has no request",
-            ));
+            return Ok(None);
         };
         let request = self
             .oplog
@@ -171,7 +170,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(WorkerExecutorError::runtime)?;
         let HostRequest::EntityInvocation(request) = request else {
             return Err(WorkerExecutorError::runtime(
-                "the Start entry of an indexed tool invocation holds another request",
+                "the Start entry with a creation record is not a tool invocation",
             ));
         };
         let metadata = desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)
@@ -180,6 +179,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     "failed to decode entity invocation metadata: {error}"
                 ))
             })?;
-        Ok((metadata.entity == *invocation.entity()).then_some(record))
+        Ok((metadata.entity == *invocation.entity()).then_some(*record))
     }
 }
