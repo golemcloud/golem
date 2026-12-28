@@ -40,7 +40,6 @@ use crate::services::oplog::CommitLevel;
 use crate::services::oplog::OplogService;
 use crate::services::worker::WorkerService;
 use crate::services::worker_enumeration::WorkerEnumerationService;
-use crate::services::worker_fork::ForkCallOwner;
 use crate::services::worker_proxy::WorkerProxyError;
 use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use crate::worker::Worker;
@@ -78,7 +77,6 @@ use golem_common::model::oplog::HostResponseGolemApiFork;
 use golem_common::model::oplog::HostResponseGolemApiIdempotencyKey;
 use golem_common::model::oplog::HostResponseGolemApiSelfAgentMetadata;
 use golem_common::model::oplog::HostResponseGolemApiUnit;
-use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::host_functions::GolemApiFork;
 use golem_common::model::oplog::host_functions::GolemApiForkWorker;
 use golem_common::model::oplog::host_functions::GolemApiGenerateIdempotencyKey;
@@ -1254,7 +1252,6 @@ pub(crate) async fn fork_access<U: Send + 'static, Ctx: WorkerCtx>(
         owned_agent_id,
         created_by,
         fork_request,
-        oplog,
         worker,
         worker_fork,
         interrupt,
@@ -1278,7 +1275,6 @@ pub(crate) async fn fork_access<U: Send + 'static, Ctx: WorkerCtx>(
                     &ctx.clone_as_inherited_stack(&ctx.state.invocation_state().current_span_id),
                 )
             }),
-            ctx.state.oplog.clone(),
             ctx.public_state.worker(),
             ctx.state.worker_fork.clone(),
             ctx.create_interrupt_signal(),
@@ -1318,25 +1314,7 @@ pub(crate) async fn fork_access<U: Send + 'static, Ctx: WorkerCtx>(
                     // The forked agent inherits the source state from this call's durable replay
                     // point. Force a commit so the eager `Start` is durable for the source's
                     // crash recovery.
-                    let owner = match oplog.read(handle.start_index()).await {
-                        Ok(OplogEntry::Start {
-                            parent_start_index,
-                            invocation_id,
-                            observational_owner,
-                            ..
-                        }) => ForkCallOwner {
-                            parent_start_index,
-                            invocation_id,
-                            observational_owner,
-                        },
-                        Ok(other) => {
-                            return Err(handle.trap(anyhow!(
-                                "the fork call's Start at {} is {other:?}",
-                                handle.start_index()
-                            )));
-                        }
-                        Err(error) => return Err(handle.trap(anyhow!(error))),
-                    };
+                    let owner = handle.fork_owner().map_err(|error| handle.trap(error))?;
                     let oplog_index_cut_off = handle.start_index().previous();
                     worker
                         .commit_oplog_and_update_state(CommitLevel::Always)

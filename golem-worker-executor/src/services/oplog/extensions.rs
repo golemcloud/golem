@@ -256,25 +256,23 @@ pub trait OplogOps: Oplog {
         &self,
         build_request: impl FnOnce(OplogIndex) -> Result<T, String> + Send + 'static,
         build_start: impl FnOnce(OplogPayload<T>) -> OplogEntry + Send + 'static,
-    ) -> Result<(OplogIndex, PendingUpload), OplogError>
+    ) -> Result<OrderedOplogStart, OplogError>
     where
         T: BinaryCodec + Debug + Clone + PartialEq + Send + Sync + 'static,
     {
-        let ordered = self
-            .add_start_with_indexed_reserved_raw_payload(Box::new(move |start_index| {
-                let request = build_request(start_index)?;
-                let bytes = serialize(&request)?;
-                let cached = Arc::new(request);
-                Ok((
-                    bytes,
-                    Box::new(move |raw| {
-                        let payload = raw.into_payload_with_cache(cached)?;
-                        Ok(build_start(payload))
-                    }),
-                ))
-            }))
-            .await?;
-        Ok((ordered.index, ordered.pending_upload))
+        self.add_start_with_indexed_reserved_raw_payload(Box::new(move |start_index| {
+            let request = build_request(start_index)?;
+            let bytes = serialize(&request)?;
+            let cached = Arc::new(request);
+            Ok((
+                bytes,
+                Box::new(move |raw| {
+                    let payload = raw.into_payload_with_cache(cached)?;
+                    Ok(build_start(payload))
+                }),
+            ))
+        }))
+        .await
     }
 
     /// Sequential adapter that persists a completed durable host call as a matched

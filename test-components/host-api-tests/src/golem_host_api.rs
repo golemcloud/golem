@@ -1825,15 +1825,21 @@ impl GolemHostApi for GolemHostApiImpl {
             );
         let port = std::env::var("MCP_STDOUT_CHECKPOINT_PORT")
             .expect("MCP_STDOUT_CHECKPOINT_PORT is configured");
-        let response = wasi_fetch::Client::new()
-            .get(&format!("http://localhost:{port}/checkpoint/{tool_name}"))
-            .send()
-            .await
-            .expect("MCP cancellation checkpoint request failed");
-        assert_eq!(response.status().as_u16(), 200);
-        let _ = response.into_body().bytes().await;
+        let checkpoint = async || {
+            let response = wasi_fetch::Client::new()
+                .get(&format!("http://localhost:{port}/checkpoint/{tool_name}"))
+                .send()
+                .await
+                .expect("MCP cancellation checkpoint request failed");
+            assert_eq!(response.status().as_u16(), 200);
+            let _ = response.into_body().bytes().await;
+        };
+        checkpoint().await;
         result.cancel();
         let result = result.observe().await;
+        // The cancelled call resolves before its body ends. A reader that starts now frees
+        // buffer space, and the body could write more output before it observes the request.
+        checkpoint().await;
         let read = async move {
             let mut bytes = Vec::new();
             while let Some(item) = stdout.next().await {
