@@ -3174,7 +3174,7 @@ A guest resource such as an RPC client can outlive the invocation that created i
 invocation can use it. Its span is therefore kept for the Store (`resource_spans`) until the
 resource is dropped. The record of a settled invocation leaves these spans out, except those that its
 current span descends from, so the records of many parked invocations do not each hold all of them;
-a use of the resource adds its span again (`Invocations::use_resource_span`).
+a use of the resource looks its span up without a copy (`Invocations::span`).
 The task that ends such a span can belong to another invocation than its creator, so the end reaches every open and settled invocation (`Invocations::end_span`): one whose
 current span it was continues under the nearest open ancestor. The end of an invocation removes
 its inherited spans from its own context only, because their owner can be another invocation of the

@@ -44,14 +44,7 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
         self.observe_function_call("golem::api::context::span", "started-at");
 
         let span_id = self.table().get(&self_)?.span_id.clone();
-        self.state.use_resource_span(&span_id);
-
-        let span = self
-            .state
-            .invocation_state()
-            .invocation_context
-            .get(&span_id)
-            .map_err(|err| anyhow!(err))?;
+        let span = self.state.span(&span_id).map_err(|err| anyhow!(err))?;
         let start = span
             .start()
             .ok_or_else(|| anyhow!("Span has no start timestamp"))?;
@@ -67,7 +60,6 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
         let entry = self.table().get(&self_)?;
         let span_id = entry.span_id.clone();
         let creation_index = entry.creation_index;
-        self.state.use_resource_span(&span_id);
         set_guest_span_attributes(self, creation_index, &span_id, vec![(name, value.into())])
             .await?;
         Ok(())
@@ -85,7 +77,6 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
             .into_iter()
             .map(|attribute| (attribute.key, attribute.value.into()))
             .collect();
-        self.state.use_resource_span(&span_id);
         set_guest_span_attributes(self, creation_index, &span_id, attributes).await?;
         Ok(())
     }
@@ -448,12 +439,7 @@ async fn set_guest_span_attributes<Ctx: WorkerCtx>(
     if attributes.is_empty() {
         return Ok(());
     }
-    let span = ctx
-        .state
-        .invocation_state()
-        .invocation_context
-        .get(span_id)
-        .map_err(|err| anyhow!(err))?;
+    let span = ctx.state.span(span_id).map_err(|err| anyhow!(err))?;
     let request = HostRequestGolemContextSpanAttributes {
         creation_index,
         attributes: attributes.clone(),

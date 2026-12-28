@@ -646,7 +646,7 @@ impl InvocationExecutionState {
     /// The record that the invocation's own work reads once the entry closed. The loop keeps the
     /// replay state, and agent-level work owns the streams that settle later. The context leaves
     /// out the `resource_spans` that the current span does not descend from: the work that uses
-    /// such a resource adds its span again.
+    /// such a resource finds its span through [`Invocations::span`].
     fn closed_record(&self, resource_spans: &HashMap<SpanId, ResourceSpan>) -> Self {
         let mut record = Self {
             invocation_context: self
@@ -1045,15 +1045,35 @@ impl Invocations {
         }
     }
 
-    /// Makes the span of a guest resource known to `attributed`, which uses the resource.
-    pub fn use_resource_span(&mut self, attributed: Option<InvocationKey>, span_id: &SpanId) {
-        let Some(kept) = self.resource_spans.get(span_id).cloned() else {
-            return;
-        };
-        let context = &mut self.get_mut(attributed).invocation_context;
-        if context.get(span_id).is_err() {
-            context.add_span_with_origin(kept.span, kept.trace_id, kept.trace_states);
-        }
+    /// The span `span_id` for the work of `attributed`: from its context, or the span of a guest
+    /// resource that another invocation created. The lookup does not add the span to the context,
+    /// so parked invocations do not collect the spans that they used.
+    pub fn span(
+        &self,
+        attributed: Option<InvocationKey>,
+        span_id: &SpanId,
+    ) -> Result<Arc<InvocationContextSpan>, String> {
+        let context = &self.get(attributed).invocation_context;
+        context.get(span_id).or_else(|error| {
+            self.resource_spans
+                .get(span_id)
+                .map(|kept| kept.span.clone())
+                .ok_or(error)
+        })
+    }
+
+    /// The trace that the span `span_id` was started in, found as in [`Self::span`].
+    pub fn span_origin(
+        &self,
+        attributed: Option<InvocationKey>,
+        span_id: &SpanId,
+    ) -> Option<(TraceId, Vec<String>)> {
+        let context = &self.get(attributed).invocation_context;
+        context.span_origin(span_id).or_else(|| {
+            self.resource_spans
+                .get(span_id)
+                .map(|kept| (kept.trace_id.clone(), kept.trace_states.clone()))
+        })
     }
 
     /// Ends the span `span_id` in the context of every invocation. The task that ends a span can
@@ -1610,7 +1630,7 @@ mod tests {
     }
 
     /// Each settled invocation left a task and holds a span of its own. Its record keeps that
-    /// span, which is current, and none of the others; a task that uses another span gets it.
+    /// span, which is current, and none of the others, also after a task used another span.
     #[test]
     fn a_closed_invocation_keeps_no_resource_span_of_another_one() {
         let mut invocations = Invocations::default();
@@ -1642,11 +1662,14 @@ mod tests {
         }
 
         let [(first, first_root, first_span), _, (_, _, last_span)] = &held;
-        invocations.use_resource_span(Some(*first), last_span.span_id());
+        let used = invocations.span(Some(*first), last_span.span_id()).unwrap();
+        assert_eq!(used.span_id(), last_span.span_id());
+        let (used_trace, _) = invocations
+            .span_origin(Some(*first), last_span.span_id())
+            .unwrap();
         let context = &invocations.closed(*first).unwrap().invocation_context;
-        assert!(context.get(last_span.span_id()).is_ok());
-        let origin = context.span_origin(last_span.span_id()).unwrap();
-        assert_ne!(origin.0, context.trace_id);
+        assert_ne!(used_trace, context.trace_id);
+        assert!(context.get(last_span.span_id()).is_err());
 
         invocations.end_span(first_span.span_id());
         let state = invocations.closed(*first).unwrap();

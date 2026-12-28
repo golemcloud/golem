@@ -1931,10 +1931,21 @@ impl PrivateDurableWorkerState {
         self.invocations.keep_resource_span(attributed, span_id);
     }
 
-    /// Makes the span of a guest resource known to the invocation that uses the resource.
-    fn use_resource_span(&mut self, span_id: &SpanId) {
-        let attributed = self.attribution.resolve();
-        self.invocations.use_resource_span(attributed, span_id);
+    /// The span `span_id` for the calling code; see [`execution_state::Invocations::span`].
+    fn span(&self, span_id: &SpanId) -> Result<Arc<InvocationContextSpan>, String> {
+        self.invocations.span(self.attribution.resolve(), span_id)
+    }
+
+    /// The trace of the span `span_id`; see [`execution_state::Invocations::span_origin`].
+    fn span_origin(
+        &self,
+        span_id: &SpanId,
+    ) -> Option<(
+        golem_common::model::invocation_context::TraceId,
+        Vec<String>,
+    )> {
+        self.invocations
+            .span_origin(self.attribution.resolve(), span_id)
     }
 
     /// Ends a span whose owner, a guest resource or a host operation, ended it. The invocation

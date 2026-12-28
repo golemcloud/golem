@@ -179,7 +179,6 @@ pub fn prepare_rpc_invocation<Ctx: WorkerCtx>(
             config,
         )
     };
-    ctx.state.use_resource_span(&connection_span_id);
 
     let input_value =
         match resolve_method_and_lift_input(&remote_agent_type, &method_name, input, ctx) {
