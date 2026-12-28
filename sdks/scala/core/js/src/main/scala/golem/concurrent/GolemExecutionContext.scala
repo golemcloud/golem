@@ -41,16 +41,18 @@ import scala.scalajs.concurrent.JSExecutionContext
  */
 final class GolemExecutionContext private (
   underlying: ExecutionContext,
-  captured: CustomInvocationToken | Null
+  captured: CustomInvocationToken | Null,
+  cancellation: golem.CancellationSignal
 ) extends ExecutionContextExecutor {
 
   @nowarn("cat=deprecation")
   override def prepare(): ExecutionContext =
-    new GolemExecutionContext(underlying.prepare(), CustomInvocationContext.capture())
+    new GolemExecutionContext(underlying.prepare(), CustomInvocationContext.capture(), InvocationCancellation.current)
 
   override def execute(runnable: Runnable): Unit = {
-    val token = if (captured == null) CustomInvocationContext.capture() else captured
-    val scope = DurableScope.waitingFor(token)
+    val token  = if (captured == null) CustomInvocationContext.capture() else captured
+    val signal = if (captured == null) InvocationCancellation.current else cancellation
+    val scope  = DurableScope.waitingFor(token)
     // The scope waits for the task until it starts, or until the executor rejects it.
     var pending         = scope != null
     def release(): Unit =
@@ -62,7 +64,7 @@ final class GolemExecutionContext private (
     try
       underlying.execute { () =>
         release()
-        CustomInvocationContext.run[Unit](token, () => runnable.run())
+        CustomInvocationContext.run[Unit](token, () => InvocationCancellation.run(signal)(runnable.run()))
       }
     catch {
       case error: Throwable =>
@@ -84,7 +86,7 @@ object GolemExecutionContext {
   def wrap(underlying: ExecutionContext): ExecutionContextExecutor =
     underlying match {
       case scoped: GolemExecutionContext => scoped
-      case other                         => new GolemExecutionContext(other, null)
+      case other                         => new GolemExecutionContext(other, null, golem.CancellationSignal.never)
     }
 }
 

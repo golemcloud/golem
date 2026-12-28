@@ -32,7 +32,6 @@ sealed trait RpcError extends Product with Serializable {
     case RpcError.Cancelled(m)                 => s"cancelled: $m"
     case RpcError.ResourceExhausted(m)         => s"resource exhausted: $m"
     case RpcError.Conflict(m)                  => s"conflict: $m"
-    case RpcError.CannotCancelRunning(m)       => s"cannot cancel running: $m"
     case RpcError.ReentrantCall(m)             => s"reentrant call: $m"
     case RpcError.RemoteAgent(kind, detail, _) => detail.fold(kind)(value => s"$kind: $value")
   }
@@ -46,7 +45,6 @@ object RpcError {
   final case class Cancelled(detail: String)                                                            extends RpcError
   final case class ResourceExhausted(detail: String)                                                    extends RpcError
   final case class Conflict(detail: String)                                                             extends RpcError
-  final case class CannotCancelRunning(detail: String)                                                  extends RpcError
   final case class ReentrantCall(detail: String)                                                        extends RpcError
   final case class RemoteAgent(kind: String, detail: Option[String], payload: Option[TypedSchemaValue]) extends RpcError
 }

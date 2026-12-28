@@ -473,7 +473,10 @@ pub const INVOCATION_CANCEL: &str = "Examples:
   golem-cli invocation cancel --actor 'staging/CounterAgent(\"my-counter\")' --idempotency-key my-key-123
 
   # Cancel by invocation ID
-  golem-cli invocation cancel '<component UUID>/CounterAgent(\"my-counter\").<UUID>'";
+  golem-cli invocation cancel '<component UUID>/CounterAgent(\"my-counter\").<UUID>'
+
+  # Request the cancellation of a running invocation and wait until it ends
+  golem-cli invocation cancel --await --actor 'CounterAgent(\"my-counter\")' --idempotency-key my-key-123";
 
 pub const INVOCATION_TRACE: &str = "Examples:
   # Show the call tree below an invocation

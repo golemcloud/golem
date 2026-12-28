@@ -15,7 +15,7 @@ Calls are durable: results are recorded in the oplog and replayed after a restar
 
 1. **Import the callee's definition package** (e.g. `myapp/agents/ledger`).
 2. **Get a client** for a specific instance: `ledger.Agent.Upsert(ledger.ID{Region: "eu"})` addresses the keyed actor of these constructor parameters, and creates it when it does not exist.
-3. **Call a method descriptor** on the client: `ledger.Record.MustCall(client, ledger.RecordIn{Amount: 10})`, or `Call` to get `(Out, error)` back.
+3. **Call a method descriptor** on the client: `ledger.Record.MustCall(ctx, client, ledger.RecordIn{Amount: 10})`, where `ctx` is the handler's `*golem.Context`, or `Call` to get `(Out, error)` back.
 4. If the method returns a `golem.Result`, unwrap it (`.MustOk()` or inspect it).
 
 ## Synchronous call
@@ -35,11 +35,11 @@ type state struct{}
 var agent = rpccaller.Agent.Implement(func(rpccaller.ID) *state { return &state{} })
 
 func init() {
-	agent.Handle(rpccaller.Call, func(_ *golem.Context[state], in rpccaller.CallIn) int64 {
+	agent.Handle(rpccaller.Call, func(ctx *golem.Context[state], in rpccaller.CallIn) int64 {
 		// Get a client for the keyed ledger actor of this region.
 		c := ledger.Agent.Upsert(ledger.ID{Region: in.Region})
 		// MustCall returns the method's Out; here Out is a golem.Result, unwrapped with MustOk.
-		return ledger.Record.MustCall(c, ledger.RecordIn{Amount: in.Amount}).MustOk()
+		return ledger.Record.MustCall(ctx, c, ledger.RecordIn{Amount: in.Amount}).MustOk()
 	})
 }
 ```
@@ -52,10 +52,10 @@ func init() {
 
 ```go
 // greeter.Hello returns a plain string → use it directly
-greeting := greeter.Hello.MustCall(c, greeter.HelloIn{Name: "alice"})
+greeting := greeter.Hello.MustCall(ctx, c, greeter.HelloIn{Name: "alice"})
 
 // ledger.Record returns golem.Result[int64, string] → unwrap
-total := ledger.Record.MustCall(c, ledger.RecordIn{Amount: 10}).MustOk()
+total := ledger.Record.MustCall(ctx, c, ledger.RecordIn{Amount: 10}).MustOk()
 ```
 
 ## Handling a failed call
@@ -63,7 +63,7 @@ total := ledger.Record.MustCall(c, ledger.RecordIn{Amount: 10}).MustOk()
 `Call` returns `(Out, error)`. The error is a `*golem.RemoteCallError` when the callee failed, could not be reached after the runtime's retries, or returned a value that does not decode as `Out`, and when the input does not encode as the callee's parameters (a `golem.RemoteProtocolError`, returned before anything is sent). Its `Kind` classifies the failure, and a remote custom error stays reachable through `errors.As`:
 
 ```go
-total, err := ledger.Record.Call(c, ledger.RecordIn{Amount: 10})
+total, err := ledger.Record.Call(ctx, c, ledger.RecordIn{Amount: 10})
 if err != nil {
 	var remote *golem.RemoteCallError
 	if errors.As(err, &remote) && remote.Kind == golem.RemoteNotFound {
@@ -85,13 +85,13 @@ var wg sync.WaitGroup
 for i, region := range in.Regions {
     wg.Go(func() {
         c := ledger.Agent.Upsert(ledger.ID{Region: region})
-        totals[i] = ledger.Record.MustCall(c, ledger.RecordIn{Amount: in.Amount}).MustOk()
+        totals[i] = ledger.Record.MustCall(ctx, c, ledger.RecordIn{Amount: in.Amount}).MustOk()
     })
 }
 wg.Wait()
 ```
 
-A call cannot be withdrawn by abandoning its goroutine. To start work now and collect it later, `Trigger` it and keep the `*golem.Invocation[Out]` handle:
+A call cannot be withdrawn by abandoning its goroutine. Cancelling the `ctx` passed to `Call` drops the call and sends a cancel request to its target; the handler's `ctx` is cancelled when the running invocation receives a cancel request. To start work now and collect it later, `Trigger` it and keep the `*golem.Invocation[Out]` handle:
 
 ```go
 inv := ledger.Record.MustTrigger(c, ledger.RecordIn{Amount: in.Amount}) // returns once accepted
@@ -106,7 +106,7 @@ See `golem-fire-and-forget-go` for the handle's `Status`, `Cancel` and `Method.I
 When a method's output is `golem.Result[Ok, Err]`:
 
 ```go
-res := ledger.Record.MustCall(c, in) // golem.Result[int64, string]
+res := ledger.Record.MustCall(ctx, c, in) // golem.Result[int64, string]
 switch {
 case res.IsErr():
     // handle the domain error value
@@ -118,7 +118,7 @@ default:
 }
 
 // Or fail loud (panic on Err, which fails the calling actor):
-total := ledger.Record.MustCall(c, in).MustOk()
+total := ledger.Record.MustCall(ctx, c, in).MustOk()
 ```
 
 ## Import-cycle rule (important)
@@ -159,15 +159,15 @@ client, err := weather.UpsertWeatherAgent(weather.WeatherAgentID{City: "London"}
 if err != nil {
 	return err.Error() // the weather component is not deployed
 }
-forecast, err := client.Forecast(3)                   // (Out, error)
-forecast = client.MustForecast(3)                     // panics on a failed call
+forecast, err := client.Forecast(ctx, 3)              // (Out, error)
+forecast = client.MustForecast(ctx, 3)                // panics on a failed call
 inv := client.MustTriggerForecast(3)                  // *golem.Invocation[Out], once accepted
 again := client.ForecastInvocation(inv.ID())          // rebuild a handle from its ID
 ```
 
 - `Upsert<Agent>(id)` addresses the keyed actor of the constructor parameters and creates it when it does not exist. `Create<Agent>(id, opts...)` creates a new actor and `Get<Agent>ByID(agentID)` addresses an existing actor by its `golem.AgentID` (an unknown ID is a `*golem.RemoteCallError` of kind `golem.RemoteNotFound`). They return an error when the host cannot resolve the target, as the callee lives in another component that may not be deployed. `MustUpsert<Agent>`, `MustCreate<Agent>` and `MustGet<Agent>ByID` panic instead. An ephemeral callee has only the `Upsert<Agent>` forms.
 - `client.AgentID()` returns the `golem.AgentID` of the client's actor, as `(golem.AgentID, error)`; `MustAgentID()` panics on a failure.
-- Each method has the forms of a same-component `MethodDef`: `<M>` (`MethodDef.Call`: `(Out, error)`, only `error` without output), `Trigger<M>`, `Schedule<M>(at, …)`, each with a `Must` form, and `<M>Invocation(id)`, which rebuilds the handle that `Trigger<M>` or `Schedule<M>` returned. A failed call returns the SDK's own `*golem.RemoteCallError`, exactly as a same-component call does. Methods that take or return a stream have no trigger or schedule form.
+- Each method has the forms of a same-component `MethodDef`: `<M>` (`MethodDef.Call`, which takes `ctx`: `(Out, error)`, only `error` without output), `Trigger<M>`, `Schedule<M>(at, …)`, each with a `Must` form, and `<M>Invocation(id)`, which rebuilds the handle that `Trigger<M>` or `Schedule<M>` returned. A failed call returns the SDK's own `*golem.RemoteCallError`, exactly as a same-component call does. Methods that take or return a stream have no trigger or schedule form.
 - The `.local` module path can never be fetched from a module proxy, so a missing `replace` fails the build rather than silently resolving something else.
 - The client's types are the callee's, generated from its schema: records become structs, variants sealed interfaces with one type per case, enums integer constants with a `String()` method.
 - Methods that take or return streams are included, with each stream spelled `golem.AgentStream[T]` (see `golem-streaming-agent-go`).
@@ -180,7 +180,7 @@ counter, err := counters.CreateCounterAgent(counters.CounterAgentID{Name: "fast"
 
 ## Key Constraints
 
-- You call `Method.Call(client, in)` (not `client.Call(method, in)`): the method descriptor carries the input/output types. Same for `Trigger`, `Schedule` and the `Must` forms.
+- You call `Method.Call(ctx, client, in)` (not `client.Call(method, in)`): the method descriptor carries the input/output types. Same for `Trigger`, `Schedule` and the `Must` forms; only the awaited `Call` and `MustCall` take `ctx`.
 - The client comes from the **definition** (`Def.Agent.Upsert(id)`); the constructor parameters are encoded from the `ID` type, so the caller does not need the callee locally registered.
 - Don't keep a `*golem.Invocation` handle across invocations — store its `ID()` and rebuild it with `Method.Invocation(id)`.
 

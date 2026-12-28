@@ -385,6 +385,16 @@ fn tool_failures_map_to_shell_statuses_and_messages() {
             "tool invocation cancelled",
         ),
         (
+            RpcError::RemoteToolError(ToolError::Cancelled),
+            130,
+            "tool invocation was cancelled",
+        ),
+        (
+            RpcError::RemoteAgentError(AgentError::Cancelled),
+            130,
+            "invocation was cancelled",
+        ),
+        (
             RpcError::RemoteToolError(ToolError::InvalidInput("bad".into())),
             2,
             "bad",
@@ -423,11 +433,6 @@ fn tool_failures_map_to_shell_statuses_and_messages() {
             RpcError::Conflict("key already exists".into()),
             1,
             "key already exists",
-        ),
-        (
-            RpcError::CannotCancelRunning("invocation already running".into()),
-            1,
-            "invocation already running",
         ),
         (
             RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),

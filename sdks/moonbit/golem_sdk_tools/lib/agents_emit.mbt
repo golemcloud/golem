@@ -289,6 +289,9 @@ fn emit_construct(buf : StringBuilder, agent : AgentInfo) -> Unit {
       "          @types.AgentError::\{variant}(value) => Err(@types.AgentError::\{variant}(value))\n",
     )
   }
+  buf.write_string(
+    "          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n",
+  )
   buf.write_string("          e => raise e\n")
   buf.write_string("        }\n")
   buf.write_string("      },\n")
@@ -453,6 +456,10 @@ fn emit_raw_agent(buf : StringBuilder, agent : AgentInfo) -> Unit {
   buf.write_string(
     "    @types.AgentError::CustomError(value) => Err(@types.AgentError::CustomError(value))\n",
   )
+  buf.write_string(
+    "    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n",
+  )
+  buf.write_string("    e => raise e\n")
   buf.write_string("  }\n")
   buf.write_string("}\n\n")
 }

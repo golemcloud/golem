@@ -397,7 +397,26 @@ type SecretIn struct{ Key Secret[string] }
 // secret handle, never as plaintext, and one without a source is refused.
 func TestASecretTravelsAsAHandle(t *testing.T) {
 	h := &types.Secret{}
-	in := SecretIn{Key: Secret[string]{take: func() (*types.Secret, error) { return h, nil }}}
+	held := h
+	in := SecretIn{Key: Secret[string]{take: func() (*types.Secret, func(), error) {
+		if held == nil {
+			return nil, nil, ErrSecretMoved
+		}
+		moved := held
+		held = nil
+		return moved, func() { held = moved }, nil
+	}}}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the same received secret was sent twice")
+			}
+		}()
+		EncodeTypedValue(struct{ First, Second Secret[string] }{in.Key, in.Key})
+	}()
+	if held != h {
+		t.Fatal("a failed encode consumed the secret")
+	}
 	c := defs.Compile(reflect.TypeFor[SecretIn]())
 	tree := engine.EncodeWith(c, reflect.ValueOf(in))
 	var found bool

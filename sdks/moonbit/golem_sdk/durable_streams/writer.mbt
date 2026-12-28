@@ -1,20 +1,20 @@
 ///|
 /// A serialized, non-pipelining producer. An uncertain request is immutable and
 /// blocks different data until retry_pending acknowledges that exact request.
-pub struct Writer[T] {
-  priv mut resource : @durable-streams.DurableStreamWriter?
-  priv encode : (Array[T]) -> @durable-streams.DurableStreamAppendPayload raise
-  priv epoch : UInt64
-  priv mut sequence : UInt64
-  priv mut pending : @durable-streams.DurableStreamAppendRequest?
-  priv mut closed : Bool
-  priv retry : Retry
-  priv lock : @async-core.Mutex
-  priv append_batch : async (
+struct Writer[T] {
+  mut resource : @durable-streams.DurableStreamWriter?
+  encode : (Array[T]) -> @durable-streams.DurableStreamAppendPayload raise
+  epoch : UInt64
+  mut sequence : UInt64
+  mut pending : @durable-streams.DurableStreamAppendRequest?
+  mut closed : Bool
+  retry : Retry
+  lock : @async-core.Mutex
+  append_batch : async (
     @durable-streams.DurableStreamAppendRequest,
     @durable-streams.DurableStreamWriter,
   ) -> Result[Receipt, HostError]
-  priv wait : async (UInt64) -> Unit
+  wait : async (UInt64) -> Unit
 }
 
 ///|

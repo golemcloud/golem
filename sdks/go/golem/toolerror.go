@@ -35,6 +35,8 @@ const (
 	ToolConstraintViolation
 	// ToolInvalidResult means the result does not match its declared schema.
 	ToolInvalidResult
+	// ToolCancelled means the tool stopped because its invocation was cancelled.
+	ToolCancelled
 	// ToolCustomError means the tool returned a declared error case.
 	ToolCustomError
 )
@@ -61,6 +63,8 @@ func (e *ToolError) Error() string {
 		return "constraint violation: " + e.Message
 	case ToolInvalidResult:
 		return "invalid result: " + e.Message
+	case ToolCancelled:
+		return "cancelled"
 	case ToolCustomError:
 		return "custom error: " + e.ErrorName
 	default:
@@ -86,6 +90,8 @@ func toolErrorToGo(e types.ToolError) *ToolError {
 		out.Kind, out.Message = ToolConstraintViolation, e.ConstraintViolation()
 	case types.ToolErrorInvalidResult:
 		out.Kind, out.Message = ToolInvalidResult, e.InvalidResult()
+	case types.ToolErrorCancelled:
+		out.Kind = ToolCancelled
 	case types.ToolErrorCustomError:
 		custom := e.CustomError()
 		out.Kind, out.ErrorName, out.payload = ToolCustomError, custom.Name, TypedValue{wit: custom.Payload}

@@ -500,18 +500,55 @@ impl InvocationTerminalReader {
 
 /// Walks the cursor to the recorded `AgentInvocationSettled` of the invocation the loop
 /// replays, which closes its open invocation anchor.
+#[derive(Clone)]
 pub(crate) struct SettlementWalk {
     replay_state: ReplayState,
     anchor: OplogIndex,
     invocation_id: golem_common::model::InvocationId,
+    park: Arc<replay_state::WalkPark>,
 }
 
 impl SettlementWalk {
+    #[cfg(test)]
+    pub(crate) fn new(
+        replay_state: ReplayState,
+        anchor: OplogIndex,
+        invocation_id: golem_common::model::InvocationId,
+    ) -> Self {
+        Self {
+            replay_state,
+            anchor,
+            invocation_id,
+            park: Default::default(),
+        }
+    }
+
     /// Where the invocation settles: at its recorded `AgentInvocationSettled`, or at the replay
     /// tail.
     pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
         self.replay_state
-            .close_invocation_anchor(self.anchor, &self.invocation_id)
+            .walk_to_settlement(self.anchor, &self.invocation_id, &self.park)
+            .await
+    }
+
+    /// Whether the walk waits at an entry of other work of the agent. Only the agent's idle ends
+    /// that wait when the work never consumes the entry.
+    pub(crate) fn waits_for_other_work(&self) -> bool {
+        self.park.index().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_at(&self) -> Option<OplogIndex> {
+        self.park.index()
+    }
+
+    /// Decides the walk after the agent was idle while it waited for other work: `None` when
+    /// [`Self::run`] goes on.
+    pub(crate) async fn close_at_idle(
+        &self,
+    ) -> Result<Option<replay_state::SettledAt>, WorkerExecutorError> {
+        self.replay_state
+            .close_anchor_at_idle(self.anchor, &self.invocation_id, &self.park)
             .await
     }
 }
@@ -630,6 +667,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.focus_invocation(invocation)
     }
 
+    pub fn restore_invocation_focus(&mut self, invocation: attribution::InvocationKey) {
+        self.state.invocations.restore_focus(invocation);
+    }
+
     /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
     /// invocation while other invocations are in flight.
     pub fn focus_agent_level(&mut self) {
@@ -725,7 +766,51 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             replay_state: self.state.replay_state.clone(),
             anchor,
             invocation_id,
+            park: Arc::default(),
         })
+    }
+
+    pub fn stopped_settlement_failure(&self) -> Option<tool::operation::OwnerFailureWinner> {
+        self.selected_tool_owner_failure().filter(|failure| {
+            !matches!(
+                failure,
+                tool::operation::OwnerFailureWinner::Lifecycle(
+                    InterruptKind::Interrupt(_)
+                        | InterruptKind::Restart
+                        | InterruptKind::Suspend(_)
+                )
+            )
+        })
+    }
+
+    /// Whether settlement needs no dropped-call, replay or producer-disposal work. In a stopped
+    /// Store these obligations must be left to reconstruction, never driven to establish proof.
+    pub fn stopped_settlement_ready(&self) -> bool {
+        self.state.is_live()
+            && matches!(self.state.store_replay_state, StoreReplayState::Primary)
+            && !self.has_open_custom_durability_state(self.invocation_key())
+            && !self.state.replay_state.has_unclaimed_retained_starts()
+            && self.state.dropped_call_event_backlog.is_empty()
+            && self.state.dropped_call_events.1.is_empty()
+            && self
+                .producer_disposal_tasks
+                .as_ref()
+                .is_none_or(|tasks| tasks.is_idle())
+            && self.state.invocation_state().streams().outputs_idle()
+    }
+
+    pub async fn stopped_invocation_calls_ended(&self) -> Result<bool, WorkerExecutorError> {
+        let Some(anchor) = self.invocation_anchor() else {
+            return Ok(false);
+        };
+        let Some(invocation) = self.state.get_current_idempotency_key() else {
+            return Ok(false);
+        };
+        Ok(!self
+            .state
+            .replay_state
+            .has_open_calls_of(anchor, invocation)
+            .await?)
     }
 
     /// Ends an invocation whose result was recorded at the export's return, after its
@@ -743,6 +828,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         consumed_fuel: u64,
         walked: Option<replay_state::SettledAt>,
+        stopped: bool,
     ) -> Result<(), WorkerExecutorError> {
         let invocation_id = self.state.get_current_idempotency_key().ok_or_else(|| {
             WorkerExecutorError::runtime("agent invocation settled without a current invocation")
@@ -777,6 +863,32 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
+        if stopped {
+            let kind = self.check_interrupt();
+            if !self.is_interrupting()
+                || self.stopped_settlement_failure().is_some()
+                || !matches!(
+                    kind,
+                    Some(
+                        InterruptKind::Interrupt(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Suspend(_)
+                    )
+                )
+            {
+                return Err(WorkerExecutorError::Interrupted {
+                    kind: kind.unwrap_or(InterruptKind::Restart),
+                });
+            }
+            if let Some(error) = self.schema_output_failure()? {
+                return Err(error);
+            }
+        }
+        // A marker reserved before this point precedes the settlement; none follows it.
+        self.state
+            .invocations
+            .loop_entry_mut()
+            .close_cancel_delivery();
         let worker = self.public_state.worker();
         worker
             .oplog()
@@ -837,9 +949,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .data()
             .durable_ctx()
             .has_replayed_invocation_terminal();
-        store
+        let recorded_error = store
             .data_mut()
-            .record_agent_method_failure(full_function_name, error.clone(), recorded_at)
+            .record_agent_method_failure(full_function_name, error, recorded_at)
             .await
             .map_err(MethodFailureSettlementError::Invocation)?;
         if replayed || !store.data().durable_ctx().is_live() {
@@ -859,7 +971,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .as_context_mut()
                 .run_concurrent(async move |_accessor| {
                     session_worker
-                        .fail_durable_streaming_session(&key, error.message().to_owned())
+                        .fail_durable_streaming_session(&key, recorded_error.message().to_owned())
                         .await
                 })
                 .await
@@ -1016,7 +1128,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
-                error: AgentError::DeterministicTrap(_),
+                error: AgentError::DeterministicTrap(_) | AgentError::Cancelled,
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
@@ -1047,6 +1159,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             AgentError::ReadOnlyViolation(_) => "read-only-violation",
             AgentError::PermissionDenied(_) => "permission-denied",
             AgentError::ReentrantCall(_) => "reentrant-call",
+            AgentError::Cancelled => "cancelled",
         }
     }
 
@@ -1150,7 +1263,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // Status-code-keyed user policies are deliberately skipped here (no
         // `status-code` is present in trap context). The synthesized default
         // policy then provides the fallback.
-        let named_policy = match golem_common::model::NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
+        let named_policy = match golem_common::model::NamedRetryPolicy::resolve(
             &named_retry_policies,
             &properties,
         ) {
@@ -1310,7 +1423,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
     async fn set_current_idempotency_key(&mut self, key: golem_common::model::InvocationId) {
-        self.state.set_current_idempotency_key(key)
+        self.state.set_current_idempotency_key(key);
+        if matches!(
+            self.state.store_replay_state,
+            replay_to_live::StoreReplayState::Primary
+        ) && self
+            .state
+            .invocations
+            .loop_entry_mut()
+            .cancel_delivery()
+            .is_none()
+        {
+            let delivery = cancel_delivery::CancelDelivery::new(key.into(), self);
+            self.state
+                .invocations
+                .loop_entry_mut()
+                .set_cancel_delivery(delivery);
+        }
     }
 
     async fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {
@@ -1450,6 +1579,22 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             cause,
             uses_streams,
             startup: false,
+        }
+    }
+
+    /// The failure to record for `error`, which the guest returned from the current invocation:
+    /// a `cancelled` without a recorded cancel request is [`unrequested_cancel_failure`].
+    pub fn returned_failure(&self, error: AgentError) -> AgentError {
+        let requested = self.state.get_current_idempotency_key().is_some_and(|key| {
+            self.public_state
+                .worker()
+                .cancel_requests()
+                .is_requested(&key.into())
+        });
+        if error == AgentError::Cancelled && !requested {
+            unrequested_cancel_failure()
+        } else {
+            error
         }
     }
 
@@ -1629,13 +1774,15 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 return InvocationFailureDecision::Retry(RetryDecision::None);
             }
             // A `Cancelled` the oplog refused: the agent recovers, or stops with the error.
-            return match err.source {
-                error @ (WorkerExecutorError::RecoveryRequired { .. }
-                | WorkerExecutorError::OplogFailed { .. }) => {
-                    InvocationFailureDecision::Infrastructure(error)
-                }
-                _ => InvocationFailureDecision::Retry(RetryDecision::None),
-            };
+            if matches!(
+                err.source,
+                WorkerExecutorError::RecoveryRequired { .. }
+                    | WorkerExecutorError::OplogFailed { .. }
+            ) {
+                return InvocationFailureDecision::Infrastructure(err.source);
+            }
+            // Any other error leaves only the dropped call without a terminal, as a crash does.
+            // The failure that ended the invocation is still recorded, so its callers get it.
         }
 
         let retry_from = self
@@ -1667,7 +1814,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         full_function_name: &str,
         error: AgentError,
         recorded_at: ResultRecordedAt,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> Result<AgentError, WorkerExecutorError> {
         if self.state.durability_is_suppressed() {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
                 OplogIndex::NONE,
@@ -1721,7 +1868,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                     self.state.last_state_change = Some(finished_index);
                 }
                 self.close_loop_invocation_at_settled_terminal(at_return);
-                return Ok(());
+                return Ok(error);
             }
             // No terminal exists at the natural tail: complete this interrupted invocation live.
             self.switch_to_live().await?;
@@ -1737,6 +1884,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
+        // A method ends cancelled only when a cancel request for its invocation was recorded.
+        // The registry holds the key from the request's commit until the invocation ends, and the
+        // guest can observe a request only after that commit. Replay accepts either form.
+        let error = self.returned_failure(error);
         let worker = self.public_state.worker();
         let finished_index = worker
             .add_to_oplog(OplogEntry::agent_invocation_failed(
@@ -1762,12 +1913,12 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             self.state.last_state_change = Some(finished_index);
         }
         worker
-            .store_method_failure(&key, error, finished_index)
+            .store_method_failure(&key, error.clone(), finished_index)
             .await;
         self.public_state
             .event_service()
             .emit_invocation_finished(full_function_name, &key, true);
-        Ok(())
+        Ok(error)
     }
 
     fn enter_read_only_mode(&mut self, method_name: String) {
@@ -1851,13 +2002,11 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         .await?
                 }
             };
-            if let Some((finished_index, recorded_result)) = response {
-                let worker = self.public_state.worker();
-                let refers_to_return = if let OplogEntry::AgentInvocationFinished {
-                    result: golem_common::model::oplog::FinishedResult::Returned(index),
-                    ..
-                } = worker.oplog().read(finished_index).await?
-                {
+            if let Some(replayed) = response {
+                let finished_index = replayed.finished_index;
+                let recorded_result = replayed.result;
+                if let Some(index) = replayed.returned_index {
+                    let worker = self.public_state.worker();
                     let producer = worker.durable_stream_producer().await?;
                     let session_key = producer.qualify_session(
                         &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
@@ -1881,11 +2030,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                             format!("FinishedResult::Returned({index})"),
                         ));
                     }
-                    true
-                } else {
-                    false
-                };
-                if !refers_to_return && !recorded_result.replay_equivalent(&output.result) {
+                } else if !recorded_result.replay_equivalent(&output.result) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         finished_index,
                         format!(
@@ -2086,6 +2231,21 @@ impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
             .clone_as_inherited_stack(current_span_id)
             .limit_depth(self.state.config.limits.max_invocation_context_stack_depth)
     }
+}
+
+/// The failure the host records for an agent method or constructor that returned `cancelled`
+/// while no cancel request for its invocation was recorded.
+pub fn unrequested_cancel_failure() -> AgentError {
+    AgentError::InternalError(
+        "The agent returned `cancelled`, but no cancel request was recorded for the invocation"
+            .to_string(),
+    )
+}
+
+/// Whether `recorded` is the failure the host records when the guest returns `returned`.
+pub fn records_returned_failure(recorded: &AgentError, returned: &AgentError) -> bool {
+    recorded == returned
+        || (*returned == AgentError::Cancelled && *recorded == unrequested_cancel_failure())
 }
 
 pub(crate) fn terminal_entry_refusal(

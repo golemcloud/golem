@@ -30,7 +30,7 @@ import zio.test._
 import zio.ZIO
 import zio.blocks.schema.Schema
 
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.scalajs.js
 
 object ToolMiddlewareGuestSpec extends ZIOSpecDefault {
@@ -296,6 +296,20 @@ object ToolMiddlewareGuestSpec extends ZIOSpecDefault {
     ): Future[Either[ToolInvokeError[TypedSchemaValue], ToolMiddlewareResult]] = {
       underlying.start(invocation.commandPath, invocation.input, invocation.stdin)
       Future.successful(Right(ToolMiddlewareResult(None, None, None)))
+    }
+  }
+
+  /** Fails with the reason of its signal once the cancel request arrives. */
+  private final class StopsWhenCancelled(started: Promise[Unit]) extends UniversalToolMiddleware {
+    def invoke(
+      invocation: UniversalToolMiddlewareInvocation[ToolMiddleware.NoParameters],
+      underlying: UniversalToolUnderlying
+    ): Future[Either[ToolInvokeError[TypedSchemaValue], ToolMiddlewareResult]] = {
+      val delivered = Promise[Unit]()
+      val signal    = invocation.context.signal
+      signal.onAbort { () => delivered.trySuccess(()); () }
+      started.success(())
+      delivered.future.flatMap(_ => Future.failed(signal.reason))(ToolInvokerRuntime.executionContext)
     }
   }
 
@@ -1514,6 +1528,58 @@ object ToolMiddlewareGuestSpec extends ZIOSpecDefault {
           malformedInput.asInstanceOf[js.Dynamic].tag.asInstanceOf[String] == "invalid-input",
           malformedMetadata.asInstanceOf[js.Dynamic].tag.asInstanceOf[String] == "invalid-input"
         )
+      },
+      test("a middleware that stops for its cancel request ends as cancelled") {
+        ZIO.fromFuture { _ =>
+          implicit val ec                = ToolInvokerRuntime.executionContext
+          val request                    = Promise[Unit]()
+          val started                    = Promise[Unit]()
+          val middlewareName             = "guest-middleware-cancelled"
+          val global                     = js.Dynamic.global.globalThis
+          val previous                   = global.selectDynamic("__golemScalaTestHost")
+          val read: js.Function0[js.Any] = () => {
+            val weak: js.Function0[js.Promise[Unit]] = () => FutureInterop.toPromise(request.future)
+            js.Dynamic.literal(weak = weak)
+          }
+          ToolMiddlewareImplementationRuntime.registerUniversal(
+            UniversalToolMiddlewareHandle(
+              ToolMiddlewareDescriptor(
+                middlewareName,
+                Nil,
+                Doc.empty,
+                ToolMiddlewareScope.Universal,
+                ToolMiddleware.noParametersSchema
+              ),
+              _ => Right(ToolMiddleware.NoParameters()),
+              () => new StopsWhenCancelled(started)
+            )
+          )
+          global.updateDynamic("__golemScalaTestHost")(
+            js.Dynamic.global.Object
+              .assign(js.Dynamic.literal(), previous, js.Dynamic.literal(cancelRequested = read))
+          )
+          val pending = FutureInterop.fromPromise(
+            invoke(
+              middlewareName,
+              universalTool.toolName,
+              toolToJs(universalTool),
+              js.Array[String](),
+              input("payload"),
+              noStdin,
+              wrapped((_, _, _) => js.Promise.reject("the wrapped tool must not run"))
+            )
+          )
+          started.future.foreach(_ => request.success(()))
+          pending.transform { result =>
+            global.updateDynamic("__golemScalaTestHost")(previous)
+            val cancelled = result.failed.toOption.exists {
+              case js.JavaScriptException(error) =>
+                error.asInstanceOf[js.Dynamic].selectDynamic("tag").asInstanceOf[Any] == "cancelled"
+              case _ => false
+            }
+            scala.util.Success(assertTrue(cancelled))
+          }
+        }
       },
       test("user promise failures remain unhandled failures") {
         registered

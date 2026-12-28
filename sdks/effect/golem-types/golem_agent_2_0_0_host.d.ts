@@ -84,7 +84,8 @@ declare module 'golem:agent/host@2.0.0' {
      * `input` encodes the method's parameter list. The returned result is
      * `none` for a `unit` output and `some(value)` for a `single` output.
      * Calls run concurrently with other calls of the same agent. Dropping an unfinished
-     * call withdraws the invocation on a best-effort basis while it has not started.
+     * call withdraws the invocation on a best-effort basis while it has not started, and
+     * sends it a cancel request while it runs.
      * @throws RpcError
      */
     invokeAndAwait(methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): Promise<InvocationResultWithMetadata>;
@@ -121,16 +122,20 @@ declare module 'golem:agent/host@2.0.0' {
      * Awaits the result of the invocation, without starting, resuming or resubmitting it.
      * An agent result is `none` for a `unit` output and `some(value)` for a `single`
      * output. A tool result retains its schema and any declared error payload.
-     * Fails with `cancelled` when the invocation was cancelled before it started.
+     * Fails with `cancelled` when the invocation was withdrawn before it started, or ended
+     * early because a cancel request reached it.
      * @throws RpcError
      */
     await_(): Promise<InvocationOutput>;
     /**
-     * Withdraws the invocation if it has not started yet, and returns `true`.
-     * Returns `false` when the invocation already finished or was already cancelled,
-     * and fails with `cannot-cancel-running` when it is running. A cancel that the
-     * host sends again after a crash or a transient failure, before its first answer
-     * was recorded, returns `false` when that first attempt withdrew the invocation.
+     * Withdraws the invocation if it has not started yet, and returns `true`. When it has
+     * started, records a cancel request, which the invocation's code observes through
+     * `invocation-context`, and returns `true`, also when a request was already recorded;
+     * the invocation keeps running until its code returns. Returns `false` when the
+     * invocation already finished and its background work ended, or was already
+     * withdrawn. A cancel that the host sends again after a crash or a transient failure,
+     * before its first answer was recorded, returns `false` when that first attempt
+     * withdrew the invocation.
      * @throws RpcError
      */
     cancel(): Promise<boolean>;

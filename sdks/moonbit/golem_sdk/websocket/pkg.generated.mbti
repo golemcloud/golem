@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/websocket"
 
 import {
@@ -45,9 +45,7 @@ pub(all) enum ReconstructionPolicy {
   ReportConnectionLoss
 }
 
-pub struct WebsocketConnection {
-  // private fields
-}
+type WebsocketConnection
 pub async fn WebsocketConnection::close(Self, code? : UInt32, reason? : String) -> Unit
 pub fn WebsocketConnection::drop(Self) -> Unit
 pub async fn WebsocketConnection::receive(Self) -> Message

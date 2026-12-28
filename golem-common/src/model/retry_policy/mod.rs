@@ -186,6 +186,17 @@ pub enum Predicate {
     False,
 }
 
+/// The result of evaluating a predicate against the available retry properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredicateMatch {
+    /// The available properties satisfy the predicate.
+    Matched,
+    /// The available properties do not satisfy the predicate.
+    NotMatched,
+    /// A required property is absent and no operand decides the result.
+    MissingProperty,
+}
+
 #[derive(
     Clone,
     Debug,
@@ -323,7 +334,7 @@ pub enum RetryVerdict {
     Retry(Duration),
     /// The policy decided to give up (retries exhausted or not applicable).
     GiveUp,
-    /// An error occurred while evaluating the policy (e.g. missing property).
+    /// An error occurred while evaluating the policy (e.g. coercion failure).
     Error(RetryEvaluationError),
 }
 

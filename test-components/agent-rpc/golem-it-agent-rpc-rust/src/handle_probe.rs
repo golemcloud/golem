@@ -25,8 +25,8 @@ pub enum HandleAnswer {
     Value { value: u64 },
     /// `await` answered a unit result
     Unit,
-    /// `cancel` answered whether it withdrew the invocation
-    Cancel { withdrawn: bool },
+    /// `cancel` answered whether it withdrew the invocation or recorded a cancel request
+    Cancel { cancelled: bool },
     /// The operation failed with this error
     Error { error: RpcCallOutcome },
     /// The operation returned a shared remote tool error.
@@ -161,9 +161,6 @@ fn failure(error: GolemReflectError) -> HandleAnswer {
         }
         GolemReflectError::Conflict(details) => RpcCallOutcome::Conflict { details },
         GolemReflectError::Cancelled(details) => RpcCallOutcome::Cancelled { details },
-        GolemReflectError::CannotCancelRunning(details) => {
-            RpcCallOutcome::CannotCancelRunning { details }
-        }
         GolemReflectError::RemoteTool(error) => {
             return HandleAnswer::RemoteToolError {
                 details: error.to_string(),
@@ -202,7 +199,7 @@ async fn unit_of(invocation: &Invocation<()>) -> HandleAnswer {
 
 async fn cancel_of<T>(invocation: &Invocation<T>) -> HandleAnswer {
     match invocation.cancel().await {
-        Ok(withdrawn) => HandleAnswer::Cancel { withdrawn },
+        Ok(cancelled) => HandleAnswer::Cancel { cancelled },
         Err(error) => failure(error),
     }
 }

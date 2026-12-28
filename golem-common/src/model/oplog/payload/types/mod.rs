@@ -1220,12 +1220,9 @@ pub enum SerializableRpcError {
     Conflict {
         details: String,
     },
-    /// The awaited invocation was cancelled before it started.
+    /// The awaited invocation was cancelled: withdrawn before it started, or ended early
+    /// because a cancel request reached it.
     Cancelled {
-        details: String,
-    },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
         details: String,
     },
     /// The call would wait for an invocation of its target that it descends from.

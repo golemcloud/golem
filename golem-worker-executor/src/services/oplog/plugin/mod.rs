@@ -176,10 +176,15 @@ enum ForwardingJob {
     Close,
     Add {
         entry: OplogEntry,
+        assigned: super::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {
         make_batch: DurableStreamBatchBuilder,
+        done: tokio::sync::oneshot::Sender<Result<Vec<(OplogIndex, OplogEntry)>, OplogError>>,
+    },
+    AddAtomicBatch {
+        entries: Vec<OplogEntry>,
         done: tokio::sync::oneshot::Sender<Result<Vec<(OplogIndex, OplogEntry)>, OplogError>>,
     },
     AddPair {

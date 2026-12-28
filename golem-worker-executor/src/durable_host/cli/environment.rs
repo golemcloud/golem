@@ -25,8 +25,8 @@ use crate::workerctx::WorkerCtx;
 use golem_common::model::card::PermissionTarget;
 use golem_common::model::oplog::host_functions::WasiCliEnvironmentGetEnvironment;
 use golem_common::model::oplog::{
-    DurableFunctionType, HostPayloadPair, HostRequest, HostRequestCliEnvironmentGetEnvironment,
-    HostResponseCliEnvironmentGetEnvironment, OplogEntry, OplogIndex,
+    DurableFunctionType, HostRequest, HostRequestCliEnvironmentGetEnvironment,
+    HostResponseCliEnvironmentGetEnvironment,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use wasmtime_wasi::cli::WasiCliView as _;
@@ -129,30 +129,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     fn load_recorded_environment_request(
         &self,
-        start_index: OplogIndex,
+        call: &DurableCallSession<WasiCliEnvironmentGetEnvironment, NotCancellable>,
     ) -> impl Future<Output = Result<HostRequestCliEnvironmentGetEnvironment, WorkerExecutorError>>
     + Send
     + 'static
     + use<Ctx> {
         let oplog = self.state.oplog.clone();
+        let start_index = call.start_index();
+        let start = call.recorded_request_ref();
         async move {
-            let entry = oplog.read(start_index).await?;
-            let request = match entry {
-                OplogEntry::Start {
-                    function_name,
-                    request: Some(request),
-                    ..
-                } if function_name == WasiCliEnvironmentGetEnvironment::HOST_FUNCTION_NAME => {
-                    request
-                }
-                other => {
-                    return Err(WorkerExecutorError::unexpected_oplog_entry(
-                        start_index,
-                        format!("{other:?}"),
-                        "cli::environment.get-environment Start with a request",
-                    ));
-                }
-            };
+            let request = start?.payload_for::<WasiCliEnvironmentGetEnvironment>()?;
             let request: HostRequest = oplog.download_payload(request).await.map_err(|error| {
                 WorkerExecutorError::runtime(format!(
                     "failed to load durable environment request: {error}"
@@ -216,7 +202,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let environment = match live_environment {
             Some(environment) => environment,
             None => {
-                self.load_recorded_environment_request(call.start_index())
+                self.load_recorded_environment_request(&call)
                     .await?
                     .environment
             }
@@ -261,7 +247,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
         let environment = match admitted {
             Some(environment) => environment,
             None => {
-                self.with_ctx(|ctx| ctx.load_recorded_environment_request(call.start_index()))
+                self.with_ctx(|ctx| ctx.load_recorded_environment_request(&call))
                     .await?
                     .environment
             }

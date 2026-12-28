@@ -34,6 +34,16 @@ Inline retry does not authorize repair of an incomplete child call. On replay,
 authorized repair. See `transient_failures_retry_inline_for_all_top_level_function_types` and
 `child_repair_requires_owner_authorization_for_every_function_type` in `durability/retry/tests.rs`.
 
+Resolution selects the highest-priority applicable policy with one three-valued predicate evaluator:
+match, no match, or missing property. `And` and `Or` short-circuit on a decisive left operand;
+otherwise the other operand can decide the result even when a property is missing. `Not` preserves
+a missing result. A missing selector or required `FilteredOn` body property permits fallback to
+another named policy. A present-but-false body filter instead gives up within the selected policy;
+it does not select a lower-priority policy. In a selected `Union` or `AndThen`, a missing branch
+gives up and its sibling decides; `Intersect` requires both branches to apply. A transport failure
+has no `status-code`, so a status-code-only policy does not prevent inline retry under the default
+policy. Other predicate evaluation errors still fail resolution.
+
 ## Durable backoff wait
 
 A call waits durably when it runs through an accessor with a runtime activity, on a durable
@@ -46,9 +56,19 @@ fallback. P3 HTTP sends, response-body resumption, accessor host calls and await
 (`rpc/invoke_and_await.rs`, which re-sends with the same idempotency key) wait durably; streaming
 RPC and DNS lookups do not. A P3 HTTP send waits durably while its request body can become
 resendable (`may_replay_after_send_failure`): nothing was pulled yet, or every pulled frame is
-recorded. Before it waits, the send drains a body that is still streaming to its terminal. A
-guest body error or a failed recording keeps the trap fallback, whose reconstruction rebuilds the
-body from its recording.
+recorded. For a status retry, the send revokes the rejected attempt and settles accepted frame recordings without waiting for request EOF. The next attempt replays the recorded prefix and continues the same live writer, so a guest can keep its upload open until it reads the response. Durable and ephemeral agents retain the selected retry budget and HTTP key. Recording settlement and backoff observe interruption; a durable interrupted send retains its incomplete `Start` for ordinary reconstruction.
+
+Before a transport retry, the send bounds the body drain to one second: a guest writer can wait for the response before
+closing. If the body stays open, the send first settles accepted frame recordings. A durable
+agent then restarts with its `Start` incomplete. Reconstruction resends the recorded prefix and
+resumes the writer; the already-recorded retry pays for that attempt. An ephemeral agent cannot
+reconstruct: its next send attempt replays the settled prefix and continues with the live writer
+in the same Store. A guest body error or a failed recording keeps the existing failure handling.
+
+An observational HTTP send cannot retry inline. It evaluates the selected status policy with
+the original HTTP properties and carries its verdict and state into trap recovery. It does not
+resolve the policies again with a generic transient error. A non-matching body filter or an
+exhausted status policy returns the response to the guest.
 
 Every in-function retry `Error` of an accessor call carries `retry_at`, the wall-clock deadline
 of its backoff, and `retrying_start_index`, the `Start` of the call that waits. The status fold

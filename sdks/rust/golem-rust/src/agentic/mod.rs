@@ -13,9 +13,9 @@
 // limitations under the License.
 
 pub use crate::caller::{
-    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, InvocationContext, Principal,
-    PrincipalKind, PrincipalRef, PrincipalRefParseError, TokenProvenance, ToolPrincipal,
-    UserPrincipal,
+    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, CancelProbe, CancelSignal,
+    Cancelled, CancelledResult, InvocationContext, IsCancelled, Principal, PrincipalKind,
+    PrincipalRef, PrincipalRefParseError, TokenProvenance, ToolPrincipal, UserPrincipal,
 };
 pub type InputStream = wit_bindgen::StreamReader<
     Result<Vec<u8>, crate::golem_agentic::golem::tool::streams::ByteStreamFailure>,

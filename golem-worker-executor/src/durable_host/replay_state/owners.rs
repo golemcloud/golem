@@ -22,7 +22,7 @@
 //!
 //! A close drops the owners of its invocation's `Start`s except retained ones, and keeps no record
 //! of what it dropped: whether a reference that resolves to no owner is pruned is a question about
-//! the recorded prefix (is the entry a committed `Start`?), so the cursor answers it from the oplog
+//! the recorded prefix (is the entry a committed `Start`?), so the cursor answers it from the visible Start index
 //! ([`OwnerMap::unresolved_reference`]) and passes the answer in. The entity and custom anchors
 //! stay for the life of the cursor, one per entity or custom invocation: an invocation id or a
 //! reference can name them after their invocation closed, and their recorded owner and
@@ -34,8 +34,218 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::durable_host::attribution::ExportReturned;
+use crate::services::oplog::{CallTracker, CallTracking};
+use std::sync::{Arc, Mutex};
 
 use super::cursor::{boundary_divergence, is_custom_invocation_start, is_entity_invocation_start};
+
+/// Unlike the cursor, the append owner cannot prune a completed parent's attribution:
+/// a buffered child can still refer to it. This fold follows the physical horizon, even
+/// when the replay target has been temporarily lowered.
+#[derive(Debug, Default)]
+struct CallEvidence {
+    through: OplogIndex,
+    invocations: BTreeMap<OplogIndex, InvocationId>,
+    // Append order permits binary search. A completed Start can still acquire children,
+    // but settlement needs only its invocation (NONE for agent-level work), never its body.
+    starts: Vec<(OplogIndex, OplogIndex)>,
+    identity_anchors: BTreeSet<OplogIndex>,
+    open: BTreeMap<OplogIndex, BTreeSet<OplogIndex>>,
+    unknown_owner: bool,
+    // A push can arrive before the metadata walk has reached the registration horizon.
+    pending: BTreeMap<OplogIndex, Option<CallEvent>>,
+}
+
+#[derive(Debug)]
+enum CallEvent {
+    Invocation(InvocationId),
+    Start {
+        anchor: Option<OplogIndex>,
+        reference: Option<OplogIndex>,
+        identity_anchor: bool,
+    },
+    Terminal(OplogIndex),
+}
+
+impl CallEvidence {
+    fn start_owner(&self, start: OplogIndex) -> Option<OplogIndex> {
+        let position = self
+            .starts
+            .binary_search_by_key(&start, |&(index, _)| index)
+            .ok()?;
+        Some(self.starts[position].1)
+    }
+
+    fn resolve(&self, reference: OplogIndex, by_id: bool) -> Option<OplogIndex> {
+        if self.invocations.contains_key(&reference) {
+            return Some(reference);
+        }
+        if by_id && !self.identity_anchors.contains(&reference) {
+            return None;
+        }
+        self.start_owner(reference)
+    }
+
+    fn apply(&mut self, index: OplogIndex, event: Option<CallEvent>) {
+        self.through = index;
+        if self.unknown_owner {
+            return;
+        }
+        match event {
+            Some(CallEvent::Invocation(id)) => {
+                self.invocations.insert(index, id);
+            }
+            Some(CallEvent::Start {
+                anchor,
+                reference,
+                identity_anchor,
+            }) => {
+                // Both references must resolve. As in OwnerMap::resolve_owner, the id
+                // decides the invocation when the parent belongs to another invocation.
+                let Some(parent) =
+                    reference.map_or(Some(OplogIndex::NONE), |r| self.resolve(r, false))
+                else {
+                    self.unknown_owner = true;
+                    return;
+                };
+                let Some(owner) = anchor.map_or(Some(parent), |a| self.resolve(a, true)) else {
+                    self.unknown_owner = true;
+                    return;
+                };
+                if owner != OplogIndex::NONE {
+                    self.open.entry(owner).or_default().insert(index);
+                }
+                if identity_anchor {
+                    self.identity_anchors.insert(index);
+                }
+                self.starts.push((index, owner));
+            }
+            Some(CallEvent::Terminal(start)) => {
+                if let Some(anchor) = self.start_owner(start)
+                    && let Some(open) = self.open.get_mut(&anchor)
+                {
+                    open.remove(&start);
+                    if open.is_empty() {
+                        self.open.remove(&anchor);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OpenCalls {
+    skipped: Vec<super::OplogRegion>,
+    evidence: Mutex<CallEvidence>,
+}
+
+impl OpenCalls {
+    pub fn new(regions: &super::DeletedRegions, floor: OplogIndex) -> Self {
+        let mut skipped: Vec<super::OplogRegion> = Vec::new();
+        for region in regions.regions() {
+            if let Some(last) = skipped.last_mut()
+                && region.start <= last.end
+            {
+                last.end = last.end.max(region.end);
+            } else {
+                skipped.push(region.clone());
+            }
+        }
+        Self {
+            skipped,
+            evidence: Mutex::new(CallEvidence {
+                through: floor.previous(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn tracker(self: &Arc<Self>) -> std::sync::Weak<dyn CallTracker> {
+        Arc::downgrade(self) as std::sync::Weak<dyn CallTracker>
+    }
+}
+
+impl CallTracker for OpenCalls {
+    fn append(&self, index: OplogIndex, entry: &OplogEntry) {
+        let mut evidence = self.evidence.lock().unwrap();
+        if index <= evidence.through {
+            return;
+        }
+        let deleted = self.skipped.last().is_some_and(|r| index <= r.end)
+            && self.skipped[self.skipped.partition_point(|r| r.end < index)].start <= index;
+        let event = if deleted {
+            None
+        } else {
+            match entry {
+                OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                    Some(CallEvent::Invocation(*invocation_id))
+                }
+                OplogEntry::Start {
+                    invocation_id,
+                    parent_start_index,
+                    observational_owner,
+                    ..
+                } => Some(CallEvent::Start {
+                    anchor: invocation_id.map(|id| id.anchor),
+                    reference: parent_start_index.or(*observational_owner),
+                    identity_anchor: is_entity_invocation_start(entry)
+                        || is_custom_invocation_start(entry),
+                }),
+                OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. } => {
+                    Some(CallEvent::Terminal(*start_index))
+                }
+                _ => None,
+            }
+        };
+        if index != evidence.through.next() {
+            evidence.pending.insert(index, event);
+            return;
+        }
+        evidence.apply(index, event);
+        while let Some((&next, _)) = evidence.pending.first_key_value()
+            && next == evidence.through.next()
+        {
+            let (_, event) = evidence.pending.pop_first().unwrap();
+            evidence.apply(next, event);
+        }
+    }
+
+    fn has_open_calls(
+        &self,
+        horizon: OplogIndex,
+        anchor: OplogIndex,
+        invocation: InvocationId,
+    ) -> bool {
+        let evidence = self.evidence.lock().unwrap();
+        evidence.through != horizon
+            || evidence.unknown_owner
+            || evidence.open.contains_key(&anchor)
+            || evidence.invocations.get(&anchor) != Some(&invocation)
+    }
+}
+
+impl super::ReplayState {
+    /// Checks the visible prefix, including buffered appends, without driving the Store. The
+    /// caller must keep admission of the invocation's work closed throughout this check.
+    pub async fn has_open_calls_of(
+        &self,
+        anchor: OplogIndex,
+        invocation: InvocationId,
+    ) -> Result<bool, WorkerExecutorError> {
+        Ok(self
+            .cursor
+            .oplog
+            .track_calls(CallTracking::Check(
+                self.cursor.open_calls.tracker(),
+                anchor,
+                invocation,
+            ))
+            .await
+            .1)
+    }
+}
 
 /// The invocation that owns a committed record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -212,9 +422,23 @@ impl OwnerMap {
         else {
             return Err(Orphan(format!("the entry at {index} is not a Start")));
         };
-        let reference = parent_start_index.or(*observational_owner);
-        match invocation_id {
-            Some(id) => match (self.resolve(index, id.anchor, true), reference) {
+        self.resolve_owner(
+            index,
+            invocation_id.map(|id| id.anchor),
+            parent_start_index.or(*observational_owner),
+            pruned,
+        )
+    }
+
+    fn resolve_owner(
+        &self,
+        index: OplogIndex,
+        anchor: Option<OplogIndex>,
+        reference: Option<OplogIndex>,
+        pruned: bool,
+    ) -> Result<RecordOwner, Orphan> {
+        match anchor {
+            Some(anchor) => match (self.resolve(index, anchor, true), reference) {
                 (Err(orphan), _) => Err(orphan),
                 (Ok(by_id), None) => Ok(by_id),
                 (Ok(by_id), Some(reference)) => match self.resolve(index, reference, false) {
@@ -339,7 +563,16 @@ impl OwnerMap {
         entry: &OplogEntry,
         owner: RecordOwner,
     ) {
-        if is_entity_invocation_start(entry) {
+        self.insert_owner(
+            index,
+            owner,
+            is_entity_invocation_start(entry),
+            is_custom_invocation_start(entry),
+        );
+    }
+
+    fn insert_owner(&mut self, index: OplogIndex, owner: RecordOwner, entity: bool, custom: bool) {
+        if entity {
             self.identity_anchors.insert(
                 index,
                 AnchorKind::Entity {
@@ -347,7 +580,7 @@ impl OwnerMap {
                     cancelled: false,
                 },
             );
-        } else if is_custom_invocation_start(entry) {
+        } else if custom {
             self.identity_anchors
                 .insert(index, AnchorKind::Custom { owner });
         }

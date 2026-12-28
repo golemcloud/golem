@@ -32,7 +32,7 @@ func (s *Secret[T]) secretBindPath([]string) {
 		var zero T
 		return zero, errSecretOutsideComponent
 	}
-	s.take = func() (*types.Secret, error) { return nil, errSecretOutsideComponent }
+	s.take = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 	s.borrow = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 }
 
@@ -41,6 +41,6 @@ func (s *Secret[T]) secretAdopt(*types.Secret) {
 		var zero T
 		return zero, errSecretOutsideComponent
 	}
-	s.take = func() (*types.Secret, error) { return nil, errSecretOutsideComponent }
+	s.take = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 	s.borrow = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 }

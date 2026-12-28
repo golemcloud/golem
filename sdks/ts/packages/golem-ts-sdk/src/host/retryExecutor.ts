@@ -689,7 +689,7 @@ function evaluate(
     }
     case 'filtered-on': {
       requireState(state, 'wrapper');
-      if (!matches(policy.predicate, properties)) return { state, verdict: giveUp() };
+      if (matches(policy.predicate, properties) !== true) return { state, verdict: giveUp() };
       return wrap(evaluate(policy.inner, state.inner, elapsed, properties));
     }
     case 'and-then': {
@@ -719,7 +719,14 @@ function evaluate(
   }
 }
 
-function matches(predicate: CompiledPredicate, properties: Properties): boolean {
+function matches(predicate: CompiledPredicate, properties: Properties): boolean | undefined {
+  if (
+    'property' in predicate &&
+    predicate.tag !== 'prop-exists' &&
+    !properties.has(predicate.property)
+  ) {
+    return undefined;
+  }
   switch (predicate.tag) {
     case 'pred-true':
       return true;
@@ -727,12 +734,22 @@ function matches(predicate: CompiledPredicate, properties: Properties): boolean 
       return false;
     case 'prop-exists':
       return properties.has(predicate.property);
-    case 'pred-and':
-      return matches(predicate.left, properties) && matches(predicate.right, properties);
-    case 'pred-or':
-      return matches(predicate.left, properties) || matches(predicate.right, properties);
-    case 'pred-not':
-      return !matches(predicate.inner, properties);
+    case 'pred-and': {
+      const left = matches(predicate.left, properties);
+      if (left === false) return false;
+      const right = matches(predicate.right, properties);
+      return right === false ? false : left === undefined ? undefined : right;
+    }
+    case 'pred-or': {
+      const left = matches(predicate.left, properties);
+      if (left === true) return true;
+      const right = matches(predicate.right, properties);
+      return right === true ? true : left === undefined ? undefined : right;
+    }
+    case 'pred-not': {
+      const inner = matches(predicate.inner, properties);
+      return inner === undefined ? undefined : !inner;
+    }
     case 'prop-eq':
       return (
         compare(

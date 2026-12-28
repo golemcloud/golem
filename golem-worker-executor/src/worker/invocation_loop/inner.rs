@@ -22,7 +22,7 @@ impl SelectedWork {
                 return Self::Idle(status);
             }
             return match policy.next(&status.pending_invocations, occupancy, now) {
-                Admission::Start(pending) => Self::Durable(pending.clone()),
+                Admission::Start(pending) => Self::Durable(pending.clone(), status),
                 Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
             };
         }
@@ -33,7 +33,7 @@ impl SelectedWork {
             return Self::ApplyPendingUpdate;
         }
         match policy.next(&status.pending_invocations, occupancy, now) {
-            Admission::Start(pending) => Self::Durable(pending.clone()),
+            Admission::Start(pending) => Self::Durable(pending.clone(), status),
             Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
         }
     }
@@ -62,6 +62,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let mut final_decision = None;
         let mut unloaded_interrupt = None;
         let mut cleanup_ephemeral_worker = false;
+        let mut settled_before_stop = false;
         let mut recovery_failure = None;
         let mut cleanup_failure = None;
         let mut filesystem_limit_update = None;
@@ -81,6 +82,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 unload_request: None,
                 unloaded_interrupt: None,
                 cleanup_ephemeral_worker: false,
+                settled_before_stop: false,
                 recovery_failure: None,
                 cleanup_failure: Some(error),
                 filesystem_limit_update: None,
@@ -97,6 +99,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 unload_request: None,
                 unloaded_interrupt: None,
                 cleanup_ephemeral_worker: false,
+                settled_before_stop: false,
                 recovery_failure: None,
                 cleanup_failure: None,
                 filesystem_limit_update: None,
@@ -169,7 +172,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     break;
                 }
             }
-            let outcome = match cmd {
+            let mut outcome = match cmd {
                 WorkerCommand::WorkAvailable | WorkerCommand::InternalStatusChanged => {
                     loop {
                         // While a busy period lasts, an interrupt stops its invocations through
@@ -187,7 +190,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                         // resident request gets the refusal of that commit as its answer.
                         if !matches!(
                             &selected,
-                            Ok(SelectedWork::Durable(pending)) if starts_with_a_committed_start(pending)
+                            Ok(SelectedWork::Durable(pending, _)) if starts_with_a_committed_start(pending)
                         ) && let Err(error) = self.parent.commit_deferred_settlement().await
                         {
                             let error = WorkerExecutorError::from(error);
@@ -200,8 +203,8 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                             Ok(SelectedWork::Resident(message)) => {
                                 self.internal_invocation(message).await
                             }
-                            Ok(SelectedWork::Durable(pending)) => {
-                                self.execute_selected_durable(pending).await
+                            Ok(SelectedWork::Durable(pending, status)) => {
+                                self.execute_selected_durable(pending, status).await
                             }
                             Ok(SelectedWork::ApplyPendingUpdate) => {
                                 CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
@@ -241,7 +244,19 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 }
                 WorkerCommand::UpdateFilesystemLimit { .. } => unreachable!(),
             };
+            // Never return to selection or drive the stopped Store for unfinished siblings.
+            if matches!(outcome, CommandOutcome::BreakAfterSettlement { .. })
+                && !self.busy.is_empty()
+            {
+                outcome = self.stop_busy_period_without_driving().await;
+            }
             match outcome {
+                CommandOutcome::BreakAfterSettlement { cleanup_ephemeral } => {
+                    unloaded_interrupt = take_pending_interrupt(&self.interrupts).await;
+                    settled_before_stop = cleanup_ephemeral;
+                    cleanup_ephemeral_worker = settled_before_stop;
+                    break;
+                }
                 CommandOutcome::BreakOuterLoop(error) => {
                     recovery_failure = error;
                     final_decision = Some(RetryDecision::None);
@@ -281,6 +296,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // The outer loop decides with the folded status, which must show the settlement.
         if let Err(error) = self.parent.commit_deferred_settlement().await {
             warn!(%agent_id, %error, "Failed to commit a deferred invocation settlement");
+            cleanup_failure = Some(WorkerExecutorError::from(error));
         }
 
         let result = InnerInvocationLoopResult {
@@ -289,6 +305,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             unload_request: None,
             unloaded_interrupt: None,
             cleanup_ephemeral_worker,
+            settled_before_stop,
             recovery_failure,
             cleanup_failure,
             filesystem_limit_update,
@@ -552,6 +569,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn execute_selected_durable(
         &mut self,
         pending_invocation: PendingInvocationRef,
+        status: Arc<AgentStatusRecord>,
     ) -> CommandOutcome {
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
@@ -569,11 +587,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // process, so there is nothing in-process to relate it to.
         let origin = origin.unwrap_or_else(TraceOrigin::none);
 
-        // The status record only stores a lightweight reference to the pending invocation;
-        // hydrate the full invocation (including its payload) from the oplog before running.
+        // Use the selected projection even if cancellation wins during hydration.
         let timestamped_invocation = match self
             .parent
-            .hydrate_pending_invocation(&pending_invocation)
+            .hydrate_pending_invocation(&pending_invocation, &status)
             .await
         {
             Ok(invocation) => invocation,

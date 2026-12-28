@@ -166,12 +166,21 @@ impl Masked for InvocationCancelView {}
 impl MessageWithFields for InvocationCancelView {
     fn message(&self) -> String {
         let id = format_message_highlight(&self.0.invocation_id);
+        let state = format_message_highlight(&self.0.state.to_string());
         match self.0.state {
             InvocationState::Cancelled => format!("Cancelled invocation {id}"),
-            _ => format!(
-                "Invocation {id} is {} and was not cancelled",
-                format_message_highlight(&self.0.state.to_string())
-            ),
+            InvocationState::Completed
+            | InvocationState::BackgroundFailed
+            | InvocationState::Failed => {
+                if self.0.cancel_requested {
+                    format!(
+                        "Invocation {id} is {state}; the cancel request reaches its background work, which still runs"
+                    )
+                } else {
+                    format!("Invocation {id} is {state} and was not cancelled")
+                }
+            }
+            _ => format!("Requested the cancellation of invocation {id}, which is {state}"),
         }
     }
 
@@ -194,6 +203,11 @@ fn summary_fields(summary: &InvocationSummary) -> Vec<(String, String)> {
         .fmt_field_option("Kind", &summary.kind, ToString::to_string)
         .fmt_field_option("Operation", &summary.operation, ToString::to_string)
         .fmt_field_option("Accepted at", &summary.accepted_at, ToString::to_string)
+        .fmt_field(
+            "Cancel requested",
+            &summary.cancel_requested,
+            ToString::to_string,
+        )
         .fmt_field("Changed at", &summary.changed_at, ToString::to_string);
     fields.build()
 }

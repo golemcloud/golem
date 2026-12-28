@@ -437,6 +437,8 @@ export class Caller {
 export interface InvocationContextShape {
   /** Who caused the running invocation. Read from the host on first use. */
   readonly caller: Caller
+  /** Cancellation delivery for this invocation, including its background work. */
+  readonly signal: AbortSignal
 }
 
 /**
@@ -445,7 +447,8 @@ export interface InvocationContextShape {
  * The dispatcher provides this service for every constructor, method, snapshot, tool and tool
  * middleware call, read-only handlers included, so depending on it never leaks into the public
  * `R` slot of a method signature. The host is asked for the caller on first use only. In tests that
- * bypass the dispatcher, provide it with `Effect.provideService(InvocationContext, { caller })`.
+ * bypass the dispatcher, provide it with
+ * `Effect.provideService(InvocationContext, { caller, signal })`.
  *
  * **Example**
  *

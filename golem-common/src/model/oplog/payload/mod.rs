@@ -565,6 +565,9 @@ oplog_payload! {
             /// The entity invocation `Start` of each accepted call whose result the guest awaits.
             invocations: Vec<OplogIndex>,
         },
+        GolemToolCancel {
+            invocation: OplogIndex,
+        },
         EntityInvocation {
             metadata: Vec<u8>,
             input: TypedSchemaValue,
@@ -655,6 +658,9 @@ oplog_payload! {
         },
         GolemAgentWebhookUrl {
             result: Result<String, String>
+        },
+        GolemAgentCancelRequested {
+            requested: bool
         },
         GolemAgentLookupAgentId {
             result: Result<Option<AgentId>, SerializableRpcError>
@@ -1050,6 +1056,7 @@ oplog_payload! {
             admitted: bool,
         },
         GolemToolAwaitInvokeResults {},
+        GolemToolCancel {},
         EntityInvocation {
             result: Result<TypedSchemaValue, String>
         },
@@ -1196,6 +1203,8 @@ pub mod host_functions {
         (GolemAgentGetAgentType => "golem::agent", "get_agent_type", GolemAgentGetAgentType, GolemAgentAgentType),
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
         (GolemAgentGetConfigValue => "golem::agent", "get_config_value", GolemAgentGetConfigValue, GolemAgentGetConfigValue),
+        (GolemAgentIsCancelRequested => "golem::agent::invocation-context", "is-cancel-requested", NoInput, GolemAgentCancelRequested),
+        (GolemAgentCancelRequested => "golem::agent::invocation-context", "cancel-requested", NoInput, GolemAgentCancelRequested),
         (GolemAgentDurableStreamReaderOpen => "golem::agent::durable-streams::durable-stream-reader", "open", DurableStreamReaderOpen, DurableStreamResource),
         (GolemAgentDurableStreamWriterOpen => "golem::agent::durable-streams::durable-stream-writer", "open", DurableStreamWriterOpen, DurableStreamResource),
         (GolemAgentDurableStreamReaderRead => "golem::agent::durable-streams::durable-stream-reader", "read", DurableStreamRead, DurableStreamRead),
@@ -1311,6 +1320,7 @@ pub mod host_functions {
         (GolemRpcWasmRpcPrepareInvocation => "golem::rpc::wasm-rpc", "prepare-invocation", GolemRpcPrepareInvocation, GolemRpcPrepareInvocation),
         (GolemToolResponseSecretHoldAdmission => "golem::tool::internal", "response-secret-hold-admission", GolemToolResponseSecretHoldAdmission, GolemToolResponseSecretHoldAdmission),
         (GolemToolAwaitInvokeResults => "golem::tool::internal", "await-invoke-results", GolemToolAwaitInvokeResults, GolemToolAwaitInvokeResults),
+        (GolemToolCancel => "golem::tool::internal", "cancel", GolemToolCancel, GolemToolCancel),
         (GolemEntityInvoke => "golem::entity", "invoke", EntityInvocation, EntityInvocation),
         (GolemToolInvocationRejected => "golem::tool::internal", "invocation-rejected", GolemToolInvocationRejected, EntityInvocation),
         (McpToolCall => "golem::tool::mcp", "call", McpToolCall, McpToolCall),
@@ -1442,6 +1452,33 @@ impl<T: BinaryCodec + Debug + Clone + PartialEq> Debug for OplogPayload<T> {
 }
 
 impl<T: BinaryCodec + Debug + Clone + PartialEq> OplogPayload<T> {
+    /// Keep the stored representation without pinning the writer's decoded value in a projection.
+    pub fn reference(&self) -> Self {
+        match self {
+            Self::Inline(value) => match serialize(value) {
+                Ok(bytes) => Self::SerializedInline {
+                    bytes,
+                    cached: None,
+                },
+                // Preserve a serialization failure for the writer to report.
+                Err(_) => self.clone(),
+            },
+            Self::SerializedInline { bytes, .. } => Self::SerializedInline {
+                bytes: bytes.clone(),
+                cached: None,
+            },
+            Self::External {
+                payload_id,
+                md5_hash,
+                ..
+            } => Self::External {
+                payload_id: payload_id.clone(),
+                md5_hash: md5_hash.clone(),
+                cached: None,
+            },
+        }
+    }
+
     pub fn try_into_raw(self) -> Result<RawOplogPayload, String> {
         match self {
             OplogPayload::Inline(data) => {

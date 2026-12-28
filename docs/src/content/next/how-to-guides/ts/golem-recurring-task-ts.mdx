@@ -154,8 +154,8 @@ to: store `invocation.id.toString()` in state (a string, so the snapshot schema
 can hold it as `z.string().optional()`), and in `cancel` rebuild the handle with
 `Invocation.get(InvocationId.parse(stored), PollerAgent.methods.poll)` and
 `await` its `.cancel()`. It resolves to `true` when it withdrew the tick and
-`false` when the tick already finished; it rejects with `cannot-cancel-running`
-for a running invocation. Keep the generation check as well: a tick whose ID was
+`false` when the tick already finished; for a running invocation it records a
+cancel request, which the tick's code observes. Keep the generation check as well: a tick whose ID was
 not stored, for example one scheduled from the CLI, still exits without doing
 work. The logical variant above needs no stored ID or custom snapshot hooks.
 

@@ -33,6 +33,17 @@ pub struct OutputStream {
     writer: Rc<RefCell<Option<ToolOutputWriter>>>,
 }
 
+struct OutputWrite<'a> {
+    slot: &'a RefCell<Option<ToolOutputWriter>>,
+    writer: Option<ToolOutputWriter>,
+}
+
+impl Drop for OutputWrite<'_> {
+    fn drop(&mut self) {
+        *self.slot.borrow_mut() = self.writer.take();
+    }
+}
+
 impl Clone for OutputStream {
     fn clone(&self) -> Self {
         Self {
@@ -57,9 +68,11 @@ impl OutputStream {
         let Some(writer) = self.writer.borrow_mut().take() else {
             return Err(StreamWriteError::ConcurrentOperation);
         };
-        let result = writer.write(bytes).await;
-        *self.writer.borrow_mut() = Some(writer);
-        result
+        let operation = OutputWrite {
+            slot: &self.writer,
+            writer: Some(writer),
+        };
+        operation.writer.as_ref().unwrap().write(bytes).await
     }
 
     pub async fn write_all(&mut self, bytes: Vec<u8>) -> Result<(), StreamWriteError> {
