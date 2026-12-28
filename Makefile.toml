@@ -513,6 +513,7 @@ done
 if [ -f target/.local-publish-marker ] && [ "$tables_present" = true ]; then
     echo "Scala SDK already published locally, skipping (delete sdks/scala/target/.local-publish-marker to force)"
 else
+    rm -f target/.local-publish-marker
     ./scripts/generate-agent-guest-wasm.sh
     sbt golemPublishLocal
     mkdir -p target
