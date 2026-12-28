@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::unreadable_call_paths::StoredOplogRows;
+use crate::unreadable_call_paths::{StoredOplogRows, decoded_after};
 use golem_common::model::agent::{
     ParsedAgentKey, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
 };
@@ -32,12 +32,13 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::poll_until;
+use golem_test_framework::dsl::{GATE_TIMEOUT, within};
 use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
-    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    WorkerServiceOptions, initial_card, start_with_overrides,
+    ReplayAdmissionStage, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, WorkerServiceOptions, initial_card, start_with_overrides,
 };
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -918,6 +919,14 @@ async fn record_historical_revert_refusal(
         .await?;
     let target_oplog = settled_oplog(&executor, &target_id).await?;
     let target_last_index = target_oplog.last().unwrap().oplog_index;
+    // The cut keeps the refused invocation running, so the revert starts the caller again in the
+    // background. Hold that start after it claims the retained `Start`, so the executor stops
+    // before recovery writes an `End` for it.
+    let mut recovery = executor.gate_next_replay_access_admission(
+        &caller_id.agent_id,
+        "golem::api::revert_worker",
+        ReplayAdmissionStage::AfterStart,
+    );
     executor
         .revert(
             &caller_id,
@@ -926,14 +935,29 @@ async fn record_historical_revert_refusal(
             }),
         )
         .await?;
+    within(
+        GATE_TIMEOUT,
+        "the start after the revert to claim the retained Start",
+        recovery.entered(),
+    )
+    .await?;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     executor.release().await?;
+    drop(recovery);
 
     // Seed the historical denial only while no executor can cache or write this entry.
     let stored = StoredOplogRows::open(deps, context, &caller_id).await?;
-    let (_, original) = stored
-        .rows()
-        .await?
+    let rows = stored.rows().await?;
+    assert!(
+        !decoded_after(&rows, discarded_end.as_u64())
+            .iter()
+            .any(|(_, entry)| matches!(
+                entry,
+                OplogEntry::End { start_index: ended, .. } if *ended == start_index
+            )),
+        "the executor must stop before recovery completes the retained Start"
+    );
+    let (_, original) = rows
         .into_iter()
         .find(|(index, _)| *index == start_index.as_u64())
         .expect("the retained Start must be stored");
