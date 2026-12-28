@@ -4021,7 +4021,8 @@ subtask.
 
 Every durable call in flight must be one that a start can issue again from its recorded `Start`:
 timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, an HTTP
-`client.send`, and the two receives of a websocket (`is_reissued`). Any other open call, such as a running tool, postpones the image,
+`client.send`, the two receives of a websocket, the `execute` and `query` of a database connection, and
+the reads of a result stream (`is_reissued`). Any other open call, such as a running tool, postpones the image,
 and so does a task of the host that is still in the Store. That can be the task that wrote the last
 entry, whose end no entry records. So the loop tries again at the same end of the oplog, but only
 `IMAGE_RETRIES` times, with the wait doubling from 20 ms to 1 s. Then it waits for a new entry, which
@@ -4044,6 +4045,24 @@ that the capture does not know. It also postpones the image while its cancellati
 queue of dropped calls (`DropEventQueue`). A begin that the guest dropped postpones the image until
 its entries are recorded, and for as long as it is queued when the recording failed, because only the
 queue knows of that failure. An open custom durable invocation postpones every image.
+
+A Store task runs each database operation, also after the guest dropped it. The capture knows the
+tasks of the operations that can run again (`OperationTasks` in `rdbms/access.rs`), and declines when
+the guest does not wait for one of them. The task of any other operation (`query-stream` and all that
+a transaction does) is a future that the capture does not know, and an open transaction declines too.
+A statement runs again from its recorded request, but the oplog does not keep each parameter as the guest
+passed it: a surrogate or a date that is not at midnight of Ignite, a bit string that does not fill its last
+byte, a decimal with a negative scale, a signaling NaN in a half vector. The guest's call checks its
+parameters (`RdbmsRequest::keeps_params`; `RdbmsType::record_keeps` looks only at the parts that the codec
+can change, and a unit test compares it with the codec) and names itself in `AlteredStatements` until it
+has the result, which postpones the image. A full replay is not affected, because the guest passes the parameters again.
+The `Start` of a read of a result stream has a parent, the completed `query-stream`, and still is a
+root of the call trees (`reads_result_stream`): its own id names its invocation. The parent lies in the
+history that the image replaces, also for a read that comes after the image, and replay accepts such a
+parent only there (`ReplayCursor::is_replaced_parent`), only when that entry is a `Start` and no revert
+dropped it. The rule names the calls that need it (`uses_result_of_parent`): these reads, and the
+statements in a transaction, because an image holds a closed transaction and a statement in it is still
+recorded, with its failure.
 
 A start from such a record uncovers the open entries in the skipped prefix, so the cursor reads
 them, and only them, before it reads the entries after the record (`runtime_image/open_entries.rs`).
@@ -4433,7 +4452,10 @@ reconstruction of its type and adds no behaviour of its own:
   RDBMS connection comes back from its pool key without a pool, a closed transaction from its
   pool key, ID, begin index and selected terminal, so a second commit or rollback fails as on a
   live agent (an open one declines), and a result stream as the lost stream
-  that replay makes, whose reads report `resource-lost`.
+  that replay makes, whose reads report `resource-lost`. A waiting `execute` or `query` runs its recorded
+  statement again, so the database can run it twice, as after a crash without an image. A waiting read
+  of a result stream reports `resource-lost` (`rdbms/run_again.rs`).
+- A Postgres lazy value that its record would change (`RdbmsType::record_keeps`) declines the capture.
 - A Postgres lazy value shares its children's table entries with the handles that its `get`
   gave the guest. `Recipe::record_among` gets a `CaptureScope` with the representations that
   the image's handles hold: a held child is a dependency of its parent, and an unheld child is

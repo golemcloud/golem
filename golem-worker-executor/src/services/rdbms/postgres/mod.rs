@@ -40,6 +40,10 @@ impl RdbmsType for PostgresType {
         matches!(value, types::DbValue::Text(_))
     }
 
+    fn record_keeps(value: &Self::DbValue) -> bool {
+        value.is_kept_by_record()
+    }
+
     fn durability_connection_interface() -> &'static str {
         "rdbms::postgres::db-connection"
     }

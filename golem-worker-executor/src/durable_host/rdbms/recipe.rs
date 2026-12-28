@@ -15,10 +15,11 @@
 //! Recipes of the RDBMS connections, transactions and result streams.
 //!
 //! An `open` only parses the address, so replay rebuilds a connection from its pool key, without
-//! a pool and without the database identity of a live statement.
+//! a pool and without the database identity of a live statement. A statement that the guest waits for
+//! on the connection takes nothing from it but the pool key ([`super::run_again`]).
 //!
-//! An open transaction keeps the live call permit of its protocol, and a runtime image is taken
-//! only when no live call is in flight, so an image holds only closed transactions. Replay closes
+//! An open transaction is a session of the database, which ends with the executor's connection, so
+//! it declines and an image holds only closed transactions. Replay closes
 //! a reconstructed transaction at its recorded terminal, so a closed transaction is its pool key,
 //! its ID and its begin index.
 //!
@@ -108,9 +109,9 @@ where
                         terminal: entry.terminal.get().copied().map(terminal_code),
                     })
                 }
-                RdbmsTransactionState::Open(_) | RdbmsTransactionState::Reconstructed(_) => Err(
-                    Decline("the transaction is open, so a live call is in flight".to_string()),
-                ),
+                RdbmsTransactionState::Open(_) | RdbmsTransactionState::Reconstructed(_) => {
+                    Err(Decline("the transaction is open".to_string()))
+                }
             }
         })
     }

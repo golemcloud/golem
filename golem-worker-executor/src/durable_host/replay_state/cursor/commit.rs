@@ -142,7 +142,18 @@ impl CursorTx<'_> {
             return Ok(None);
         }
         let pruned = match self.st.owners.unresolved_reference(read_idx, entry) {
-            Some(reference) => self.is_committed_start(reference).await?,
+            Some(reference) => {
+                self.is_committed_start(reference).await?
+                    || self
+                        .cursor
+                        .is_replaced_parent(
+                            entry,
+                            reference,
+                            &self.st.skipped_regions,
+                            self.st.initial_snapshot_skip_end,
+                        )
+                        .await?
+            }
             None => false,
         };
         self.st
@@ -174,11 +185,7 @@ impl CursorTx<'_> {
         {
             return Ok(false);
         }
-        let entries = self.cursor.read_oplog(index, 1).await?;
-        let committed = matches!(
-            entries.first(),
-            Some((read, OplogEntry::Start { .. })) if *read == index
-        );
+        let committed = self.cursor.is_start(index).await?;
         if committed {
             self.st.pruned_start = Some(index);
         }

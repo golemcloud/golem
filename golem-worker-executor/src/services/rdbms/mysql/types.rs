@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::{record_keeps_bits, record_keeps_decimal};
 use bigdecimal::BigDecimal;
 use bit_vec::BitVec;
 use golem_common::model::oplog::payload::types::SerializableDbValue;
@@ -288,6 +289,50 @@ impl Display for DbValue {
             DbValue::Bit(v) => write!(f, "{v:?}"),
             DbValue::Json(v) => write!(f, "{v}"),
             DbValue::Null => write!(f, "NULL"),
+        }
+    }
+}
+
+impl DbValue {
+    /// See [`RdbmsType::record_keeps`](crate::services::rdbms::RdbmsType::record_keeps).
+    pub(super) fn is_kept_by_record(&self) -> bool {
+        match self {
+            DbValue::Boolean(_)
+            | DbValue::Tinyint(_)
+            | DbValue::Smallint(_)
+            | DbValue::Mediumint(_)
+            | DbValue::Int(_)
+            | DbValue::Bigint(_)
+            | DbValue::TinyintUnsigned(_)
+            | DbValue::SmallintUnsigned(_)
+            | DbValue::MediumintUnsigned(_)
+            | DbValue::IntUnsigned(_)
+            | DbValue::BigintUnsigned(_)
+            | DbValue::Float(_)
+            | DbValue::Double(_)
+            | DbValue::Date(_)
+            | DbValue::Datetime(_)
+            | DbValue::Timestamp(_)
+            | DbValue::Time(_)
+            | DbValue::Year(_)
+            | DbValue::Fixchar(_)
+            | DbValue::Varchar(_)
+            | DbValue::Tinytext(_)
+            | DbValue::Text(_)
+            | DbValue::Mediumtext(_)
+            | DbValue::Longtext(_)
+            | DbValue::Binary(_)
+            | DbValue::Varbinary(_)
+            | DbValue::Tinyblob(_)
+            | DbValue::Blob(_)
+            | DbValue::Mediumblob(_)
+            | DbValue::Longblob(_)
+            | DbValue::Enumeration(_)
+            | DbValue::Set(_)
+            | DbValue::Json(_)
+            | DbValue::Null => true,
+            DbValue::Decimal(v) => record_keeps_decimal(v),
+            DbValue::Bit(v) => record_keeps_bits(v),
         }
     }
 }

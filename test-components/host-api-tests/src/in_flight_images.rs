@@ -9,6 +9,10 @@ use crate::snapshot_card_recovery::{
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{AgentStream, Cancelled, spawn_local};
 use golem_rust::bindings::golem::agent::invocation_context::cancel_requested;
+use golem_rust::bindings::golem::rdbms::postgres::{
+    DbConnection as PgConnection, DbResultStream as PgStream, DbRow as PgRow, DbValue as PgValue,
+    Error as PgError, LazyDbValue as PgLazyValue,
+};
 use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_schema::CardId;
 use golem_rust::schema::wit::direct;
@@ -691,6 +695,41 @@ pub trait SerialWaiter {
         bytes: u32,
         timeout: u64,
     ) -> String;
+    /// Adds 5 to the value of the row 1 of `table` in the Postgres database at `address`, and gives
+    /// how many rows changed.
+    async fn update_row(&mut self, address: String, table: String) -> String;
+    /// Locks that row and gives its value.
+    async fn query_row(&mut self, address: String, table: String) -> String;
+    /// As `query_row`, through a result stream. Then reads the stream again.
+    async fn stream_row(&mut self, address: String, table: String) -> String;
+    /// As `stream_row`, but the first read is for the columns.
+    async fn stream_columns(&mut self, address: String, table: String) -> String;
+    /// As `update_row`, in a transaction. Waits for a timer of `millis` before the commit and for
+    /// another one after it.
+    async fn update_row_in_transaction(
+        &mut self,
+        address: String,
+        table: String,
+        millis: u64,
+    ) -> String;
+    /// Adds 1 to the value of that row if a string of three bits still has them, and gives how many rows
+    /// changed.
+    async fn add_one_if_three_bits(&mut self, address: String, table: String) -> String;
+    /// Keeps a lazy string of `bits` bits during `update_row`, and gives how many bits it then has.
+    async fn update_row_beside_bits(&mut self, address: String, table: String, bits: u32)
+    -> String;
+    /// Commits a transaction and waits for a timer of `millis`. Then gives the results of a statement in
+    /// the transaction that ended.
+    async fn use_ended_transaction(&mut self, address: String, millis: u64) -> String;
+    /// As `update_row`, but drops the call after a timer of `millis`, and goes on with
+    /// `requests_around_timer`. The call is in a custom durable operation with `in_operation`.
+    async fn drop_update(
+        &mut self,
+        address: String,
+        table: String,
+        in_operation: bool,
+        millis: u64,
+    ) -> String;
     /// The results of the methods above so far.
     fn finished(&self) -> Vec<String>;
     /// The IDs of the scope cards that `derive_around_timer` derived.
@@ -724,6 +763,46 @@ fn received(result: Result<Option<WebSocketMessage>, WebSocketError>) -> String 
         Err(WebSocketError::SessionLost) => "session-lost".to_string(),
         Err(error) => format!("{error:?}"),
     }
+}
+
+/// The statement that adds the first parameter to the value of each row in the second one.
+fn update_of(table: &str) -> String {
+    format!("UPDATE {table} SET v = v + $1 WHERE k = ANY($2)")
+}
+
+fn update_params() -> Vec<PgValue> {
+    let keys = vec![PgLazyValue::new(PgValue::Int4(1))];
+    vec![PgValue::Int4(5), PgValue::Array(keys)]
+}
+
+/// The statement that locks the row 1 and reads its value.
+fn select_of(table: &str) -> String {
+    format!("SELECT v FROM {table} WHERE k = 1 FOR UPDATE")
+}
+
+fn database_result<T>(result: Result<T, PgError>, show: impl FnOnce(T) -> String) -> String {
+    match result {
+        Ok(value) => show(value),
+        Err(PgError::ResourceLost(_)) => "resource-lost".to_string(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+fn values_of(rows: Vec<PgRow>) -> String {
+    rows.into_iter()
+        .flat_map(|row| row.values)
+        .map(|value| match value {
+            PgValue::Int4(value) => value.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn next_row(stream: &PgStream) -> String {
+    database_result(stream.get_next().await, |rows| {
+        rows.map_or("end".to_string(), values_of)
+    })
 }
 
 /// How many scope cards the wallet lists.
@@ -1347,6 +1426,135 @@ impl SerialWaiter for SerialWaiterImpl {
         let timed = async { received(connection.receive_with_timeout(timeout).await) };
         let (other, timed) = (other, timed).join().await;
         self.finish(format!("{:x} {first} {other} {timed}", checksum(&heap)))
+    }
+
+    async fn update_row(&mut self, address: String, table: String) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let updated = connection.execute(update_of(&table), update_params()).await;
+        let updated = database_result(updated, |rows| rows.to_string());
+        self.finish(format!("{:x} {updated}", checksum(&heap)))
+    }
+
+    async fn query_row(&mut self, address: String, table: String) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let result = connection.query(select_of(&table), vec![]).await;
+        let values = database_result(result, |result| values_of(result.rows));
+        self.finish(format!("{:x} {values}", checksum(&heap)))
+    }
+
+    async fn stream_row(&mut self, address: String, table: String) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let stream = connection
+            .query_stream(select_of(&table), vec![])
+            .await
+            .unwrap();
+        let first = next_row(&stream).await;
+        let second = next_row(&stream).await;
+        self.finish(format!("{:x} {first} {second}", checksum(&heap)))
+    }
+
+    async fn stream_columns(&mut self, address: String, table: String) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let stream = connection
+            .query_stream(select_of(&table), vec![])
+            .await
+            .unwrap();
+        let columns = database_result(stream.get_columns().await, |columns| {
+            let names = columns.into_iter().map(|column| column.name);
+            names.collect::<Vec<_>>().join(",")
+        });
+        let row = next_row(&stream).await;
+        self.finish(format!("{:x} {columns} {row}", checksum(&heap)))
+    }
+
+    async fn update_row_in_transaction(
+        &mut self,
+        address: String,
+        table: String,
+        millis: u64,
+    ) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let transaction = connection.begin_transaction().await.unwrap();
+        let updated = transaction
+            .execute(update_of(&table), update_params())
+            .await;
+        let updated = database_result(updated, |rows| rows.to_string());
+        nap(millis).await;
+        let committed = database_result(transaction.commit().await, |()| "committed".to_string());
+        nap(millis).await;
+        self.finish(format!("{:x} {updated} {committed}", checksum(&heap)))
+    }
+
+    async fn add_one_if_three_bits(&mut self, address: String, table: String) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let bits = PgValue::Varbit(vec![true, false, true]);
+        let statement = format!("UPDATE {table} SET v = v + 1 WHERE k = 1 AND $1 = B'101'");
+        let updated = connection.execute(statement, vec![bits]).await;
+        let updated = database_result(updated, |rows| rows.to_string());
+        self.finish(format!("{:x} {updated}", checksum(&heap)))
+    }
+
+    async fn update_row_beside_bits(
+        &mut self,
+        address: String,
+        table: String,
+        bits: u32,
+    ) -> String {
+        let heap = computed_heap(1);
+        let kept = PgLazyValue::new(PgValue::Varbit(vec![true; bits as usize]));
+        let connection = PgConnection::open(address).await.unwrap();
+        let updated = connection.execute(update_of(&table), update_params()).await;
+        let updated = database_result(updated, |rows| rows.to_string());
+        let PgValue::Varbit(kept) = kept.get() else {
+            panic!("the lazy value is a bit string");
+        };
+        self.finish(format!("{:x} {updated} {}", checksum(&heap), kept.len()))
+    }
+
+    async fn use_ended_transaction(&mut self, address: String, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let transaction = connection.begin_transaction().await.unwrap();
+        transaction.commit().await.unwrap();
+        nap(millis).await;
+        let result = transaction.execute("SELECT 1".to_string(), vec![]).await;
+        let result = database_result(result, |rows| rows.to_string());
+        self.finish(format!("{:x} {result}", checksum(&heap)))
+    }
+
+    async fn drop_update(
+        &mut self,
+        address: String,
+        table: String,
+        in_operation: bool,
+        millis: u64,
+    ) -> String {
+        let heap = computed_heap(1);
+        let connection = PgConnection::open(address).await.unwrap();
+        let update = || async {
+            let updated = connection.execute(update_of(&table), update_params()).await;
+            database_result(updated, |rows| rows.to_string())
+        };
+        let update = async {
+            if in_operation {
+                custom_operation("dropped", update).await
+            } else {
+                update().await
+            }
+        };
+        let patience = async {
+            nap(millis).await;
+            "dropped".to_string()
+        };
+        let first = (update, patience).race().await;
+        let answers = requests_around_timer(millis).await;
+        self.finish(format!("{:x} {first} {answers}", checksum(&heap)))
     }
 
     fn finished(&self) -> Vec<String> {

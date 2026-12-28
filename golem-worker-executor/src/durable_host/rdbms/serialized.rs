@@ -38,6 +38,11 @@ impl<T: RdbmsType> RdbmsRequest<T> {
             transaction_id,
         }
     }
+
+    /// Whether a request that is read from the oplog has `params` unchanged.
+    pub fn keeps_params(params: &[T::DbValue]) -> bool {
+        params.iter().all(T::record_keeps)
+    }
 }
 
 impl<T: RdbmsType + 'static> From<RdbmsRequest<T>> for SerializableRdbmsRequest {
@@ -67,3 +72,6 @@ impl<T: RdbmsType + 'static> TryFrom<SerializableRdbmsRequest> for RdbmsRequest<
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

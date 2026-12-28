@@ -30,9 +30,11 @@ use crate::workerctx::WorkerCtx;
 use futures::future::BoxFuture;
 use golem_common::model::OplogIndex;
 use golem_common::model::card::PermissionTarget;
-use golem_common::model::oplog::{DurableFunctionType, HostPayloadPair};
+use golem_common::model::oplog::{DurableFunctionType, DurableInvocationId, HostPayloadPair};
 use golem_common::model::retry_policy::RetryProperties;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, HasSelf};
 
@@ -53,6 +55,61 @@ pub enum Repair<Resp> {
     Lost(Resp),
 }
 
+/// The tasks of the Store that run a database operation which a runtime image can hold, by the
+/// `Start` of the operation. A capture finds one future in the Store for each of them. A task goes on
+/// when the guest drops the operation, so the capture compares them with the calls that the guest
+/// waits for.
+pub(crate) type OperationTasks = Names<OplogIndex>;
+
+/// The statements that a start from an image would run with other parameters than the guest passed,
+/// because the oplog does not give these back unchanged ([`RdbmsRequest::keeps_params`]). The guest's
+/// call names its statement here before the `Start` is recorded and until the guest has the result, so
+/// the task of the statement can end before that. An image is postponed while the guest waits for one.
+///
+/// [`RdbmsRequest::keeps_params`]: super::serialized::RdbmsRequest::keeps_params
+pub(crate) type AlteredStatements = Names<DurableInvocationId>;
+
+/// The operations that are in some state, each named for as long as its [`Name`] lives.
+pub(crate) struct Names<K: Ord>(Arc<Mutex<BTreeSet<K>>>);
+
+impl<K: Ord> Default for Names<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<K: Ord> Clone for Names<K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K: Ord + Copy> Names<K> {
+    /// Names the operation `name` until the result is dropped.
+    pub(super) fn add(&self, name: K) -> Name<K> {
+        self.0.lock().unwrap().insert(name);
+        Name {
+            names: self.clone(),
+            name,
+        }
+    }
+
+    pub(crate) fn all(&self) -> BTreeSet<K> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+pub(super) struct Name<K: Ord> {
+    names: Names<K>,
+    name: K,
+}
+
+impl<K: Ord> Drop for Name<K> {
+    fn drop(&mut self) {
+        self.names.0.lock().unwrap().remove(&self.name);
+    }
+}
+
 /// One durable database operation.
 pub struct RdbmsCall<Pair: HostPayloadPair> {
     pub request: Pair::Req,
@@ -61,6 +118,9 @@ pub struct RdbmsCall<Pair: HostPayloadPair> {
     pub admission: Option<Admission>,
     pub denied: fn(&Pair::Req, &str) -> Pair::Resp,
     pub repair: Repair<Pair::Resp>,
+    /// Whether a runtime image can hold the operation while the guest waits for it, because
+    /// [`super::run_again`] can make it again from its `Start`.
+    pub in_images: bool,
 }
 
 /// The database call of a live operation; it may run several times when the retry policy retries
@@ -118,6 +178,7 @@ where
             admission,
             denied,
             repair,
+            in_images,
         } = self;
         let decision = admission.map(|admission| {
             let (check, decision) = AccessPermissionCheck::new(admission.targets);
@@ -186,16 +247,19 @@ where
         }
 
         let (sender, receiver) = oneshot::channel();
-        let (activity, captured) = with_import_access(accessor, |mut access| {
+        let in_images = in_images && call.is_persisted();
+        let (activity, captured, task) = with_import_access(accessor, |mut access| {
             let ctx = access.get();
             (
                 ctx.tail_work_tracker().activity(),
                 ctx.attribution.capture(),
+                in_images.then(|| ctx.state.database_operations.add(start_index)),
             )
         });
         accessor
             .spawn(async move |store: &RdbmsAccessor<U, Ctx>| {
                 let _activity = activity;
+                let _task = task;
                 let result = captured.run(dispatch(store, call, operation)).await;
                 let result = result.map(completed);
                 match sender.send(result) {
@@ -289,4 +353,24 @@ where
             InternalRetryResult::RetryInternally => continue,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OperationTasks;
+    use golem_common::model::OplogIndex;
+    use test_r::test;
+
+    #[test]
+    fn an_operation_is_named_until_its_name_is_dropped() {
+        let tasks = OperationTasks::default();
+        let [first, second] = [5, 3].map(OplogIndex::from_u64);
+        let first_task = tasks.add(first);
+        let second_task = tasks.add(second);
+        assert_eq!(tasks.all().into_iter().collect::<Vec<_>>(), [second, first]);
+        drop(first_task);
+        assert_eq!(tasks.all().into_iter().collect::<Vec<_>>(), [second]);
+        drop(second_task);
+        assert!(tasks.all().is_empty());
+    }
 }
