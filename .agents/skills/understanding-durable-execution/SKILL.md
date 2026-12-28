@@ -2293,8 +2293,9 @@ session, and the drop policy records the call as if the guest had dropped it rig
 start. A live call is prepared in the guest's call, so it counts as in flight from then on. The
 task holds a tail-work activity and races the worker's interrupt signal. Request builders run in
 the task and receive its accessor. Calls made by host-owned tasks and host-internal calls start
-inline. The start never waits on guest progress; authority waits inside request builders wait on
-card-authority recovery only.
+inline. The start never waits on guest progress; authority waits inside request builders wait
+only for card authority, which needs no pending recovery and a current registry lease (see "Card
+authority and the registry lease").
 
 **Host-internal results** use `DurableCallSession::invoke_host_internal_access`: Start/End
 remain durable and identity-validated, but End returns the recorded result directly to the host.
@@ -5211,6 +5212,34 @@ The index is sticky across skipped and deleted regions and keeps confirmed trans
 after `CardDerived` reuses the recorded child instead of creating it again. Tests:
 `tests/api/mod.rs::pending_source_card_transfer_boundary_reads_no_oplog_entry`,
 `tests/scope_cards.rs::template_transfer_repaired_after_its_derived_child_reuses_the_child`.
+
+### Card authority and the registry lease
+
+Card authority is open only while no recovery holds it closed and the executor's registry lease is
+current (`services/card_interest.rs::authority_is_open`, which reads the lease expiry directly).
+`services/registry_event_subscriber.rs` holds the lease. The registry grants a lease only after the
+executor applied every committed event, so a revocation that the executor did not apply closes
+authority at the latest when the lease expires. Request builders that need authority wait for both
+conditions (`wait_until_authority_open`, through `worker/owner_wallet.rs`).
+
+- **A lost lease** closes live authority at once and starts no re-check. The subscription keeps
+  its cursor, so it receives every event that it did not apply, revocations included, and the
+  registry grants the next lease only after the executor applied them. Authority opens again with
+  that lease.
+- **The end-of-replay card checks** (`durable_host/replay_application.rs`, in the application of
+  `ReplayFinished` and in `check_post_replay_wallet_liveness`) read only the recovery
+  flag (`authority_recovery_is_pending`), not the lease. They ask the card service directly, so a
+  replay without a lease still checks its own cards and queues their revocations. They skip only
+  while a recovery runs, because that recovery checks every tracked card.
+- **A registry reload** means that events may be lost, so no later event reports a revocation.
+  `CardAuthorityRestorer` closes authority, checks every tracked card against the registry again
+  and notifies the workers of the revoked ones. It reopens authority only when the tracked cards
+  did not change and the lease is current: `finalize_recovery` answers `NoLease` otherwise, and the
+  restorer waits for the lease.
+
+Tests: `services/card_interest.rs::{a_lost_lease_closes_authority_without_a_recovery,
+recovery_without_a_lease_keeps_authority_closed}` and
+`services/registry_event_subscriber.rs::a_lease_lost_during_the_reload_recheck_keeps_authority_closed_until_a_new_lease`.
 
 ### Card authorization decisions
 
