@@ -906,8 +906,9 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
-    let basic = OutgoingRequest::get(&server.authority(), "/basic")
-        .header("authorization", basic_authorization("user", &stand_in));
+    let padded_basic = format!(" \t{} \t", basic_authorization("user", &stand_in));
+    let basic =
+        OutgoingRequest::get(&server.authority(), "/basic").header("authorization", &padded_basic);
     let username = OutgoingRequest::get(&server.authority(), "/username").header(
         "authorization",
         basic_authorization(&stand_in, "literal:password"),
@@ -996,7 +997,11 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
         } else {
             assert_eq!(head.authority.as_deref(), Some(server.authority().as_str()));
             let authorization = &head.headers["authorization"][0];
-            let decoded = STANDARD.decode(authorization.strip_prefix(b"Basic ").unwrap())?;
+            if matches!(index, 0 | 3) {
+                assert_eq!(authorization.as_slice(), padded_basic.as_bytes());
+            }
+            let authorization = std::str::from_utf8(authorization)?.trim_matches([' ', '\t']);
+            let decoded = STANDARD.decode(authorization.strip_prefix("Basic ").unwrap())?;
             assert!(String::from_utf8(decoded)?.contains(&stand_in));
             SecretSubstitutionLocation::BasicHeader
         };
@@ -1183,7 +1188,7 @@ async fn basic_auth_conflicting_authorization_and_guest_host_override_never_send
         results,
         vec![
             Err(SendFailure::Other {
-                error: "ErrorCode::InternalError(Some(\"secret value is not valid in user info\"))"
+                error: "ErrorCode::InternalError(Some(\"URL user info conflicts with Authorization header\"))"
                     .into()
             }),
             Err(SendFailure::Other {

@@ -134,13 +134,14 @@ pub fn scan_request_head(head: &SerializableP3HttpClientSend) -> Vec<StandInOccu
 
 /// Only canonical standard base64 is eligible. Unrelated credentials retain their exact bytes.
 fn basic_credentials(value: &[u8]) -> Option<Vec<u8>> {
-    let separator = value.iter().position(|byte| *byte == b' ')?;
-    if !value[..separator].eq_ignore_ascii_case(b"basic") {
+    let value = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    let encoded = value[separator..].trim_ascii_start();
+    let encoded = encoded.trim_matches([' ', '\t']);
     let decoded = STANDARD.decode(encoded).ok()?;
-    (STANDARD.encode(&decoded).as_bytes() == encoded).then_some(decoded)
+    (STANDARD.encode(&decoded) == encoded).then_some(decoded)
 }
 
 fn user_info(authority: &str) -> Option<(&str, &str, &str)> {
@@ -245,14 +246,21 @@ fn split_path_and_query(path_with_query: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// A secret value that cannot be placed where its stand-in is. The error names the location,
-/// never the value.
+/// A failed substitution. Errors name the location or conflict, never the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidSubstitution(pub OccurrenceLocation);
+pub enum InvalidSubstitution {
+    InvalidValue(OccurrenceLocation),
+    ConflictingAuthorization,
+}
 
 impl InvalidSubstitution {
     pub fn error_code(&self) -> ErrorCode {
-        let location = match &self.0 {
+        let Self::InvalidValue(location) = self else {
+            return ErrorCode::InternalError(Some(
+                "URL user info conflicts with Authorization header".to_string(),
+            ));
+        };
+        let location = match location {
             OccurrenceLocation::Header(name) => format!("header {name}"),
             OccurrenceLocation::Path => "path".to_string(),
             OccurrenceLocation::Query => "query".to_string(),
@@ -296,10 +304,10 @@ impl SubstitutionValues {
         {
             let (path, query) = split_path_and_query(path_and_query.as_str());
             if stand_in_ranges(path.as_bytes()).next().is_some() {
-                return Err(InvalidSubstitution(OccurrenceLocation::Path));
+                return Err(InvalidSubstitution::InvalidValue(OccurrenceLocation::Path));
             }
             if query.is_some_and(|query| stand_in_ranges(query.as_bytes()).next().is_some()) {
-                return Err(InvalidSubstitution(OccurrenceLocation::Query));
+                return Err(InvalidSubstitution::InvalidValue(OccurrenceLocation::Query));
             }
         }
         let mut uri = self.substitute_uri(request.uri())?;
@@ -314,10 +322,14 @@ impl SubstitutionValues {
                 .iter()
                 .any(|field| find_stand_ins(field).next().is_some())
             {
-                let invalid = || InvalidSubstitution(OccurrenceLocation::UserInfo);
-                if request.method() == Method::CONNECT
-                    || headers.contains_key(http::header::AUTHORIZATION)
-                    || host.contains('@')
+                let invalid = || InvalidSubstitution::InvalidValue(OccurrenceLocation::UserInfo);
+                if request.method() == Method::CONNECT {
+                    return Err(invalid());
+                }
+                if headers.contains_key(http::header::AUTHORIZATION) {
+                    return Err(InvalidSubstitution::ConflictingAuthorization);
+                }
+                if host.contains('@')
                     || [username, password].iter().any(|field| {
                         field.as_bytes().iter().enumerate().any(|(index, byte)| {
                             *byte == b'%'
@@ -372,9 +384,10 @@ impl SubstitutionValues {
         parts.path_and_query = Some(
             rewritten
                 .parse()
-                .map_err(|_| InvalidSubstitution(OccurrenceLocation::Path))?,
+                .map_err(|_| InvalidSubstitution::InvalidValue(OccurrenceLocation::Path))?,
         );
-        Uri::from_parts(parts).map_err(|_| InvalidSubstitution(OccurrenceLocation::Path))
+        Uri::from_parts(parts)
+            .map_err(|_| InvalidSubstitution::InvalidValue(OccurrenceLocation::Path))
     }
 
     fn substitute_text(
@@ -388,7 +401,7 @@ impl SubstitutionValues {
             let value = self
                 .values
                 .get(&text[start..end])
-                .ok_or_else(|| InvalidSubstitution(location.clone()))?;
+                .ok_or_else(|| InvalidSubstitution::InvalidValue(location.clone()))?;
             result.push_str(&text[copied..start]);
             percent_encode_component(value, &mut result);
             copied = end;
@@ -411,7 +424,7 @@ impl SubstitutionValues {
                 && let Some(decoded) = basic_credentials(bytes)
                 && find_stand_ins(&decoded).next().is_some()
             {
-                let invalid = || InvalidSubstitution(OccurrenceLocation::BasicHeader);
+                let invalid = || InvalidSubstitution::InvalidValue(OccurrenceLocation::BasicHeader);
                 if authorization_count != 1 {
                     return Err(invalid());
                 }
@@ -430,7 +443,7 @@ impl SubstitutionValues {
                 let location = OccurrenceLocation::Header(name.as_str().to_owned());
                 let rewritten = self.substitute_bytes(bytes, &location)?;
                 let mut substituted = HeaderValue::from_bytes(&rewritten)
-                    .map_err(|_| InvalidSubstitution(location))?;
+                    .map_err(|_| InvalidSubstitution::InvalidValue(location))?;
                 substituted.set_sensitive(true);
                 *value = substituted;
             }
@@ -450,7 +463,7 @@ impl SubstitutionValues {
             let secret = self
                 .values
                 .get(stand_in)
-                .ok_or_else(|| InvalidSubstitution(location.clone()))?;
+                .ok_or_else(|| InvalidSubstitution::InvalidValue(location.clone()))?;
             result.extend_from_slice(&bytes[copied..start]);
             result.extend_from_slice(secret.as_bytes());
             copied = end;
@@ -468,14 +481,14 @@ impl SubstitutionValues {
         let username = self.substitute_bytes(username, location)?;
         let password = self.substitute_bytes(password, location)?;
         if username.contains(&b':') || username.iter().chain(&password).any(u8::is_ascii_control) {
-            return Err(InvalidSubstitution(location.clone()));
+            return Err(InvalidSubstitution::InvalidValue(location.clone()));
         }
         let mut credentials = username;
         credentials.push(b':');
         credentials.extend_from_slice(&password);
         let encoded = STANDARD.encode(credentials);
         let mut header = HeaderValue::from_str(&format!("Basic {encoded}"))
-            .map_err(|_| InvalidSubstitution(location.clone()))?;
+            .map_err(|_| InvalidSubstitution::InvalidValue(location.clone()))?;
         header.set_sensitive(true);
         self.encoded_credentials.lock().unwrap().insert(encoded);
         Ok(header)
@@ -732,7 +745,9 @@ fn first_location(occurrences: &[StandInOccurrence], stand_in: &str) -> Occurren
 }
 
 fn invalid_value(location: OccurrenceLocation) -> SerializableHttpErrorCode {
-    let ErrorCode::InternalError(message) = InvalidSubstitution(location).error_code() else {
+    let ErrorCode::InternalError(message) =
+        InvalidSubstitution::InvalidValue(location).error_code()
+    else {
         unreachable!("an internal error")
     };
     SerializableHttpErrorCode::InternalError(message)
@@ -892,22 +907,24 @@ mod tests {
             (format!("user:{a}"), "é", "Basic dXNlcjrDqQ=="),
             (format!("{a}:pw"), "bob", "Basic Ym9iOnB3"),
         ] {
-            let mut values = SubstitutionValues::default();
-            values.insert(a.clone(), secret.into());
-            let mut request = Request::builder()
-                .uri("https://api.example.com/p")
-                .header(
-                    "authorization",
-                    format!("basic {}", STANDARD.encode(credential)),
-                )
-                .body(())
-                .unwrap();
+            for (prefix, suffix) in [("", ""), (" ", " "), ("\t", "\t"), (" \t", " \t")] {
+                let mut values = SubstitutionValues::default();
+                values.insert(a.clone(), secret.into());
+                let mut request = Request::builder()
+                    .uri("https://api.example.com/p")
+                    .header(
+                        "authorization",
+                        format!("{prefix}basic {}{suffix}", STANDARD.encode(&credential)),
+                    )
+                    .body(())
+                    .unwrap();
 
-            values.substitute_head(&mut request).unwrap();
+                values.substitute_head(&mut request).unwrap();
 
-            assert_eq!(request.headers()["authorization"], expected);
-            assert!(request.headers()["authorization"].is_sensitive());
-            assert_eq!(request.uri(), "https://api.example.com/p");
+                assert_eq!(request.headers()["authorization"], expected);
+                assert!(request.headers()["authorization"].is_sensitive());
+                assert_eq!(request.uri(), "https://api.example.com/p");
+            }
         }
     }
 
@@ -963,8 +980,11 @@ mod tests {
         for original in [
             "Basic dXNlcjpwdw==",
             "basic   dXNlcjpwdw==",
+            " \tbasIC   dXNlcjpwdw== \t",
             "Basic Zh==",
+            "Basic Zh== \t",
             "Basic !!!",
+            "Basic !!! \t",
         ] {
             let mut request = Request::builder()
                 .uri("https://api.example.com/")
@@ -1001,7 +1021,9 @@ mod tests {
             let original_headers = request.headers().clone();
             assert_eq!(
                 values.substitute_head(&mut request),
-                Err(InvalidSubstitution(OccurrenceLocation::BasicHeader))
+                Err(InvalidSubstitution::InvalidValue(
+                    OccurrenceLocation::BasicHeader
+                ))
             );
             assert_eq!(request.uri(), &original_uri);
             assert_eq!(request.headers(), &original_headers);
@@ -1011,13 +1033,13 @@ mod tests {
         for (authority, method, authorization) in [
             (
                 format!("user:{a}@api.example.com:443"),
-                Method::GET,
-                Some("Bearer literal"),
+                Method::CONNECT,
+                None,
             ),
             (
                 format!("user:{a}@api.example.com:443"),
                 Method::CONNECT,
-                None,
+                Some("Bearer literal"),
             ),
             (
                 format!("user:{a}%zz@api.example.com:443"),
@@ -1055,7 +1077,9 @@ mod tests {
             let original_headers = request.headers().clone();
             assert_eq!(
                 values.substitute_head(&mut request),
-                Err(InvalidSubstitution(OccurrenceLocation::UserInfo))
+                Err(InvalidSubstitution::InvalidValue(
+                    OccurrenceLocation::UserInfo
+                ))
             );
             assert_eq!(request.uri(), &original_uri);
             assert_eq!(request.headers(), &original_headers);
@@ -1067,7 +1091,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             values.substitute_head(&mut request),
-            Err(InvalidSubstitution(OccurrenceLocation::UserInfo))
+            Err(InvalidSubstitution::InvalidValue(
+                OccurrenceLocation::UserInfo
+            ))
         );
         values.insert(a.clone(), "x".into());
         let mut request = Request::builder()
@@ -1081,8 +1107,36 @@ mod tests {
             .unwrap();
         assert_eq!(
             values.substitute_head(&mut request),
-            Err(InvalidSubstitution(OccurrenceLocation::BasicHeader))
+            Err(InvalidSubstitution::InvalidValue(
+                OccurrenceLocation::BasicHeader
+            ))
         );
+    }
+
+    #[test]
+    fn raw_user_info_authorization_conflict_is_explicit_and_atomic() {
+        let a = stand_in('a');
+        let mut values = SubstitutionValues::default();
+        values.insert(a.clone(), "valid-password".into());
+        let mut request = Request::builder()
+            .uri(format!("https://user:{a}@api.example.com:443/"))
+            .header("authorization", "Bearer literal")
+            .header("x-key", &a)
+            .body(())
+            .unwrap();
+        let original_uri = request.uri().clone();
+        let original_headers = request.headers().clone();
+
+        let error = values.substitute_head(&mut request).unwrap_err();
+
+        assert_eq!(error, InvalidSubstitution::ConflictingAuthorization);
+        assert!(matches!(
+            error.error_code(),
+            ErrorCode::InternalError(Some(text))
+                if text == "URL user info conflicts with Authorization header"
+        ));
+        assert_eq!(request.uri(), &original_uri);
+        assert_eq!(request.headers(), &original_headers);
     }
 
     #[test]
@@ -1157,36 +1211,60 @@ mod tests {
     fn basic_auth_scan_records_decoded_credentials_and_user_info_without_host_tokens() {
         let a = stand_in('a');
         let b = stand_in('b');
-        let mut request = head(
-            &[(
-                "Authorization",
-                &format!("bAsIc {}", STANDARD.encode(format!("{a}:{b}"))),
-            )],
-            "/",
-        );
-        request.authority = Some(format!("%67{}:{b}@{a}:443", &a[1..]));
+        for (prefix, suffix) in [("", ""), (" ", " "), ("\t", "\t"), (" \t", " \t")] {
+            let mut request = head(
+                &[(
+                    "Authorization",
+                    &format!(
+                        "{prefix}bAsIc {}{suffix}",
+                        STANDARD.encode(format!("{a}:{b}"))
+                    ),
+                )],
+                "/",
+            );
+            request.authority = Some(format!("%67{}:{b}@{a}:443", &a[1..]));
 
-        assert_eq!(
-            scan_request_head(&request),
-            vec![
-                StandInOccurrence {
-                    location: OccurrenceLocation::UserInfo,
-                    stand_in: a.clone()
-                },
-                StandInOccurrence {
-                    location: OccurrenceLocation::UserInfo,
-                    stand_in: b.clone()
-                },
-                StandInOccurrence {
-                    location: OccurrenceLocation::BasicHeader,
-                    stand_in: a
-                },
-                StandInOccurrence {
-                    location: OccurrenceLocation::BasicHeader,
-                    stand_in: b
-                },
-            ]
-        );
+            assert_eq!(
+                scan_request_head(&request),
+                vec![
+                    StandInOccurrence {
+                        location: OccurrenceLocation::UserInfo,
+                        stand_in: a.clone()
+                    },
+                    StandInOccurrence {
+                        location: OccurrenceLocation::UserInfo,
+                        stand_in: b.clone()
+                    },
+                    StandInOccurrence {
+                        location: OccurrenceLocation::BasicHeader,
+                        stand_in: a.clone()
+                    },
+                    StandInOccurrence {
+                        location: OccurrenceLocation::BasicHeader,
+                        stand_in: b.clone()
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn basic_auth_scan_rejects_non_http_whitespace() {
+        let encoded = STANDARD.encode(format!("user:{}", stand_in('a')));
+        let mut headers = vec![
+            format!("Basic\t{encoded}"),
+            format!("Basic {}\t{}", &encoded[..4], &encoded[4..]),
+        ];
+        for whitespace in ["\r", "\n", "\u{b}", "\u{c}"] {
+            headers.extend([
+                format!("{whitespace}Basic {encoded}"),
+                format!("Basic {whitespace}{encoded}"),
+                format!("Basic {encoded}{whitespace}"),
+            ]);
+        }
+        for header in headers {
+            assert!(scan_request_head(&head(&[("authorization", &header)], "/")).is_empty());
+        }
     }
 
     #[test]
@@ -1326,9 +1404,9 @@ mod tests {
 
         assert_eq!(
             values.substitute_headers(&mut headers),
-            Err(InvalidSubstitution(OccurrenceLocation::Header(
-                "authorization".into()
-            )))
+            Err(InvalidSubstitution::InvalidValue(
+                OccurrenceLocation::Header("authorization".into())
+            ))
         );
     }
 
@@ -1348,11 +1426,11 @@ mod tests {
 
         assert_eq!(
             values.substitute_head(&mut connect(&format!("/{a}"))),
-            Err(InvalidSubstitution(OccurrenceLocation::Path))
+            Err(InvalidSubstitution::InvalidValue(OccurrenceLocation::Path))
         );
         assert_eq!(
             values.substitute_head(&mut connect(&format!("/?key={a}"))),
-            Err(InvalidSubstitution(OccurrenceLocation::Query))
+            Err(InvalidSubstitution::InvalidValue(OccurrenceLocation::Query))
         );
         let mut request = connect("/");
         values.substitute_head(&mut request).unwrap();
