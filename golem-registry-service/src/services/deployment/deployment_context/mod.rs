@@ -45,6 +45,7 @@ use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::Environment;
 use golem_common::model::http_api_deployment::HttpApiDeployment;
 use golem_common::model::mcp_import::McpImport;
+use golem_common::model::path::CanonicalFilePath;
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionCreation, ResourceName};
 use golem_common::model::retry_policy::RetryPolicyId;
 use golem_common::model::security_scheme::SecuritySchemeName;
@@ -108,7 +109,12 @@ impl DeploymentContext {
     pub fn validate_agent_initial_files(&self, errors: &mut Vec<DeployValidationError>) {
         for component in self.components.values() {
             for (agent_type, provision) in component.metadata.agent_type_provision_configs() {
-                refuse_reserved_initial_files(&agent_type.0, &provision.files, errors);
+                refuse_reserved_initial_files(
+                    &agent_type.0,
+                    &provision.files,
+                    CanonicalFilePath::is_in_config_directory_of,
+                    errors,
+                );
             }
         }
     }
@@ -803,6 +809,7 @@ impl DeploymentContext {
             refuse_reserved_initial_files(
                 tool.name.as_str(),
                 &tool.configuration.provision.files,
+                CanonicalFilePath::is_in_private_directory_of,
                 errors,
             );
         }
@@ -1468,12 +1475,13 @@ impl DeploymentContext {
 fn refuse_reserved_initial_files(
     owner: &str,
     files: &[InitialAgentFile],
+    is_reserved: impl Fn(&CanonicalFilePath, &str) -> bool,
     errors: &mut Vec<DeployValidationError>,
 ) {
     errors.extend(
         files
             .iter()
-            .filter(|file| file.path.is_in_config_directory_of(owner))
+            .filter(|file| is_reserved(&file.path, owner))
             .map(|file| DeployValidationError::ReservedInitialFilePath {
                 owner: owner.to_string(),
                 path: file.path.clone(),

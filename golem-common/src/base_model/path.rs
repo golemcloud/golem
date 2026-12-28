@@ -74,6 +74,14 @@ impl CanonicalFilePath {
         self.0
             .starts_with(Utf8UnixPathBuf::from("/etc").join(owner))
     }
+
+    /// Whether the path is `/tmp/<tool>`, `/etc/<tool>` or `/mnt/<tool>`, or lies below one of
+    /// them. A call of the tool has its own directories there, which hide the files of the agent.
+    pub fn is_in_private_directory_of(&self, tool: &str) -> bool {
+        ["/tmp", "/etc", "/mnt"]
+            .iter()
+            .any(|root| self.0.starts_with(Utf8UnixPathBuf::from(root).join(tool)))
+    }
 }
 
 impl Serialize for CanonicalFilePath {

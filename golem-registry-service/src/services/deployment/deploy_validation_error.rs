@@ -235,7 +235,7 @@ pub enum DeployValidationError {
     #[error("Tool {tool_name} filesystem configuration is invalid: {error}")]
     ToolFilesystemRequirement { tool_name: ToolName, error: String },
     #[error(
-        "{owner} cannot have the initial file {path}: Golem supplies the files in /etc/{owner}"
+        "{owner} cannot have the initial file {path}: Golem supplies this directory to {owner}"
     )]
     ReservedInitialFilePath { owner: String, path: AgentFilePath },
     #[error("Tool {tool_name} in component {component_name} could not be serialized: {error}")]

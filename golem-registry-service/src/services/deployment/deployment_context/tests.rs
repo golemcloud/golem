@@ -3335,7 +3335,7 @@ fn compile_tools_checks_original_release_integrity_for_aliases() {
 }
 
 #[test]
-fn an_agent_and_a_tool_cannot_have_initial_files_in_their_config_directory() {
+fn an_agent_and_a_tool_cannot_have_initial_files_in_their_reserved_directories() {
     use golem_common::model::component_metadata::AgentTypeProvisionConfig;
 
     let files = |paths: &[&str]| {
@@ -3359,7 +3359,16 @@ fn an_agent_and_a_tool_cannot_have_initial_files_in_their_config_directory() {
                 definition: test_tool(tool_name.as_str()),
                 configuration: ToolDeclarationConfig {
                     provision: ToolProvisionConfig {
-                        files: files(&["/etc/grep/a", "/etc/grepx/a", "/etc/AgentA/a", "/grep/a"]),
+                        files: files(&[
+                            "/etc/grep/a",
+                            "/tmp/grep/a",
+                            "/mnt/grep",
+                            "/etc/grepx/a",
+                            "/tmp/grepx/a",
+                            "/tmp/a",
+                            "/etc/AgentA/a",
+                            "/grep/a",
+                        ]),
                         ..ToolProvisionConfig::default()
                     },
                     ..test_tool_configuration(ToolBindingInput::default())
@@ -3372,7 +3381,15 @@ fn an_agent_and_a_tool_cannot_have_initial_files_in_their_config_directory() {
     component.metadata = component.metadata.with_provision_configs(BTreeMap::from([(
         agent_name.clone(),
         AgentTypeProvisionConfig {
-            files: files(&["/etc/AgentA", "/etc/AgentAB/b", "/etc/grep/b", "/etc/b"]),
+            files: files(&[
+                "/etc/AgentA",
+                "/etc/AgentAB/b",
+                "/etc/grep/b",
+                "/etc/b",
+                "/tmp/AgentA/b",
+                "/mnt/AgentA/b",
+                "/tmp/grep/b",
+            ]),
             env: BTreeMap::new(),
             config: Default::default(),
             plugins: vec![],
@@ -3415,7 +3432,12 @@ fn an_agent_and_a_tool_cannot_have_initial_files_in_their_config_directory() {
         .collect::<Vec<_>>();
     assert_eq!(
         refused,
-        [("AgentA", "/etc/AgentA"), ("grep", "/etc/grep/a")]
+        [
+            ("AgentA", "/etc/AgentA"),
+            ("grep", "/etc/grep/a"),
+            ("grep", "/tmp/grep/a"),
+            ("grep", "/mnt/grep"),
+        ]
     );
 }
 

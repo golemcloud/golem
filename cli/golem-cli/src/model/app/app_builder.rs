@@ -51,6 +51,7 @@ use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation,
     SecuritySchemeAgentSecurity, TestSessionHeaderAgentSecurity,
 };
+use golem_common::model::path::CanonicalFilePath;
 use golem_common::model::tool::DEFAULT_TOOLS;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
@@ -591,6 +592,7 @@ impl AppBuilder {
                                     .values()
                                     .filter_map(|preset| preset.files.as_ref()),
                             ),
+                            CanonicalFilePath::is_in_config_directory_of,
                         );
                         self.agents.insert(
                             agent_type_name,
@@ -672,6 +674,7 @@ impl AppBuilder {
                                     .values()
                                     .filter_map(|preset| preset.files.as_ref()),
                             ),
+                            CanonicalFilePath::is_in_private_directory_of,
                         );
                         self.tool_declarations.insert(
                             tool_name,
@@ -1758,11 +1761,12 @@ impl AppBuilder {
         validation: &mut ValidationBuilder,
         owner: &str,
         files: impl Iterator<Item = &'a Vec<app_raw::InitialComponentFile>>,
+        is_reserved: impl Fn(&CanonicalFilePath, &str) -> bool,
     ) {
         for file in files.flatten() {
-            if file.target_path.is_in_config_directory_of(owner) {
+            if is_reserved(&file.target_path, owner) {
                 validation.add_error(format!(
-                    "{} cannot have the initial file {}: Golem supplies the files in /etc/{owner}",
+                    "{} cannot have the initial file {}: Golem supplies this directory to {owner}",
                     owner.log_color_highlight(),
                     file.target_path.to_string().log_color_error_highlight(),
                 ));

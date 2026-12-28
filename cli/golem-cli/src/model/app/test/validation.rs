@@ -305,7 +305,7 @@ fn component_files_reject_duplicate_target_paths() {
 }
 
 #[test]
-fn an_agent_and_a_tool_cannot_declare_files_in_their_config_directory() {
+fn an_agent_and_a_tool_cannot_declare_files_in_their_reserved_directories() {
     let errors = load_app_errors(indoc! { r#"
         app: hello-app
 
@@ -322,6 +322,8 @@ fn an_agent_and_a_tool_cannot_declare_files_in_their_config_directory() {
             files:
               - sourcePath: a.txt
                 targetPath: /etc/CounterX/a.txt
+              - sourcePath: a.txt
+                targetPath: /tmp/Counter/a.txt
             presets:
               special:
                 files:
@@ -335,10 +337,24 @@ fn an_agent_and_a_tool_cannot_declare_files_in_their_config_directory() {
                 targetPath: /etc/grep
               - sourcePath: d.txt
                 targetPath: /etc/Counter/d.txt
+              - sourcePath: e.txt
+                targetPath: /tmp/grep/e.txt
+            presets:
+              special:
+                files:
+                  - sourcePath: f.txt
+                    targetPath: /mnt/grep/f.txt
+                  - sourcePath: g.txt
+                    targetPath: /mnt/g.txt
     "# });
 
-    assert_eq!(errors.len(), 2, "unexpected errors: {errors:?}");
-    for path in ["/etc/Counter/b.txt", "/etc/grep"] {
+    assert_eq!(errors.len(), 4, "unexpected errors: {errors:?}");
+    for path in [
+        "/etc/Counter/b.txt",
+        "/etc/grep",
+        "/tmp/grep/e.txt",
+        "/mnt/grep/f.txt",
+    ] {
         assert!(
             errors.iter().any(|error| error.contains(path)),
             "{path}: {errors:?}"
