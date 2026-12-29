@@ -237,13 +237,14 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
 
-    increment(&fixture, &agent_id, 1, 4).await?;
+    // The initialization is an invocation too, so images are due after increments 1 and 3.
+    increment(&fixture, &agent_id, 1, 3).await?;
     let oplog = fixture
         .executor
         .wait_for_oplog(
             &worker_id,
             SNAPSHOT_TIMEOUT,
-            "the runtime images after the second and the fourth increment",
+            "the runtime images after the first and the third increment",
             |oplog| image_records(oplog).len() == 2,
         )
         .await?;
@@ -254,8 +255,9 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
         "the first image is full and the second is a link on it"
     );
     let last_image = images[1].0;
-    // The tail: an increment after the last image, which the restart replays.
-    increment(&fixture, &agent_id, 5, 5).await?;
+    // The tail: an increment after the last image, which the restart replays. No image is due
+    // after it.
+    increment(&fixture, &agent_id, 4, 4).await?;
 
     let executor = fixture.executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
@@ -271,8 +273,8 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
         "the start restores the last image and keeps it through the replayed tail"
     );
     assert_eq!(
-        status.value, 5,
-        "the image holds 4 and the replayed tail adds 1"
+        status.value, 4,
+        "the image holds 3 and the replayed tail adds 1"
     );
     assert_eq!(
         status.load_calls_now, 0,
