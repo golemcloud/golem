@@ -1,4 +1,5 @@
 use super::invocation::StartIn;
+use super::snapshots::TakenSnapshot;
 use super::*;
 use crate::worker::persistence::starts_with_a_committed_start;
 
@@ -805,10 +806,16 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     filesystem_snapshot_slot: self.filesystem_snapshot_slot,
                     uses_streams: false,
                 };
-                let (outcome, ended) =
+                let (taken, ended) =
                     with_end(invocation.take_guest_snapshot(), Timestamp::now_utc).await;
                 *self.last_periodic_attempt = Some(ended);
-                return outcome;
+                return match taken {
+                    TakenSnapshot::Outcome(outcome) => outcome,
+                    TakenSnapshot::Reload => {
+                        *self.reload_from_snapshot = true;
+                        CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
+                    }
+                };
             }
         }
         CommandOutcome::Continue

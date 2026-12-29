@@ -855,6 +855,11 @@ impl PrivateDurableWorkerState {
     /// clean checkpoint boundary (no in-flight host calls and no snapshotting)
     /// with no durable host call in flight or tool attachment needing the skipped history.
     ///
+    /// A socket stream parent that waits for the guest's next demand is not in flight: an open
+    /// socket with nothing in flight is idle (`has_open_socket_parents`). Its `Start` lies before
+    /// the cut, so an automatic snapshot taken then is followed by a reload of the agent from it,
+    /// and recovery from it skips the parent.
+    ///
     /// The sampled conditions must stay in sync with [`Self::at_clean_checkpoint_boundary`]:
     /// `blocker() == None` is equivalent to
     /// a clean checkpoint with no in-flight host call or open tool attachment.

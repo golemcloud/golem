@@ -1027,6 +1027,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.live_invocation_tasks()
     }
 
+    /// `PrivateDurableWorkerState::has_open_socket_parents`.
+    pub(crate) fn has_open_socket_parents(&self) -> bool {
+        self.state.has_open_socket_parents()
+    }
+
     pub(crate) fn live_stream_event_capacity(&self) -> usize {
         self.state
             .config
@@ -1280,6 +1285,10 @@ struct PrivateDurableWorkerState {
     /// Number of live durable host calls currently in flight, including marker persistence.
     live_host_calls: Arc<AtomicUsize>,
 
+    /// Number of live socket stream parents that wait for the guest's next demand. They are
+    /// not in flight: an open socket with nothing in flight is idle.
+    open_socket_parents: Arc<AtomicUsize>,
+
     /// Activity tracking for Golem-spawned store background tasks. The invocation completion
     /// path drains the store's event loop until no spawned task is active (see
     /// [`tail_work::TailWorkTracker`]) before `AgentInvocationFinished` is written.
@@ -1503,6 +1512,17 @@ impl PrivateDurableWorkerState {
     /// straddle.
     pub fn has_in_flight_live_host_calls(&self) -> bool {
         self.live_host_calls.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn open_socket_parent_counter(&self) -> Arc<AtomicUsize> {
+        self.open_socket_parents.clone()
+    }
+
+    /// Whether a live socket stream parent is open. Its `Start` has no terminal, so after a
+    /// snapshot it lies before the cut, and the live connection is one that an agent recovered
+    /// from that snapshot does not have.
+    pub(crate) fn has_open_socket_parents(&self) -> bool {
+        self.open_socket_parents.load(Ordering::Acquire) > 0
     }
 
     /// The per-worker activity tracker of Golem-spawned store tasks, which delays invocation

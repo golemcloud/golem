@@ -4855,6 +4855,27 @@ P3 TCP `send` and `receive` record their one-shot stream acquisition before crea
 
 P3 TCP `send` is a `DurableDemandStream`, like `receive`. The host owns the reader of the guest stream (`DurableTcpSendConsumer`): each non-empty guest write, up to 64 KiB, is one demand. The durable task records it as one `send-chunk` child whose response is the write's result and the byte count the native sink accepted, never the bytes, and replies only after the child `End`, so the guest observes exactly the recorded count. The `send` parent `Start` is committed before the first byte. The parent waits for the next write at a safe park point (`TailActivity::park`), so an open send with nothing in flight leaves the agent idle and a pooled connection does not hold its invocation. Only a parent that started live in this Store owns a native sink; on replay the recorded children answer the writes, and the first write without a recorded child, or a child left incomplete by a crash, completes with `connection-broken`, closes the guest stream, and is never written. Closing the guest writer shuts the native write side down and records the parent terminal last. Tests: `p3_tcp_completed_conversation_replays_without_contacting_the_peer`, `p3_tcp_send_kept_across_invocations_is_lost_after_replay`, `p3_tcp_send_open_at_a_crash_refuses_live_writes` in `socket_replay.rs`.
 
+An open P3 TCP `send` or `receive` parent with nothing in flight is idle under D8, for serial
+admission, automatic snapshots and update drains. While it waits for the next demand, the
+demand stream counts its live permit on the Store's open socket parents
+(`DurableDemandStream::counted_as_open_socket`, `has_open_socket_parents`) instead of on the
+in-flight host calls, so `SnapshotBoundaryConditions` does not block on it; a demand starts a
+child, which is in flight, and makes the parent's task active. The parent's `Start` lies before
+the cut, and an agent recovered from the snapshot has no connection. So an automatic snapshot
+written while socket parents are open reloads the agent from it at once
+(`invocation_loop/snapshots.rs::TakenSnapshot::Reload`): the generation ends with
+`RetryDecision::Immediate`, the loop waits for the upload that confirms the new record
+(`Worker::upload_before_a_reload`), and the next generation loads it, as after a crash right
+after the cut. Later recoveries from that snapshot see the same history as the live agent, and no
+send is repeated. A snapshot-based manual update accepts open parents without a reload. When the
+reload rejects its snapshot, the start falls back to an older baseline and the replayed parents
+complete with `connection-broken`. History recorded after a successful reload belongs to the
+reloaded instance: a later start that cannot use that snapshot and falls back to an older
+baseline replays it with the old instance, which can diverge. Tests: `an_automatic_snapshot_with_an_open_p3_tcp_connection_reloads_the_agent`,
+`an_automatic_snapshot_without_open_sockets_does_not_reload_the_agent`,
+`a_manual_update_with_an_open_p3_tcp_connection_succeeds`,
+`a_rejected_reload_snapshot_loses_the_open_p3_tcp_connection` in `socket_replay/p3_tcp.rs`.
+
 The `send` and `receive` imports take the native stream (`TcpSendSink::take`, `TcpReceiveSource::take`) while they still hold the socket borrow, before they spawn the durable task: the guest may drop the socket as soon as the import returns, and the native stream owns the connection from then on. Only a live Store takes it, and the task discards it unless its parent starts live. Tests: `p3_tcp_send_survives_dropping_the_socket`, `p3_tcp_receive_survives_dropping_the_socket`.
 
 The send task writes each chunk to the native `TcpSendStream` itself (`poll_write`, exposed by the Wasmtime fork). One write takes a prefix of the chunk or nothing, so the child records exactly what the kernel took. Each demand carries a cancel signal: a guest `cancel-write`, or dropping the writer, stops a write that has not taken a byte, and its child records `Ok(0)`. The guest's write then reports `Cancelled`, released at the child's delivery marker like any other chunk, so a peer that stops reading cannot hold a cancel. A recorded zero count for a write the guest did not cancel is a determinism error. Test: `p3_tcp_send_cancels_a_write_the_peer_holds_back`.

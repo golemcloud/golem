@@ -673,6 +673,7 @@ impl PrivateDurableWorkerState {
             pending_update: tokio::sync::Mutex::new(pending_update),
             transaction_protocols: HashMap::new(),
             live_host_calls: Arc::new(AtomicUsize::new(0)),
+            open_socket_parents: Arc::new(AtomicUsize::new(0)),
             tail_work,
             invocation_deadlines_exceeded: Arc::new(AtomicUsize::new(0)),
             tail_work_deadline_exceeded: Arc::new(AtomicBool::new(false)),

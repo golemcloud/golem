@@ -1259,7 +1259,7 @@ where
     )
     .await
     {
-        Ok(stream) => stream,
+        Ok(stream) => stream.counted_as_open_socket(accessor, durable_worker_ctx::<Ctx, U>),
         Err(error) => {
             let trap_context = find_durable_call_trap_context(&error);
             return fail_tcp_stream_task(
@@ -1639,7 +1639,7 @@ where
     )
     .await
     {
-        Ok(parent) => parent,
+        Ok(parent) => parent.counted_as_open_socket(accessor, durable_worker_ctx::<Ctx, U>),
         Err(error) => {
             let trap_context = find_durable_call_trap_context(&error);
             return fail_tcp_stream_task(

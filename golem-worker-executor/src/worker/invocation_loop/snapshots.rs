@@ -503,27 +503,31 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 }
 
 impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
-    pub(super) async fn take_guest_snapshot(&mut self) -> CommandOutcome {
+    pub(super) async fn take_guest_snapshot(&mut self) -> TakenSnapshot {
         // A committed snapshot is a replay cut point (snapshot-based recovery skips everything
         // before it), so no durable call or scope may span it. Skip this periodic snapshot when
         // the worker is not at a safe boundary; the next scheduled snapshot will retry.
-        if let Some(blocker) = or_return!(self.store.exclusive_ref(), |error| self
-            .invocation_failure_recovery(&error))
-        .snapshot_boundary_blocker()
-        {
+        let store = match self.store.exclusive_ref() {
+            Ok(store) => store,
+            Err(error) => return TakenSnapshot::Outcome(self.invocation_failure_recovery(&error)),
+        };
+        if let Some(blocker) = store.snapshot_boundary_blocker() {
             warn!("Skipping periodic snapshot: {blocker}");
-            return CommandOutcome::Continue;
+            return TakenSnapshot::Outcome(CommandOutcome::Continue);
         }
+        // An open socket with nothing in flight is at the boundary, but its `Start` lies before
+        // the cut and its connection is one that an agent recovered from the snapshot lacks. The
+        // save hook runs read-only, so it opens no socket.
+        let open_sockets = store.durable_ctx().has_open_socket_parents();
         let snapshots = self.parent.agent_filesystem_snapshots();
         let agent_snapshots = AgentSnapshots::agent(
             &self.owned_agent_id,
             self.parent.initial_worker_metadata.fingerprint,
         );
-        match periodic_snapshot(&mut PeriodicHost(self), &snapshots, &agent_snapshots).await {
-            PeriodicResult::Continue => CommandOutcome::Continue,
-            PeriodicResult::Guest(outcome) => outcome,
-            PeriodicResult::NotWritten(failure) => periodic_failure_outcome(&failure),
-        }
+        TakenSnapshot::of(
+            periodic_snapshot(&mut PeriodicHost(self), &snapshots, &agent_snapshots).await,
+            open_sockets,
+        )
     }
 
     /// Runs the lowered save hook of the guest in snapshotting mode, marks the store suspended
@@ -689,6 +693,31 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             }
             Ok(InvokeResult::Failed { .. } | InvokeResult::MethodFailed { .. }) | Err(_) => {
                 unreachable!()
+            }
+        }
+    }
+}
+
+/// What a periodic snapshot leaves the loop to do.
+pub(super) enum TakenSnapshot {
+    Outcome(CommandOutcome),
+    /// The snapshot was written while socket parents were open: the loop reloads the agent from
+    /// it at once, as after a crash right after the cut, so the live agent goes on with the
+    /// state that its load hook restores and without the connections, like every later
+    /// recovery from that snapshot.
+    Reload,
+}
+
+impl TakenSnapshot {
+    pub(super) fn of(result: PeriodicResult<CommandOutcome>, open_sockets: bool) -> Self {
+        match result {
+            PeriodicResult::Written if open_sockets => Self::Reload,
+            PeriodicResult::Written | PeriodicResult::Continue => {
+                Self::Outcome(CommandOutcome::Continue)
+            }
+            PeriodicResult::Guest(outcome) => Self::Outcome(outcome),
+            PeriodicResult::NotWritten(failure) => {
+                Self::Outcome(periodic_failure_outcome(&failure))
             }
         }
     }

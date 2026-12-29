@@ -26,6 +26,8 @@ use crate::services::oplog::CommitLevel;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::{DurableFunctionType, HostPayloadPair, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::{Accessor, HasData};
 
@@ -73,6 +75,9 @@ where
     /// The parent scope re-executes its effect call-locally, so a child recorded without a
     /// terminal is completed live under its recorded `Start` instead of failing replay.
     children_repair_incomplete: bool,
+    /// The open socket parents of the Store, when the parent is a socket stream: while it waits
+    /// for demand, its permit counts there instead of on the in-flight host calls.
+    open_socket_parents: Option<Arc<AtomicUsize>>,
     _child: std::marker::PhantomData<Child>,
 }
 
@@ -131,8 +136,31 @@ where
             demands,
             observational_owner,
             children_repair_incomplete,
+            open_socket_parents: None,
             _child: std::marker::PhantomData,
         })
+    }
+
+    /// Marks the parent as a socket stream. A socket with nothing in flight is idle, so while
+    /// the parent waits for the next demand it is an open socket parent of the Store
+    /// (`PrivateDurableWorkerState::has_open_socket_parents`), not an in-flight host call, and
+    /// does not block a snapshot. A child it produces is an in-flight host call.
+    pub(crate) fn counted_as_open_socket<T, D, Ctx>(
+        mut self,
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Self
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+    {
+        self.open_socket_parents = Some(store.with(|mut access| {
+            get_ctx(access.data_mut())
+                .state
+                .open_socket_parent_counter()
+        }));
+        self
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -152,6 +180,11 @@ where
     }
 
     pub(crate) async fn next_demand(&mut self, activity: &TailActivity) -> Option<Demand> {
+        // A parent that switched to live at the replay tail takes its permit there, so the
+        // permit moves at every wait.
+        if let Some(counter) = &self.open_socket_parents {
+            self.parent.count_permit_on(counter);
+        }
         activity.park(self.demands.recv()).await
     }
 
@@ -382,6 +415,7 @@ mod tests {
                 demands: receiver,
                 observational_owner: None,
                 children_repair_incomplete: false,
+                open_socket_parents: None,
                 _child: std::marker::PhantomData,
             };
             let failure = WorkerExecutorError::runtime("queued input disposal failed");

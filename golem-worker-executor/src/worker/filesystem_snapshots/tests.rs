@@ -1211,7 +1211,7 @@ async fn without_snapshots_a_periodic_record_is_written_only_for_a_tree_of_initi
     assert_eq!(
         written,
         (
-            "Continue".to_string(),
+            "Written".to_string(),
             strings(&["snapshot_guest", "check(5s)", "entry(none)", "write(none)"])
         )
     );
@@ -1341,7 +1341,7 @@ async fn a_periodic_snapshot_admits_before_the_guest_saves_and_captures_after() 
     assert_eq!(
         (initial_files, initial.calls()),
         (
-            "Continue".to_string(),
+            "Written".to_string(),
             vec![
                 "snapshot_guest",
                 "since",
@@ -1358,7 +1358,7 @@ async fn a_periodic_snapshot_admits_before_the_guest_saves_and_captures_after() 
     assert_eq!(
         (reused, unchanged.calls()),
         (
-            "Continue".to_string(),
+            "Written".to_string(),
             vec![
                 "snapshot_guest".to_string(),
                 "since".to_string(),
@@ -1702,7 +1702,7 @@ async fn an_unchanged_tree_of_initial_files_writes_a_record_without_a_name_and_c
     assert_eq!(
         (unchanged_result, unchanged.calls()),
         (
-            "Continue".to_string(),
+            "Written".to_string(),
             [
                 "snapshot_guest",
                 "since",
@@ -1751,7 +1751,7 @@ async fn a_written_periodic_record_that_uploads_its_capture_asks_for_its_confirm
 
     assert_eq!(
         (result, host.calls().last().cloned()),
-        ("Continue".to_string(), Some("confirm".to_string()))
+        ("Written".to_string(), Some("confirm".to_string()))
     );
     shut_down(shutdown).await;
 }

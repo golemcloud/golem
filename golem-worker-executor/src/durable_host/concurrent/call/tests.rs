@@ -122,6 +122,49 @@ async fn buffered_session_preserves_cleanup_after_initiation_retirement() {
     }
 }
 
+// A socket parent that waits for demand counts on the open socket parents, not on the in-flight
+// host calls, which hold a snapshot back. Every permit of the call must move, including the
+// one its drop context keeps for an unfinished drop.
+#[test]
+async fn a_moved_live_permit_no_longer_counts_as_in_flight() {
+    let (sink, events) = tokio::sync::mpsc::unbounded_channel();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let open_sockets = Arc::new(AtomicUsize::new(0));
+    let start_idx = OplogIndex::from_u64(8);
+    let mut session = live_unfinished_handle::<Cancellable>(start_idx, sink.clone());
+    let accepted = AcceptedAccessStart::<Cancellable> {
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
+        call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(in_flight.clone())))),
+        marker: Arc::new(AtomicBool::new(false)),
+        sink: Some(sink.clone()),
+        cleanup_sink: Some(sink),
+        teardown: TeardownProbe::never(),
+        _policy: PhantomData,
+    };
+    session.abandon_for_trap();
+    drop(session);
+    let (_, mut state) = accepted.into_executing(LiveCallPermit::new(in_flight.clone()));
+    assert_eq!(in_flight.load(Ordering::Acquire), 2);
+
+    state.count_permit_on(&open_sockets);
+    assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(open_sockets.load(Ordering::Acquire), 2);
+    state.count_permit_on(&open_sockets);
+    assert_eq!(
+        open_sockets.load(Ordering::Acquire),
+        2,
+        "a second move changes nothing"
+    );
+
+    drop(state);
+    drop(events);
+    assert_eq!(open_sockets.load(Ordering::Acquire), 0);
+    assert_eq!(in_flight.load(Ordering::Acquire), 0);
+}
+
 // An accepted Start must retain its cancellation obligation while the final owned
 // context window is queued, just as it does at the earlier metadata handoff.
 #[test]
